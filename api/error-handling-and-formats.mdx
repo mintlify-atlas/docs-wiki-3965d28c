@@ -1,0 +1,168 @@
+---
+title: "Error handling and response formats"
+sidebarTitle: "Errors & formats"
+description: "How Apache Fineract serialises responses, formats dates and numbers, and surfaces validation / business errors through ApiGlobalErrorResponse."
+---
+
+Every Fineract endpoint produces JSON responses with three predictable shapes —
+**resource data**, **paged data**, and **errors** — plus a small handful of content
+types for binary / file downloads. This page is the one-stop reference for response
+formatting and the error envelope that wraps every 4xx / 5xx response. For per-status
+code maps and the catalogue of well-known `userMessageGlobalisationCode` strings see
+the deeper [Error model](/api/error-model) page.
+
+## Source
+
+| Concern | File |
+| --- | --- |
+| Error envelope | `fineract-core/.../infrastructure/core/data/ApiGlobalErrorResponse.java` |
+| Parameter-level error | `fineract-core/.../infrastructure/core/data/ApiParameterError.java` |
+| Validation exception | `fineract-core/.../infrastructure/core/exception/PlatformApiDataValidationException.java` |
+| Exception → HTTP mappers | `fineract-core/.../infrastructure/core/exceptionmapper/*.java` |
+| Command result envelope | `fineract-core/.../infrastructure/core/data/CommandProcessingResult.java` |
+| JSON parser (dates, numbers) | `fineract-core/.../infrastructure/core/serialization/JsonParserHelper.java` |
+
+## Response media types
+
+| Media type | Where it's used |
+| --- | --- |
+| `application/json` | Default for every command resource — both reads and writes. |
+| `application/octet-stream` / `text/csv` | `downloadtemplate` endpoints (clients, groups, centers, loans, savings) and document download. |
+| `multipart/form-data` (request only) | `uploadtemplate` bulk-import and document upload — never returned in responses. |
+| `image/*` | `clients/{id}/images`, `staff/{id}/images` and other portrait endpoints. |
+
+Set `Accept` to `application/json` to be explicit; without it, Jersey will still pick
+JSON for the resource methods documented in this section because every resource is
+annotated `@Produces(MediaType.APPLICATION_JSON)`.
+
+## Resource bodies
+
+A single-record read returns the resource directly — there is no enveloping `data` key:
+
+```json
+{
+  "id": 1,
+  "accountNo": "000000001",
+  "displayName": "small k ravi",
+  "status": { "id": 300, "code": "clientStatusType.active", "value": "Active" },
+  "active": true,
+  "activationDate": [2014, 3, 4]
+}
+```
+
+### Date and number formatting on responses
+
+- **Dates** come back as a three-element JSON array `[YYYY, MM, DD]`. The same convention
+  is used everywhere in the platform (`submittedOnDate`, `activationDate`,
+  `expectedDisbursementDate`…) and is declared on every Swagger response class.
+- **Date-times** are ISO-8601 strings (`"2024-05-15T03:14:21Z"`) when they carry a time
+  component (lock-placed-on timestamps, audit columns).
+- **Money amounts** are JSON numbers with the product's configured `decimalPlaces`. They
+  are *not* serialised as strings.
+- **Enums** are tri-fields: `{ "id": 300, "code": "loanStatusType.active", "value": "Active" }`.
+
+### Date and number formatting on requests
+
+Write bodies must declare the `locale` and `dateFormat` the values are in — see
+[Conventions and pagination](/api/conventions-and-pagination#locale-and-dateformat).
+The `Accept-Language` header on the request controls the language used to translate the
+`defaultUserMessage` strings on the error envelope (below).
+
+## Paged bodies
+
+List endpoints that opt in to pagination return `Page<T>`:
+
+```json
+{
+  "totalFilteredRecords": 2,
+  "pageItems": [
+    { "id": 1, "displayName": "Bob" },
+    { "id": 2, "displayName": "Alice" }
+  ]
+}
+```
+
+`totalFilteredRecords` is the count after server-side filtering but before slicing by
+`offset` / `limit`. Endpoints that always return small lists (templates, identifiers,
+family members) skip the envelope and return a plain JSON array.
+
+## Command write envelope
+
+Every `POST` / `PUT` / `DELETE` that goes through the command bus returns the
+`CommandProcessingResult` shape — the same envelope across resources, with whichever
+identifiers are relevant populated:
+
+```json
+{
+  "officeId": 1,
+  "clientId": 2,
+  "groupId": 1,
+  "loanId": null,
+  "resourceId": 2,
+  "resourceExternalId": "95174ff9-1a75-4d72-a413-6f9b1cb988b7",
+  "subResourceId": null,
+  "subResourceExternalId": null,
+  "changes": { "externalId": "786444UUUYYH7" }
+}
+```
+
+`resourceId` is always populated. `changes` is populated by `PUT` updates and lists the
+fields the caller asked to change. `subResourceId` is set when a single command creates
+both a parent and a child row (for example a `pay-charge` command that yields both a
+charge update and a transaction).
+
+## Error envelope
+
+A non-2xx response is always wrapped in `ApiGlobalErrorResponse`:
+
+```json
+{
+  "developerMessage": "Validation errors exist.",
+  "httpStatusCode": "400",
+  "defaultUserMessage": "Validation errors exist.",
+  "userMessageGlobalisationCode": "validation.msg.validation.errors.exist",
+  "errors": [
+    {
+      "developerMessage": "The parameter firstname is mandatory.",
+      "defaultUserMessage": "The parameter firstname is mandatory.",
+      "userMessageGlobalisationCode": "validation.msg.client.firstname.cannot.be.blank",
+      "parameterName": "firstname",
+      "value": null,
+      "args": [ { "value": "firstname" } ]
+    }
+  ]
+}
+```
+
+| Top-level field | Type | Notes |
+| --- | --- | --- |
+| `developerMessage` | string | Plain-English description aimed at API consumers. |
+| `httpStatusCode` | string | Mirrors the HTTP status of the response. |
+| `defaultUserMessage` | string | Safe to surface to end-users; localised with `Accept-Language`. |
+| `userMessageGlobalisationCode` | string | Stable i18n key — the contract surface for translations. |
+| `errors[]` | array of `ApiParameterError` | Per-field errors (validation only). |
+
+Each entry in `errors[]` carries the same four message fields plus `parameterName`,
+the offending `value` and an `args[]` block of arguments injected into the message
+template.
+
+## HTTP status families
+
+| Family | Examples | Source mapper |
+| --- | --- | --- |
+| 400 Bad Request | `validation.msg.*` (missing / malformed field), `error.msg.*.unexpected.value` | `PlatformApiDataValidationException` |
+| 401 Unauthorized | `error.msg.invalid.tenant.identifier`, `error.msg.not.authenticated` | Security filter chain |
+| 403 Forbidden | `error.msg.permission.denied`, password-renewal-required | `AccessDeniedException`, `NoAuthorizationException` |
+| 404 Not Found | `error.msg.*.id.invalid` | `AbstractPlatformResourceNotFoundException` |
+| 409 Conflict | `error.msg.*.state.*`, `error.msg.platform.service.*.conflict` | `PlatformDataIntegrityException`, optimistic-locking exceptions |
+| 500 Internal | `error.msg.platform.service.unknown.data.integrity.issue` | Fallback mapper |
+
+The exhaustive list of stable globalisation codes is documented per resource on the
+relevant API page (every page in this section has its own *Errors* table).
+
+## See also
+
+- [Error model](/api/error-model) — full envelope reference and exception map
+- [Conventions and pagination](/api/conventions-and-pagination)
+- [Authentication endpoints](/api/authentication-endpoints)
+- [API overview](/api/overview)

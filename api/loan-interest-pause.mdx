@@ -36,22 +36,23 @@ sequenceDiagram
 Class: `org.apache.fineract.portfolio.interestpauses.api.LoanInterestPauseApiResource`,
 `@Path("/v1/loans")`, `@Tag(name = "Loan Interest Pause")`.
 
-Read permission: `LOAN`. Modify permission: `LOAN` (the `MODIFY_RESOURCE_NAME_FOR_PERMISSIONS`
-constant maps to the same `LOAN` resource, so any user with loan modification rights can
-create / update / delete pauses.)
+Read permission: `LOAN` (`RESOURCE_NAME_FOR_PERMISSIONS`). Write permission:
+`UPDATE LOAN` (`MODIFY_RESOURCE_NAME_FOR_PERMISSIONS`). Both are enforced via
+`PlatformSecurityContext.authenticatedUser().validateHasReadPermission(...)` — the
+constant string is what the permission code resolves to in `m_permission`.
 
 ## Endpoint map
 
 | Method | Path | Operation | Permission | Notes |
 | --- | --- | --- | --- | --- |
-| POST | `/v1/loans/{loanId}/interest-pauses` | `createInterestPause` | `LOAN` | Returns CommandProcessingResult |
-| POST | `/v1/loans/external-id/{loanExternalId}/interest-pauses` | by ext id | `LOAN` | |
+| POST | `/v1/loans/{loanId}/interest-pauses` | `createInterestPause` | `UPDATE LOAN` | Returns CommandProcessingResult |
+| POST | `/v1/loans/external-id/{loanExternalId}/interest-pauses` | `createInterestPause` (by ext id) | `UPDATE LOAN` | |
 | GET | `/v1/loans/{loanId}/interest-pauses` | `retrieveInterestPauses` | `LOAN` | All active variations |
-| GET | `/v1/loans/external-id/{loanExternalId}/interest-pauses` | by ext id | `LOAN` | |
-| PUT | `/v1/loans/{loanId}/interest-pauses/{variationId}` | `updateInterestPause` | `LOAN` | Replace start/end of a single pause |
-| PUT | `/v1/loans/external-id/{loanExternalId}/interest-pauses/{variationId}` | by ext id | `LOAN` | |
-| DELETE | `/v1/loans/{loanId}/interest-pauses/{variationId}` | `deleteInterestPause` | `LOAN` | 204 No Content |
-| DELETE | `/v1/loans/external-id/{loanExternalId}/interest-pauses/{variationId}` | by ext id | `LOAN` | |
+| GET | `/v1/loans/external-id/{loanExternalId}/interest-pauses` | `retrieveInterestPauses` (by ext id) | `LOAN` | |
+| DELETE | `/v1/loans/{loanId}/interest-pauses/{variationId}` | `deleteInterestPause` | `UPDATE LOAN` | 204 No Content |
+| DELETE | `/v1/loans/external-id/{loanExternalId}/interest-pauses/{variationId}` | `deleteInterestPause` (by ext id) | `UPDATE LOAN` | |
+| PUT | `/v1/loans/{loanId}/interest-pauses/{variationId}` | `updateInterestPause` | `UPDATE LOAN` | Replace start/end of a single pause |
+| PUT | `/v1/loans/external-id/{loanExternalId}/interest-pauses/{variationId}` | `updateInterestPause` (by ext id) | `UPDATE LOAN` | |
 
 ## Create a pause
 

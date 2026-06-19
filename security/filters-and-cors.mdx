@@ -193,7 +193,7 @@ Adds support for the `Idempotency-Key` HTTP header — first call stores the res
 
 ### `LoanCOBApiFilter` and `ProgressiveLoanModelCheckerFilter`
 
-Optionally registered when `LoanCOBFilterHelper` is on the classpath. They block requests on loans currently being processed by the Close-of-Business job.
+Both live under `fineract-provider/.../infrastructure/jobs/filter/`. Registered when `LoanCOBFilterHelper` is on the classpath, they block requests on loans currently being processed by the Close-of-Business job (`LoanCOBApiFilter`) and reject calls against loans whose product is configured for the legacy progressive model (`ProgressiveLoanModelCheckerFilter`).
 
 ## Filter wiring summary
 
@@ -208,8 +208,8 @@ Optionally registered when `LoanCOBFilterHelper` is on the classpath. They block
 | `CallerIpTrackingFilter` | `fineract-core` | both | `fineract.ip-tracking.enabled=true` |
 | `FineractInstanceModeApiFilter` | `fineract-core` | both | always |
 | `IdempotencyStoreFilter` | `fineract-core` | both | always |
-| `LoanCOBApiFilter` | `fineract-core` | both | `LoanCOBFilterHelper` bean present |
-| `ProgressiveLoanModelCheckerFilter` | `fineract-core` | both | always |
+| `LoanCOBApiFilter` | `fineract-provider` | both | `LoanCOBFilterHelper` bean present |
+| `ProgressiveLoanModelCheckerFilter` | `fineract-provider` | both | always |
 | `BasicAuthenticationFilter` (Spring) | Spring Security | base class of `TenantAwareBasicAuthenticationFilter` | Basic mode |
 | `BearerTokenAuthenticationFilter` (Spring) | Spring Security | `oauth2ResourceServer().jwt()` | OAuth2 mode |
 | `OAuth2AuthorizationEndpointFilter` / `OAuth2TokenEndpointFilter` (Spring) | `spring-security-oauth2-authorization-server` | `OAuth2AuthorizationServerConfigurer` | OAuth2 mode |

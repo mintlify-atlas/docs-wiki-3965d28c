@@ -140,9 +140,10 @@ sequenceDiagram
 
 ## Listener wiring
 
-`portfolio.note.listener.*` includes `BusinessEventNoteHelper` (registered via
-[business events](/core/messaging-and-events)) which auto-creates a note whenever certain loan
-lifecycle events fire (e.g. `LoanRejectBusinessEvent` → auto-note with the reject reason).
+`portfolio.note.listener.NoteListener` is a Spring `@EventListener` that bridges
+`NoteCreateRequest` events fired by other write services into
+`NoteWritePlatformService.createNote(request)` — this lets the rest of the platform attach
+notes without holding a reference to the note write service directly.
 
 ## Cross-references
 

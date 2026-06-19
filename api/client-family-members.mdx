@@ -1,0 +1,196 @@
+---
+title: "Client family members — Dependents and household composition"
+sidebarTitle: "Family members"
+description: "Apache Fineract /v1/clients/{clientId}/familymembers — register dependents, spouses and household members, plus the template that drives relationship / gender / profession dropdowns."
+---
+
+`ClientFamilyMembersApiResource` is a small CRUD that hangs off each client and stores
+the household composition — spouses, dependents, parents — used by KYC reporting,
+household-level credit scoring and group-loan eligibility checks. It mirrors the shape
+of [identifiers and addresses](/api/client-identifiers-and-addresses) but keeps its own
+permission code prefix (`FAMILYMEMBERS`) and code-value lookups (relationship, marital
+status, gender, profession).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as UI
+    participant R as /v1/clients/{clientId}/familymembers
+    participant CB as Command bus
+    participant DB as m_family_members
+    U->>R: GET /template
+    R-->>U: 200 OK { relationshipIdOptions[], genderIdOptions[], ... }
+    U->>R: POST { firstName, relationshipId, dateOfBirth }
+    R->>CB: addClientFamilyMembers(clientId)
+    CB->>DB: INSERT m_family_members
+    CB-->>R: resourceId
+    R-->>U: 200 OK { clientId, resourceId, changes }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/client/api/ClientFamilyMembersApiResource.java` | fineract-provider |
+| `fineract-provider/.../portfolio/client/data/ClientFamilyMembersData.java` | fineract-provider |
+| `fineract-provider/.../portfolio/client/service/ClientFamilyMembersWritePlatformService*` | fineract-provider |
+
+Class: `org.apache.fineract.portfolio.client.api.ClientFamilyMembersApiResource`,
+`@Path("/v1/clients/{clientId}/familymembers")`, `@Tag(name = "Client Family Member")`.
+
+Permission resource name: `FamilyMembers`. The standard CRUD prefixes apply:
+`CREATE_FAMILYMEMBERS`, `READ_FAMILYMEMBERS`, `UPDATE_FAMILYMEMBERS`,
+`DELETE_FAMILYMEMBERS`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET    | `/v1/clients/{clientId}/familymembers` | `getFamilyMembers` | `READ_FAMILYMEMBERS` | Returns `List<ClientFamilyMembersData>` |
+| GET    | `/v1/clients/{clientId}/familymembers/template` | `getTemplate` | `READ_FAMILYMEMBERS` | Code-value option lists |
+| POST   | `/v1/clients/{clientId}/familymembers` | `addClientFamilyMembers` | `CREATE_FAMILYMEMBERS` | Add one member |
+| GET    | `/v1/clients/{clientId}/familymembers/{familyMemberId}` | `getFamilyMember` | `READ_FAMILYMEMBERS` | Single member |
+| PUT    | `/v1/clients/{clientId}/familymembers/{familyMemberId}` | `updateClientFamilyMembers` | `UPDATE_FAMILYMEMBERS` | Partial update |
+| DELETE | `/v1/clients/{clientId}/familymembers/{familyMemberId}` | `deleteClientFamilyMembers` | `DELETE_FAMILYMEMBERS` | Hard delete |
+
+## Template — option lists
+
+```
+GET /v1/clients/{clientId}/familymembers/template
+```
+
+Returns a `ClientFamilyMembersData` envelope populated with the code-value option lists
+used to build the create form:
+
+```json
+{
+  "relationshipIdOptions": [
+    { "id": 1, "name": "Father", "active": true, "mandatory": false }
+  ],
+  "maritalStatusIdOptions": [
+    { "id": 2, "name": "Married" }
+  ],
+  "genderIdOptions": [
+    { "id": 3, "name": "Male" }
+  ],
+  "professionIdOptions": [
+    { "id": 1, "name": "Engineer" }
+  ]
+}
+```
+
+## Create
+
+```
+POST /v1/clients/{clientId}/familymembers
+```
+
+Request body — mandatory fields come from
+`ClientFamilyMemberCommandFromApiJsonDeserializer`:
+
+```json
+{
+  "firstName": "John",
+  "middleName": "M",
+  "lastName": "Doe",
+  "qualification": "Engineer",
+  "age": 32,
+  "isDependent": false,
+  "relationshipId": 1,
+  "maritalStatusId": 2,
+  "genderId": 3,
+  "professionId": 1,
+  "dateOfBirth": "12 February 1992",
+  "mobileNumber": "+353851239876",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en"
+}
+```
+
+Response (`CommandProcessingResult`):
+
+```json
+{
+  "officeId": 1,
+  "clientId": 1,
+  "resourceId": 7,
+  "changes": {
+    "firstName": "John",
+    "relationshipId": 1
+  }
+}
+```
+
+## List
+
+```
+GET /v1/clients/{clientId}/familymembers
+```
+
+Returns an array of `ClientFamilyMembersData`:
+
+```json
+[
+  {
+    "id": 7,
+    "clientId": 1,
+    "firstName": "John",
+    "middleName": "M",
+    "lastName": "Doe",
+    "qualification": "Engineer",
+    "mobileNumber": "+353851239876",
+    "age": 32,
+    "isDependent": false,
+    "relationshipId": 1,
+    "relationship": "Father",
+    "maritalStatusId": 2,
+    "maritalStatus": "Married",
+    "genderId": 3,
+    "gender": "Male",
+    "dateOfBirth": [1992, 2, 12],
+    "professionId": 1,
+    "profession": "Engineer"
+  }
+]
+```
+
+## Retrieve one
+
+```
+GET /v1/clients/{clientId}/familymembers/{familyMemberId}
+```
+
+Returns the same `ClientFamilyMembersData` shape as a single object.
+
+## Update
+
+```
+PUT /v1/clients/{clientId}/familymembers/{familyMemberId}
+```
+
+Body uses the same fields as create — all are optional. The response carries
+`changes` listing the modified columns.
+
+## Delete
+
+```
+DELETE /v1/clients/{clientId}/familymembers/{familyMemberId}
+```
+
+Hard delete. Returns a `CommandProcessingResult` with `resourceId` equal to the removed
+row's id.
+
+## Common errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.family.firstname.cannot.be.blank` | Missing first name |
+| 400 | `validation.msg.family.dob.in.the.future` | DOB later than today |
+| 404 | `error.msg.familyMember.id.invalid` | Unknown family member id under this client |
+
+## See also
+
+- [Clients API](/api/clients)
+- [Identifiers & addresses](/api/client-identifiers-and-addresses)
+- [Client aggregate](/portfolio/client)
+- [Conventions & pagination](/api/conventions-and-pagination)

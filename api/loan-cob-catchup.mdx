@@ -18,12 +18,12 @@ sequenceDiagram
     participant Job as Spring Batch (LOAN_COB)
     Ops->>API: GET /v1/loans/oldest-cob-closed
     API->>Svc: getOldestCOBProcessedLoan()
-    Svc-->>Ops: 200 OK { cobBusinessDate, oldestProcessed }
+    Svc-->>Ops: 200 OK { loanIds, cobProcessedDate, cobBusinessDate }
     Ops->>API: POST /v1/loans/catch-up
     API->>Job: launch LOAN_COB once per missing day
     Job-->>Ops: 202 Accepted
     Ops->>API: GET /v1/loans/is-catch-up-running
-    API-->>Ops: 200 OK { running: true, executionDate: ... }
+    API-->>Ops: 200 OK { isCatchUpRunning: true, processingDate: ... }
 ```
 
 ## Source
@@ -62,14 +62,16 @@ Response (`OldestCOBProcessedLoanDTO`):
 
 ```json
 {
-  "cobBusinessDate": "2024-05-15",
-  "oldestCOBProcessedLoanCOBDate": "2024-05-13"
+  "loanIds": [14, 22, 37],
+  "cobProcessedDate": "2024-05-13",
+  "cobBusinessDate": "2024-05-15"
 }
 ```
 
-`cobBusinessDate` is the platform's current business date. `oldestCOBProcessedLoanCOBDate`
-is the *oldest last-COB-processed-date* across all active loans. When the two values
-diverge by more than one day, COB has lagged and catch-up is needed.
+`cobBusinessDate` is the platform's current business date. `cobProcessedDate` is the
+*oldest last-COB-processed-date* across all active loans, and `loanIds` enumerates the
+loan accounts that share that oldest processed date. When `cobProcessedDate` and
+`cobBusinessDate` diverge by more than one day, COB has lagged and catch-up is needed.
 
 ## Trigger catch-up
 
@@ -100,18 +102,18 @@ Response (`IsCatchUpRunningDTO`):
 
 ```json
 {
-  "running": true,
-  "executionDate": "2024-05-14"
+  "isCatchUpRunning": true,
+  "processingDate": "2024-05-14"
 }
 ```
 
-`executionDate` is `null` when no catch-up is in progress; otherwise it is the business
+`processingDate` is `null` when no catch-up is in progress; otherwise it is the business
 date the active iteration is processing — useful to track progress in long catch-ups.
 
 ## Operational checklist
 
 1. Check `oldest-cob-closed`. If `cobBusinessDate` equals
-   `oldestCOBProcessedLoanCOBDate + 1`, COB is on track.
+   `cobProcessedDate + 1`, COB is on track.
 2. If they diverge, list lingering locks via
    [`GET /v1/loans/locked`](/api/loan-account-lock) and resolve any error-state rows.
 3. Trigger `POST /v1/loans/catch-up`. The endpoint returns 200 if nothing was needed

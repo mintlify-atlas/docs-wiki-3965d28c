@@ -75,7 +75,7 @@ The `fineract-manager` / `fineract-worker` split is purely an environment-variab
 | `fineract.yml` | `fineract` service | `azul/zulu-openjdk-alpine:21` base, healthcheck on port 8443, log volume mount |
 | `fineract-custom.yml` | `fineract` (image `fineract-custom:latest`) | Same shape as `fineract.yml` but the custom image |
 | `mariadb.yml` | `mariadb` service | mariadb:12.2, init scripts, `server_collation.cnf` |
-| `postgresql.yml` | `postgresql` service | Postgres 16, init scripts for tenant DB + default tenant DB |
+| `postgresql.yml` | `postgresql` service | Postgres 18.3, init scripts for tenant DB + default tenant DB |
 | `activemq.yml` | `activemq` service | Apache ActiveMQ classic, port 61616 |
 | `observability.yml` | `loki`, `prometheus`, `grafana`, `tempo` | Used by `docker-compose-development.yml` |
 | `logging-loki.yml` | `x-logging` anchor | Loki driver block for log shipping |

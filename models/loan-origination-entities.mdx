@@ -47,8 +47,9 @@ id when wiring an inbound API call to a partner.
 | `PENDING` | `PENDING` |
 | `INACTIVE` | `INACTIVE` |
 
-The enum exposes a `values` `HashSet<String>` static field for fast validation of incoming JSON
-payloads (`LoanOriginatorStatus.values` contains the raw strings).
+The enum exposes `LoanOriginatorStatus.getAllValues()` (backed by a private static `HashSet<String>`)
+for fast validation of incoming JSON payloads and a `fromString(String)` helper that parses raw
+strings case-insensitively.
 
 ## `LoanOriginatorMapping` — `m_loan_originator_mapping`
 
@@ -66,7 +67,8 @@ module avoids a hard cross-module compile dependency on `fineract-loan`. The rel
 Liquibase changelog and resolved through the loan repository when needed.
 
 A static factory `LoanOriginatorMapping.create(Long loanId, LoanOriginator originator)` is the only
-construction path used by `LoanOriginatorAssemblerImpl`.
+construction path used by `LoanOriginatorLinkingServiceImpl` when a new loan is wired to an
+originator.
 
 ## Indexes and constraints
 
@@ -84,10 +86,12 @@ schema does not enforce uniqueness.
 1. The user creates a `LoanOriginator` via the
    [Loan Originators](/api/loan-originators) endpoint and receives the new `id` + `external_id`.
 2. When submitting a new loan, the JSON payload includes either `originatorId` or `originatorExternalId`.
-3. `LoanOriginatorAssemblerImpl` resolves the `LoanOriginator` and persists a `LoanOriginatorMapping`
-   row linking the new loan to the originator.
-4. Downstream — reporting, settlement, partner-fee accruals — reads the mapping through the
-   `LoanOriginatorMappingRepository` query methods.
+3. `LoanOriginatorLinkingServiceImpl` resolves the `LoanOriginator` via
+   `LoanOriginatorDetailsResolver` and persists a `LoanOriginatorMapping` row linking the new loan to
+   the originator.
+4. Downstream consumers read the mapping through `LoanOriginatorMappingRepository` — notably the
+   `findByLoanIdWithOriginatorDetails(loanId)` and `findByLoanIdWithOriginator(loanId)` fetch-joined
+   queries that materialise the originator and its code values in a single hit.
 
 ## Cross-references
 

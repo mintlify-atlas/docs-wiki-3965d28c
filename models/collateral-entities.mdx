@@ -19,7 +19,7 @@ splits the data into:
 
 ```mermaid
 erDiagram
-    m_organisation_currency ||--o{ m_collateral_management : "currency"
+    m_currency ||--o{ m_collateral_management : "currency"
     m_collateral_management ||--o{ m_client_collateral_management : "collateral_id"
     m_client ||--o{ m_client_collateral_management : "client_id"
     m_client_collateral_management ||--o{ m_loan_collateral_management : "client_collateral_id"
@@ -43,7 +43,7 @@ and referenced by clients via `ClientCollateralManagement`.
 | `base_price` | `basePrice` | `DECIMAL(20,5)` | NO | Per unit |
 | `unit_type` | `unitType` | `VARCHAR(10)` | NO | e.g. `gram`, `acre` |
 | `pct_to_base` | `pctToBase` | `DECIMAL(20,5)` | NO | Percentage of base price used for valuation |
-| `currency` | `currency` → `OrganisationCurrency` | `VARCHAR(3)` | YES | The currency used for `base_price` |
+| `currency` | `currency` → `ApplicationCurrency` | `VARCHAR(3)` | YES | The currency code used for `base_price` (FK to `m_currency.code`) |
 
 ### Collections
 
@@ -109,7 +109,7 @@ None of these tables declares table-level `@UniqueConstraint`. The schema relies
 - FK `m_loan_collateral_management.client_collateral_id → m_client_collateral_management(id)`
 - FK `m_loan_collateral_management.transaction_id → m_loan_transaction(id)`
 - FK `m_loan_collateral.loan_id → m_loan(id)`
-- FK `m_collateral_management.currency → m_organisation_currency(code)`
+- FK `m_collateral_management.currency → m_currency(code)`
 
 ## Cross-references
 

@@ -77,18 +77,22 @@ reschedule and interest recalculation.
 ```java
 @OneToMany(cascade = ALL, orphanRemoval = true, fetch = LAZY,
            mappedBy = "loanRepaymentScheduleInstallment")
-private Set<LoanInstallmentCharge> installmentCharges = new HashSet<>();
+private Set<LoanInterestRecalcualtionAdditionalDetails> loanCompoundingDetails = new HashSet<>();
 
 @OneToMany(cascade = ALL, orphanRemoval = true, fetch = LAZY,
            mappedBy = "loanRepaymentScheduleInstallment")
-private Set<LoanInterestRecalcualtionAdditionalDetails> loanCompoundingDetails = new HashSet<>();
+private Set<PostDatedChecks> postDatedChecks = new HashSet<>();
 
 @OneToMany(cascade = ALL, orphanRemoval = true, fetch = LAZY, mappedBy = "installment")
-private List<PostDatedChecks> postDatedChecks;
+private Set<LoanInstallmentCharge> installmentCharges = new HashSet<>();
 
 @OneToMany(cascade = ALL, orphanRemoval = true, fetch = LAZY, mappedBy = "installment")
-private List<LoanInstallmentDelinquency> installmentDelinquencies;
+private Set<LoanTransactionToRepaymentScheduleMapping> loanTransactionToRepaymentScheduleMappings = new HashSet<>();
 ```
+
+Installment-level delinquency (when product enables `enable_installment_level_delinquency`) is stored
+**outside** the installment, in `LoanInstallmentDelinquencyTag` rows, located by
+`LoanInstallmentDelinquencyTagRepository.findByLoanAndInstallment(Loan, LoanRepaymentScheduleInstallment)`.
 
 ## Generators (`loanschedule/domain`)
 

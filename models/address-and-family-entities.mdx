@@ -25,7 +25,7 @@ erDiagram
     m_code_value ||--o{ m_family_members : "profession_cv_id"
     m_field_configuration {
         string entity
-        string table_name
+        string table
         string field
         boolean isEnabled
     }
@@ -107,13 +107,15 @@ billable, not addressable and not auditable as separate aggregates.
 ## `FieldConfiguration` — `m_field_configuration`
 
 - Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/address/domain/FieldConfiguration.java`
+- The entity carries no `@Column` annotations — JPA falls back to the field names, which means the
+  physical column names match the Java fields verbatim.
 
 | Column | Java field | Type | Notes |
 | --- | --- | --- | --- |
 | `entity` | `entity` | `VARCHAR` | The portfolio entity (`Address`, `ClientFamilyMembers`, …) |
 | `table` | `table` | `VARCHAR` | Backing table name |
 | `field` | `field` | `VARCHAR` | Java field / JSON property |
-| `is_enabled` | `isEnabled` | `BOOLEAN` | When true the field is shown / required |
+| `isEnabled` | `isEnabled` | `BOOLEAN` | When true the field is shown / required (note: column name is unquoted `isEnabled`, not `is_enabled`, because no `@Column` override is supplied) |
 
 The `m_field_configuration` table acts as a feature flag at the field level. The address read service
 filters its API output (and validation rules) according to enabled rows. There are no foreign keys —

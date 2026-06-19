@@ -206,8 +206,8 @@ Both filter chains carve out a small set of paths that bypass authentication. Th
 | `/fineract.json` | `GET` | OAuth2 — OpenAPI spec |
 | `/actuator/**` | any | OAuth2 — Spring Boot health |
 | `/legacy-docs/apiLive.htm` | `GET` | OAuth2 — legacy docs |
-| `/login` | any | OAuth2 — form login page (`LoginController`) |
-| `/oauth2/**`, `/.well-known/**` | any | OAuth2 — Authorization Server endpoints |
+| `/login` | any | OAuth2 — form login page (`LoginController`), exposed via `formLogin(form -> form.loginPage("/login").permitAll())` on the `protectedEndpoints` chain |
+| `/oauth2/authorize`, `/oauth2/token`, `/oauth2/jwks`, `/oauth2/revoke`, `/oauth2/introspect`, `/.well-known/openid-configuration` | any | OAuth2 Authorization Server — selected by `OAuth2AuthorizationServerConfigurer.getEndpointsMatcher()` |
 
 Everything else is gated by the `fullyAuthenticated()` authorization manager (plus `hasAuthority("TWOFACTOR_AUTHENTICATED")` when 2FA is on).
 

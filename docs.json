@@ -412,7 +412,8 @@
               "api/overview",
               "api/conventions-and-pagination",
               "api/authentication-endpoints",
-              "api/error-model"
+              "api/error-model",
+              "api/error-handling-and-formats"
             ]
           },
           {
@@ -422,6 +423,7 @@
               "api/client-identifiers-and-addresses",
               "api/client-charges-and-transactions",
               "api/client-collateral-management",
+              "api/client-family-members",
               "api/groups",
               "api/centers",
               "api/meetings-and-calendars"

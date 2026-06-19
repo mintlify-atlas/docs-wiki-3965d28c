@@ -46,7 +46,7 @@ The Renovate Bot config (`renovate.json` at repo root) auto‑opens PRs against 
 | Spring Data JPA | Bundled with Spring Boot 3.5.6 | `fineract-provider/dependencies.gradle`: `'org.springframework.boot:spring-boot-starter-data-jpa'` with `exclude group: 'org.hibernate'` |
 | **EclipseLink** JPA | `4.0.6` | Root `build.gradle` `buildscript.dependencies`: `classpath 'org.eclipse.persistence:eclipselink:4.0.6'`. Runtime: `implementation('org.eclipse.persistence:org.eclipse.persistence.jpa')` in `fineract-provider/dependencies.gradle`. |
 | Static weaving | Compile‑time bytecode enhancement of `@Entity` classes | `static-weaving.gradle`; applied to every Java sub‑project from root `build.gradle` |
-| HikariCP | Connection pool, configured from `application.properties` `spring.datasource.hikari.*` lines 397‑415 | bundled with Spring Boot starter |
+| HikariCP | Connection pool, configured from `application.properties` `spring.datasource.hikari.*` lines 404‑423 | bundled with Spring Boot starter |
 | PostgreSQL JDBC | runtime driver | `fineract-provider/build.gradle` `bootRun { dependencies { implementation 'org.postgresql:postgresql' } }` and `jib { dependencies { implementation 'org.postgresql:postgresql' } }` |
 | MariaDB JDBC | runtime driver (deprecated path) | same as above (`org.mariadb.jdbc:mariadb-java-client`) |
 | Spring Boot Starter Data JDBC | `JdbcTemplate` for read services | `fineract-provider/dependencies.gradle` |
@@ -83,7 +83,7 @@ The Renovate Bot config (`renovate.json` at repo root) auto‑opens PRs against 
 | Spring Integration Kafka | Kafka remote partitioning | `'org.springframework.integration:spring-integration-kafka'` |
 | Spring Kafka | Kafka templates / listeners | `'org.springframework.kafka:spring-kafka'` |
 | **Quartz Scheduler** | Cron-style scheduling of Spring Batch jobs | `'org.quartz-scheduler:quartz'` in `fineract-provider/dependencies.gradle` with `exclude group: 'com.zaxxer', module: 'HikariCP-java7'` |
-| CoB job partitioning properties | Per‑job tuning | `application.properties` lines ~83‑91 (`fineract.partitioned-job.partitioned-job-properties[0].*`) |
+| CoB job partitioning properties | Per‑job tuning | `application.properties` lines 88‑95 (`fineract.partitioned-job.partitioned-job-properties[0].*`) |
 
 ## Messaging and events
 
@@ -106,7 +106,7 @@ The Renovate Bot config (`renovate.json` at repo root) auto‑opens PRs against 
 | AWS SDK v2 S3 | Document storage | `'software.amazon.awssdk:s3'` |
 | AWS SDK v2 Auth | Credentials provider chain | `'software.amazon.awssdk:auth'` |
 | Google Cloud SQL connector | Optional GCP MySQL connector | `'com.google.cloud.sql:mysql-socket-factory-connector-j-8'` |
-| AWS endpoint properties | `spring.cloud.aws.*` | `application.properties` lines ~371‑378 |
+| AWS endpoint properties | `spring.cloud.aws.*` | `application.properties` lines 361‑375 |
 | AWS S3 / region defaults | `spring.cloud.aws.region.static=us-east-1` | `application.properties` |
 
 ## Code generation / mapping

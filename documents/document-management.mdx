@@ -391,7 +391,7 @@ The body is run through `DataUrlDecoderContentProcessor` → `Base64DecoderConte
 | Action | Command | Handler | Business event |
 | --- | --- | --- | --- |
 | Upload document | `DocumentCreateCommand` | `DocumentCreateCommandHandler` | `DocumentCreatedBusinessEvent` |
-| Update document | `DocumentUpdateCommand` | `DocumentUpdateCommandHandler` | _(intentionally none today — there's a TODO in the code)_ |
+| Update document | `DocumentUpdateCommand` | `DocumentUpdateCommandHandler` | _(none emitted on the update path today; see the inline comment in `DocumentWritePlatformServiceImpl.updateDocument`)_ |
 | Delete document | `DocumentDeleteCommand` | `DocumentDeleteCommandHandler` | `DocumentDeletedBusinessEvent` |
 | Upload image | `ImageCreateCommand` | `ImageCreateCommandHandler` | — |
 | Delete image | `ImageDeleteCommand` | `ImageDeleteCommandHandler` | — |

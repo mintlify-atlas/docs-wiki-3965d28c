@@ -4,9 +4,10 @@ sidebarTitle: "SPM lookup table"
 description: "Apache Fineract /v1/surveys/{surveyId}/lookuptables — manage the per-survey lookup table used to translate raw responses to numeric values."
 ---
 
-Each [SPM survey](/api/spm) may carry a **lookup table** — a list of `(key, value, score,
-validFrom, validTo)` rows that the scoring engine consults when translating textual
-responses into numeric scores. This API is the CRUD surface for those rows.
+Each [SPM survey](/api/spm) may carry a **lookup table** — a `(key, description)`
+header with a list of `entries[]` of `(valueFrom, valueTo, score)` rows that the
+scoring engine consults when translating raw response ranges into numeric scores.
+This API is the CRUD surface for those rows.
 
 ```mermaid
 sequenceDiagram
@@ -38,7 +39,7 @@ Class: `org.apache.fineract.spm.api.LookupTableApiResource`,
 | --- | --- | --- | --- |
 | GET | `/v1/surveys/{surveyId}/lookuptables` | `fetchLookupTables` | All rows for survey |
 | GET | `/v1/surveys/{surveyId}/lookuptables/{key}` | `findLookupTable` | One row by key |
-| POST | `/v1/surveys/{surveyId}/lookuptables` | `createLookupTable` | Mandatory: `key`, `score`, `validFrom`, `validTo` |
+| POST | `/v1/surveys/{surveyId}/lookuptables` | `createLookupTable` | Source `@Operation` declares mandatory: `key`, `score`, `validFrom`, `validTo` (the underlying `LookupTableData` exposes them as `valueFrom` / `valueTo` integer bounds) |
 
 ## List rows
 
@@ -48,20 +49,32 @@ GET /v1/surveys/7/lookuptables
 
 ```json
 [
-  { "key": "Q1:1", "value": "1 or none", "score": 0,  "validFrom": "2024-01-01", "validTo": "2099-12-31" },
-  { "key": "Q1:2", "value": "2",          "score": 8,  "validFrom": "2024-01-01", "validTo": "2099-12-31" },
-  { "key": "Q1:3", "value": "3+",         "score": 12, "validFrom": "2024-01-01", "validTo": "2099-12-31" }
+  {
+    "key":         "rooms",
+    "description": "Number of rooms — score band",
+    "entries": [
+      { "valueFrom": 0,  "valueTo": 1,  "score": 0.0 },
+      { "valueFrom": 2,  "valueTo": 2,  "score": 8.0 },
+      { "valueFrom": 3,  "valueTo": 99, "score": 12.0 }
+    ]
+  }
 ]
 ```
 
 ## Retrieve by key
 
 ```
-GET /v1/surveys/7/lookuptables/Q1:2
+GET /v1/surveys/7/lookuptables/rooms
 ```
 
 ```json
-{ "key": "Q1:2", "value": "2", "score": 8, "validFrom": "2024-01-01", "validTo": "2099-12-31" }
+{
+  "key":         "rooms",
+  "description": "Number of rooms — score band",
+  "entries": [
+    { "valueFrom": 0, "valueTo": 1, "score": 0.0 }
+  ]
+}
 ```
 
 ## Create
@@ -71,26 +84,25 @@ POST /v1/surveys/7/lookuptables
 Content-Type: application/json
 
 {
-  "key":       "Q4:3",
-  "value":     "Owns 2 cycles",
-  "score":     6,
-  "validFrom": "2024-01-01",
-  "validTo":   "2099-12-31"
+  "key":         "rooms",
+  "description": "Number of rooms — score band",
+  "entries": [
+    { "valueFrom": 0, "valueTo": 1, "score": 0.0 },
+    { "valueFrom": 2, "valueTo": 2, "score": 8.0 }
+  ]
 }
 ```
 
-Response:
-
-```json
-{ "key": "Q4:3" }
-```
+Response: HTTP 200 with no body.
 
 ## Notes
 
 - The lookup table is **survey-scoped** — entries with the same `key` may exist
-  against multiple surveys.
-- `validFrom`/`validTo` allow time-versioning a key without deleting historical rows
-  (older scorecards continue to use the row that was valid on their `createdOn`).
+  against multiple surveys (the FK on `m_lookup_table` is `survey_id`).
+- `valueFrom`/`valueTo` are inclusive integer bounds — the scoring engine picks the
+  entry whose range covers the raw answer and returns `score`.
+- The `@Operation` description uses legacy field names (`validFrom`/`validTo`); the
+  actual `LookupTableData` / `LookupTableEntry` DTOs use `valueFrom`/`valueTo`.
 
 ## See also
 

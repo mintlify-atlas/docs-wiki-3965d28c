@@ -60,7 +60,7 @@ sequenceDiagram
 | `GET` | `/v1/entityDatatableChecks` | `retrieveAll` | Paged; filters `status`, `entity`, `productId`. |
 | `GET` | `/v1/entityDatatableChecks/template` | `getTemplate` | Pickers for entity / status / datatables. |
 | `POST` | `/v1/entityDatatableChecks` | `createEntityDatatableCheck` | Register a check. |
-| `DELETE` | `/v1/entityDatatableChecks/{id}` | `deleteDatatable` | Remove a check. |
+| `DELETE` | `/v1/entityDatatableChecks/{entityDatatableCheckId}` | `deleteDatatable` | Remove a check. |
 
 ## `GET /v1/entityDatatableChecks`
 
@@ -123,7 +123,7 @@ Mandatory: `entity`, `status`, `datatableName`. Optional: `productId` (when set,
 { "resourceId": 1 }
 ```
 
-## `DELETE /v1/entityDatatableChecks/{id}`
+## `DELETE /v1/entityDatatableChecks/{entityDatatableCheckId}`
 
 ```json
 { "resourceId": 1 }

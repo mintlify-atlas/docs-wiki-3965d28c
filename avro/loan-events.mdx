@@ -1,10 +1,10 @@
 ---
 title: "Loan Avro Schemas"
 sidebarTitle: "Loan events"
-description: "Every .avsc under fineract-avro-schemas/src/main/avro/loan/v1/: 37 records covering the loan aggregate, transactions, charges, schedule, delinquency, interest recalculation, ownership transfer, and the working-capital-loan-shared LoanTransactionEnumDataV1."
+description: "Every .avsc under fineract-avro-schemas/src/main/avro/loan/v1/: 39 records covering the loan aggregate, transactions, charges, schedule, delinquency, interest recalculation, ownership transfer, and the working-capital-loan-shared LoanTransactionEnumDataV1."
 ---
 
-The `loan/v1/` directory is the largest cluster of Avro schemas in Fineract — **37 records** that
+The `loan/v1/` directory is the largest cluster of Avro schemas in Fineract — **39 records** that
 together describe every public payload emitted by `fineract-loan`. Most of them are aggregates of
 generic building blocks (`CurrencyDataV1`, `EnumOptionDataV1`, `PaymentDetailDataV1`,
 `CodeValueDataV1`) so a single business event can carry the full state needed to reconstruct or

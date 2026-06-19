@@ -18,8 +18,8 @@ sequenceDiagram
     participant Cmd as Command bus
     participant DB as m_loan_postdated_check
     Ops->>API: GET /v1/loans/107/postdatedchecks
-    Ops->>API: PUT /v1/loans/107/postdatedchecks/14?command=bounce
-    API->>Cmd: bouncePostDatedCheck
+    Ops->>API: PUT /v1/loans/107/postdatedchecks/14?editType=bounced
+    API->>Cmd: bouncedCheck
     Cmd->>DB: UPDATE status=BOUNCED, capture details
 ```
 
@@ -41,7 +41,7 @@ Class: `org.apache.fineract.portfolio.repaymentwithpostdatedchecks.api.Repayment
 | --- | --- | --- | --- |
 | GET | `/v1/loans/{loanId}/postdatedchecks` | `getPostDatedChecks` | All PDCs on the loan |
 | GET | `/v1/loans/{loanId}/postdatedchecks/{installmentId}` | `getPostDatedCheck` | PDC for one installment |
-| PUT | `/v1/loans/{loanId}/postdatedchecks/{postDatedCheckId}?command=bounce\|update` | `updatePostDatedChecks` | Update or mark bounced |
+| PUT | `/v1/loans/{loanId}/postdatedchecks/{postDatedCheckId}?editType=update\|bounced` | `updatePostDatedChecks` | Update fields or mark bounced |
 | DELETE | `/v1/loans/{loanId}/postdatedchecks/{postDatedCheckId}` | `deletePostDatedCheck` | Remove a PDC |
 
 ## List checks
@@ -87,7 +87,7 @@ GET /v1/loans/107/postdatedchecks/1
 ## Update
 
 ```
-PUT /v1/loans/107/postdatedchecks/14?command=update
+PUT /v1/loans/107/postdatedchecks/14?editType=update
 Content-Type: application/json
 
 {
@@ -103,7 +103,7 @@ Content-Type: application/json
 ## Mark bounced
 
 ```
-PUT /v1/loans/107/postdatedchecks/14?command=bounce
+PUT /v1/loans/107/postdatedchecks/14?editType=bounced
 Content-Type: application/json
 
 {

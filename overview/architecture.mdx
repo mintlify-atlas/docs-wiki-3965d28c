@@ -4,7 +4,7 @@ sidebarTitle: "Architecture"
 description: "How Jersey, Spring Security, the Command Bus, domain modules, JPA and Liquibase compose to handle a multi-tenant Fineract request end to end."
 ---
 
-Apache Fineract is a Spring Boot 3 monolith assembled from ~35 Gradle sub‑projects that the `fineract-provider` module fuses into a single deployable JAR. Every HTTP request crosses the same layered pipeline — Tomcat → Spring Security filters → Jersey JAX‑RS resource → a write command bus (or a read query) → a domain service → JPA on an EclipseLink provider → Liquibase‑managed PostgreSQL — and that pipeline runs against one of *N* tenant databases looked up through a thread‑local context. This page maps each layer to the real source paths so the rest of the wiki can reference it.
+Apache Fineract is a Spring Boot 3 monolith assembled from ~35 Gradle sub‑projects that the `fineract-provider` module fuses into a single deployable JAR. Every HTTP request crosses the same layered pipeline — Tomcat → Spring Security filters → Jersey JAX‑RS resource → a write command bus (or a read query) → a domain service → JPA on an EclipseLink provider → a Liquibase‑managed relational database (MariaDB by default, with PostgreSQL and MySQL also supported) — and that pipeline runs against one of *N* tenant databases looked up through a thread‑local context. This page maps each layer to the real source paths so the rest of the wiki can reference it.
 
 <Note>
 Source of truth for the boot wiring is `fineract-provider/src/main/java/org/apache/fineract/ServerApplication.java` and the two configurations it `@Import`s: `FineractWebApplicationConfiguration` and `FineractLiquibaseOnlyApplicationConfiguration` (both in `org.apache.fineract.infrastructure.core.boot`).
@@ -14,7 +14,7 @@ Source of truth for the boot wiring is `fineract-provider/src/main/java/org/apac
 
 <CardGroup cols={2}>
   <Card title="1. Transport" icon="server">
-    Embedded Tomcat from `spring-boot-starter-tomcat` (declared in `fineract-provider/dependencies.gradle`). `server.port=8443`, context path `/fineract-provider`, TLS on by default — see `application.properties` lines 381‑389.
+    Embedded Tomcat from `spring-boot-starter-tomcat` (declared in `fineract-provider/dependencies.gradle`). `server.port=8443`, context path `/fineract-provider`, TLS on by default — see `application.properties` lines 381‑393.
   </Card>
   <Card title="2. Security filters" icon="shield-halved">
     `SecurityConfig.filterChain(HttpSecurity)` in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java` registers `TenantAwareBasicAuthenticationFilter`, `RequestResponseFilter`, `CorrelationHeaderFilter`, `FineractInstanceModeApiFilter`, `LoanCOBApiFilter`, `IdempotencyStoreFilter`, `TwoFactorAuthenticationFilter`.
@@ -212,7 +212,7 @@ subprojects { subproject ->
 }
 ```
 
-Connection pooling is HikariCP, configured from `application.properties` lines 397‑415 (`spring.datasource.hikari.*`, environment overrides `FINERACT_HIKARI_*`). There is one pool for the **tenants registry** database (`fineract_tenants`) and *one pool per tenant* lazily created at first access. The tenant DB list itself lives in `fineract_tenants.tenants` and is read by `TenantDetailsService` (`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/tenant/TenantDetailsService.java`). See `/db/overview`.
+Connection pooling is HikariCP, configured from `application.properties` lines 404‑423 (`spring.datasource.hikari.*`, environment overrides `FINERACT_HIKARI_*`; the default driver is `org.mariadb.jdbc.Driver` pointing at `jdbc:mariadb://localhost:3306/fineract_tenants`). There is one pool for the **tenants registry** database (`fineract_tenants`) and *one pool per tenant* lazily created at first access. The tenant DB list itself lives in `fineract_tenants.tenants` and is read by `TenantDetailsService` (`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/tenant/TenantDetailsService.java`). See `/db/overview`.
 
 ## Layer 7 — Liquibase
 

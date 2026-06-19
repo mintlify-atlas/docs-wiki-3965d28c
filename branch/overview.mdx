@@ -114,9 +114,7 @@ The module depends on `fineract-core` (for `Office`, `Staff`, `MonetaryCurrency`
 
 ## Configuration knobs
 
-Branch is configuration-free at runtime. There are no `FineractProperties` keys specific to it — tellers and cashiers are entirely admin-managed via REST.
-
-The one tenant-wide knob that *affects* branch behaviour is the **global configuration** entry `enabled_branch_cash_management` (in `c_configuration`). When it's off, the cash-flow handlers refuse to post journal entries, turning the teller into a pure record-keeping system. The check lives in `CashierWritePlatformService` and is short-circuited via `ConfigurationDomainService`.
+Branch is configuration-free at runtime. There are no `FineractProperties` keys specific to it, and no `c_configuration` entries gate teller or cashier behaviour — tellers and cashiers are entirely admin-managed via REST. Whether cash movements result in journal entries depends only on whether the teller has its `debit_account_id` / `credit_account_id` columns populated and whether the calling write service chose to post a `JournalEntry` pair.
 
 ## Pages in this section
 

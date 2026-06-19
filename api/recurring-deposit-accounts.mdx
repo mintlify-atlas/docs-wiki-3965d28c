@@ -65,7 +65,7 @@ Tag: `Recurring Deposit Account`.
 | `undoapproval` | `undoRecurringDepositAccountApplication` | Move back to pending. |
 | `activate` | `activateRecurringDepositAccount` | Activate — generates the recurring deposit schedule. |
 | `calculateInterest` | `calculateInterestRecurringDepositAccount` | Calculate accrued interest only. |
-| `updateDepositAmount` (`UPDATE_DEPOSIT_AMOUNT`) | `updateRecurringDepositAmount(accountId)` | Change the recurring deposit amount mid‑term. Body fields: `effectiveDate`, `mandatoryRecommendedDepositAmount`. |
+| `updateDepositAmount` (`UPDATE_DEPOSIT_AMOUNT`) | `updateDepositAmountForRecurringDepositAccount(accountId)` | Change the recurring deposit amount mid‑term. Body fields: `effectiveDate`, `mandatoryRecommendedDepositAmount`. |
 | `postInterest` | `postInterestRecurringDepositAccount` | Calculate + post interest. |
 | `close` | `closeRecurringDepositAccount` | Close at/after maturity. |
 | `prematureClose` | `prematureCloseRecurringDepositAccount` | Close before maturity (applies penalty). |

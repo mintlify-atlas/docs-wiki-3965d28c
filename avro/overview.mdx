@@ -26,7 +26,7 @@ fineract-avro-schemas/src/main/avro/
 ├── generic/v1/                   (6 reusable building blocks)
 ├── gl/v1/                        (1 schema)
 ├── group/v1/                     (2 schemas)
-├── loan/v1/                      (37 schemas)
+├── loan/v1/                      (39 schemas)
 ├── office/v1/                    (1 schema)
 ├── payment/v1/                   (2 schemas)
 ├── portfolio/v1/                 (3 schemas)
@@ -36,11 +36,11 @@ fineract-avro-schemas/src/main/avro/
 └── workingcapitalloan/v1/        (1 schema)
 ```
 
-77 domain-specific records + 3 envelope records. The per-domain pages walk each `.avsc`:
+80 domain-specific records + 3 envelope records. The per-domain pages walk each `.avsc`:
 
 <CardGroup cols={2}>
   <Card title="Loan events" icon="hand-holding-dollar" href="/avro/loan-events">
-    37 schemas under `loan/v1/` — the largest cluster.
+    39 schemas under `loan/v1/` — the largest cluster.
   </Card>
   <Card title="Savings & deposit" icon="piggy-bank" href="/avro/savings-and-deposit-events">
     `savings/v1/` (12), `fixeddeposit/v1/` (1) and `recurringdeposit/v1/` (1).
@@ -288,7 +288,7 @@ to inspect if you're chasing an evolution issue.
     The Fineract event subsystem that produces these messages.
   </Card>
   <Card title="Loan events (Avro)" icon="hand-holding-dollar" href="/avro/loan-events">
-    37 schemas, the largest cluster.
+    39 schemas, the largest cluster.
   </Card>
   <Card title="Savings & deposit events" icon="piggy-bank" href="/avro/savings-and-deposit-events">
     Savings, fixed deposit and recurring deposit payloads.

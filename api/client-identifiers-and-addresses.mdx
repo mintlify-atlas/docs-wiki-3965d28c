@@ -1,15 +1,16 @@
 ---
-title: "Client Identifiers, Addresses and Family Members"
+title: "Client identifiers and addresses"
 sidebarTitle: "Identifiers & addresses"
-description: "REST endpoints for client identifiers, addresses and family members — the three sub-aggregates owned by ClientIdentifiersApiResource, ClientAddressApiResource and ClientFamilyMembersApiResource."
+description: "REST endpoints for client identifiers and addresses — the two sub-aggregates owned by ClientIdentifiersApiResource and ClientAddressApiResource."
 ---
 
-Three sibling resources hang off `/v1/clients/{clientId}` to manage the small reference tables
-attached to each client: identifiers (passport, national id, …), addresses (one or more per client
-when the address subsystem is enabled) and family members. Each is a thin CRUD over a single
-write-platform service routed through the command bus. This page documents all three on one
-sheet because they share the same authentication, permission and payload conventions as the parent
-clients resource.
+Two sibling resources hang off the client aggregate to manage the small reference
+tables attached to each client: identifiers (passport, national id, driver's licence…)
+and addresses (one or more per client when the address subsystem is enabled). Each is
+a thin CRUD over a single write-platform service routed through the command bus, and
+both share the same authentication, permission and payload conventions as the parent
+clients resource. Family members live on their own resource and are documented under
+[Family members](/api/client-family-members).
 
 ## Representative call: register a passport for a client
 
@@ -37,8 +38,7 @@ sequenceDiagram
 | --- | --- | --- |
 | Identifiers | `fineract-provider/.../client/api/ClientIdentifiersApiResource.java` | `CLIENTIDENTIFIER` (`CREATE_*`, `READ_*`, `UPDATE_*`, `DELETE_*`) — `CLIENTIDENTIFIER_RESOURCE_NAME = "clientidentifier"` |
 | Addresses   | `fineract-provider/.../client/api/ClientAddressApiResource.java` | `ADDRESS` (`CREATE_ADDRESS`, `READ_ADDRESS`, `UPDATE_ADDRESS`) |
-| Family members | `fineract-provider/.../client/api/ClientFamilyMembersApiResource.java` | `FAMILYMEMBERS` (`CREATE_*`, `READ_*`, `UPDATE_*`, `DELETE_*`) |
-| Swagger | `ClientIdentifiersApiResourceSwagger`, `ClientAddressApiResourcesSwagger`, `ClientFamilyMembersApiResourceSwagger` | — |
+| Swagger | `ClientIdentifiersApiResourceSwagger`, `ClientAddressApiResourcesSwagger` | — |
 
 ## Identifiers — `/v1/clients/{clientId}/identifiers`
 
@@ -168,73 +168,10 @@ will be applied as a partial update.
 }
 ```
 
-## Family members — `/v1/clients/{clientId}/familymembers`
-
-### Endpoint table
-
-| Method | Path | Operation | Permission |
-| --- | --- | --- | --- |
-| GET  | `/clients/{clientId}/familymembers` | List family members | `READ_FAMILYMEMBERS` |
-| GET  | `/clients/{clientId}/familymembers/template` | Family member template (relationship/gender/profession code values) | `READ_FAMILYMEMBERS` |
-| POST | `/clients/{clientId}/familymembers` | Add a family member | `CREATE_FAMILYMEMBERS` |
-| GET  | `/clients/{clientId}/familymembers/{familyMemberId}` | Retrieve one | `READ_FAMILYMEMBERS` |
-| PUT  | `/clients/{clientId}/familymembers/{familyMemberId}` | Update | `UPDATE_FAMILYMEMBERS` |
-| DELETE | `/clients/{clientId}/familymembers/{familyMemberId}` | Delete | `DELETE_FAMILYMEMBERS` |
-
-### Create — POST /v1/clients/{clientId}/familymembers
-
-```json
-{
-  "firstName": "John",
-  "middleName": "M",
-  "lastName": "Doe",
-  "qualification": "Engineer",
-  "age": 32,
-  "isDependent": false,
-  "relationshipId": 1,
-  "maritalStatusId": 2,
-  "genderId": 3,
-  "professionId": 1,
-  "dateOfBirth": "12 February 1992",
-  "mobileNumber": "+353851239876",
-  "dateFormat": "dd MMMM yyyy",
-  "locale": "en"
-}
-```
-
-Returns a `CommandProcessingResult` with `clientId`, `resourceId` and the populated `changes` map.
-
-### Retrieve — GET /v1/clients/{clientId}/familymembers
-
-```json
-[
-  {
-    "id": 1,
-    "clientId": 1,
-    "firstName": "John",
-    "lastName": "Doe",
-    "qualification": "Engineer",
-    "age": 32,
-    "isDependent": false,
-    "relationship": { "id": 1, "name": "Father" },
-    "gender": { "id": 3, "name": "Male" },
-    "dateOfBirth": [1992, 2, 12]
-  }
-]
-```
-
-### Common errors
-
-| HTTP | Code | When |
-| --- | --- | --- |
-| 400 | `validation.msg.family.firstname.cannot.be.blank` | Missing first name. |
-| 400 | `validation.msg.family.dob.in.the.future` | DOB later than today. |
-| 404 | `error.msg.familyMember.id.invalid` | Unknown family member id under this client. |
-
 ## Related pages
 
 - [Clients API](/api/clients)
+- [Client family members](/api/client-family-members)
 - [Client aggregate](/portfolio/client)
-- [Address and family members](/portfolio/address-and-family-members)
 - [Conventions & pagination](/api/conventions-and-pagination)
 - [Error model](/api/error-model)

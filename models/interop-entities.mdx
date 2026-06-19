@@ -76,6 +76,20 @@ The enum exposes `resolveName(String)` so callers can pass either the Mojaloop a
 (`ACCOUNTID`) or the enum name (`ACCOUNT_ID`) and get back the same value. `toStringEnumOptionData()`
 projects to the standard Fineract enum option for UI rendering.
 
+## Supporting domain enums (no table)
+
+Several Mojaloop wire-protocol enums live in the same package but back no column on
+`interop_identifier` — they qualify the in-flight DTOs covered below:
+
+| Enum | Source | Purpose |
+| --- | --- | --- |
+| `InteropActionState` | `interoperation/domain/InteropActionState.java` | `ACCEPTED`, `REJECTED` — quote / transfer fulfilment state |
+| `InteropAmountType` | `interoperation/domain/InteropAmountType.java` | `SEND`, `RECEIVE` |
+| `InteropInitiatorType` | `interoperation/domain/InteropInitiatorType.java` | `CONSUMER`, `AGENT`, `BUSINESS`, `DEVICE` |
+| `InteropTransactionRole` | `interoperation/domain/InteropTransactionRole.java` | `PAYER`, `PAYEE` — `PAYER` maps to `WITHDRAWAL`, `PAYEE` to `DEPOSIT` |
+| `InteropTransactionScenario` | `interoperation/domain/InteropTransactionScenario.java` | `DEPOSIT`, `WITHDRAWAL`, `TRANSFER`, `PAYMENT`, `REFUND` |
+| `InteropTransferActionType` | `interoperation/domain/InteropTransferActionType.java` | `PREPARE`, `CREATE`, `RELEASE` — Mojaloop transfer fulfilment action |
+
 ## Transient/in-memory companions (not entities)
 
 The rest of the interop package contains **data classes** that mirror the Mojaloop request/response

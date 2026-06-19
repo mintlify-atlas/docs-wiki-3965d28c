@@ -125,7 +125,7 @@ public class AppUser extends AbstractPersistableCustom<Long> implements Platform
 }
 ```
 
-It implements Spring's `UserDetails` via the `PlatformUser` interface (defined in `fineract-security/.../security/domain/PlatformUser.java`). The interface exposes the boolean flags so the `DaoAuthenticationProvider` and `PlatformUserDetailsChecker` can enforce account state.
+It implements Spring's `UserDetails` via the `PlatformUser` interface (defined in `fineract-core/.../infrastructure/security/domain/PlatformUser.java`). The interface exposes the boolean flags so the `DaoAuthenticationProvider` and `PlatformUserDetailsChecker` can enforce account state.
 
 ### Authority flattening
 

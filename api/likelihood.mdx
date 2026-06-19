@@ -5,9 +5,10 @@ description: "Apache Fineract /v1/likelihood/{ppiName} — read and update the P
 ---
 
 The **Progress out of Poverty Index (PPI)** maps a survey score (0–100) to one of
-several poverty-line bands; the likelihood lookup says *"how likely is this score to
-represent a household below the $1.25/day line"*. Fineract ships those tables seeded
-per-country and lets you update individual rows through this endpoint.
+several poverty-line bands; each band has a *likelihood* — the probability that a
+score in the band represents a household below the $1.25/day (or other) line. Fineract
+seeds the rows per-country (Liquibase) and exposes this endpoint to **list** them and
+to **enable / disable** individual rows.
 
 ```mermaid
 sequenceDiagram
@@ -51,14 +52,18 @@ example `PPI_IN`, `PPI_KE`, `PPI_NG`.
 GET /v1/likelihood/PPI_IN
 ```
 
+Response (`LikelihoodData` per `infrastructure/survey/data/LikelihoodData.java`):
+
 ```json
 [
-  { "id": 1, "name": "Below 100% national line",  "likelihood": 0.82, "enabled": true },
-  { "id": 2, "name": "Below $1.25/day PPP",       "likelihood": 0.65, "enabled": true },
-  { "id": 3, "name": "Below $2.50/day PPP",       "likelihood": 0.42, "enabled": true },
-  { "id": 4, "name": "Below $5.00/day PPP",       "likelihood": 0.18, "enabled": false }
+  { "resourceId": 1, "likeliHoodName": "Below 100% national line", "likeliHoodCode": "NAT_100", "enabled": 1 },
+  { "resourceId": 2, "likeliHoodName": "Below $1.25/day PPP",      "likeliHoodCode": "PPP_125", "enabled": 1 },
+  { "resourceId": 3, "likeliHoodName": "Below $2.50/day PPP",      "likeliHoodCode": "PPP_250", "enabled": 1 },
+  { "resourceId": 4, "likeliHoodName": "Below $5.00/day PPP",      "likeliHoodCode": "PPP_500", "enabled": 0 }
 ]
 ```
+
+`enabled` is a `long` (0 / 1) — the column is mapped straight from `ppi_likelihoods.enabled`.
 
 ## Retrieve one
 
@@ -67,33 +72,36 @@ GET /v1/likelihood/PPI_IN/3
 ```
 
 ```json
-{ "id": 3, "name": "Below $2.50/day PPP", "likelihood": 0.42, "enabled": true }
+{ "resourceId": 3, "likeliHoodName": "Below $2.50/day PPP", "likeliHoodCode": "PPP_250", "enabled": 1 }
 ```
 
 ## Update
+
+The validator (`LikelihoodDataValidator`) accepts a single parameter — `active` — which
+toggles the row on or off. There is no API to mutate the probability value; those are
+seeded by Liquibase per PPI release.
 
 ```
 PUT /v1/likelihood/PPI_IN/3
 Content-Type: application/json
 
-{
-  "likelihood": 0.45,
-  "enabled":    true
-}
+{ "active": true }
 ```
 
 Response:
 
 ```json
-{ "changes": { "likelihood": 0.45 } }
+{ "resourceId": 3, "changes": { "active": true } }
 ```
 
 ## Notes
 
-- Likelihood rows are tenant-global. Updating one affects every client's PPI
+- Likelihood rows are tenant-global. Toggling one affects every client's PPI
   evaluation going forward.
-- Disabling a likelihood row (`enabled: false`) removes it from PPI score-to-bucket
-  matching but keeps the historical value for reporting.
+- Disabling a row (`active: false`) removes it from PPI score-to-bucket matching but
+  keeps the historical value for reporting.
+- Reads also require `READ_POVERTY_LINE` — the resource shares the `POVERTY_LINE`
+  permission constant with the poverty-line surface.
 
 ## See also
 

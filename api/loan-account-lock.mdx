@@ -66,24 +66,32 @@ Response (`LoanAccountLockResponseDTO`):
   "content": [
     {
       "loanId": 14,
-      "lockOwner": "INLINE_COB_PROCESSING",
+      "version": 1,
+      "lockOwner": "LOAN_INLINE_COB_PROCESSING",
+      "lockPlacedOn": "2024-05-15T03:14:21Z",
+      "lockPlacedOnCobBusinessDate": "2024-05-15",
       "error": null,
-      "stackTrace": null
+      "stacktrace": null
     },
     {
       "loanId": 22,
+      "version": 2,
       "lockOwner": "LOAN_COB_CHUNK_PROCESSING",
+      "lockPlacedOn": "2024-05-14T22:01:09Z",
+      "lockPlacedOnCobBusinessDate": "2024-05-14",
       "error": "Lock chunk failed",
-      "stackTrace": "..."
+      "stacktrace": "..."
     }
   ]
 }
 ```
 
-`lockOwner` values come from `LockOwner` and identify *which* COB phase holds the lock
-(`LOAN_COB_PARTITIONING`, `LOAN_COB_CHUNK_PROCESSING`, `INLINE_COB_PROCESSING`).
-`error` and `stackTrace` are populated for soft-lock rows that record a failed COB run —
-they are what the COB Catch Up workflow uses to decide whether a re-run is needed.
+`content` entries are `LoanAccountLock` rows (extending `AccountLock`). `lockOwner` is a
+`LockOwner` enum and identifies which COB phase holds the lock — the only two values
+defined are `LOAN_COB_CHUNK_PROCESSING` (the Spring Batch chunk step) and
+`LOAN_INLINE_COB_PROCESSING` (inline COB acquired on the request thread). `error` and
+`stacktrace` are populated for soft-lock rows that record a failed COB run — they are
+what the COB Catch Up workflow uses to decide whether a re-run is needed.
 
 ## Operational use
 

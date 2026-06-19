@@ -62,9 +62,10 @@ Content-Type: application/json
 }
 ```
 
-Mandatory fields per the source documentation: `userId`, `clientId`, `staffId`,
-`createdOn`, and one or more `scorecardValues` carrying the chosen `responseId` for
-each question.
+Mandatory fields per the source `@Operation` annotation: `clientId`, `createdOn`,
+`questionId`, `responseId`, `staffId`. The DTO carries them as a `scorecardValues`
+list — one entry per answered question — alongside top-level `clientId`, `userId`,
+`staffId` and `createdOn`.
 
 ## List by survey
 

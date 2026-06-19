@@ -16,7 +16,7 @@ sequenceDiagram
     participant Mgr as RuntimeDelegatingCacheManager
     Admin->>API: GET /v1/caches
     API->>Mgr: retrieveAll()
-    Mgr-->>API: [ {id:1, name:"No Caching", enabled:true}, {id:2, name:"Single node"} ]
+    Mgr-->>API: [ {cacheType:{id:1,value:"No Caching"},enabled:true}, {cacheType:{id:2,value:"Single node"}} ]
     Admin->>API: PUT { cacheType: 2 }
     API->>Dispatcher: CacheSwitchCommand
     Dispatcher->>Mgr: switch + flush
@@ -35,34 +35,39 @@ sequenceDiagram
 
 | Method | Path | Operation | Permission | Notes |
 |--------|------|-----------|------------|-------|
-| GET | `/v1/caches` | Retrieve Cache Types | `CACHE_READ` | Returns all known cache implementations and the active one. |
-| PUT | `/v1/caches` | Switch Cache | `UPDATE_CACHE` | Body: `{ cacheType: <id> }`. Side-effect: flushes the previous cache. |
+| GET | `/v1/caches` | Retrieve Cache Types | — | Returns `Collection<CacheData>`; the entry with `enabled: true` is active. |
+| PUT | `/v1/caches` | Switch Cache | — | Body: `{ cacheType: <id> }`. Side-effect: flushes the previous cache. |
+
+Authorisation is enforced via the platform's authenticated user (`PlatformSecurityContext`) — no permission code is checked here, so any authenticated admin user with a role bound to the underlying permission can call it.
 
 ### GET /v1/caches
 
+`CacheData` carries `cacheType` (`EnumOptionData` with `id`, `code`, `value`) and a boolean `enabled` flag:
+
 ```json
 [
-  { "id": 1, "name": "No Caching", "enabled": true },
-  { "id": 2, "name": "Single node", "enabled": false }
+  { "cacheType": { "id": 1, "code": "cacheType.no.cache", "value": "No Caching" }, "enabled": true },
+  { "cacheType": { "id": 2, "code": "cacheType.single.node", "value": "Single node" }, "enabled": false }
 ]
 ```
 
 ### PUT /v1/caches
 
+`CacheSwitchRequest`:
+
 ```json
 { "cacheType": 2 }
 ```
 
-Response:
+`CacheSwitchResponse`:
 
 ```json
-{ "resourceId": 2, "changes": { "cacheType": 2 } }
+{ "cacheType": 2, "changes": { "cacheType": 2 } }
 ```
 
 ## Errors
 
-- **400** — `cacheType` not one of the ids returned by GET.
-- **403** — caller lacks `CACHE_READ` / `UPDATE_CACHE`.
+- **400** — `cacheType` not one of the ids returned by GET, or null (`org.apache.fineract.cache.cache-type.not-null`).
 
 ## Operational notes
 
@@ -73,4 +78,4 @@ Response:
 
 - [Architecture overview](/overview)
 - [Global configuration](/api/global-configuration) — tenant-wide settings, separate concern.
-- [`CacheData`](/api/cache)
+- [`CacheData`](/models/configuration-entities)

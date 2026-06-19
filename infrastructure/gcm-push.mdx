@@ -236,7 +236,7 @@ Set `campaignType = NOTIFICATION` on the SmsCampaign (see [Campaigns](/infrastru
 Ensure `UPDATE_SMS_OUTBOUND_WITH_CAMPAIGN_MESSAGE` and `SEND_MESSAGES_TO_SMS_GATEWAY` are active in the [Scheduler](/api/scheduler). The first hydrates `sms_messages_outbound`; the second routes notification-type rows through `NotificationSenderService`.
 </Step>
 <Step title="Verify delivery">
-Query `sms_messages_outbound` filtered by campaign id. `status_enum = 300` (SENT) means FCM returned a success response; `status_enum = 400` (FAILED) means FCM rejected the message or threw an `IOException`. The body of the failure is not persisted — enable `DEBUG` on `org.apache.fineract.infrastructure.gcm` to see the raw `Result.getErrorCodeName()`.
+Query `sms_messages_outbound` filtered by campaign id. `status_enum = 200` (SENT) means FCM returned a success response; `status_enum = 400` (FAILED) means FCM rejected the message or threw an `IOException`. The body of the failure is not persisted — enable `DEBUG` on `org.apache.fineract.infrastructure.gcm` to see the raw `Result.getErrorCodeName()`.
 </Step>
 </Steps>
 

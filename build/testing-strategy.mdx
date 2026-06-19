@@ -132,7 +132,7 @@ The end-to-end suite is a pair of Cucumber sub-projects — [`fineract-e2e-tests
 Key numbers:
 
 * **~90 `.feature` files** under `fineract-e2e-tests-runner/src/test/resources/features/` — about **20 MB** of Gherkin.
-* **~26 step-definition classes** in `fineract-e2e-tests-core/src/test/java/org/apache/fineract/test/stepdef/loan/` (plus parallel `saving/`, `common/`, `hook/`, `datatable/`, `reporting/`, `assetexternalization/` directories).
+* **~47 step-definition classes** across `fineract-e2e-tests-core/src/test/java/org/apache/fineract/test/stepdef/` — 26 under `loan/` plus parallel `saving/`, `common/`, `hook/`, `datatable/`, `reporting/`, `assetexternalization/` directories.
 * Driven by `org.apache.fineract.test.TestRunner` — a `@Suite` class with `@IncludeEngines("cucumber")`.
 
 The runner does *not* boot Fineract itself — it expects a live instance at `https://localhost:8443/fineract-provider/`. The supplied [`scripts/split-features.sh`](https://github.com/apache/fineract/blob/develop/scripts/split-features.sh) shards features for parallel CI execution.

@@ -7,7 +7,7 @@ description: "Exhaustive map of every top-level directory and every fineract-* G
 The Fineract repository is a Gradle multi‑project build with a flat layout — every business capability is a top‑level `fineract-*` folder, sibling to `custom/`, `integration-tests/`, `scripts/`, `docker/`, `kubernetes/` and the build infrastructure folders. The canonical list of subprojects is `settings.gradle`; the canonical packaging order is `build.gradle` (`fineractJavaProjects` and `fineractPublishProjects`). This page is the single index that maps every entry on disk to its main package and its wiki deep‑dive.
 
 <Note>
-Run `cat settings.gradle | grep '^include'` against `/home/daytona/repos/apache/fineract/` to confirm the 36 statically declared sub‑projects. Additional `custom/<company>/<category>/<module>` projects are picked up dynamically by the loop at the end of `settings.gradle`.
+Run `cat settings.gradle | grep '^include'` against `/home/daytona/repos/apache/fineract/` to confirm the 37 statically declared sub‑projects. Additional `custom/<company>/<category>/<module>` projects are picked up dynamically by the loop at the end of `settings.gradle`.
 </Note>
 
 ## Top‑level directories

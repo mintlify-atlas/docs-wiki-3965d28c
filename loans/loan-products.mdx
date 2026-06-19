@@ -177,7 +177,8 @@ built or updated from a `JsonCommand`. It:
 2. Builds the embedded `LoanProductRelatedDetail`, `LoanProductMinMaxConstraints` and
    `LoanProductTrancheDetails`.
 3. Hydrates `paymentAllocationRules` and `creditAllocationRules` via
-   `LoanProductPaymentAllocationRuleParseService` / `LoanProductCreditAllocationRuleParseService`.
+   `AdvancedPaymentAllocationsJsonParser` / `CreditAllocationsJsonParser`
+   (in `fineract-progressive-loan/.../loanproduct/domain/`).
 4. Hands off floating-rate setup to `LoanProductFloatingRatesUpdateUtil`,
    guarantee setup to `LoanProductGuaranteeDetailsAssembler`,
    interest-recalculation setup to `LoanProductInterestRecalculationDetailsAssembler`,

@@ -80,7 +80,7 @@ file("${rootDir}/custom").eachDir { companyDir ->
 }
 ```
 
-The shipped sample `custom/acme/...` adds nine sub-projects (`:custom:acme:event:externalevent`, `:custom:acme:event:starter`, `:custom:acme:loan:cob`, `:custom:acme:loan:job`, `:custom:acme:loan:processor`, `:custom:acme:loan:starter`, `:custom:acme:note:service`, `:custom:acme:note:starter`). Drop a new company directory in and it is picked up on the next `gradle projects`.
+The shipped sample `custom/acme/...` adds eight sub-projects (`:custom:acme:event:externalevent`, `:custom:acme:event:starter`, `:custom:acme:loan:cob`, `:custom:acme:loan:job`, `:custom:acme:loan:processor`, `:custom:acme:loan:starter`, `:custom:acme:note:service`, `:custom:acme:note:starter`). Drop a new company directory in and it is picked up on the next `gradle projects`.
 
 ## Root build.gradle responsibilities
 
@@ -431,7 +431,7 @@ Key points:
 
 | File | Lines | Purpose |
 | --- | --- | --- |
-| `buildSrc/src/main/groovy/org.apache.fineract.dependencies.gradle` | 310 | Spring `io.spring.dependency-management` setup — pins versions for every library used across the repo (Spring Boot 3.5.6, JUnit 5.11.4, Cucumber 7.20.1, Mockito, Liquibase, Hikari, EclipseLink, Retrofit, OkHttp, Cucumber, AssertJ, Jakarta Servlet 6.1, etc.). Sub-projects then declare unversioned dependencies. |
+| `buildSrc/src/main/groovy/org.apache.fineract.dependencies.gradle` | 310 | Spring `io.spring.dependency-management` setup — pins versions for every library used across the repo (Spring Boot 3.5.6, JUnit 5.11.3, Cucumber 7.20.1, Mockito, Liquibase, Hikari, EclipseLink, Retrofit, OkHttp, AssertJ, Jakarta Servlet 6.1, etc.). Sub-projects then declare unversioned dependencies. |
 | `buildSrc/src/main/groovy/org.apache.fineract.release.gradle` | 242 | Apache release engineering — signs source artifacts with GPG, prepares the SVN dist staging area, produces `LICENSE_RELEASE` / `NOTICE_RELEASE` for release tarballs. |
 
 The root `build.gradle` applies the release script at line 138 (`apply from: "${rootDir}/buildSrc/src/main/groovy/org.apache.fineract.release.gradle"`); the dependencies script is applied by every project via `apply from: "${rootDir}/buildSrc/src/main/groovy/org.apache.fineract.dependencies.gradle"`.

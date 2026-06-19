@@ -60,7 +60,7 @@ When the global config flag `office-specific-products-enabled` is on, the loan-p
 | --- | --- | --- | --- |
 | `GET` | `/v1/entitytoentitymapping` | List all relation **types** (`f_entity_relation`). | `READ_FineractEntity` |
 | `GET` | `/v1/entitytoentitymapping/{mapId}` | Read a single mapping. | `READ_FineractEntity` |
-| `GET` | `/v1/entitytoentitymapping/{relId}/{fromId}/{toId}` | Read mappings that match the triple. | `READ_FineractEntity` |
+| `GET` | `/v1/entitytoentitymapping/{mapId}/{fromId}/{toId}` | Read mappings that match the triple (`mapId` is the relation type id here). | `READ_FineractEntity` |
 | `POST` | `/v1/entitytoentitymapping/{relId}` | Create a mapping under a relation type. | `CREATE_FineractEntity` |
 | `PUT` | `/v1/entitytoentitymapping/{mapId}` | Update dates on an existing mapping. | `UPDATE_FineractEntity` |
 | `DELETE` | `/v1/entitytoentitymapping/{mapId}` | Remove a mapping. | `DELETE_FineractEntity` |
@@ -95,7 +95,7 @@ Returns the catalogue of relation types.
 ]
 ```
 
-## `GET /v1/entitytoentitymapping/{relId}/{fromId}/{toId}`
+## `GET /v1/entitytoentitymapping/{mapId}/{fromId}/{toId}`
 
 Same shape as above, filtered to the triple.
 

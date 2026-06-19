@@ -19,9 +19,9 @@ and supplies:
 | --- | --- |
 | `DelinquencyRange` | `(minimumAgeDays, maximumAgeDays, classification)` triplet, e.g. `(1, 30, "Stage 1")`. |
 | `DelinquencyBucket` | Named ordered list of ranges. Attached to a `LoanProduct` via `delinquency_bucket_id`. |
-| `LoanDelinquencyTag` | History of which range the loan is currently in. |
+| `LoanDelinquencyTagHistory` | History of which range the loan is currently in. |
 | `LoanDelinquencyAction` | Pauses or resumes delinquency tracking; produced by the API below. |
-| `LoanInstallmentDelinquency` | Installment-level delinquency when product enables `enable_installment_level_delinquency`. |
+| `LoanInstallmentDelinquencyTag` | Installment-level delinquency tag when product enables `enable_installment_level_delinquency`. |
 
 ## REST API — `DelinquencyApiResource`
 
@@ -96,7 +96,7 @@ It:
    domain service:
    - Computes the days overdue based on the oldest unpaid installment, minus any pause time.
    - Finds the matching `DelinquencyRange` in the product's bucket.
-   - Inserts a `LoanDelinquencyTag` row capturing the transition (with `from_date` / `to_date`).
+   - Inserts a `LoanDelinquencyTagHistory` row capturing the transition (with `from_date` / `to_date`).
    - Updates `Loan.isNpa` / `installmentLevelDelinquency` when applicable.
 4. Emits `LoanDelinquencyRangeChangeBusinessEvent` on transitions.
 

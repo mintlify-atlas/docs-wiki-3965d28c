@@ -1,10 +1,10 @@
 ---
 title: "Rates API"
 sidebarTitle: "Rates"
-description: "RateApiResource — flat percentage definitions that loans and savings products use to add a contract rate on top of interest at /v1/rates."
+description: "RateApiResource — flat percentage definitions that loan products use to add a contract rate on top of interest at /v1/rates."
 ---
 
-`RateApiResource` (`fineract-provider/.../portfolio/rate/api/RateApiResource.java`) maintains the **rate catalogue** — flat percentage values (think tax-like add-ons or service rates) that loan products and savings products can attach to apply an extra charge on top of interest. Unlike charges, a Rate has no calendar — it is a plain percentage that follows the principal.
+`RateApiResource` (`fineract-provider/.../portfolio/rate/api/RateApiResource.java`) maintains the **rate catalogue** — flat percentage values (think tax-like add-ons or service rates) that loan products can attach to apply an extra charge on top of interest. The `RateAppliesTo` enum in source currently defines only `LOAN(1)`, so rates are loan-only today (savings is reserved as a future product type). Unlike charges, a Rate has no calendar — it is a plain percentage that follows the principal.
 
 ```java
 @Path("/v1/rates")
@@ -46,7 +46,8 @@ sequenceDiagram
 | `fineract-provider/.../portfolio/rate/api/RateRequest.java` | DTO bound from JSON. |
 | `fineract-provider/.../portfolio/rate/data/RateData.java` | Response DTO. |
 | `fineract-provider/.../portfolio/rate/service/RateReadService.java` | JDBC reader. |
-| `fineract-provider/.../portfolio/rate/domain/Rate.java` | JPA entity (`m_rate`). |
+| `fineract-core/.../portfolio/rate/domain/Rate.java` | JPA entity (`m_rate`). |
+| `fineract-core/.../portfolio/rate/domain/RateAppliesTo.java` | Enum of allowed `productApply` values. |
 
 ## JSON parameter names
 
@@ -135,7 +136,7 @@ public class RateRequest implements Serializable {
 | --- | --- | --- | --- |
 | `name` | string | yes | Unique. |
 | `percentage` | BigDecimal | yes | 0–100. |
-| `productApply` | int | yes | 1 = LOAN, 2 = SAVINGS. Drives the dropdown in the product editor. |
+| `productApply` | int | yes | `RateAppliesTo` enum — currently only `1 = LOAN` is valid (`RateAppliesTo.LOAN`). Reserved for future product types. |
 | `active` | bool | no | Defaults to `true`. Inactive rates are still listed but won't appear in new product editors. |
 | `locale` | string | yes | Required for number parsing. |
 

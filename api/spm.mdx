@@ -42,7 +42,7 @@ Class: `org.apache.fineract.spm.api.SpmApiResource`, `@Path("/v1/surveys")`,
 | --- | --- | --- | --- |
 | GET | `/v1/surveys` | `fetchAllSurveys` | Optional `?isActive=true` |
 | GET | `/v1/surveys/{id}` | `findSurvey` | |
-| POST | `/v1/surveys` | `createSurvey` | Mandatory: `countryCode`, `key`, `name`, `questions`, `responses`, `sequenceNo`, `text`, `description` |
+| POST | `/v1/surveys` | `createSurvey` | Source `@Operation` mandatory list: `countryCode`, `key`, `name`, `questions`, `responses`, `sequenceNo`, `text`, `description` (the JSON DTOs serialize the lists as `questionDatas[]` / `responseDatas[]` per `SurveyData` / `QuestionData`) |
 | PUT | `/v1/surveys/{id}` | `editSurvey` | |
 | POST | `/v1/surveys/{id}?command=activate\|deactivate` | `activateOrDeactivateSurvey` | |
 
@@ -52,6 +52,8 @@ Class: `org.apache.fineract.spm.api.SpmApiResource`, `@Path("/v1/surveys")`,
 GET /v1/surveys?isActive=true
 ```
 
+Response is a list of `SurveyData`:
+
 ```json
 [
   {
@@ -60,8 +62,9 @@ GET /v1/surveys?isActive=true
     "name": "India PPI 2020",
     "countryCode": "IN",
     "description": "Progress out of Poverty Index — India 2020 lookup table",
-    "valid": true,
-    "questions": [
+    "validFrom": "2024-01-01",
+    "validTo":   "2099-12-31",
+    "questionDatas": [
       {
         "id": 51,
         "componentKey": "Q1",
@@ -69,13 +72,14 @@ GET /v1/surveys?isActive=true
         "text": "How many rooms does the household have?",
         "description": "...",
         "sequenceNo": 1,
-        "responses": [
-          { "id": 201, "text": "1 or none", "value": 0 },
-          { "id": 202, "text": "2",          "value": 8 },
-          { "id": 203, "text": "3+",         "value": 12 }
+        "responseDatas": [
+          { "id": 201, "text": "1 or none", "value": 0,  "sequenceNo": 1 },
+          { "id": 202, "text": "2",          "value": 8,  "sequenceNo": 2 },
+          { "id": 203, "text": "3+",         "value": 12, "sequenceNo": 3 }
         ]
       }
-    ]
+    ],
+    "componentDatas": [ { "key": "Q1", "text": "Housing" } ]
   }
 ]
 ```
@@ -91,13 +95,17 @@ Content-Type: application/json
   "name":        "Exit interview 2024",
   "countryCode": "KE",
   "description": "Why clients leave",
-  "questions": [
+  "validFrom":   "2024-01-01",
+  "validTo":     "2099-12-31",
+  "componentDatas": [ { "key": "REASON", "text": "Reason for closing" } ],
+  "questionDatas": [
     {
       "componentKey": "REASON",
-      "key": "main_reason",
-      "text": "What is the main reason you're closing your account?",
-      "sequenceNo": 1,
-      "responses": [
+      "key":         "main_reason",
+      "text":        "What is the main reason you're closing your account?",
+      "description": "Single-select",
+      "sequenceNo":  1,
+      "responseDatas": [
         { "text": "Switched provider", "value": 1, "sequenceNo": 1 },
         { "text": "Service issues",    "value": 2, "sequenceNo": 2 },
         { "text": "Moved away",        "value": 3, "sequenceNo": 3 }

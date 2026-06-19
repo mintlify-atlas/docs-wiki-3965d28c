@@ -44,8 +44,9 @@ dataqueries/
 │   ├── EntityDatatableChecksWritePlatformServiceImpl
 │   ├── ReadReportingService(Impl)
 │   ├── ReportWritePlatformService(Impl)
-│   ├── export/{Csv|Json|Pdf|S3}DatatableReportExportServiceImpl
-│   └── export/Header.java, DatatableExportUtil.java
+│   ├── export/CsvDatatableReportExportServiceImpl, S3DatatableReportExportServiceImpl
+│   ├── export/JsonDatatableReportExportService, PdfDatatableReportExportService (interfaces)
+│   └── export/Header.java, DatatableExportUtil.java, ResponseHolder.java
 └── starter/ ScalarHandler.java                  (Pentaho integration)
 ```
 
@@ -142,7 +143,7 @@ flowchart LR
   J --> H{Output format}
   H -->|JSON| JS[GenericDataService]
   H -->|CSV| CSV[CsvDatatableReportExportServiceImpl]
-  H -->|PDF| PDF[PdfDatatableReportExportServiceImpl]
+  H -->|PDF| PDF[PdfDatatableReportExportService]
   H -->|XLS via Pentaho| PEN[Pentaho ReportingProcessService]
   H -->|S3 dump| S3[S3DatatableReportExportServiceImpl]
 ```

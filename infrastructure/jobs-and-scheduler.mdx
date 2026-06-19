@@ -42,10 +42,10 @@ fineract-provider/infrastructure/jobs/
 │   ├── JobParameter / JobParameterRepository / RunningJobWithCustomParameters
 ├── exception/{JobInProcessExecution, JobNodeIdMismatchingException, JobNotFoundException, OperationNotAllowedException}
 ├── filter/
-│   ├── COBApiFilter.java                            blocks loan API while a loan is COB-locked
-│   ├── LoanCOBApiFilter.java / LoanCOBFilterHelper(Impl)
-│   ├── ProgressiveLoanModelCheckerFilter.java
-│   └── WorkingCapitalLoanCOBApiFilter.java / WorkingCapitalLoanCOBFilterHelper(Impl)
+│   ├── COBApiFilter.java + COBFilterApiMatcher.java + COBFilterHelper.java
+│   ├── LoanCOBApiFilter.java + LoanCOBFilterHelper(Impl).java
+│   ├── ProgressiveLoanModelCheckerFilter.java + ProgressiveLoanModelCheckerHelper.java
+│   └── WorkingCapitalLoanCOBApiFilter.java + WorkingCapitalLoanCOBFilterHelper(Impl).java
 ├── handler/{ExecuteJobCommandHandler, UpdateJobDetailCommandhandler}
 └── service/
     ├── JobRegisterService(Impl)                     Quartz schedulers + Spring Batch wiring

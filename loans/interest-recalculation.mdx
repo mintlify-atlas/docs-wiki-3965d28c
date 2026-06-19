@@ -121,11 +121,15 @@ When it runs, `LoanWritePlatformService.recalculateInterest(loan)` walks the sch
 configured generator, overrides the post-recalculation-date interest amounts, sets each affected
 installment's `recalculated_interest_component = true`, and persists.
 
-## Manual trigger — `RecalculateInterestPoster`
+## Bulk / out-of-band trigger — `RecalculateInterestPoster`
 
-`fineract-loan/.../service/RecalculateInterestPoster.java` is used by the loan write service to schedule
-an out-of-band recalculation (for example, after an adjustment that doesn't trigger a CoB cycle). It
-publishes a `LoanRecalculatedAfterAdjustmentBusinessEvent` once the recalculation has been applied.
+`fineract-loan/.../service/RecalculateInterestPoster.java` is a `Callable<Void>` used by the
+`Recalculate Interest For Loans` Spring Batch job (configured in
+`fineract-provider/.../portfolio/loanaccount/jobs/recalculateinterestforloan/` —
+`RecalculateInterestForLoanConfig` and `RecalculateInterestForLoanTasklet`) to recalculate interest for a
+batch of `loanIds` outside the per-loan CoB chain. For each loan it calls
+`LoanWritePlatformService.recalculateInterest(loanId)`; failures are aggregated into a
+`JobExecutionException`.
 
 ## How recalculation interacts with the schedule generator
 

@@ -33,9 +33,9 @@ sequenceDiagram
 | File | Module |
 | --- | --- |
 | `fineract-provider/.../infrastructure/bulkimport/api/BulkImportApiResource.java` | fineract-provider |
-| `fineract-provider/.../infrastructure/bulkimport/data/ImportData.java` | fineract-provider |
+| `fineract-core/.../infrastructure/bulkimport/data/ImportData.java` | fineract-core |
 | `fineract-provider/.../infrastructure/bulkimport/service/BulkImportWorkbookService.java` | fineract-provider |
-| `fineract-provider/.../infrastructure/bulkimport/constants/GlobalEntityType.java` | fineract-provider |
+| `fineract-core/.../infrastructure/bulkimport/data/GlobalEntityType.java` | fineract-core |
 | (per-entity) `Clients{...}ApiResource`, `GroupsBulkImport...`, `LoansBulkImport...`, etc. | fineract-provider |
 
 Class: `org.apache.fineract.infrastructure.bulkimport.api.BulkImportApiResource`,
@@ -56,30 +56,35 @@ The **upload** endpoints live on the per-entity API resources (for example
 
 ## Entity types
 
-Supplied as the `entityType` query parameter — see `GlobalEntityType`:
+Supplied as the `entityType` query parameter — value is `GlobalEntityType.getCode()`:
 
 | Code | Meaning |
 | --- | --- |
-| `client` | Clients (entity + person aggregated) |
-| `group` | Groups |
-| `center` | Centers |
-| `office` | Offices |
+| `clients.person` | Natural-person clients |
+| `clients.entity` | Legal-entity clients |
+| `client` | Aggregated clients (combines the two above) |
+| `groups` | Groups |
+| `centers` | Centers |
+| `offices` | Offices |
 | `staff` | Staff |
-| `loans` | Loan accounts |
-| `loan repayments` | Loan repayments |
-| `chart of accounts` | GL accounts |
-| `journal entry` | Journal entries |
-| `guarantor` | Guarantors |
-| `employees` | Employees |
 | `users` | Application users |
-| `fixed deposit accounts` | Fixed deposit accounts |
-| `fixed deposit transactions` | Fixed deposit transactions |
-| `recurring deposit accounts` | Recurring deposit accounts |
-| `recurring deposit transactions` | Recurring deposit transactions |
-| `share accounts` | Share accounts |
+| `loans` | Loan accounts |
+| `loantransactions` | Loan repayments / transactions |
+| `loancharges` | Loan products / charges |
+| `guarantors` | Guarantors |
+| `chartofaccounts` | Chart of accounts (GL) |
+| `gljournalentries` | Journal entries |
+| `savingsaccount` | Savings accounts |
+| `savingstransactions` | Savings transactions |
+| `savingsproducts` | Savings products |
+| `fixeddepositaccounts` | Fixed deposit accounts |
+| `fixeddeposittransactions` | Fixed deposit transactions |
+| `recurringdeposits` | Recurring deposit accounts |
+| `recurringdepositstransactions` | Recurring deposit transactions |
+| `shareaccounts` | Share accounts |
 
-(Use the `getCode()` value from `GlobalEntityType` — the API responds with
-`ImportTypeNotFoundException` if the code is unknown.)
+Unknown codes raise `ImportTypeNotFoundException`. The full enum lives in
+`fineract-core/.../infrastructure/bulkimport/data/GlobalEntityType.java`.
 
 ## List imports
 

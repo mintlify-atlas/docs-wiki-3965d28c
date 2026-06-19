@@ -31,8 +31,8 @@ sequenceDiagram
 
 | Method | Path | Operation | Permission | Notes |
 |--------|------|-----------|------------|-------|
-| GET | `/v1/externalservice/{servicename}` | Retrieve External Services Configuration | `READ_EXTERNALSERVICES` | `servicename` ∈ `S3`, `SMTP`, `SMS`, `NOTIFICATION` |
-| PUT | `/v1/externalservice/{servicename}` | Update External Service | `UPDATE_EXTERNALSERVICES` | Body is a JSON map of `name` → `value`. |
+| GET | `/v1/externalservice/{servicename}` | Retrieve External Services Configuration | `READ_externalServiceConfiguration` | `servicename` ∈ `S3`, `SMTP`, `SMS`, `NOTIFICATION` |
+| PUT | `/v1/externalservice/{servicename}` | Update External Service | `UPDATE_externalServiceConfiguration` | Body is a JSON map of `name` → `value`. |
 
 ### Property keys
 
@@ -97,7 +97,7 @@ Response:
 ## Errors
 
 - **400** — unknown service name; unknown property key for that service.
-- **403** — `READ_EXTERNALSERVICES` / `UPDATE_EXTERNALSERVICES` missing.
+- **403** — `READ_externalServiceConfiguration` / `UPDATE_externalServiceConfiguration` missing.
 
 ## Related
 

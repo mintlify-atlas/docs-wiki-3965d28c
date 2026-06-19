@@ -41,28 +41,35 @@ Class: `org.apache.fineract.infrastructure.survey.api.PovertyLineApiResource`,
 GET /v1/povertyLine/PPI_IN
 ```
 
+Response (`PpiPovertyLineData` wrapping `LikeliHoodPovertyLineData[]`):
+
 ```json
-[
-  {
-    "ppiName":      "PPI_IN",
-    "likelihoodId": 2,
-    "likelihoodName": "Below $1.25/day PPP",
-    "rows": [
-      { "scoreFrom": 0,  "scoreTo": 4,   "povertyPercentage": 98.5 },
-      { "scoreFrom": 5,  "scoreTo": 9,   "povertyPercentage": 92.7 },
-      { "scoreFrom": 10, "scoreTo": 14,  "povertyPercentage": 85.2 },
-      { "scoreFrom": 15, "scoreTo": 19,  "povertyPercentage": 73.1 }
-    ]
-  },
-  {
-    "ppiName":      "PPI_IN",
-    "likelihoodId": 3,
-    "likelihoodName": "Below $2.50/day PPP",
-    "rows": [
-      { "scoreFrom": 0,  "scoreTo": 4,   "povertyPercentage": 99.8 }
-    ]
-  }
-]
+{
+  "ppi": "PPI_IN",
+  "likeliHoodPovertyLineData": [
+    {
+      "resourceId":    2,
+      "likeliHoodName":"Below $1.25/day PPP",
+      "likeliHoodCode":"PPP_125",
+      "enabled":       1,
+      "povertyLineData": [
+        { "resourceId": 11, "scoreFrom": 0,  "scoreTo": 4,  "povertyLine": 98.5 },
+        { "resourceId": 12, "scoreFrom": 5,  "scoreTo": 9,  "povertyLine": 92.7 },
+        { "resourceId": 13, "scoreFrom": 10, "scoreTo": 14, "povertyLine": 85.2 },
+        { "resourceId": 14, "scoreFrom": 15, "scoreTo": 19, "povertyLine": 73.1 }
+      ]
+    },
+    {
+      "resourceId":    3,
+      "likeliHoodName":"Below $2.50/day PPP",
+      "likeliHoodCode":"PPP_250",
+      "enabled":       1,
+      "povertyLineData": [
+        { "resourceId": 41, "scoreFrom": 0,  "scoreTo": 4,  "povertyLine": 99.8 }
+      ]
+    }
+  ]
+}
 ```
 
 ## One likelihood band
@@ -71,14 +78,17 @@ GET /v1/povertyLine/PPI_IN
 GET /v1/povertyLine/PPI_IN/2
 ```
 
+Response (`LikeliHoodPovertyLineData`):
+
 ```json
 {
-  "ppiName":      "PPI_IN",
-  "likelihoodId": 2,
-  "likelihoodName": "Below $1.25/day PPP",
-  "rows": [
-    { "scoreFrom": 0,  "scoreTo": 4,   "povertyPercentage": 98.5 },
-    { "scoreFrom": 5,  "scoreTo": 9,   "povertyPercentage": 92.7 }
+  "resourceId":    2,
+  "likeliHoodName":"Below $1.25/day PPP",
+  "likeliHoodCode":"PPP_125",
+  "enabled":       1,
+  "povertyLineData": [
+    { "resourceId": 11, "scoreFrom": 0, "scoreTo": 4, "povertyLine": 98.5 },
+    { "resourceId": 12, "scoreFrom": 5, "scoreTo": 9, "povertyLine": 92.7 }
   ]
 }
 ```
@@ -87,8 +97,9 @@ GET /v1/povertyLine/PPI_IN/2
 
 - The endpoint is **read-only**. Tables are seeded via Liquibase per PPI release; to
   change them you must run a database migration.
-- `scoreFrom`/`scoreTo` are inclusive integer bounds in 5-point buckets matching the
-  standard PPI grid.
+- `scoreFrom`/`scoreTo` are inclusive bounds in the standard PPI 5-point buckets.
+- `povertyLine` is the percentage (`Double`) — i.e. likelihood that a household
+  scoring in the range falls below the named line.
 
 ## See also
 

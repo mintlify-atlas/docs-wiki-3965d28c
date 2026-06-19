@@ -159,10 +159,10 @@ Handlers (`portfolio.meeting.handler`): `MeetingCreateCommandHandler`,
 
 ## Listener wiring
 
-`portfolio.meeting.listener.MeetingBusinessEventListener` (registered via the
-[business events](/core/messaging-and-events) infrastructure) listens for `LoanRepaymentDueEvent`
-and similar, and updates the meeting's attendance if a repayment is processed for a client at the
-same `meeting_date`.
+`portfolio.meeting.listener.LegacyMeetingAttendanceListener` reacts to the
+`saveOrUpdateAttendance` command JSON and updates `m_client_attendance` rows for each client/
+attendance-type entry under `clientsAttendance` — see `MeetingApiConstants` for the parameter
+names. It is the only listener in `portfolio.meeting.listener`.
 
 ## Write services
 

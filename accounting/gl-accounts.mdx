@@ -68,7 +68,7 @@ public class GLAccount extends AbstractPersistableCustom<Long> {
 | `classification_enum` | `type` | int | One of `GLAccountType` (1–5). |
 | `account_usage` | `usage` | int | One of `GLAccountUsage` (1 = detail, 2 = header). |
 | `description` | `description` | `varchar(500)` | Optional. |
-| `tag_id` | `tagId` | FK → `m_code_value` | Optional tag from one of the `AssetTag` / `LiabilityTag` / `EquityTag` / `IncomeTag` / `ExpenseTag` code lists. |
+| `tag_id` | `tagId` | FK → `m_code_value` | Optional tag from one of the code lists `AccountingConstants.ASSESTS_TAG_OPTION_CODE_NAME`, `LIABILITIES_TAG_OPTION_CODE_NAME`, `EQUITY_TAG_OPTION_CODE_NAME`, `INCOME_TAG_OPTION_CODE_NAME` or `EXPENSES_TAG_OPTION_CODE_NAME`. |
 
 `GLAccount` extends `AbstractPersistableCustom<Long>` (no audit columns). Closure-based audit lives on `JournalEntry`, not the chart of accounts.
 
@@ -178,7 +178,7 @@ The accepted parameter names are listed in `GLAccountJsonInputParams`:
 | `type` | ✔ | int | `GLAccountType` value (1–5). |
 | `usage` | ✔ | int | `GLAccountUsage` value (1 or 2). |
 | `description` |  | string | Optional. |
-| `tagId` |  | long | `m_code_value.id` from the matching tag list (`AssetTag`, `LiabilityTag`, …). |
+| `tagId` |  | long | `m_code_value.id` from the matching tag code list (asset/liability/equity/income/expense). |
 
 ## REST API — `GLAccountsApiResource`
 

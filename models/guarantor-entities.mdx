@@ -78,7 +78,7 @@ against the loan and how much is still held.
 | --- | --- | --- | --- | --- |
 | `guarantor_id` | `guarantor` → `Guarantor` | `BIGINT` | NO | |
 | `account_associations_id` | `accountAssociations` → `AccountAssociations` | `BIGINT` | NO | Link to the savings account |
-| `status_enum` | `status` | `INT` | NO | `GuarantorFundStatusType` — ACTIVE / WITHDRAWN / RELEASED / COMPLETED |
+| `status_enum` | `status` | `INT` | NO | `GuarantorFundStatusType` — `INVALID`=0, `ACTIVE`=100, `COMPLETED`=200, `WITHDRAWN`=300, `DELETED`=400 |
 | `amount` | `amount` | `DECIMAL(19,6)` | NO | Total pledged |
 | `amount_released_derived` | `amountReleased` | `DECIMAL(19,6)` | YES | Released back on repayments |
 | `amount_remaining_derived` | `amountRemaining` | `DECIMAL(19,6)` | YES | Still on hold |

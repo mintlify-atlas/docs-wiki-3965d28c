@@ -391,9 +391,15 @@ Notice `entityType` is mapped to a `PortfolioProductType`, not a raw int — the
 Every successful write fires a `JournalEntryBusinessEvent`:
 
 ```java
-// fineract-accounting/.../event/business/domain/journalentry/JournalEntryBusinessEvent.java
-public class JournalEntryBusinessEvent extends AbstractBusinessEvent<String> {
-    public JournalEntryBusinessEvent(String transactionId) { super(transactionId); }
+// fineract-accounting/src/main/java/org/apache/fineract/infrastructure/event/business/domain/journalentry/JournalEntryBusinessEvent.java
+public abstract class JournalEntryBusinessEvent extends AbstractBusinessEvent<JournalEntry> {
+
+    private static final String CATEGORY = "Accounting";
+
+    protected JournalEntryBusinessEvent(JournalEntry value) { super(value); }
+
+    @Override
+    public String getCategory() { return CATEGORY; }
 }
 ```
 
