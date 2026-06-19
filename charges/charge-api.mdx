@@ -1,0 +1,347 @@
+---
+title: "Charges API"
+description: "ChargesApiResource — CRUD endpoints for charge definitions, the ChargeRequest payload, validation and permissions."
+---
+
+`ChargesApiResource` (`fineract-charge/.../portfolio/charge/api/ChargesApiResource.java`) is the public REST
+surface for **charge definitions** — the templates that live in `m_charge`. Per-account charge endpoints
+(`/v1/loans/{loanId}/charges`, `/v1/savingsaccounts/{accountId}/charges`, …) are owned by the respective
+account modules and documented under [Loans → Charges & fees](/loans/charges-and-fees) and
+[Savings overview](/savings/overview).
+
+```java
+@Path("/v1/charges")
+@Component
+@Tag(name = "Charges", description = """
+        Its typical for MFIs to add extra costs for their financial products. These are typically Fees or Penalties.
+
+        A Charge on fineract platform is what we use to model both Fees and Penalties.
+
+        At present we support defining charges for use with Client accounts and both loan and saving products.""")
+@RequiredArgsConstructor
+public class ChargesApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "CHARGE";
+
+    private final PlatformSecurityContext context;
+    private final ChargeReadPlatformService readPlatformService;
+    private final DefaultToApiJsonSerializer<ChargeData> toApiJsonSerializer;
+    private final ApiRequestParameterHelper apiRequestParameterHelper;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+```
+
+All writes flow through the **command bus** — the resource never touches the JPA layer directly. Reads go
+straight to `ChargeReadPlatformService` (a JDBC-backed service in `fineract-charge/.../service/`).
+
+## Endpoint summary
+
+| Method | Path | Operation id | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/v1/charges` | `retrieveAllCharges` | List every charge definition (active and inactive). |
+| `GET` | `/v1/charges/{chargeId}` | `retrieveOneCharge` | Fetch one charge; `?template=true` adds dropdown data. |
+| `GET` | `/v1/charges/template` | `retrieveTemplateCharge` | Empty charge with all the allowed-value dropdowns. |
+| `POST` | `/v1/charges` | `createCharge` | Create a new charge definition. |
+| `PUT` | `/v1/charges/{chargeId}` | `updateCharge` | Update an existing charge. |
+| `DELETE` | `/v1/charges/{chargeId}` | `deleteCharge` | Soft-delete (sets `is_deleted = true`). |
+
+Every method validates `CHARGE` read or write permission via `PlatformSecurityContext`.
+
+## `GET /v1/charges`
+
+```java
+@GET
+@Produces({ MediaType.APPLICATION_JSON })
+@Operation(summary = "Retrieve Charges", operationId = "retrieveAllCharges")
+public List<ChargeData> retrieveAllCharges() {
+    context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+    return readPlatformService.retrieveAllCharges();
+}
+```
+
+Returns an array of `ChargeData` records. The implementation in `ChargeReadPlatformServiceImpl` selects
+from `m_charge` joined with `m_organisation_currency`, `m_payment_type`, `m_tax_group` and the GL account
+table so each row is fully populated in a single query.
+
+## `GET /v1/charges/{chargeId}`
+
+```java
+@GET
+@Path("{chargeId}")
+public ChargeData retrieveCharge(@PathParam("chargeId") final Long chargeId,
+        @Context final UriInfo uriInfo) {
+    context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+    final ApiRequestJsonSerializationSettings settings =
+        apiRequestParameterHelper.process(uriInfo.getQueryParameters());
+
+    ChargeData charge = readPlatformService.retrieveCharge(chargeId);
+    if (settings.isTemplate()) {
+        final ChargeData templateData = readPlatformService.retrieveNewChargeDetails();
+        charge = ChargeData.withTemplate(charge, templateData);
+    }
+    return charge;
+}
+```
+
+When the caller passes `?template=true`, the response includes the allowed-value dropdowns for
+`chargeAppliesToOptions`, `chargeTimeTypeOptions`, `chargeCalculationTypeOptions`,
+`chargePaymentModeOptions`, `incomeOrLiabilityAccountOptions`, `taxGroupOptions`, `currencyOptions`,
+`feeFrequencyOptions` and `paymentTypeOptions`. This is what an admin UI uses to render the edit form.
+
+## `GET /v1/charges/template`
+
+Returns an empty `ChargeData` populated only with the dropdown options — convenient for "new charge"
+screens:
+
+```json
+{
+  "currency": { "code": "USD", "name": "US Dollar", ... },
+  "chargeAppliesToOptions": [
+    { "id": 1, "code": "chargeAppliesTo.loan",    "value": "Loan" },
+    { "id": 2, "code": "chargeAppliesTo.savings", "value": "Savings" },
+    { "id": 3, "code": "chargeAppliesTo.client",  "value": "Client" },
+    { "id": 4, "code": "chargeAppliesTo.shares",  "value": "Shares" }
+  ],
+  "chargeTimeTypeOptions": [ ... ],
+  "chargeCalculationTypeOptions": [ ... ],
+  ...
+}
+```
+
+Dropdowns are filled by `ChargeDropdownReadPlatformServiceImpl` from the enum codes in
+`ChargeEnumerations`.
+
+## `POST /v1/charges`
+
+```java
+@POST
+@Consumes({ MediaType.APPLICATION_JSON })
+@Operation(summary = "Create/Define a Charge", operationId = "createCharge")
+@RequestBody(required = true, content = @Content(schema = @Schema(implementation = ChargeRequest.class)))
+public CommandProcessingResult createCharge(@Parameter(hidden = true) ChargeRequest chargeRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().createCharge()
+        .withJson(toApiJsonSerializer.serialize(chargeRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+### Request body (`ChargeRequest`)
+
+```java
+@Data
+@NoArgsConstructor
+@Accessors(chain = true)
+public class ChargeRequest implements Serializable {
+
+    private Integer chargeAppliesTo;
+    private String  name;
+    private String  currencyCode;
+    private Integer chargeTimeType;
+    private Integer chargeCalculationType;
+    private Double  amount;
+    private Boolean active;
+    private Boolean penalty;
+    private Integer chargePaymentMode;
+    private String  monthDayFormat;
+    private String  locale;
+    private String  feeOnMonthDay;
+    private String  feeInterval;
+    private String  feeFrequency;
+    private Long    paymentTypeId;
+    private Boolean enablePaymentType;
+    private BigDecimal minCap;
+    private BigDecimal maxCap;
+    private Long    taxGroupId;
+}
+```
+
+Mandatory fields (per `ChargeDefinitionCommandFromApiJsonDeserializer.validateForCreate`):
+
+| Field | Notes |
+| --- | --- |
+| `name` | Unique. |
+| `chargeAppliesTo` | `1` / `2` / `3` / `4`. |
+| `chargeTimeType` | Must be in the allow-list for `chargeAppliesTo`. |
+| `chargeCalculationType` | Must be in the allow-list for `chargeAppliesTo`. |
+| `currencyCode` | Must exist in `m_organisation_currency`. |
+| `amount` | Money or percentage. |
+| `locale` | Standard JSON locale token (e.g. `en`). |
+| `active` | Boolean. |
+| `penalty` | Boolean. |
+
+Optional fields are picked up only when relevant — for example `feeOnMonthDay` + `monthDayFormat` are
+required for monthly/annual fees, `freeWithdrawalFrequency` is required only when `enableFreeWithdrawalCharge`
+is true, and `minCap`/`maxCap` are stored only for `PERCENT_OF_AMOUNT` and `PERCENT_OF_DISBURSEMENT_AMOUNT`.
+
+### Example request
+
+```http
+POST /fineract-provider/api/v1/charges
+Content-Type: application/json
+
+{
+  "name": "Loan Processing Fee",
+  "chargeAppliesTo": 1,
+  "chargeTimeType": 1,
+  "chargeCalculationType": 2,
+  "currencyCode": "USD",
+  "amount": 2.0,
+  "active": true,
+  "penalty": false,
+  "minCap": 50.0,
+  "maxCap": 500.0,
+  "locale": "en"
+}
+```
+
+Response:
+
+```json
+{ "resourceId": 14 }
+```
+
+### Command bus flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant API as ChargesApiResource
+    participant CWB as CommandWrapperBuilder
+    participant SRC as PortfolioCommandSourceWritePlatformService
+    participant H as CreateChargeDefinitionCommandHandler
+    participant WS as ChargeWritePlatformServiceJpaRepositoryImpl
+    participant D as ChargeDefinitionCommandFromApiJsonDeserializer
+    participant E as Charge entity
+
+    API->>CWB: createCharge().withJson(...)
+    CWB-->>API: CommandWrapper(actionName=CREATE, entityName=CHARGE)
+    API->>SRC: logCommandSource(wrapper)
+    SRC->>H: handle(JsonCommand)
+    H->>WS: createCharge(command)
+    WS->>D: validateForCreate(command.json())
+    WS->>WS: lookup GLAccount / TaxGroup / PaymentType
+    WS->>E: Charge.fromJson(command, ...)
+    WS->>WS: chargeRepository.saveAndFlush(charge)
+    WS-->>H: CommandProcessingResult.builder().resourceId(charge.id).build()
+    H-->>SRC: result
+    SRC-->>API: result
+```
+
+The `CommandWrapperBuilder.createCharge()` helper sets `actionName = "CREATE"` and `entityName = "CHARGE"`,
+matching the `@CommandType` annotation on `CreateChargeDefinitionCommandHandler`. That is how the dispatcher
+finds the right handler.
+
+## `PUT /v1/charges/{chargeId}`
+
+```java
+@PUT
+@Path("{chargeId}")
+public CommandProcessingResult updateCharge(@PathParam("chargeId") final Long chargeId,
+        @Parameter(hidden = true) ChargeRequest chargeRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().updateCharge(chargeId)
+        .withJson(toApiJsonSerializer.serialize(chargeRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+Body is the same `ChargeRequest`. Only fields that actually differ from the stored value are persisted
+(`Charge.update` returns a sparse change map). Forbidden fields (`chargeAppliesTo` after creation, currency
+once any product references the charge) raise `ChargeParameterUpdateNotSupportedException` /
+`ChargeCannotBeUpdatedException`.
+
+The handler is `UpdateChargeDefinitionCommandHandler` (action `UPDATE`, entity `CHARGE`).
+
+Response includes the `changes` map:
+
+```json
+{
+  "resourceId": 14,
+  "changes": {
+    "amount": 2.5,
+    "locale": "en"
+  }
+}
+```
+
+## `DELETE /v1/charges/{chargeId}`
+
+```java
+@DELETE
+@Path("{chargeId}")
+public CommandProcessingResult deleteCharge(@PathParam("chargeId") final Long chargeId) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().deleteCharge(chargeId).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+This is a **soft delete** — `Charge.deleted` is flipped to `true`. The repository wrapper then refuses to
+return the row, and product / account assemblers cannot reference it. The handler is
+`DeleteChargeDefinitionCommandHandler` (action `DELETE`, entity `CHARGE`).
+
+`ChargeCannotBeDeletedException` is raised if the charge is still referenced from an active loan product
+or account — the check is in `ChargeWritePlatformService.deleteCharge`.
+
+## Permissions
+
+The resource consults `PlatformSecurityContext` directly:
+
+```java
+context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+```
+
+Mapped to permissions in `m_permission`:
+
+| Permission code | Endpoint |
+| --- | --- |
+| `READ_CHARGE` | All `GET` endpoints |
+| `CREATE_CHARGE`, `CREATE_CHARGE_CHECKER` | `POST /v1/charges` (maker / checker) |
+| `UPDATE_CHARGE`, `UPDATE_CHARGE_CHECKER` | `PUT /v1/charges/{id}` |
+| `DELETE_CHARGE`, `DELETE_CHARGE_CHECKER` | `DELETE /v1/charges/{id}` |
+
+The `_CHECKER` variants are the maker-checker counterparts created automatically by the command bus when the
+resource is configured for maker-checker; see [Command bus → Maker-checker](/command/maker-checker).
+
+## Read service projection
+
+`ChargeReadPlatformServiceImpl` builds `ChargeData` directly from a SQL projection. The full method list:
+
+| Method | What it returns |
+| --- | --- |
+| `retrieveAllCharges()` | Every non-deleted charge. |
+| `retrieveAllChargesForCurrency(String currencyCode)` | Charges scoped to a specific currency. |
+| `retrieveLoanProductCharges(Long loanProductId)` | Charges attached to a given loan product. |
+| `retrieveSavingsProductCharges(Long savingsProductId)` | Charges attached to a given savings product. |
+| `retrieveSavingsProductApplicableCharges(boolean feeChargesOnly)` | Charges eligible for savings (filtered by `is_penalty`). |
+| `retrieveLoanApplicableFees()` / `retrieveLoanApplicablePenalties()` | For the loan charge UI. |
+| `retrieveCharge(Long chargeId)` | One charge with its tax group / GL / payment type. |
+| `retrieveNewChargeDetails()` | Template / dropdowns only. |
+
+Each method composes the same `ChargeMapper` (a `RowMapper<ChargeData>`) so column projection is uniform.
+
+## Swagger schemas
+
+`ChargesApiResourceSwagger` declares the JSON shapes used by the OpenAPI document:
+
+- `GetChargesResponse` — list-element shape.
+- `PostChargesRequest` / `PostChargesResponse` — create.
+- `PutChargesChargeIdRequest` / `PutChargesChargeIdResponse` — update.
+- `DeleteChargesChargeIdResponse` — delete.
+
+These are only used by Swagger annotations; the runtime serialiser is `DefaultToApiJsonSerializer<ChargeData>`
+which uses Gson and respects the same `pretty=true` / `fields=` query parameters as every other endpoint.
+
+## Related reading
+
+<CardGroup cols={2}>
+  <Card title="Charge domain" href="/charges/charge-domain">
+    The `Charge` entity, every column and every enum value.
+  </Card>
+  <Card title="Charges overview" href="/charges/overview">
+    Where charges plug in across loans, savings, shares and clients.
+  </Card>
+  <Card title="Loan charges API" href="/loans/charges-and-fees">
+    Per-loan endpoints for attaching, waiving, and paying a charge.
+  </Card>
+  <Card title="Tax overview" href="/tax/overview">
+    How `taxGroupId` on the request body resolves at runtime.
+  </Card>
+</CardGroup>

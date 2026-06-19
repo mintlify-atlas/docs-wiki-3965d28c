@@ -1,0 +1,157 @@
+---
+title: "Working Capital Loan Product API"
+sidebarTitle: "WCL products"
+description: "Manage Working Capital Loan Product templates and the reusable breach catalogue used to onboard Apache Fineract WCL loans."
+---
+
+A **Working Capital Loan Product** is the template Apache Fineract uses to spawn working‑capital loan applications. It pins the currency, amortisation flavour (`EIR` or `FLAT`), NPV day count, payment‑rate range, repayment cadence, default breach + delinquency bucket, payment allocation rules, and which attributes loans may override at submission time. The API lives at `/v1/working-capital-loan-products` (`WorkingCapitalLoanProductApiResource`). A separate sibling resource manages the reusable **breach catalogue** at `/v1/working-capital/breach` (`WorkingCapitalBreachApiResource`).
+
+Permission resource name: `WORKINGCAPITALLOANPRODUCT` (constant `WorkingCapitalLoanProductConstants.WCLP_RESOURCE_NAME`) — both resources share the same permission family. See [WCL overview](/wcl/overview), [WCL API map](/wcl/api), and [models/working‑capital‑loan‑entities](/models/working-capital-loan-entities) for context.
+
+## Create product flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as WorkingCapitalLoanProductApiResource
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant Hdl as CreateWorkingCapitalLoanProductCommandHandler
+    Client->>API: GET /v1/working-capital-loan-products/template
+    API-->>Client: empty product + dropdown options
+    Client->>API: POST /v1/working-capital-loan-products { name, principal, periodPaymentRate, … }
+    API->>Cmd: createWorkingCapitalLoanProduct
+    Cmd->>Hdl: logCommandSource → handler.processCommand
+    Hdl-->>Client: { resourceId: 1 }
+```
+
+## Source
+
+| File | Lines | Notes |
+| :--- | :---: | :--- |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloanproduct/api/WorkingCapitalLoanProductApiResource.java` | 243 | Product CRUD. |
+| `WorkingCapitalLoanProductApiResourceSwagger.java` | 580 | DTO shapes. |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloanbreach/api/WorkingCapitalBreachApiResource.java` | 130 | Breach catalogue. |
+
+Tag: `Working Capital Loan Products` / `Working Capital Breach`.
+
+## Product endpoints
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/working-capital-loan-products/template` | `retrieveTemplateWorkingCapitalLoanProduct` | `READ_WORKINGCAPITALLOANPRODUCT` | Empty product + allowed‑value lists (`amortizationType`, `repaymentFrequencyType`, currency, accounting type, delinquency buckets, breaches, payment allocation rules). |
+| GET | `/v1/working-capital-loan-products` | `retrieveAllWorkingCapitalLoanProducts` | `READ_WORKINGCAPITALLOANPRODUCT` | List all. |
+| GET | `/v1/working-capital-loan-products/{productId}` | `retrieveOneWorkingCapitalLoanProduct` | `READ_WORKINGCAPITALLOANPRODUCT` | `?template=true` merges in template (for edit UIs); `?fields=name,description,principal` restricts response. |
+| GET | `/v1/working-capital-loan-products/external-id/{externalProductId}` | `retrieveOneWorkingCapitalLoanProductByExternalId` | `READ_WORKINGCAPITALLOANPRODUCT` | UUID‑style external id (`2075e308-d4a8-44d9-8203-f5a947b8c2f4`). |
+| POST | `/v1/working-capital-loan-products` | `createWorkingCapitalLoanProduct` | `CREATE_WORKINGCAPITALLOANPRODUCT` | Create product. |
+| PUT | `/v1/working-capital-loan-products/{productId}` | `updateWorkingCapitalLoanProduct` | `UPDATE_WORKINGCAPITALLOANPRODUCT` | Update. |
+| PUT | `/v1/working-capital-loan-products/external-id/{externalProductId}` | `updateWorkingCapitalLoanProductByExternalId` | `UPDATE_WORKINGCAPITALLOANPRODUCT` | Same by external id. |
+| DELETE | `/v1/working-capital-loan-products/{productId}` | `deleteWorkingCapitalLoanProduct` | `DELETE_WORKINGCAPITALLOANPRODUCT` | 400 if product is in use. |
+| DELETE | `/v1/working-capital-loan-products/external-id/{externalProductId}` | `deleteWorkingCapitalLoanProductByExternalId` | `DELETE_WORKINGCAPITALLOANPRODUCT` | Same. |
+
+### POST request
+
+Schema: `PostWorkingCapitalLoanProductsRequest`.
+
+```json
+{
+  "name": "Working Capital Product 1",
+  "shortName": "WCP1",
+  "description": "Working Capital Loan Product for merchants",
+  "externalId": "2075e308-d4a8-44d9-8203-f5a947b8c2f4",
+  "fundId": 3,
+  "startDate": "10 July 2022",
+  "closeDate": "10 July 2025",
+  "currencyCode": "USD",
+  "digitsAfterDecimal": 2,
+  "inMultiplesOf": 1,
+  "amortizationType": "EIR",
+  "npvDayCount": 365,
+  "principal": 10000.00,
+  "minPrincipal": 1000.00,
+  "maxPrincipal": 50000.00,
+  "periodPaymentRate": 1.0,
+  "minPeriodPaymentRate": 0.5,
+  "maxPeriodPaymentRate": 2.0,
+  "discount": 0.0,
+  "repaymentEvery": 30,
+  "repaymentFrequencyType": "DAYS",
+  "delinquencyBucketId": 1,
+  "breachId": 1,
+  "delinquencyStartType": "LOAN_CREATION",
+  "accountingRule": "CASH_BASED",
+  "fundSourceAccountId": 1,
+  "loanPortfolioAccountId": 2,
+  "transfersInSuspenseAccountId": 3,
+  "incomeFromInterestAccountId": 4,
+  "incomeFromFeeAccountId": 5,
+  "incomeFromPenaltyAccountId": 6,
+  "incomeFromRecoveryAccountId": 6,
+  "writeOffAccountId": 7,
+  "overpaymentLiabilityAccountId": 8,
+  "receivableInterestAccountId": 9,
+  "receivableFeeAccountId": 10,
+  "receivablePenaltyAccountId": 11,
+  "goodwillCreditAccountId": 12,
+  "discountAccountId": 13,
+  "feesReceivableAccountId": 16,
+  "penaltiesReceivableAccountId": 17,
+  "buyDownExpenseAccountId": 18,
+  "paymentAllocation": [
+    {
+      "transactionType": "DEFAULT",
+      "paymentAllocationOrder": [{ "paymentAllocationRule": "PENALTY", "order": 1 }]
+    }
+  ],
+  "allowAttributeOverrides": {
+    "principal": true,
+    "periodPaymentRate": true,
+    "repaymentEvery": true,
+    "delinquencyBucket": true,
+    "breach": true
+  },
+  "locale": "en_GB",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+Mandatory fields (from the resource Javadoc): `name`, `shortName`, `currencyCode`, `digitsAfterDecimal`, `inMultiplesOf`, `amortizationType`, `npvDayCount`, `principal`, `periodPaymentRate`, `repaymentEvery`, `repaymentFrequencyType`. Allowed `amortizationType` values: `EIR`, `FLAT`. Allowed `accountingRule` values: `NONE`, `CASH_BASED`. Allowed payment‑allocation `transactionType` values include `DEFAULT`, `REPAYMENT`, `DOWN_PAYMENT`, `MERCHANT_ISSUED_REFUND`.
+
+Response: `{ "resourceId": 1 }`.
+
+### GET response
+
+`GetWorkingCapitalLoanProductsResponse` shape — `id`, `name`, `shortName`, `description`, `fundId`, `fundName`, `startDate`, `closeDate`, `externalId`, `status`, `npvDayCount`, principal min/default/max, period payment rate min/default/max, `discount`, `repaymentEvery`, embedded `delinquencyBucket` (with `delinquencyRanges`), `breach`, `paymentAllocation`, `configurableAttributes`.
+
+## Breach catalogue endpoints (`/v1/working-capital/breach`)
+
+The breach catalogue holds reusable breach definitions referenced by `breachId` on products and loans. All operations require `WORKINGCAPITALLOANPRODUCT` permissions.
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/working-capital/breach/template` | `retrieveWorkingCapitalBreachTemplate` | `READ_WORKINGCAPITALLOANPRODUCT` | Returns `WorkingCapitalBreachTemplateResponse` — frequency type options and amount calculation type options. |
+| GET | `/v1/working-capital/breach/breaches` | `retrieveAllWorkingCapitalBreaches` | `READ_WORKINGCAPITALLOANPRODUCT` | List `WorkingCapitalBreachData`. |
+| GET | `/v1/working-capital/breach/breaches/{breachId}` | `retrieveWorkingCapitalBreach` | `READ_WORKINGCAPITALLOANPRODUCT` | One. |
+| POST | `/v1/working-capital/breach/breaches` | `createWorkingCapitalBreach` | `CREATE_WORKINGCAPITALLOANPRODUCT` | Body: `WorkingCapitalBreachRequest`. |
+| PUT | `/v1/working-capital/breach/breaches/{breachId}` | `updateWorkingCapitalBreach` | `UPDATE_WORKINGCAPITALLOANPRODUCT` | Body: `WorkingCapitalBreachRequest`. |
+| DELETE | `/v1/working-capital/breach/breaches/{breachId}` | `deleteWorkingCapitalBreach` | `DELETE_WORKINGCAPITALLOANPRODUCT` | |
+
+A breach record carries a name, frequency type (e.g. `DAY`), an integer length (`30` days), an amount calculation type (e.g. `PERCENTAGE`), and an amount (`10.0`). These get evaluated by the breach engine when projecting the amortisation schedule and during COB.
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | Validation errors (missing mandatory fields, unknown enum values), product update with conflicting fields. |
+| 401 | Not authenticated. |
+| 403 | Permission missing. |
+| 404 | `WorkingCapitalLoanProductNotFoundException` — product id or external id not found. |
+| 409 | Attempt to delete a product referenced by an existing loan. |
+
+## Related
+
+- [WCL accounts](/api/working-capital-loan)
+- [WCL transactions](/api/working-capital-loan-transactions)
+- [WCL overview](/wcl/overview), [Resource map](/wcl/api)
+- [WCL entity model](/models/working-capital-loan-entities)
+- [Breach & delinquency](/wcl/breach-and-delinquency)

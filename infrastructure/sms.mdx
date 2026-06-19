@@ -1,0 +1,373 @@
+---
+title: "SMS — outbound message entity, REST API, and scheduler"
+sidebarTitle: "SMS"
+description: "SmsMessage entity in sms_messages_outbound, the /v1/sms REST resource, and SmsMessageScheduledJobServiceImpl that ships pending rows to the Mifos SMS Gateway."
+---
+
+`infrastructure/sms/` owns the **per-message** half of Fineract's SMS pipeline. A row in `sms_messages_outbound` represents one queued or sent text. The package contains the JPA entity, its read/write services, the `/v1/sms` REST surface (CRUD on individual messages), and `SmsMessageScheduledJobServiceImpl` — the service the campaigns scheduler calls when it needs to ship pending messages to the external **Mifos SMS Gateway** or to push notifications via FCM.
+
+Campaigns themselves (the *templates* that produce SmsMessage rows) live in `infrastructure/campaigns/sms/` — see [Campaigns](/infrastructure/campaigns-sms-and-email). The FCM push transport lives in `infrastructure/gcm/` — see [GCM push](/infrastructure/gcm-push).
+
+## File inventory
+
+```
+infrastructure/sms/
+├── SmsApiConstants.java                       parameter name constants
+├── api/SmsApiResource.java                    /v1/sms
+├── data/
+│   ├── SmsData.java                           response DTO
+│   ├── SmsDataValidator.java
+│   ├── SmsMessageApiQueueResourceData.java    request to the gateway
+│   ├── SmsMessageApiReportResourceData.java   delivery-report request
+│   ├── SmsMessageApiResponseData.java
+│   ├── SmsMessageDeliveryReportData.java
+│   └── request/{SmsCreationRequest,SmsUpdateRequest}.java
+├── domain/
+│   ├── SmsMessage.java                        sms_messages_outbound
+│   ├── SmsMessageAssembler.java               JSON → entity
+│   ├── SmsMessageRepository.java
+│   ├── SmsMessageEnumerations.java
+│   └── SmsMessageStatusType.java              enum: INVALID/PENDING/WAITING_FOR_DELIVERY_REPORT/SENT/DELIVERED/FAILED
+├── exception/{SmsCountryCodeNotFoundException, SmsNotFoundException}
+├── handler/{Create,Update,Delete}SmsCommandHandler.java
+├── param/SmsRequestParam.java                 @BeanParam wrapper for paging + status filter
+├── scheduler/
+│   ├── SmsMessageScheduledJobService.java     SPI
+│   └── SmsMessageScheduledJobServiceImpl.java drives the gateway tasklet + FCM fallback
+└── service/
+    ├── SmsReadPlatformService(Impl)
+    └── SmsWritePlatformService(Impl) → SmsWritePlatformServiceJpaRepositoryImpl
+```
+
+## `SmsMessage` entity
+
+```java
+// sms/domain/SmsMessage.java
+@Entity
+@Table(name = "sms_messages_outbound")
+public class SmsMessage extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "external_id")
+    private String externalId;                  // id at the SMS provider
+
+    @ManyToOne @JoinColumn(name = "group_id")    private Group group;
+    @ManyToOne @JoinColumn(name = "client_id")   private Client client;
+    @ManyToOne @JoinColumn(name = "staff_id")    private Staff staff;
+    @ManyToOne @JoinColumn(name = "campaign_id") private SmsCampaign smsCampaign;
+
+    @Column(name = "status_enum", nullable = false)
+    private Integer statusType;                  // SmsMessageStatusType ordinal
+
+    @Column(name = "mobile_no", length = 50)
+    private String mobileNo;
+
+    @Column(name = "message", nullable = false)
+    private String message;
+
+    @Column(name = "submittedon_date")
+    private LocalDate submittedOnDate;
+
+    @Column(name = "delivered_on_date")
+    private LocalDateTime deliveredOnDate;
+
+    @Column(name = "is_notification")
+    private boolean isNotification;              // FCM push instead of SMS?
+    // ...
+}
+```
+
+Factory methods:
+
+```java
+// sms/domain/SmsMessage.java
+public static SmsMessage pendingSms(final String externalId, final Group group, final Client client,
+        final Staff staff, final String message, final String mobileNo,
+        final SmsCampaign smsCampaign, final boolean isNotification) {
+    return new SmsMessage()
+            .setExternalId(externalId).setGroup(group).setClient(client).setStaff(staff)
+            .setStatusType(SmsMessageStatusType.PENDING.getValue())
+            .setMessage(message).setMobileNo(mobileNo)
+            .setSmsCampaign(smsCampaign).setNotification(isNotification)
+            .setSubmittedOnDate(DateUtils.getBusinessLocalDate());
+}
+
+public static SmsMessage sentSms(...) { /* status = WAITING_FOR_DELIVERY_REPORT */ }
+
+public static SmsMessage instance(... SmsMessageStatusType statusType, ...) { /* explicit status */ }
+```
+
+`isNotification = true` routes the message through [`NotificationSenderService`](/infrastructure/gcm-push) (FCM) instead of the SMS gateway.
+
+### `SmsMessageStatusType`
+
+```java
+// sms/domain/SmsMessageStatusType.java
+public enum SmsMessageStatusType {
+    INVALID(0,                        "smsMessageStatusType.invalid"),
+    PENDING(100,                      "smsMessageStatusType.pending"),
+    WAITING_FOR_DELIVERY_REPORT(150,  "smsMessageStatusType.waitingForDeliveryReport"),
+    SENT(200,                         "smsMessageStatusType.sent"),
+    DELIVERED(300,                    "smsMessageStatusType.delivered"),
+    FAILED(400,                       "smsMessageStatusType.failed");
+}
+```
+
+State transitions:
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : assembled by campaign or POST /v1/sms
+    PENDING --> WAITING_FOR_DELIVERY_REPORT : pushed to gateway
+    WAITING_FOR_DELIVERY_REPORT --> SENT : gateway acknowledged
+    WAITING_FOR_DELIVERY_REPORT --> DELIVERED : delivery report received
+    WAITING_FOR_DELIVERY_REPORT --> FAILED : gateway error
+    PENDING --> SENT : FCM push (NotificationSenderService) success
+    PENDING --> FAILED : FCM push failed
+```
+
+## REST API — `SmsApiResource`
+
+```java
+// sms/api/SmsApiResource.java
+@Path("/v1/sms")
+@Tag(name = "SMS")
+public class SmsApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "SMS";
+    // ...
+}
+```
+
+| Verb | Path | Action | Permission |
+|---|---|---|---|
+| `GET` | `/v1/sms` | List all (no paging) | `READ_SMS` |
+| `POST` | `/v1/sms` | Create one — `CreateSmsCommandHandler` | `CREATE_SMS` |
+| `GET` | `/v1/sms/{resourceId}` | Retrieve one | `READ_SMS` |
+| `GET` | `/v1/sms/{campaignId}/messageByStatus?status=&fromDate=&toDate=&offset=&limit=` | Paged + filtered for a campaign | `READ_SMS` |
+| `PUT` | `/v1/sms/{resourceId}` | Update body — `UpdateSmsCommandHandler` | `UPDATE_SMS` |
+| `DELETE` | `/v1/sms/{resourceId}` | Delete — `DeleteSmsCommandHandler` | `DELETE_SMS` |
+
+The `messageByStatus` endpoint takes a `SmsRequestParam` `@BeanParam` so query params translate cleanly to a `SearchParameters` builder. The `status` value is one of the integer ordinals from `SmsMessageStatusType` (100, 150, 200, 300, 400).
+
+Create payload (`SmsCreationRequest`):
+
+```json
+{
+  "groupId": 5,
+  "clientId": 12,
+  "staffId": null,
+  "campaignId": 3,
+  "message": "Your loan is approved",
+  "mobileNo": "+15551234567"
+}
+```
+
+Update payload (`SmsUpdateRequest`) only allows changing `message`:
+
+```java
+// sms/domain/SmsMessage.java
+public Map<String, Object> update(final JsonCommand command) {
+    final Map<String, Object> actualChanges = new LinkedHashMap<>(1);
+    if (command.isChangeInStringParameterNamed(SmsApiConstants.messageParamName, this.message)) {
+        final String newValue = command.stringValueOfParameterNamed(SmsApiConstants.messageParamName);
+        actualChanges.put(SmsApiConstants.messageParamName, newValue);
+        this.message = StringUtils.defaultIfEmpty(newValue, null);
+    }
+    return actualChanges;
+}
+```
+
+Mobile number, recipient, and campaign cannot be edited after creation.
+
+## `SmsMessageScheduledJobServiceImpl` — gateway transport
+
+```java
+// sms/scheduler/SmsMessageScheduledJobServiceImpl.java
+@Service
+@Slf4j
+@RequiredArgsConstructor
+public class SmsMessageScheduledJobServiceImpl implements SmsMessageScheduledJobService {
+
+    private final SmsMessageRepository smsMessageRepository;
+    private final RestTemplate restTemplate = new RestTemplate();
+    private final SmsConfigUtils smsConfigUtils;
+    private final NotificationSenderService notificationSenderService;
+
+    @Qualifier(TaskExecutorConstant.DEFAULT_TASK_EXECUTOR_BEAN_NAME)
+    private final ThreadPoolTaskExecutor taskExecutor;
+    // ...
+}
+```
+
+Two consumers drive this service:
+
+1. **`SEND_MESSAGES_TO_SMS_GATEWAY`** — Spring Batch tasklet `SendMessageToSmsGatewayTasklet` (in `campaigns/jobs/sendmessagetosmsgateway/`). Picks up `PENDING` rows and calls `sendTriggeredMessages(...)`.
+2. **`SmsCampaignDomainServiceImpl`** — when a triggered (business-event) campaign fires, it builds the messages in-memory and calls `sendTriggeredMessage(...)` or `sendTriggeredMessages(...)` directly without persisting first.
+
+### Sending via the Mifos SMS gateway
+
+The gateway URI and headers come from `SmsConfigUtils.getMessageGateWayRequestURI(path, body)`, which reads `c_external_service_properties` for service `SMS` (tenant id, base URL, auth token):
+
+```java
+@SuppressFBWarnings("SLF4J_SIGN_ONLY_FORMAT")
+private void connectAndSendToIntermediateServer(Collection<SmsMessageApiQueueResourceData> apiQueueResourceDatas) {
+    Map<String, Object> hostConfig = this.smsConfigUtils.getMessageGateWayRequestURI("sms",
+            SmsMessageApiQueueResourceData.toJsonString(apiQueueResourceDatas));
+    URI uri = (URI) hostConfig.get("uri");
+    HttpEntity<?> entity = (HttpEntity<?>) hostConfig.get("entity");
+    ResponseEntity<String> responseOne = restTemplate.exchange(uri, HttpMethod.POST, entity,
+            new ParameterizedTypeReference<String>() {});
+    if (responseOne != null) {
+        if (!responseOne.getStatusCode().equals(HttpStatus.ACCEPTED)) {
+            log.debug("{}", responseOne.getStatusCode().value());
+            throw new ConnectionFailureException(SmsCampaignConstants.SMS);
+        }
+    }
+}
+```
+
+### `sendTriggeredMessages` — the dual path
+
+```java
+@Override
+public void sendTriggeredMessages(Map<SmsCampaign, Collection<SmsMessage>> smsDataMap) {
+    try {
+        if (!smsDataMap.isEmpty()) {
+            List<SmsMessage> toSaveMessages = new ArrayList<>();
+            List<SmsMessage> toSendNotificationMessages = new ArrayList<>();
+
+            for (Map.Entry<SmsCampaign, Collection<SmsMessage>> entry : smsDataMap.entrySet()) {
+                for (SmsMessage smsMessage : entry.getValue()) {
+                    if (smsMessage.isNotification()) {
+                        smsMessage.setStatusType(SmsMessageStatusType.WAITING_FOR_DELIVERY_REPORT.getValue());
+                        toSendNotificationMessages.add(smsMessage);
+                    } else {
+                        smsMessage.setStatusType(SmsMessageStatusType.WAITING_FOR_DELIVERY_REPORT.getValue());
+                        toSaveMessages.add(smsMessage);
+                    }
+                }
+            }
+            if (!toSaveMessages.isEmpty()) {
+                this.smsMessageRepository.saveAll(toSaveMessages);
+                this.smsMessageRepository.flush();
+                // build SmsMessageApiQueueResourceData per campaign, then submit on the task executor
+                // ...
+                this.taskExecutor.execute(new SmsTask(apiQueueResourceDatas, ThreadLocalContextUtil.getContext()));
+            }
+            if (!toSendNotificationMessages.isEmpty()) {
+                this.notificationSenderService.sendNotification(toSendNotificationMessages);
+            }
+        }
+    } catch (Exception e) {
+        log.error("Error occurred.", e);
+    }
+}
+```
+
+Behaviour:
+
+- Notification-flavoured messages bypass the gateway and go through [`NotificationSenderService`](/infrastructure/gcm-push) (FCM).
+- SMS-flavoured messages are persisted first (so the gateway can ack them by id), then submitted to a `ThreadPoolTaskExecutor` as an `SmsTask` Runnable. The runnable re-attaches the `FineractContext` (tenant + auth) before calling `connectAndSendToIntermediateServer(...)`.
+- The status flips to `WAITING_FOR_DELIVERY_REPORT` **before** the gateway call. If the gateway returns non-202, `ConnectionFailureException` propagates up and the row stays in that state for the next tick to retry.
+
+### Inner `SmsTask` runnable
+
+```java
+class SmsTask implements Runnable, ApplicationListener<ContextClosedEvent> {
+
+    private final FineractContext context;
+    private final Collection<SmsMessageApiQueueResourceData> apiQueueResourceDatas;
+
+    @Override
+    public void run() {
+        try {
+            ThreadLocalContextUtil.init(context);
+            connectAndSendToIntermediateServer(apiQueueResourceDatas);
+        } finally {
+            ThreadLocalContextUtil.reset();
+        }
+    }
+
+    @Override
+    public void onApplicationEvent(ContextClosedEvent event) {
+        taskExecutor.shutdown();
+        log.info("Shutting down the ExecutorService");
+    }
+}
+```
+
+The `ContextClosedEvent` handler shuts the executor down gracefully on JVM exit.
+
+## Gateway round-trip diagram
+
+```mermaid
+sequenceDiagram
+    participant Cron as SEND_MESSAGES_TO_SMS_GATEWAY (Quartz)
+    participant Tasklet as SendMessageToSmsGatewayTasklet
+    participant Svc as SmsMessageScheduledJobServiceImpl
+    participant Exec as ThreadPoolTaskExecutor
+    participant Cfg as SmsConfigUtils → c_external_service_properties
+    participant GW as Mifos SMS Gateway
+
+    Cron->>Tasklet: tick
+    Tasklet->>Svc: sendTriggeredMessages(messages by campaign)
+    Svc->>Svc: split notification vs SMS
+    Svc->>Svc: status → WAITING_FOR_DELIVERY_REPORT
+    Svc->>Svc: smsMessageRepository.saveAll + flush
+    Svc->>Exec: submit SmsTask(per campaign)
+    Exec->>Cfg: getMessageGateWayRequestURI("sms", json)
+    Cfg-->>Exec: URI + HttpEntity (signed)
+    Exec->>GW: POST /sms
+    GW-->>Exec: 202 ACCEPTED or 4xx/5xx
+    Note over GW: Later, gateway pushes delivery reports
+```
+
+The matching delivery-report job (`GET_DELIVERY_REPORTS_FROM_SMS_GATEWAY`) polls the gateway for `external_id`-keyed reports and flips rows to `DELIVERED` or `FAILED` accordingly.
+
+## `SmsConfigUtils` — where the credentials live
+
+`SmsConfigUtils` (in `infrastructure/campaigns/helper/`) is shared across both this scheduler and the [hooks SMS Bridge processor](/infrastructure/hooks). It looks up `c_external_service_properties` for service name `SMS` and pulls:
+
+- `tenant-app-key` — used as the `tenant-app-key` HTTP header for the gateway.
+- `host-name`, `host-port` — base URL.
+- The body is signed/authenticated by an `Authorization` token also fetched from the same table.
+
+See [Campaigns (SMS + email)](/infrastructure/campaigns-sms-and-email) for the campaign-side configuration, and [Global configuration](/infrastructure/global-configuration) for the underlying `c_external_service_properties` model.
+
+## Direct-API (ad-hoc) flow
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as POST /v1/sms
+    participant Handler as CreateSmsCommandHandler
+    participant Write as SmsWritePlatformServiceJpaRepositoryImpl
+    participant DB
+
+    Client->>API: SmsCreationRequest
+    API->>Handler: CommandWrapper{create_sms, json}
+    Handler->>Write: create(JsonCommand)
+    Write->>Write: validate via SmsDataValidator
+    Write->>Write: SmsMessageAssembler.assemble*(json)
+    Write->>DB: INSERT into sms_messages_outbound (status=PENDING)
+    Write-->>Handler: CommandProcessingResult
+    Handler-->>API: response
+```
+
+The row sits at status 100 (`PENDING`) until the cron job picks it up. There is no synchronous send path through `/v1/sms` — that endpoint is queue-only.
+
+## What this package does **not** own
+
+- **Provider integration**. The Mifos SMS Gateway runs as a separate microservice; this package only formats requests for it.
+- **Tariff / billing**. The gateway is responsible for per-message accounting.
+- **Phone-number normalisation**. `mobileNo` is stored verbatim. `SmsCountryCodeNotFoundException` is the only validation surface.
+- **Template rendering**. Campaign templates are merged in `infrastructure/campaigns/sms/` *before* the resulting `message` lands here.
+
+## See also
+
+- [Campaigns (SMS + email)](/infrastructure/campaigns-sms-and-email) — `SmsCampaign`, template rendering, business-event triggers.
+- [GCM push](/infrastructure/gcm-push) — the `isNotification = true` path through `NotificationSenderService`.
+- [Hooks](/infrastructure/hooks) — alternative SMS path via the `SMS Bridge` template + Twilio.
+- [Jobs & scheduler](/infrastructure/jobs-and-scheduler) — `SEND_MESSAGES_TO_SMS_GATEWAY`, `GET_DELIVERY_REPORTS_FROM_SMS_GATEWAY`, `UPDATE_SMS_OUTBOUND_WITH_CAMPAIGN_MESSAGE`.
+- [Global configuration](/infrastructure/global-configuration) — `c_external_service_properties` rows used by `SmsConfigUtils`.
+- [SMS API](/api/sms) — operator-facing REST surface contract.

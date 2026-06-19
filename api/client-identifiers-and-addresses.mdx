@@ -1,0 +1,240 @@
+---
+title: "Client Identifiers, Addresses and Family Members"
+sidebarTitle: "Identifiers & addresses"
+description: "REST endpoints for client identifiers, addresses and family members — the three sub-aggregates owned by ClientIdentifiersApiResource, ClientAddressApiResource and ClientFamilyMembersApiResource."
+---
+
+Three sibling resources hang off `/v1/clients/{clientId}` to manage the small reference tables
+attached to each client: identifiers (passport, national id, …), addresses (one or more per client
+when the address subsystem is enabled) and family members. Each is a thin CRUD over a single
+write-platform service routed through the command bus. This page documents all three on one
+sheet because they share the same authentication, permission and payload conventions as the parent
+clients resource.
+
+## Representative call: register a passport for a client
+
+```mermaid
+sequenceDiagram
+    participant U as UI
+    participant R as /v1/clients/{id}/identifiers
+    participant CB as Command bus
+    participant DB as m_client_identifier
+    U->>R: POST { documentTypeId:1, documentKey:"754KFD" }
+    R->>CB: createClientIdentifier(clientId=1)
+    CB->>DB: INSERT row, check UNIQUE(documentType, key)
+    alt duplicate
+        CB-->>R: DuplicateClientIdentifierException
+        R-->>U: 403 + displayName of existing holder
+    else ok
+        CB-->>R: resourceId
+        R-->>U: 200 { clientId, resourceId }
+    end
+```
+
+## Source files
+
+| Sub-resource | File | Permission prefix |
+| --- | --- | --- |
+| Identifiers | `fineract-provider/.../client/api/ClientIdentifiersApiResource.java` | `CLIENTIDENTIFIER` (`CREATE_*`, `READ_*`, `UPDATE_*`, `DELETE_*`) — `CLIENTIDENTIFIER_RESOURCE_NAME = "clientidentifier"` |
+| Addresses   | `fineract-provider/.../client/api/ClientAddressApiResource.java` | `ADDRESS` (`CREATE_ADDRESS`, `READ_ADDRESS`, `UPDATE_ADDRESS`) |
+| Family members | `fineract-provider/.../client/api/ClientFamilyMembersApiResource.java` | `FAMILYMEMBERS` (`CREATE_*`, `READ_*`, `UPDATE_*`, `DELETE_*`) |
+| Swagger | `ClientIdentifiersApiResourceSwagger`, `ClientAddressApiResourcesSwagger`, `ClientFamilyMembersApiResourceSwagger` | — |
+
+## Identifiers — `/v1/clients/{clientId}/identifiers`
+
+### Endpoint table
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| GET  | `/clients/{clientId}/identifiers/template` | Identifier template | `READ_CLIENTIDENTIFIER` |
+| GET  | `/clients/{clientId}/identifiers` | List identifiers for a client | `READ_CLIENTIDENTIFIER` |
+| POST | `/clients/{clientId}/identifiers` | Create an identifier | `CREATE_CLIENTIDENTIFIER` |
+| GET  | `/clients/{clientId}/identifiers/{identifierId}` | Retrieve one | `READ_CLIENTIDENTIFIER` |
+| PUT  | `/clients/{clientId}/identifiers/{identifierId}` | Update | `UPDATE_CLIENTIDENTIFIER` |
+| DELETE | `/clients/{clientId}/identifiers/{identifierId}` | Delete | `DELETE_CLIENTIDENTIFIER` |
+
+### Create — POST /v1/clients/{clientId}/identifiers
+
+Mandatory fields per the `@Operation` description: `documentKey`, `documentTypeId`.
+
+```json
+{
+  "documentTypeId": 1,
+  "status": "ACTIVE",
+  "documentKey": "754KFD7444",
+  "description": "Passport for John"
+}
+```
+
+Response:
+
+```json
+{
+  "officeId": 1,
+  "clientId": 1,
+  "resourceId": 12
+}
+```
+
+### List — GET /v1/clients/{clientId}/identifiers
+
+Returns a JSON array. Each item:
+
+```json
+[
+  {
+    "id": 12,
+    "clientId": 1,
+    "documentType": { "id": 1, "name": "Passport" },
+    "documentKey": "754KFD7444",
+    "description": "Passport for John",
+    "status": "ACTIVE"
+  }
+]
+```
+
+### Retrieve one — GET /v1/clients/{clientId}/identifiers/{identifierId}
+
+Supports `?fields=documentKey,documentType,description` and `?template=true` to merge template
+options into the response.
+
+### Update — PUT /v1/clients/{clientId}/identifiers/{identifierId}
+
+```json
+{ "documentTypeId": 1, "documentKey": "754KFD7444-AMENDED" }
+```
+
+Returns `CommandProcessingResult` with `changes`.
+
+### Errors specific to identifiers
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 403 | `error.msg.clientIdentifier.duplicate` | Same `(documentType, documentKey)` already exists. Response carries the holder's `displayName` and `officeName`. |
+| 400 | `error.msg.clientIdentifier.documentKey.cannot.be.blank` | Missing key. |
+| 404 | `error.msg.clientIdentifier.id.invalid` | Unknown identifierId for this client. |
+
+## Addresses — `/v1/client/{clientid}/addresses`
+
+This resource lives at `/v1/client` (singular) not `/v1/clients`. Confirm against
+`ClientAddressApiResource.@Path("/v1/client")`. Addresses are only available when the address
+subsystem is enabled (`enable-address=true` global configuration).
+
+### Endpoint table
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| GET  | `/client/addresses/template` | Address template (countries, states, address types) | `READ_ADDRESS` |
+| GET  | `/client/{clientid}/addresses` | List addresses for a client | `READ_ADDRESS` |
+| POST | `/client/{clientid}/addresses` | Add an address | `CREATE_ADDRESS` |
+| PUT  | `/client/{clientid}/addresses` | Update an address | `UPDATE_ADDRESS` |
+
+The address resource has no single-address GET — addresses are addressed by `addressType` inside
+the request body when updating.
+
+### Create — POST /v1/client/{clientid}/addresses
+
+Mandatory fields per the `@Operation` description: `addressTypeId`. Other fields populate
+`m_address` columns.
+
+```json
+{
+  "street": "Ipca",
+  "addressLine1": "Kandivali",
+  "addressLine2": "plot47",
+  "addressLine3": "charkop",
+  "city": "Mumbai",
+  "stateProvinceId": 800,
+  "countryId": 802,
+  "postalCode": 400064,
+  "addressTypeId": 1,
+  "isActive": true
+}
+```
+
+Response: `{ "resourceId": 5 }`.
+
+### Update — PUT /v1/client/{clientid}/addresses
+
+Mandatory fields: `type` (address type id) and `addressId`. All other fields are optional and
+will be applied as a partial update.
+
+```json
+{
+  "addressId": 5,
+  "type": 1,
+  "addressLine1": "Kandivali East",
+  "postalCode": 400101
+}
+```
+
+## Family members — `/v1/clients/{clientId}/familymembers`
+
+### Endpoint table
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| GET  | `/clients/{clientId}/familymembers` | List family members | `READ_FAMILYMEMBERS` |
+| GET  | `/clients/{clientId}/familymembers/template` | Family member template (relationship/gender/profession code values) | `READ_FAMILYMEMBERS` |
+| POST | `/clients/{clientId}/familymembers` | Add a family member | `CREATE_FAMILYMEMBERS` |
+| GET  | `/clients/{clientId}/familymembers/{familyMemberId}` | Retrieve one | `READ_FAMILYMEMBERS` |
+| PUT  | `/clients/{clientId}/familymembers/{familyMemberId}` | Update | `UPDATE_FAMILYMEMBERS` |
+| DELETE | `/clients/{clientId}/familymembers/{familyMemberId}` | Delete | `DELETE_FAMILYMEMBERS` |
+
+### Create — POST /v1/clients/{clientId}/familymembers
+
+```json
+{
+  "firstName": "John",
+  "middleName": "M",
+  "lastName": "Doe",
+  "qualification": "Engineer",
+  "age": 32,
+  "isDependent": false,
+  "relationshipId": 1,
+  "maritalStatusId": 2,
+  "genderId": 3,
+  "professionId": 1,
+  "dateOfBirth": "12 February 1992",
+  "mobileNumber": "+353851239876",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en"
+}
+```
+
+Returns a `CommandProcessingResult` with `clientId`, `resourceId` and the populated `changes` map.
+
+### Retrieve — GET /v1/clients/{clientId}/familymembers
+
+```json
+[
+  {
+    "id": 1,
+    "clientId": 1,
+    "firstName": "John",
+    "lastName": "Doe",
+    "qualification": "Engineer",
+    "age": 32,
+    "isDependent": false,
+    "relationship": { "id": 1, "name": "Father" },
+    "gender": { "id": 3, "name": "Male" },
+    "dateOfBirth": [1992, 2, 12]
+  }
+]
+```
+
+### Common errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.family.firstname.cannot.be.blank` | Missing first name. |
+| 400 | `validation.msg.family.dob.in.the.future` | DOB later than today. |
+| 404 | `error.msg.familyMember.id.invalid` | Unknown family member id under this client. |
+
+## Related pages
+
+- [Clients API](/api/clients)
+- [Client aggregate](/portfolio/client)
+- [Address and family members](/portfolio/address-and-family-members)
+- [Conventions & pagination](/api/conventions-and-pagination)
+- [Error model](/api/error-model)

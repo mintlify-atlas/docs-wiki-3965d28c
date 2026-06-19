@@ -1,0 +1,346 @@
+---
+title: "Accounting Rules"
+description: "Reusable debit/credit templates: pin specific accounts or whitelist tag sets so operators can post journal entries without remembering account ids."
+---
+
+An `AccountingRule` is a named, reusable shorthand for a manual journal entry. Instead of asking an operator to enter both sides of a posting (and remember which GL account is the correct one for "Petty Cash → Expenses"), an admin defines a rule once — *"debit Petty Cash, credit any expense account tagged `OFFICE`"* — and operators reference the rule by name when posting. Rules can pin a single account, allow multiple lines on a side, or constrain a side to a *set* of tagged accounts.
+
+## Entity
+
+```java
+// fineract-accounting/.../rule/domain/AccountingRule.java
+@Entity
+@Table(name = "acc_accounting_rule",
+       uniqueConstraints = { @UniqueConstraint(columnNames = { "name" }, name = "accounting_rule_name_unique") })
+public class AccountingRule extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "name", nullable = false, length = 500)
+    private String name;
+
+    @ManyToOne
+    @JoinColumn(name = "office_id", nullable = true)
+    private Office office;
+
+    @ManyToOne
+    @JoinColumn(name = "debit_account_id", nullable = true)
+    private GLAccount accountToDebit;
+
+    @ManyToOne
+    @JoinColumn(name = "credit_account_id", nullable = true)
+    private GLAccount accountToCredit;
+
+    @Column(name = "description", nullable = true, length = 500)
+    private String description;
+
+    @Column(name = "system_defined", nullable = false)
+    private Boolean systemDefined;
+
+    @OneToMany(cascade = CascadeType.ALL, mappedBy = "accountingRule",
+               orphanRemoval = true, fetch = FetchType.EAGER)
+    private List<AccountingTagRule> accountingTagRules = new ArrayList<>();
+
+    @Column(name = "allow_multiple_credits", nullable = false)
+    private boolean allowMultipleCreditEntries;
+
+    @Column(name = "allow_multiple_debits", nullable = false)
+    private boolean allowMultipleDebitEntries;
+}
+```
+
+### Field reference
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `name` | `name` | Unique business key for the rule. |
+| `office_id` | `office` | Optional. When set, the rule is visible only to operators whose office hierarchy includes this office. |
+| `debit_account_id` | `accountToDebit` | Optional. If set, every posting using this rule must debit *exactly* this account. Mutually exclusive with `debitTags`. |
+| `credit_account_id` | `accountToCredit` | Optional. Same idea on the credit side. Mutually exclusive with `creditTags`. |
+| `description` | `description` | Free-form. |
+| `system_defined` | `systemDefined` | `false` for operator-defined rules. System rules cannot be deleted. |
+| `allow_multiple_credits` | `allowMultipleCreditEntries` | `true` lets the rule post compound credits in one transaction. Only honoured when `accountToCredit IS NULL` (so credits are picked from the tag set). |
+| `allow_multiple_debits` | `allowMultipleDebitEntries` | Same on the debit side. |
+
+The `accountingTagRules` relationship is the heart of the *segment* feature — see below.
+
+## Sub-entity — `AccountingTagRule`
+
+```java
+// fineract-accounting/.../rule/domain/AccountingTagRule.java
+@Entity
+@Table(name = "acc_rule_tags", uniqueConstraints = {
+        @UniqueConstraint(columnNames = { "acc_rule_id", "tag_id", "acc_type_enum" },
+                          name = "UNIQUE_ACCOUNT_RULE_TAGS") })
+public class AccountingTagRule extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne
+    @JoinColumn(name = "acc_rule_id", nullable = false)
+    private AccountingRule accountingRule;
+
+    @ManyToOne
+    @JoinColumn(name = "tag_id", nullable = false)
+    private CodeValue tagId;
+
+    @Column(name = "acc_type_enum", nullable = false)
+    private Integer accountType;  // JournalEntryType: 1=CREDIT, 2=DEBIT
+
+    public static AccountingTagRule create(final CodeValue tagId, final Integer accountType) {
+        return new AccountingTagRule().setTagId(tagId).setAccountType(accountType);
+    }
+}
+```
+
+Each row whitelists *one tag* on *one side* (debit or credit). The unique key `(acc_rule_id, tag_id, acc_type_enum)` prevents duplicate tag entries on the same side.
+
+The `accountType` column reuses `JournalEntryType.getValue()`:
+
+| Value | Side |
+| --- | --- |
+| 1 | Credit-side tag |
+| 2 | Debit-side tag |
+
+A rule with `accountToDebit = NULL` and three credit-side tags ("CASH", "CHEQUE", "MOBILE_MONEY") accepts a posting whose credit accounts each carry one of those tags — and rejects anything else.
+
+## How a rule constrains a posting
+
+The rule encodes one of three patterns per side:
+
+| Configuration | Behaviour |
+| --- | --- |
+| `accountToDebit` IS NOT NULL, no debit tags | Debit is pinned to one specific account; `allowMultipleDebits` is forced to `false`. |
+| `accountToDebit` IS NULL, ≥1 debit tag, `allowMultipleDebits = false` | Operator must choose *one* debit GL account whose tag is in the rule's debit tag set. |
+| `accountToDebit` IS NULL, ≥1 debit tag, `allowMultipleDebits = true` | Operator may add *any number* of debit lines, each against an account whose tag matches. |
+
+(Same three patterns on the credit side.) The update logic enforces consistency:
+
+```java
+} else if (paramName.equals(AccountingRuleJsonInputParams.ALLOW_MULTIPLE_CREDIT_ENTRIES.getValue())) {
+    if (this.accountToCredit == null) {
+        this.allowMultipleCreditEntries = newValue;
+    }
+} else if (paramName.equals(AccountingRuleJsonInputParams.ALLOW_MULTIPLE_DEBIT_ENTRIES.getValue())
+        && this.accountToDebit == null) {
+    this.allowMultipleDebitEntries = newValue;
+}
+```
+
+The `allow_multiple_*` flags are only writable when the corresponding pin is null — there is no point in "multiple debits" when the rule pins a single debit account.
+
+## Updating the tag set
+
+`AccountingRule#updateTags(JournalEntryType)` keeps only the rows for the side it's currently processing — so a new debit tag list overwrites the old debit tag list without touching credit tags:
+
+```java
+public void updateTags(final JournalEntryType type) {
+    final Set<AccountingTagRule> existedCreditTags = new HashSet<>();
+    final Set<AccountingTagRule> existedDebitTags = new HashSet<>();
+    for (final AccountingTagRule accountingTagRule : this.accountingTagRules) {
+        if (JournalEntryType.fromInt(accountingTagRule.getAccountType()).isCreditType()) {
+            existedCreditTags.add(accountingTagRule);
+        } else if (JournalEntryType.fromInt(accountingTagRule.getAccountType()).isDebitType()) {
+            existedDebitTags.add(accountingTagRule);
+        }
+    }
+    if (type.isCreditType()) {
+        this.accountingTagRules.retainAll(existedCreditTags);
+    } else if (type.isDebitType()) {
+        this.accountingTagRules.retainAll(existedDebitTags);
+    }
+}
+```
+
+The fetch helper for the API:
+
+```java
+public Set<AccountingTagRule> getAccountingTagRulesByType(final JournalEntryType type) {
+    final Set<AccountingTagRule> existedTags = new HashSet<>();
+    for (final AccountingTagRule accountingTagRule : this.accountingTagRules) {
+        if (accountingTagRule.getAccountType().equals(type.getValue())) {
+            existedTags.add(accountingTagRule);
+        }
+    }
+    return existedTags;
+}
+```
+
+## REST API — `AccountingRuleApiResource`
+
+`@Path("/v1/accountingrules")` — full file: `fineract-accounting/.../rule/api/AccountingRuleApiResource.java`.
+
+| Verb | Path | Operation | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/v1/accountingrules/template` | `retrieveTemplateAccountingRule` | Dropdowns: offices, GL accounts, tag code values. |
+| `GET` | `/v1/accountingrules` | `retrieveAllAccountingRules` | List rules visible to the calling user's office hierarchy. |
+| `GET` | `/v1/accountingrules/{accountingRuleId}` | `retrieveOneAccountingRule` | Single rule. With `?template=true`, embeds the pickers. |
+| `POST` | `/v1/accountingrules` | `createAccountingRule` | Create. |
+| `PUT` | `/v1/accountingrules/{accountingRuleId}` | `updateAccountingRule` | Update. |
+| `DELETE` | `/v1/accountingrules/{accountingRuleId}` | `deleteAccountingRule` | Delete. Refused for `systemDefined = true`. |
+
+```java
+@POST
+@Operation(summary = "Create/Define a Accounting rule",
+           operationId = "createAccountingRule",
+           description = """
+            Define a new Accounting rule.
+
+            Mandatory Fields
+            name, officeId,
+            accountToDebit OR debitTags,
+            accountToCredit OR creditTags.
+
+            Optional Fields
+            description""")
+@RequestBody(content = @Content(schema = @Schema(implementation = AccountRuleRequest.class)))
+public CommandProcessingResult createAccountingRule(AccountRuleRequest accountRuleRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().createAccountingRule()
+            .withJson(apiJsonSerializerService.serialize(accountRuleRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+### Listing — office hierarchy
+
+`retrieveAllAccountingRules` filters by the authenticated user's office hierarchy:
+
+```java
+final String hierarchy = currentUser.getOffice().getHierarchy();
+final String hierarchySearchString = hierarchy + "%";
+return accountingRuleReadPlatformService
+        .retrieveAllAccountingRules(hierarchySearchString, isAssociationParametersExists);
+```
+
+A rule belongs to the office it was created against; only users whose office hierarchy is a *prefix* of that office's hierarchy see the rule. Set `office_id IS NULL` to make a rule global.
+
+## JSON parameter reference
+
+```java
+// AccountingRuleJsonInputParams.java
+public enum AccountingRuleJsonInputParams {
+    ID                            ("id"),
+    OFFICE_ID                     ("officeId"),
+    ACCOUNT_TO_DEBIT              ("accountToDebit"),
+    ACCOUNT_TO_CREDIT             ("accountToCredit"),
+    NAME                          ("name"),
+    DESCRIPTION                   ("description"),
+    SYSTEM_DEFINED                ("systemDefined"),
+    DEBIT_ACCOUNT_TAGS            ("debitTags"),
+    CREDIT_ACCOUNT_TAGS           ("creditTags"),
+    ALLOW_MULTIPLE_CREDIT_ENTRIES ("allowMultipleCreditEntries"),
+    ALLOW_MULTIPLE_DEBIT_ENTRIES  ("allowMultipleDebitEntries");
+}
+```
+
+| Param | Required? | Notes |
+| --- | --- | --- |
+| `name` | ✔ | Unique. |
+| `officeId` | ✔ | Set to the org root to make the rule globally visible. |
+| `accountToDebit` | one of `accountToDebit` / `debitTags` | GL account id. |
+| `debitTags` | one of `accountToDebit` / `debitTags` | Comma-separated list of code-value ids (tag ids). |
+| `accountToCredit` | one of `accountToCredit` / `creditTags` | GL account id. |
+| `creditTags` | one of `accountToCredit` / `creditTags` | Comma-separated tag id list. |
+| `allowMultipleCreditEntries` | optional | Only honoured if `accountToCredit` is null. |
+| `allowMultipleDebitEntries` | optional | Only honoured if `accountToDebit` is null. |
+| `description` | optional | Free-form. |
+| `systemDefined` | optional | Always false in user-created payloads. |
+
+## Lookup at posting time — `retrieveAccountsByTagId`
+
+When an operator builds a manual journal entry against a rule, the UI fetches the eligible GL accounts on each side. The read service exposes:
+
+```java
+// fineract-accounting/.../glaccount/service/GLAccountReadPlatformService.java
+List<GLAccountDataForLookup> retrieveAccountsByTagId(Long ruleId, Integer transactionType);
+```
+
+Pass the rule id and `JournalEntryType` (1 = credit, 2 = debit) and you get the list of detail accounts whose tag belongs to the rule's tag set on that side.
+
+## Posting against a rule
+
+`POST /v1/journalentries` accepts an `accountingRule` field. When present, the write service:
+
+1. Loads the rule and its tag entries.
+2. Validates each line:
+   - If `accountToDebit` is set, every debit line must use that account.
+   - Otherwise each debit line's GL account must carry a tag from the debit tag set.
+   - Same on the credit side.
+3. Enforces single-line semantics when `allowMultipleDebits` / `allowMultipleCredits` is `false`.
+4. Walks the resulting balanced posting through the usual journal-entry pipeline (closure check, persistence, `JournalEntryBusinessEvent`).
+
+So a rule never *replaces* the journal-entry validator — it adds an extra constraint layer on top.
+
+## Worked examples
+
+### Example 1 — pinned both sides
+
+```json
+{
+  "name": "Bank Charges - HQ",
+  "officeId": 1,
+  "accountToDebit": 51100,
+  "accountToCredit": 11020,
+  "description": "Monthly bank service fee"
+}
+```
+
+Posting against this rule is trivial: enter the amount, the rule fills the rest. Always one-debit-one-credit.
+
+### Example 2 — pin debit, allow many tagged credits
+
+```json
+{
+  "name": "Petty Cash Reimbursement",
+  "officeId": 1,
+  "accountToDebit": 11030,
+  "creditTags": "21,22,23",
+  "allowMultipleCreditEntries": true,
+  "description": "Reimburse petty cash float — distribute across expense lines"
+}
+```
+
+Now a single petty-cash reimbursement can fan out into several expense lines (Office Supplies, Travel, Postage …) provided each chosen expense account is tagged 21, 22, or 23.
+
+### Example 3 — fully tagged
+
+```json
+{
+  "name": "Inter-office Cash Transfer",
+  "officeId": 1,
+  "debitTags": "30",
+  "creditTags": "30",
+  "allowMultipleDebitEntries": true,
+  "allowMultipleCreditEntries": true
+}
+```
+
+Both sides accept any account with tag 30 (e.g. "Cash"), in any number of lines, as long as the totals balance. Useful for branch teller end-of-day moves.
+
+## Exceptions
+
+| Exception | Cause |
+| --- | --- |
+| `AccountingRuleNotFoundException` | Unknown id. |
+| `AccountingRuleDuplicateException` | Same `name` already exists. |
+| `AccountingRuleInvalidException` | Both `accountToDebit` and `debitTags` (or both credit equivalents) supplied, neither supplied, or tag references invalid code values. |
+| `AccountingRuleDataException` | Generic validation failure (missing `name`, no `officeId`, …). |
+| `AccountingRuleInvalidDeleteException` | Delete refused — `systemDefined = true`. |
+
+All in `fineract-accounting/.../rule/exception`.
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Journal Entries" icon="book" href="/accounting/journal-entries">
+    The endpoint that consumes `accountingRule` to validate a posting.
+  </Card>
+  <Card title="GL Accounts" icon="folder-tree" href="/accounting/gl-accounts">
+    Tags live on GL accounts via `tag_id`.
+  </Card>
+  <Card title="Overview" icon="circle-info" href="/accounting/overview">
+    Where accounting rules fit alongside product mappings and financial activities.
+  </Card>
+  <Card title="Product → Account Mapping" icon="link" href="/accounting/product-to-account-mapping">
+    The product-driven analogue — rules govern *manual* postings, mappings govern *system-driven* ones.
+  </Card>
+</CardGroup>
+
+- REST reference: [Journal Entries API](/api/journal-entries), [GL Accounts API](/api/gl-accounts).
+- ER reference: [GL account entity model](/models/gl-account-entities) — see `acc_accounting_rule`, `acc_rule_tags`.

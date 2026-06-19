@@ -1,0 +1,90 @@
+---
+title: "Business Date Management — view and set tenant business dates"
+sidebarTitle: "Business Date"
+description: "Fetch and adjust the tenant business date used by interest accrual, scheduler jobs and COB processing — separate from system date."
+---
+
+A **business date** in Fineract is the official posting date for accruals, scheduler jobs, COB (close-of-business) catch-up and ageing — distinct from the system wall-clock. The platform keeps two named business dates side-by-side: `BUSINESS_DATE` (today's posting date) and `COB_DATE` (the date the most recent COB run completed for). End-of-day processes advance both atomically; this endpoint lets administrators **read** them for verification and **set** them — typically by integration tests or by ops during data-migration freezes. The PUT is dispatched as `BusinessDateUpdateCommand` and validated against `enable-business-date` in [global configuration](/api/global-configuration); if the toggle is off, the call returns an error.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Ops
+    participant API as /v1/businessdate
+    participant Dispatcher
+    participant Read as BusinessDateReadPlatformService
+    Ops->>API: GET /v1/businessdate
+    API->>Read: findAll()
+    Read-->>API: [ BUSINESS_DATE, COB_DATE ]
+    Ops->>API: POST /v1/businessdate { type:"BUSINESS_DATE", date:"2024-01-15" }
+    API->>Dispatcher: BusinessDateUpdateCommand
+    Dispatcher-->>API: BusinessDateUpdateResponse
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/businessdate/api/BusinessDateApiResource.java` | `fineract-core` |
+| `BusinessDateUpdateCommand` / `BusinessDateUpdateRequest` / `BusinessDateUpdateResponse` | `infrastructure.businessdate.command` / `.data` |
+| `BusinessDateMapper` | `infrastructure.businessdate.mapper` |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/businessdate` | List all business dates | `READ_BUSINESS_DATE` | Returns both `BUSINESS_DATE` and `COB_DATE`. |
+| GET | `/v1/businessdate/{type}` | Retrieve a specific Business date | `READ_BUSINESS_DATE` | `type` ∈ `BUSINESS_DATE`, `COB_DATE`. |
+| POST | `/v1/businessdate` | Update Business Date | `UPDATE_BUSINESS_DATE` | Requires `enable-business-date=true` in global config. |
+
+### Business date types
+
+| Type | Description |
+|------|-------------|
+| `BUSINESS_DATE` | Today's accounting / posting date — used by loan accrual, savings interest accrual, charge accrual. |
+| `COB_DATE` | Last completed close-of-business date — used by COB catch-up to know how far behind a loan is. |
+
+### GET /v1/businessdate
+
+```json
+[
+  { "type": "BUSINESS_DATE", "date": "2024-01-15" },
+  { "type": "COB_DATE", "date": "2024-01-14" }
+]
+```
+
+### GET /v1/businessdate/BUSINESS_DATE
+
+```json
+{ "type": "BUSINESS_DATE", "date": "2024-01-15" }
+```
+
+### POST /v1/businessdate
+
+```json
+{
+  "type": "BUSINESS_DATE",
+  "date": "2024-01-16",
+  "dateFormat": "yyyy-MM-dd",
+  "locale": "en"
+}
+```
+
+Response:
+
+```json
+{ "type": "BUSINESS_DATE", "date": "2024-01-16" }
+```
+
+## Errors
+
+- **400** — invalid `type`; `date` more than 1 day from current `BUSINESS_DATE` and `enable-business-date-skip-validation` is off; `enable-business-date` is `false`.
+- **403** — `READ_BUSINESS_DATE` / `UPDATE_BUSINESS_DATE` missing.
+
+## Related
+
+- [Global configuration](/api/global-configuration) — `enable-business-date`, `enable-business-date-skip-validation`.
+- [Loan Account Lock & COB](/api/loan-account-lock) — consumes `COB_DATE`.
+- [Holidays](/api/holidays) and [Working Days](/api/working-days) — interact with how the business date advances.
+- [`BusinessDateResponse`](/models/business-date)

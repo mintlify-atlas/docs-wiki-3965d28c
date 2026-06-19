@@ -1,0 +1,239 @@
+---
+title: "Centers API — /v1/centers CRUD and Group Membership"
+sidebarTitle: "Centers"
+description: "The /v1/centers REST surface — create, list, fetch, update, delete plus the dispatch endpoint for activation, group association, collection sheets and the accounts overview."
+---
+
+A `Center` is the top of Fineract's three-level group hierarchy: `Center → Group → Client`. It
+exists primarily to anchor weekly/monthly meetings for several groups in the same neighbourhood
+and to drive bulk-collection workflows over the JLG loans owned by its constituent groups.
+`CentersApiResource` mirrors the shape of `GroupsApiResource` — single CRUD plus a unified
+command-dispatch endpoint.
+
+## Representative call: create then associate two groups to a center
+
+```mermaid
+sequenceDiagram
+    participant U as UI
+    participant R as /v1/centers
+    participant CB as Command bus
+    participant DB as m_group (level=Center)
+    U->>R: POST { name:"Pacific Center", officeId:1, active:false }
+    R->>CB: createCenter
+    CB->>DB: INSERT level=Center
+    CB-->>R: centerId=11
+    R-->>U: 200
+    U->>R: POST /11?command=activate { activationDate }
+    CB-->>R: changes={status}
+    U->>R: POST /11?command=associateGroups { groupMembers:[2,3] }
+    CB->>DB: UPDATE m_group SET parent_id=11 WHERE id IN (2,3)
+    R-->>U: 200
+```
+
+## Source files
+
+| Concern | File |
+| --- | --- |
+| Resource class | `fineract-provider/src/main/java/org/apache/fineract/portfolio/group/api/CentersApiResource.java` |
+| Swagger schemas | `fineract-provider/.../group/api/CentersApiResourceSwagger.java` |
+| Permission prefix | `CENTER` (`CREATE_CENTER`, `READ_CENTER`, `UPDATE_CENTER`, `DELETE_CENTER`, `ACTIVATE_CENTER`, `CLOSE_CENTER`, `ASSOCIATEGROUPS_CENTER`, `DISASSOCIATEGROUPS_CENTER`, …) |
+| Resource name | `GroupingTypesApiConstants.CENTER_RESOURCE_NAME = "center"` |
+
+## Endpoint table
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET  | `/centers/template` | Retrieve center template | `READ_CENTER` | Query: `officeId`, `staffInSelectedOfficeOnly`. |
+| GET  | `/centers` | List centers (paginated) | `READ_CENTER` | See query table. |
+| GET  | `/centers/{centerId}` | Retrieve a center | `READ_CENTER` | `?associations=groupMembers,calendars`. |
+| POST | `/centers` | Create a center | `CREATE_CENTER` | Mandatory: `name`, `officeId`, `active`, `activationDate` if `active=true`. |
+| PUT  | `/centers/{centerId}` | Update a center | `UPDATE_CENTER` |   |
+| DELETE | `/centers/{centerId}` | Delete a center | `DELETE_CENTER` | Pending and unassociated only. |
+| POST | `/centers/{centerId}?command=...` | Lifecycle / membership / collection sheet dispatch | per command (below) |   |
+| GET  | `/centers/{centerId}/accounts` | Aggregated group accounts overview | `READ_CENTER` |   |
+| GET  | `/centers/downloadtemplate` | Download bulk import XLS | `READ_CENTER` |   |
+| POST | `/centers/uploadtemplate` | Upload bulk import XLS | `CREATE_CENTER` | multipart. |
+
+### List query parameters
+
+| Param | Type | Notes |
+| --- | --- | --- |
+| `officeId` | Long | Filter by office. |
+| `externalId` | string | Exact match. |
+| `name` | string | Substring match. |
+| `staffId` | Long | Filter by assigned staff. |
+| `underHierarchy` | string | Office hierarchy path. |
+| `paged` | bool | When `false`, return all rows. |
+| `offset`, `limit`, `orderBy`, `sortOrder` | — | See [/api/conventions-and-pagination](/api/conventions-and-pagination). |
+| `orphansOnly` | bool | Centers with no groups attached. |
+
+## Create — POST /v1/centers
+
+Mandatory: `name`, `officeId`, `active`. If `active=true` also `activationDate`. Optional:
+`externalId`, `staffId`, `groupMembers` (array of group ids).
+
+### Request
+
+```json
+{
+  "officeId": 1,
+  "name": "Pacific Center",
+  "externalId": "PAC-001",
+  "active": false,
+  "groupMembers": [2, 3]
+}
+```
+
+### Response
+
+```json
+{
+  "officeId": 1,
+  "centerId": 11,
+  "resourceId": 11
+}
+```
+
+## Retrieve one — GET /v1/centers/{centerId}
+
+```json
+{
+  "id": 11,
+  "accountNo": "000000011",
+  "name": "Pacific Center",
+  "status": { "id": 300, "code": "groupingStatusType.active", "value": "Active" },
+  "active": true,
+  "activationDate": [2024, 3, 1],
+  "officeId": 1,
+  "officeName": "Head Office",
+  "hierarchy": ".1.",
+  "groupMembers": [
+    { "id": 2, "name": "First Group",  "status": { "id": 300 } },
+    { "id": 3, "name": "Second Group", "status": { "id": 300 } }
+  ],
+  "timeline": {
+    "submittedOnDate": [2024, 2, 28],
+    "activatedOnDate": [2024, 3, 1]
+  }
+}
+```
+
+## Update — PUT /v1/centers/{centerId}
+
+```json
+{ "name": "Pacific Center (renamed)" }
+```
+
+Response:
+
+```json
+{
+  "officeId": 1,
+  "centerId": 11,
+  "resourceId": 11,
+  "changes": { "name": "Pacific Center (renamed)" }
+}
+```
+
+## Delete — DELETE /v1/centers/{centerId}
+
+Per the resource's `@Operation` description: "A Center can be deleted if it is in pending state and
+has no association — groups, loans or savings." Returns the standard envelope.
+
+## Lifecycle and membership commands
+
+Single dispatch URL: `POST /v1/centers/{centerId}?command=...`. The supported commands come from
+the `@Operation(summary=...)` annotation on `activate(...)`:
+
+| `command=` | Permission | Mandatory body fields |
+| --- | --- | --- |
+| `activate` | `ACTIVATE_CENTER` | `activationDate` |
+| `close` | `CLOSE_CENTER` | `closureDate`, `closureReasonId` |
+| `associateGroups` | `ASSOCIATEGROUPS_CENTER` | `groupMembers` (array of group ids) |
+| `disassociateGroups` | `DISASSOCIATEGROUPS_CENTER` | `groupMembers` |
+| `generateCollectionSheet` | `GENERATECOLLECTIONSHEET_CENTER` | `calendarId`, `transactionDate` |
+| `saveCollectionSheet` | `SAVECOLLECTIONSHEET_CENTER` | `calendarId`, `transactionDate`, `actualDisbursementDate` |
+
+The `generateCollectionSheet` command is special: it is a *read* operation that returns a
+`JLGCollectionSheetData` payload directly (no command bus write), but it is bound to a POST URL so
+the request body can carry the meeting filter parameters.
+
+### Activate request
+
+```json
+{
+  "activationDate": "01 March 2024",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en"
+}
+```
+
+### Close request
+
+```json
+{
+  "closureDate": "31 December 2024",
+  "closureReasonId": 14,
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en"
+}
+```
+
+### Close response
+
+```json
+{
+  "officeId": 1,
+  "centerId": 11,
+  "resourceId": 11,
+  "changes": {
+    "status": { "id": 600, "code": "groupingStatusType.closed", "value": "Closed" },
+    "closureDate": "31 December 2024"
+  }
+}
+```
+
+### Generate collection sheet request
+
+```json
+{
+  "calendarId": 4,
+  "transactionDate": "08 May 2024",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en"
+}
+```
+
+The response is a `JLGCollectionSheetData` payload with per-loan repayment splits — see the
+collection-sheet subsystem documentation in [/portfolio/collection-sheet](/portfolio/collection-sheet).
+
+## Accounts overview — GET /v1/centers/{centerId}/accounts
+
+Returns the union of all loan + savings accounts owned by groups under this center. Same shape as
+the group accounts overview but with `centerId` instead of `groupId` and per-group breakdowns.
+
+## Bulk import
+
+| Endpoint | Use |
+| --- | --- |
+| `GET /centers/downloadtemplate` | XLS template pre-filled with the office hierarchy. |
+| `POST /centers/uploadtemplate` | multipart upload of the filled template; runs through the bulk import service. |
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.center.name.cannot.be.blank` | Missing name. |
+| 400 | `validation.msg.center.activationDate.in.the.future` | Activation date in the future. |
+| 403 | `error.msg.center.has.active.groups` | Close with active groups. |
+| 403 | `error.msg.group.cannot.be.associated.to.center.different.office` | Group office ≠ center office. |
+| 404 | `error.msg.center.id.invalid` | Unknown centerId. |
+| 409 | `error.msg.platform.service.center.conflict` | Concurrent modification. |
+
+## Related pages
+
+- [Groups and centers](/portfolio/group-and-center)
+- [Groups API](/api/groups)
+- [Meetings & calendars](/api/meetings-and-calendars)
+- [Collection sheet](/portfolio/collection-sheet)
+- [Error model](/api/error-model)

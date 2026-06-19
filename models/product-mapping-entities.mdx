@@ -1,0 +1,310 @@
+---
+title: "ProductToGLAccountMapping & accounting slot enums"
+sidebarTitle: "Product Mapping"
+description: "Persistent model for how a loan, savings or share product resolves each accounting slot — and the enums that name those slots."
+---
+
+`ProductToGLAccountMapping` is the pivot table that tells the accounting processors **which GL
+account each product uses for each accounting role** ("slot"). One row pins one
+`(product, productType, financialAccountType, paymentType)` combination to one `GLAccount`. Some
+rows also carry optional discriminators — charge id, charge-off reason, capitalised-income
+classification, buy-down fee classification — that let a single product split a slot across
+several GL accounts.
+
+This page documents the column layout of `acc_product_mapping`, the `PortfolioProductType`
+discriminator and the four families of slot enums that drive the `financial_account_type`
+column.
+
+<Info>
+For the REST surface that creates and edits these mappings see the
+[Loan Product Accounts API](/api/loan-products) (mappings are sent alongside the product) and the
+[Provisioning Category API](/api/provisioning-category). For an end-user walkthrough of
+mapping products to GL accounts see
+[Accounting › Product to Account Mapping](/accounting/product-to-account-mapping).
+</Info>
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    acc_product_mapping }o--|| acc_gl_account : "gl_account_id"
+    acc_product_mapping }o--o| m_payment_type : "payment_type"
+    acc_product_mapping }o--o| m_charge : "charge_id"
+    acc_product_mapping }o--o| m_code_value : "charge_off_reason_id"
+    acc_product_mapping }o--o| m_code_value : "write_off_reason_id"
+    acc_product_mapping }o--o| m_code_value : "capitalized_income_classification_id"
+    acc_product_mapping }o--o| m_code_value : "buydown_fee_classification_id"
+    m_product_loan ||--o{ acc_product_mapping : "product_id (when product_type = 1)"
+    m_savings_product ||--o{ acc_product_mapping : "product_id (when product_type = 2)"
+    m_product_share ||--o{ acc_product_mapping : "product_id (when product_type = 4)"
+```
+
+## `ProductToGLAccountMapping` — `acc_product_mapping`
+
+- Source: `fineract-accounting/src/main/java/org/apache/fineract/accounting/producttoaccountmapping/domain/ProductToGLAccountMapping.java`
+- Extends `AbstractPersistableCustom<Long>` (no auditing — mapping changes go through the parent product's audit trail)
+- Unique constraint: `(product_id, product_type, financial_account_type, payment_type)` (`financial_action`)
+
+### Identity columns
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | NO | PK |
+| `product_id` | `productId` | `BIGINT` | YES | The owning loan / savings / share / charge id. `null` only for global rows such as financial-activity templates (rare in practice). |
+| `product_type` | `productType` | `INT` | NO | `PortfolioProductType.value` — `1`=LOAN, `2`=SAVING, `4`=SHARES |
+| `financial_account_type` | `financialAccountType` | `INT` | NO | Slot id (see enums below) |
+
+### Target account
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `gl_account_id` | `glAccount` → `GLAccount` | The detail GL account that receives postings for this slot. Optional — a `null` mapping is treated as "not configured" by the processors. |
+
+### Optional discriminators
+
+| Column | Field | Used by | Notes |
+| --- | --- | --- | --- |
+| `payment_type` | `paymentType` → `PaymentType` | Loan + savings fund-source mappings | Enables routing different payment channels (cash, cheque, card) to different fund-source GLs. Part of the unique key. |
+| `charge_id` | `charge` → `Charge` | `FEE_INCOME_ACCOUNT_MAPPING`, `PENALTY_INCOME_ACCOUNT_MAPPING` | Pins the income GL for a specific fee or penalty charge. |
+| `charge_off_reason_id` | `chargeOffReason` → `CodeValue` | `CHARGE_OFF_REASON_TO_EXPENSE_ACCOUNT_MAPPINGS` | Splits charge-off expense by reason. |
+| `write_off_reason_id` | `writeOffReason` → `CodeValue` | `WRITE_OFF_REASON_TO_EXPENSE_ACCOUNT_MAPPINGS` | Splits write-off expense by reason. |
+| `capitalized_income_classification_id` | `capitalizedIncomeClassification` → `CodeValue` | `CAPITALIZED_INCOME_CLASSIFICATION_TO_INCOME_ACCOUNT_MAPPINGS` | Splits capitalised-income recognition by classification. |
+| `buydown_fee_classification_id` | `buydownFeeClassification` → `CodeValue` | `BUYDOWN_FEE_CLASSIFICATION_TO_INCOME_ACCOUNT_MAPPINGS` | Splits buy-down income recognition by classification. |
+
+### Factory
+
+```java
+public static ProductToGLAccountMapping createNew(
+        final GLAccount glAccount, final Long productId, final int productType,
+        final int financialAccountType, final CodeValue chargeOffReason,
+        final CodeValue capitalizedIncomeClassification, final CodeValue buydownFeeClassification) {
+    return new ProductToGLAccountMapping()
+        .setGlAccount(glAccount).setProductId(productId).setProductType(productType)
+        .setFinancialAccountType(financialAccountType).setChargeOffReason(chargeOffReason)
+        .setCapitalizedIncomeClassification(capitalizedIncomeClassification)
+        .setBuydownFeeClassification(buydownFeeClassification);
+}
+```
+
+`payment_type`, `charge_id` and `write_off_reason_id` are set via the chainable `@Accessors`
+setters by the write-platform services after the factory call.
+
+## `PortfolioProductType` — the `product_type` discriminator
+
+Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/PortfolioProductType.java`
+
+| Value | Name | Used in `acc_product_mapping`? | Notes |
+| --- | --- | --- | --- |
+| `1` | `LOAN` | Yes | All loan-product mappings |
+| `2` | `SAVING` | Yes | All savings-product mappings |
+| `3` | `CLIENT` | No | Used elsewhere as a `JournalEntry.entity_type_enum` value |
+| `4` | `SHARES` | Yes | Share-product mappings |
+| `5` | `CLIENT` *(alt)* | No | Reserved |
+| `6` | `WORKING_CAPITAL_LOAN` | No (uses `LOAN`) | Working-capital loans reuse the loan product mappings. |
+
+The enum also exposes `isLoanProduct()`, `isSavingProduct()`, `isShareProduct()`,
+`isWorkingCapitalLoanProduct()` for type-driven dispatch.
+
+## Slot enums
+
+The `financial_account_type` integer is the value of one of the slot enums in
+`fineract-core/src/main/java/org/apache/fineract/accounting/common/AccountingConstants.java`.
+The relevant family depends on `product_type` *and* the product's `AccountingRuleType`:
+
+| `product_type` | `AccountingRuleType` | Slot enum |
+| --- | --- | --- |
+| `LOAN` (1) | `CASH_BASED` | `CashAccountsForLoan` |
+| `LOAN` (1) | `ACCRUAL_PERIODIC` / `ACCRUAL_UPFRONT` | `AccrualAccountsForLoan` |
+| `SAVING` (2) | `CASH_BASED` | `CashAccountsForSavings` |
+| `SAVING` (2) | `ACCRUAL_PERIODIC` | `AccrualAccountsForSavings` |
+| `SHARES` (4) | `CASH_BASED` | `CashAccountsForShares` |
+
+`AccrualAccountsForLoan` is a strict superset of `CashAccountsForLoan` (it adds the receivable
+slots `7..9` plus capitalisation/buy-down `22..25`); `AccrualAccountsForSavings` extends
+`CashAccountsForSavings` with `15..18`. Numerically the values overlap so a product persisted as
+"cash" and migrated to "accrual" reuses the same rows — the new slots are added on top.
+
+### `CashAccountsForLoan` — loan, cash-based
+
+| Value | Slot | Typical `GLAccountType` |
+| --- | --- | --- |
+| `1` | `FUND_SOURCE` | Asset |
+| `2` | `LOAN_PORTFOLIO` | Asset |
+| `3` | `INTEREST_ON_LOANS` | Income |
+| `4` | `INCOME_FROM_FEES` | Income |
+| `5` | `INCOME_FROM_PENALTIES` | Income |
+| `6` | `LOSSES_WRITTEN_OFF` | Expense |
+| `10` | `TRANSFERS_SUSPENSE` | Liability |
+| `11` | `OVERPAYMENT` | Liability |
+| `12` | `INCOME_FROM_RECOVERY` | Income |
+| `13` | `GOODWILL_CREDIT` | Expense |
+| `14` | `INCOME_FROM_CHARGE_OFF_INTEREST` | Income |
+| `15` | `INCOME_FROM_CHARGE_OFF_FEES` | Income |
+| `16` | `CHARGE_OFF_EXPENSE` | Expense |
+| `17` | `CHARGE_OFF_FRAUD_EXPENSE` | Expense |
+| `18` | `INCOME_FROM_CHARGE_OFF_PENALTY` | Income |
+| `19` | `INCOME_FROM_GOODWILL_CREDIT_INTEREST` | Income |
+| `20` | `INCOME_FROM_GOODWILL_CREDIT_FEES` | Income |
+| `21` | `INCOME_FROM_GOODWILL_CREDIT_PENALTY` | Income |
+| `22` | `CLASSIFICATION_INCOME` | Income |
+| `23` | `DEFERRED_INCOME_LIABILITY` | Liability |
+| `24` | `INCOME_FROM_DISCOUNT_FEE` | Income |
+
+### `AccrualAccountsForLoan` — loan, accrual extensions (delta over cash)
+
+| Value | Slot | Typical `GLAccountType` |
+| --- | --- | --- |
+| `7` | `INTEREST_RECEIVABLE` | Asset |
+| `8` | `FEES_RECEIVABLE` | Asset |
+| `9` | `PENALTIES_RECEIVABLE` | Asset |
+| `22` | `INCOME_FROM_CAPITALIZATION` | Income |
+| `23` | `DEFERRED_INCOME_LIABILITY` | Liability |
+| `24` | `BUY_DOWN_EXPENSE` | Expense |
+| `25` | `INCOME_FROM_BUY_DOWN` | Income |
+
+### `CashAccountsForSavings`
+
+| Value | Slot | Typical `GLAccountType` |
+| --- | --- | --- |
+| `1` | `SAVINGS_REFERENCE` | Asset |
+| `2` | `SAVINGS_CONTROL` | Liability |
+| `3` | `INTEREST_ON_SAVINGS` | Expense |
+| `4` | `INCOME_FROM_FEES` | Income |
+| `5` | `INCOME_FROM_PENALTIES` | Income |
+| `10` | `TRANSFERS_SUSPENSE` | Liability |
+| `11` | `OVERDRAFT_PORTFOLIO_CONTROL` | Asset |
+| `12` | `INCOME_FROM_INTEREST` | Income |
+| `13` | `LOSSES_WRITTEN_OFF` | Expense |
+| `14` | `ESCHEAT_LIABILITY` | Liability |
+
+### `AccrualAccountsForSavings` — savings, accrual extensions
+
+| Value | Slot |
+| --- | --- |
+| `15` | `FEES_RECEIVABLE` |
+| `16` | `PENALTIES_RECEIVABLE` |
+| `17` | `INTEREST_PAYABLE` |
+| `18` | `INTEREST_RECEIVABLE` |
+
+### `CashAccountsForShares`
+
+| Value | Slot | Typical `GLAccountType` |
+| --- | --- | --- |
+| `1` | `SHARES_REFERENCE` | Asset |
+| `2` | `SHARES_SUSPENSE` | Liability |
+| `3` | `INCOME_FROM_FEES` | Income |
+| `4` | `SHARES_EQUITY` | Equity |
+
+## JSON parameter enums (wire ↔ slot)
+
+The four `*ProductAccountingParams` enums map slot names to wire-protocol JSON keys. They are
+what the product create/update payloads accept; the write-platform service then translates each
+key into a `(financial_account_type, gl_account_id)` row.
+
+### `LoanProductAccountingParams` (selected)
+
+| Wire JSON key | Slot |
+| --- | --- |
+| `fundSourceAccountId` | `FUND_SOURCE` (1) |
+| `loanPortfolioAccountId` | `LOAN_PORTFOLIO` (2) |
+| `interestOnLoanAccountId` | `INTEREST_ON_LOANS` (3) |
+| `incomeFromFeeAccountId` | `INCOME_FROM_FEES` (4) |
+| `incomeFromPenaltyAccountId` | `INCOME_FROM_PENALTIES` (5) |
+| `writeOffAccountId` | `LOSSES_WRITTEN_OFF` (6) |
+| `receivableInterestAccountId` | `INTEREST_RECEIVABLE` (7) |
+| `receivableFeeAccountId` | `FEES_RECEIVABLE` (8) |
+| `receivablePenaltyAccountId` | `PENALTIES_RECEIVABLE` (9) |
+| `transfersInSuspenseAccountId` | `TRANSFERS_SUSPENSE` (10) |
+| `overpaymentLiabilityAccountId` | `OVERPAYMENT` (11) |
+| `incomeFromRecoveryAccountId` | `INCOME_FROM_RECOVERY` (12) |
+| `goodwillCreditAccountId` | `GOODWILL_CREDIT` (13) |
+| `incomeFromChargeOffInterestAccountId` | `INCOME_FROM_CHARGE_OFF_INTEREST` (14) |
+| `incomeFromChargeOffFeesAccountId` | `INCOME_FROM_CHARGE_OFF_FEES` (15) |
+| `chargeOffExpenseAccountId` | `CHARGE_OFF_EXPENSE` (16) |
+| `chargeOffFraudExpenseAccountId` | `CHARGE_OFF_FRAUD_EXPENSE` (17) |
+| `incomeFromChargeOffPenaltyAccountId` | `INCOME_FROM_CHARGE_OFF_PENALTY` (18) |
+| `deferredIncomeLiabilityAccountId` | `DEFERRED_INCOME_LIABILITY` (23) |
+| `incomeFromCapitalizationAccountId` | `INCOME_FROM_CAPITALIZATION` (22) |
+| `buyDownExpenseAccountId` | `BUY_DOWN_EXPENSE` (24) |
+| `incomeFromBuyDownAccountId` | `INCOME_FROM_BUY_DOWN` (25) |
+| `incomeFromDiscountFeeAccountId` | `INCOME_FROM_DISCOUNT_FEE` (24, cash) |
+
+Array parameters use the same enum and add a discriminator (charge, payment-type, reason
+code-value, etc.):
+
+| Wire JSON key | Persisted as |
+| --- | --- |
+| `paymentChannelToFundSourceMappings` | One row per payment type with `financial_account_type = FUND_SOURCE`, `payment_type = ?` |
+| `feeToIncomeAccountMappings` | One row per charge with `financial_account_type = INCOME_FROM_FEES`, `charge_id = ?` |
+| `penaltyToIncomeAccountMappings` | One row per charge with `financial_account_type = INCOME_FROM_PENALTIES`, `charge_id = ?` |
+| `chargeOffReasonToExpenseAccountMappings` | One row per reason with `financial_account_type = CHARGE_OFF_EXPENSE`, `charge_off_reason_id = ?` |
+| `writeOffReasonsToExpenseMappings` | One row per reason with `financial_account_type = LOSSES_WRITTEN_OFF`, `write_off_reason_id = ?` |
+| `capitalizedIncomeClassificationToIncomeAccountMappings` | One row per classification with `financial_account_type = INCOME_FROM_CAPITALIZATION`, `capitalized_income_classification_id = ?` |
+| `buydownfeeClassificationToIncomeAccountMappings` | One row per classification with `financial_account_type = INCOME_FROM_BUY_DOWN`, `buydown_fee_classification_id = ?` |
+
+### `SavingProductAccountingParams` (selected)
+
+| Wire JSON key | Slot |
+| --- | --- |
+| `savingsReferenceAccountId` | `SAVINGS_REFERENCE` (1) |
+| `savingsControlAccountId` | `SAVINGS_CONTROL` (2) |
+| `interestOnSavingsAccountId` | `INTEREST_ON_SAVINGS` (3) |
+| `incomeFromFeeAccountId` | `INCOME_FROM_FEES` (4) |
+| `incomeFromPenaltyAccountId` | `INCOME_FROM_PENALTIES` (5) |
+| `fundSourceAccountId` | `FUND_SOURCE` (10, savings cash) |
+| `transfersInSuspenseAccountId` | `TRANSFERS_SUSPENSE` (10) |
+| `overdraftPortfolioControlId` | `OVERDRAFT_PORTFOLIO_CONTROL` (11) |
+| `incomeFromInterestId` | `INCOME_FROM_INTEREST` (12) |
+| `writeOffAccountId` | `LOSSES_WRITTEN_OFF` (13) |
+| `escheatLiabilityId` | `ESCHEAT_LIABILITY` (14) |
+| `feesReceivableAccountId` | `FEES_RECEIVABLE` (15, accrual) |
+| `penaltiesReceivableAccountId` | `PENALTIES_RECEIVABLE` (16, accrual) |
+| `interestPayableAccountId` | `INTEREST_PAYABLE` (17, accrual) |
+| `interestReceivableAccountId` | `INTEREST_RECEIVABLE` (18, accrual) |
+
+### `SharesProductAccountingParams`
+
+| Wire JSON key | Slot |
+| --- | --- |
+| `shareReferenceId` | `SHARES_REFERENCE` (1) |
+| `shareSuspenseId` | `SHARES_SUSPENSE` (2) |
+| `incomeFromFeeAccountId` | `INCOME_FROM_FEES` (3) |
+| `shareEquityId` | `SHARES_EQUITY` (4) |
+
+## Resolution at posting time
+
+When the accounting processor needs the GL account for slot `S` on product `P` with discriminator
+`D` (a charge / payment-type / classification / reason), it queries:
+
+```sql
+SELECT gl_account_id
+FROM   acc_product_mapping
+WHERE  product_id            = :productId
+  AND  product_type          = :productType.value
+  AND  financial_account_type = :slot.value
+  AND  ( payment_type                            <=> :paymentTypeOrNull )
+  AND  ( charge_id                               <=> :chargeOrNull )
+  AND  ( charge_off_reason_id                    <=> :chargeOffReasonOrNull )
+  AND  ( write_off_reason_id                     <=> :writeOffReasonOrNull )
+  AND  ( capitalized_income_classification_id    <=> :capIncomeOrNull )
+  AND  ( buydown_fee_classification_id           <=> :buydownFeeOrNull )
+```
+
+If no discriminated row matches, the processor falls back to the default mapping (all
+discriminators `NULL`). If even the default is missing the journal step is skipped — meaning
+charges or reasons without an explicit mapping will silently bypass accounting.
+
+<Warning>
+Because there is no `NOT NULL` constraint on `gl_account_id`, a row with `gl_account_id IS NULL`
+counts as "configured but with no account" and will trigger a posting error rather than a silent
+skip. Reserve `NULL` mappings carefully.
+</Warning>
+
+## Cross-references
+
+- [GL Account entities](/models/gl-account-entities) — the FK target.
+- [Journal Entry entities](/models/journal-entry-entities) — the rows produced when a mapping is resolved.
+- [Accrual entities](/models/accrual-entities) — the `AccrualAccountsForLoan` / `AccrualAccountsForSavings` extensions.
+- [Loan product entities](/models/loan-product-entities) — the `LoanProduct` whose `id` is `product_id` when `product_type = 1`.
+- [Savings product entities](/models/savings-account-entities) — the savings products that own `product_type = 2` rows.
+- [Accounting › Product to Account Mapping](/accounting/product-to-account-mapping) — concept guide.

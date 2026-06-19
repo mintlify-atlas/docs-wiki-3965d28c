@@ -1,0 +1,210 @@
+---
+title: "Payment, Document & Share Avro Schemas"
+sidebarTitle: "Payment / document / share events"
+description: "Every .avsc under payment/v1/, document/v1/ and share/v1/: the PaymentDetailDataV1 / PaymentTypeDataV1 reused by every monetary transaction, the DocumentDataV1 emitted by DocumentCreatedBusinessEvent, and the 7-record share-product / share-account model."
+---
+
+This page covers three small but high-fan-out clusters: the **payment** schemas reused by every
+monetary transaction in the catalogue, the single **document** schema, and the seven-record
+**share** model that backs Fineract's share-capital / member-equity feature.
+
+## payment/v1/ — 2 records
+
+| `.avsc` file               | Record                  | Fields | Used by                                                                |
+|----------------------------|-------------------------|-------:|------------------------------------------------------------------------|
+| `PaymentDetailDataV1.avsc` | `PaymentDetailDataV1`   | 7      | Embedded in every loan / savings / share / WC-loan transaction         |
+| `PaymentTypeDataV1.avsc`   | `PaymentTypeDataV1`     | 7      | Catalogue lookup row; payload for `PaymentType*BusinessEvent`           |
+
+### `PaymentDetailDataV1` (7 fields)
+
+```text
+id,
+paymentType: PaymentTypeDataV1,
+accountNumber, checkNumber, routingCode, receiptNumber, bankNumber
+```
+
+This is the second-most-embedded record after `CurrencyDataV1`. Every `LoanTransactionDataV1`,
+`SavingsAccountTransactionDataV1`, `WorkingCapitalLoanTransactionDataV1` and
+`ShareAccountTransactionDataV1` carries one. The five identifier columns (`accountNumber`,
+`checkNumber`, `routingCode`, `receiptNumber`, `bankNumber`) are intentionally loose: any one of
+them can be populated, and the choice depends on the institution's preferred way of recording
+external references (a cash receipt number, a cheque image scan, a bank wire reference, an
+M-Pesa transaction ID …).
+
+### `PaymentTypeDataV1` (7 fields)
+
+```text
+id, name, description,
+isCashPayment, position, codeName, isSystemDefined
+```
+
+Mirrors `m_payment_type`. Used both as an embedded reference (from `PaymentDetailDataV1`) and as
+the standalone payload of any `PaymentType*BusinessEvent`. The `position` field controls
+display order in the UI; `codeName` is the stable lookup key.
+
+## document/v1/ — 1 record
+
+### `DocumentDataV1` (9 fields)
+
+The Avro schema for this record carries a `doc` annotation that names the producing event
+explicitly:
+
+```json
+{
+    "name": "DocumentDataV1",
+    "namespace": "org.apache.fineract.avro.document.v1",
+    "doc": "Metadata emitted by DocumentCreatedBusinessEvent when a file is stored in Fineract.",
+    "type": "record",
+    "fields": [
+        { "name": "id",               "type": ["null", "long"] },
+        { "name": "parentEntityType", "type": ["null", "string"] },
+        { "name": "parentEntityId",   "type": ["null", "long"] },
+        { "name": "name",             "type": ["null", "string"] },
+        { "name": "fileName",         "type": ["null", "string"] },
+        { "name": "size",             "type": ["null", "long"] },
+        { "name": "type",             "type": ["null", "string"] },
+        { "name": "description",      "type": ["null", "string"] },
+        { "name": "storageType",      "type": ["null", "int"] }
+    ]
+}
+```
+
+`parentEntityType` is the kind of object the file is attached to (`"loans"`, `"clients"`,
+`"groups"`, …) and `parentEntityId` is its primary key. `storageType` is the integer enum from
+`m_document` — `1 = filesystem`, `2 = AWS S3`. The actual byte content of the document is
+**not** in the event; consumers pull the bytes by calling the documents API.
+
+The schema is deliberately small because document events are noisy: a single client onboarding
+might produce 10–15 document creations. Keeping the payload to metadata-only keeps the wire
+volume reasonable.
+
+## share/v1/ — 7 records
+
+The share-capital / member-equity model — a separate aggregate from loans and savings even though
+it lives next door in the schema.
+
+| `.avsc` file                                  | Record                                       | Fields | Notes                                                                |
+|-----------------------------------------------|----------------------------------------------|-------:|----------------------------------------------------------------------|
+| `ShareAccountDataV1.avsc`                     | `ShareAccountDataV1`                         | **21** | Account snapshot                                                      |
+| `ShareProductDataV1.avsc`                     | `ShareProductDataV1`                         | 20     | Share product configuration                                           |
+| `ShareAccountApplicationTimelineDataV1.avsc`  | `ShareAccountApplicationTimelineDataV1`      | 20     | submit/approve/activate timeline                                      |
+| `ShareAccountSummaryDataV1.avsc`              | `ShareAccountSummaryDataV1`                  | 11     | Lightweight account ref                                               |
+| `ShareAccountTransactionDataV1.avsc`          | `ShareAccountTransactionDataV1`              | 10     | Transaction payload                                                   |
+| `ShareAccountStatusEnumDataV1.avsc`           | `ShareAccountStatusEnumDataV1`               | 8      | Status discriminator + 5 booleans                                     |
+| `ShareProductMarketPriceDataV1.avsc`          | `ShareProductMarketPriceDataV1`              | 3      | A timed share-price row                                               |
+
+### `ShareAccountDataV1` (21 fields)
+
+```text
+id, accountNo, externalId,
+savingsAccountNumber,           # the linked savings account used to settle subscriptions
+clientId, clientName,
+defaultShares,
+productId, productName, shortProductName,
+currency: CurrencyDataV1,
+totalApprovedShares, totalPendingForApprovalShares,
+status: ShareAccountStatusEnumDataV1,
+timeline: ShareAccountApplicationTimelineDataV1,
+summary: ShareAccountSummaryDataV1,
+charges: array<...>,
+purchasedShares: array<ShareAccountTransactionDataV1>,
+...
+```
+
+The settlement model: when a member subscribes for shares, the linked savings account is debited
+for the purchase price — that's why `savingsAccountNumber` lives at the top of the record.
+
+### `ShareProductDataV1` (20 fields)
+
+```text
+id, name, shortName, description, externalId,
+currency: CurrencyDataV1,
+totalShares, totalSharesIssued,
+unitPrice, shareCapital,
+minimumShares, nominalShares, maximumShares,
+allowDividendCalculationForInactiveClients,
+lockinPeriod, lockinPeriodFrequencyType,
+minimumActivePeriod, minimumActivePeriodFrequencyType,
+accountingRule: EnumOptionDataV1,
+marketPrice: array<ShareProductMarketPriceDataV1>,
+charges: array<...>,
+... (accounting mappings)
+```
+
+### `ShareAccountTransactionDataV1` (10 fields)
+
+```text
+id, accountId,
+purchasedDate, numberOfShares, purchasedPrice,
+status: ShareAccountStatusEnumDataV1,
+type: EnumOptionDataV1,
+amount,
+chargeAmount, ...
+```
+
+### `ShareAccountStatusEnumDataV1` (8 fields)
+
+`id`, `code`, `value` + 5 booleans: `submittedAndPendingApproval`, `approved`, `rejected`,
+`active`, `closed`.
+
+### `ShareAccountApplicationTimelineDataV1` (20 fields)
+
+Standard pattern: 5 lifecycle events (`submitted`, `rejected`, `approved`, `activated`,
+`closed`) × 4 fields each = 20.
+
+### `ShareAccountSummaryDataV1` (11 fields)
+
+A reference-size record used when a parent payload only needs to identify the share account:
+
+```text
+id, accountNo, totalApprovedShares, totalPendingForApprovalShares,
+externalId, productId, productName, shortProductName,
+status: ShareAccountStatusEnumDataV1, currency: CurrencyDataV1, ...
+```
+
+### `ShareProductMarketPriceDataV1` (3 fields)
+
+```text
+id, fromDate, shareValue
+```
+
+A history row in the product's price schedule — the dividend calculation walks the array to
+weight by time-in-force.
+
+## Reuse patterns
+
+Both `PaymentDetailDataV1` and `PaymentTypeDataV1` are at the top of the embedding count: every
+transaction-type schema in the catalogue references at least one of them.
+
+`DocumentDataV1` is **not** embedded anywhere — it's the only document schema in the system and
+is always the payload of its own event.
+
+The share records are isolated: nothing in the loan / savings / WC-loan trees references them.
+That's because share accounts are settled *via* savings transactions, so the link goes the other
+way (savings transactions don't know they're settling a share purchase; the share account ties
+its purchases to the savings account by account number).
+
+## Common embedded types
+
+```text
+org.apache.fineract.avro.generic.v1.CurrencyDataV1
+org.apache.fineract.avro.generic.v1.EnumOptionDataV1
+org.apache.fineract.avro.generic.v1.CodeValueDataV1
+```
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Avro overview" icon="circle-info" href="/avro/overview">
+    The envelope and how the per-domain namespaces are laid out.
+  </Card>
+  <Card title="Documents subsystem" icon="file" href="/documents/overview">
+    The Java side — `Document`, `DocumentStore`, `DocumentManagementService`.
+  </Card>
+  <Card title="Share accounts" icon="hand-holding-dollar" href="/portfolio/share-accounts">
+    The Java aggregate the share/v1/ records serialise.
+  </Card>
+  <Card title="Events overview" icon="bolt" href="/events/overview">
+    `BusinessEventNotifierService`, retry semantics, the `m_external_event` outbox.
+  </Card>
+</CardGroup>

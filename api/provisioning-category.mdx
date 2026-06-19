@@ -1,0 +1,165 @@
+---
+title: "Provisioning Category API"
+sidebarTitle: "Provisioning category"
+description: "ProvisioningCategoryApiResource — CRUD for the days-overdue buckets that drive loan loss provisioning percentages at /v1/provisioningcategory."
+---
+
+`ProvisioningCategoryApiResource` (`fineract-provider/.../organisation/provisioning/api/ProvisioningCategoryApiResource.java`) maintains the **provisioning categories** table — the named buckets (Standard, Sub-Standard, Doubtful, Loss, …) that a provisioning criteria later attaches percentage rates to.
+
+```java
+@Path("/v1/provisioningcategory")
+@Component
+@Tag(name = "Provisioning Category", description = "")
+@RequiredArgsConstructor
+public class ProvisioningCategoryApiResource {
+
+    private final PlatformSecurityContext platformSecurityContext;
+    private final ProvisioningCategoryReadPlatformService provisioningCategoryReadPlatformService;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+```
+
+The resource itself does **not** invoke `validateHasReadPermission`; it only calls `authenticatedUser()` so any logged-in user can list. Writes flow through the command bus which gates on `CREATE_PROVISIONCATEGORY`, `UPDATE_PROVISIONCATEGORY`, `DELETE_PROVISIONCATEGORY`.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as ProvisioningCategoryApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateProvisioningCategoryHandler
+    participant Repo as ProvisioningCategoryRepository
+
+    Client->>API: POST /v1/provisioningcategory {categoryName, minAge, maxAge}
+    API->>API: authenticatedUser()
+    API->>CB: createProvisioningCategory().withJson(...)
+    CB-->>API: CommandWrapper(CREATE_PROVISIONCATEGORY)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>Repo: save(new ProvisioningCategory(name, description, minAge, maxAge))
+    H-->>Bus: CommandProcessingResult(resourceId=2)
+    API-->>Client: 200 OK { "resourceId": 2 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-provider/.../organisation/provisioning/api/ProvisioningCategoryApiResource.java` | JAX-RS resource. |
+| `fineract-provider/.../organisation/provisioning/data/ProvisioningCategoryData.java` | DTO. |
+| `fineract-provider/.../organisation/provisioning/service/ProvisioningCategoryReadPlatformService.java` | Reader. |
+| `fineract-provider/.../organisation/provisioning/domain/ProvisioningCategory.java` | JPA entity. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/provisioningcategory` | — | none (authenticated) | List every category, sorted by `minAge`. |
+| `POST` | `/v1/provisioningcategory` | — | `CREATE_PROVISIONCATEGORY` | |
+| `PUT` | `/v1/provisioningcategory/{categoryId}` | — | `UPDATE_PROVISIONCATEGORY` | |
+| `DELETE` | `/v1/provisioningcategory/{categoryId}` | — | `DELETE_PROVISIONCATEGORY` | Refused if any criteria references the category. |
+
+## `GET /v1/provisioningcategory`
+
+```java
+public List<ProvisioningCategoryData> retrieveAll() {
+    platformSecurityContext.authenticatedUser();
+    return provisioningCategoryReadPlatformService.retrieveAllProvisionCategories();
+}
+```
+
+### Response
+
+```json
+[
+  { "id": 1, "categoryName": "Standard",     "description": "0 to 30 days", "minAge": 0,   "maxAge": 30  },
+  { "id": 2, "categoryName": "Sub-Standard", "description": "31-60 days",   "minAge": 31,  "maxAge": 60  },
+  { "id": 3, "categoryName": "Doubtful",     "description": "61-180 days",  "minAge": 61,  "maxAge": 180 },
+  { "id": 4, "categoryName": "Loss",         "description": "180+",         "minAge": 181, "maxAge": 9999 }
+]
+```
+
+## `POST /v1/provisioningcategory`
+
+```java
+public CommandProcessingResult createProvisioningCategory(final String apiRequestBodyAsJson) {
+    platformSecurityContext.authenticatedUser();
+    CommandWrapper commandWrapper = new CommandWrapperBuilder().createProvisioningCategory()
+        .withJson(apiRequestBodyAsJson).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandWrapper);
+}
+```
+
+### Request body
+
+```json
+{
+  "categoryName": "Sub-Standard",
+  "description": "31-60 days past due",
+  "minAge": 31,
+  "maxAge": 60
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `categoryName` | string | yes | Unique across the table. |
+| `description` | string | no | Free-text. |
+| `minAge` | int | yes | Inclusive lower bound (days past due). |
+| `maxAge` | int | yes | Inclusive upper bound. Must be ≥ `minAge`. |
+
+`minAge`/`maxAge` ranges across categories cannot overlap — the validator enforces a contiguous, non-overlapping sequence.
+
+### Response
+
+```json
+{ "resourceId": 2 }
+```
+
+## `PUT /v1/provisioningcategory/{categoryId}`
+
+### Request body
+
+```json
+{
+  "categoryName": "Sub-Standard (Watch)",
+  "description": "31-90 days past due",
+  "minAge": 31,
+  "maxAge": 90
+}
+```
+
+### Response
+
+```json
+{
+  "resourceId": 2,
+  "changes": {
+    "categoryName": "Sub-Standard (Watch)",
+    "maxAge": 90
+  }
+}
+```
+
+## `DELETE /v1/provisioningcategory/{categoryId}`
+
+```json
+{ "resourceId": 2 }
+```
+
+The handler refuses deletion if at least one row in `m_loanproduct_provisioning_mapping` references this category.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.provisioningcategory.categoryName.cannot.be.blank` | Missing name. |
+| 400 | `error.msg.provisioningcategory.minAge.greater.than.maxAge` | Range invalid. |
+| 400 | `error.msg.provisioningcategory.overlap` | Ranges overlap with an existing category. |
+| 404 | `error.msg.provisioningcategory.id.invalid` | Unknown id. |
+| 409 | `error.msg.provisioningcategory.in.use` | At least one provisioning criteria still references it. |
+
+## See also
+
+- [Organisation → Provisioning](/organisation/provisioning) for the days-overdue bucketing model.
+- [Provisioning criteria API](/api/provisioning-criteria) — categories are referenced from each criterion.
+- [Provisioning entries API](/api/provisioning-entries) — generated entries roll up loan balances per category.

@@ -1,0 +1,155 @@
+---
+title: "Loan schedule — Variable installment exceptions and previews"
+sidebarTitle: "Loan schedule"
+description: "Apache Fineract /v1/loans/{loanId}/schedule — calculate a variable-installment schedule preview, add schedule variations, or delete them."
+---
+
+Some loan products allow **variable installments** — installments whose due-date or
+amount can be edited by the operator before the loan disburses. This resource is the
+write-side for that feature: preview the schedule that would result from a set of
+variations, post the variations as exceptions, or drop them. The classic loan-application
+schedule preview (no variations) lives on
+[`POST /v1/loans?command=calculateLoanSchedule`](/api/loans).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Officer
+    participant API as LoanScheduleApiResource
+    participant CalcSvc as LoanScheduleCalculationPlatformService
+    participant CmdSvc as PortfolioCommandSourceWritePlatformService
+    Officer->>API: POST /v1/loans/1/schedule?command=calculateLoanSchedule { exceptions[] }
+    API->>CalcSvc: generateLoanScheduleForVariableInstallmentRequest(1, body)
+    CalcSvc-->>Officer: 200 OK { LoanScheduleData }
+    Officer->>API: POST /v1/loans/1/schedule?command=addVariations { exceptions[] }
+    API->>CmdSvc: createScheduleExceptions(1)
+    CmdSvc-->>Officer: 200 OK { resourceId: 1 }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-loan/.../portfolio/loanaccount/api/LoanScheduleApiResource.java` | fineract-loan |
+| `fineract-loan/.../portfolio/loanaccount/api/LoanScheduleApiResourceSwagger.java` | fineract-loan |
+| `fineract-loan/.../portfolio/loanaccount/loanschedule/service/LoanScheduleCalculationPlatformService.java` | fineract-loan |
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.LoanScheduleApiResource`,
+`@Path("/v1/loans/{loanId}/schedule")`, `@Tag(name = "Loan Rescheduling")`. Permission
+resource: `LOAN`.
+
+## Endpoint map
+
+| Method | Path | `command` | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- | --- |
+| POST | `/v1/loans/{loanId}/schedule` | `calculateLoanSchedule` | `calculateLoanScheduleOrSubmitVariableSchedule` | `READ_LOAN` | Preview, body-only — no command is logged |
+| POST | `/v1/loans/{loanId}/schedule` | `addVariations` | (same handler) | `UPDATE_LOAN` | Persists exceptions; sub-resource = variations |
+| POST | `/v1/loans/{loanId}/schedule` | `deleteVariations` | (same handler) | `UPDATE_LOAN` | Body ignored |
+
+## Preview a variable-installment schedule
+
+```
+POST /v1/loans/{loanId}/schedule?command=calculateLoanSchedule
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "exceptions": {
+    "modifiedinstallments": [
+      {
+        "dueDate": "01 May 2024",
+        "installmentAmount": 200.00
+      }
+    ],
+    "newinstallments": [
+      {
+        "dueDate": "01 December 2024",
+        "principal": 500.00,
+        "installmentAmount": 510.00
+      }
+    ],
+    "deletedinstallments": [
+      { "dueDate": "01 June 2024" }
+    ]
+  }
+}
+```
+
+The handler calls `LoanScheduleCalculationPlatformService.generateLoanScheduleForVariableInstallmentRequest(loanId, body)`
+and returns the recomputed `LoanScheduleData` — period-by-period principal, interest,
+fees, due dates, balances. No command is logged; this is a pure preview.
+
+```json
+{
+  "currency": { "code": "USD", "decimalPlaces": 2 },
+  "loanTermInDays": 366,
+  "totalPrincipalDisbursed": 100000,
+  "totalRepaymentExpected": 113471.52,
+  "periods": [
+    {
+      "period": 1,
+      "dueDate": "[2024,5,1]",
+      "principalDue": 200.00,
+      "interestDue": 12.34,
+      "totalDueForPeriod": 212.34,
+      "totalOutstandingForPeriod": 212.34
+    }
+  ]
+}
+```
+
+## Add variations
+
+```
+POST /v1/loans/{loanId}/schedule?command=addVariations
+```
+
+Body has the same `exceptions` block. The handler dispatches the
+`createScheduleExceptions(loanId)` command which persists the variations as
+`LoanTermVariation` rows of type *insert installment / delete installment / modify
+installment*. The schedule is recomputed on the loan and re-serialised on next read.
+
+Response (`PostLoansLoanIdScheduleResponse`):
+
+```json
+{
+  "loanId": 1,
+  "resourceId": 1
+}
+```
+
+## Delete variations
+
+```
+POST /v1/loans/{loanId}/schedule?command=deleteVariations
+```
+
+No body. The handler dispatches `deleteScheduleExceptions(loanId)` which drops all
+pending installment-level variations and reverts the loan schedule to the base product
+rules.
+
+## Command verbs
+
+| `command` | What it does | Body |
+| --- | --- | --- |
+| `calculateLoanSchedule` | Preview — returns `LoanScheduleData`; no command is logged | required |
+| `addVariations` | Persist exceptions and recompute the schedule | required |
+| `deleteVariations` | Remove all installment-level exceptions | ignored |
+
+Any other `command` value falls through to a null `CommandWrapper` and surfaces as a
+`PlatformDataIntegrityException`.
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 400 | `error.msg.loan.product.does.not.allow.variable.installments` | Underlying product has `allowVariableInstallments=false` |
+| 403 | `error.msg.permission.denied` | Missing `LOAN` permission |
+| 404 | `error.msg.loan.id.invalid` | Unknown loanId |
+| 409 | `error.msg.loan.term.variation.…` | Date / amount validation on a single variation |
+
+## See also
+
+- Repayment schedule overview: [/loans/repayment-schedule](/loans/repayment-schedule)
+- Reschedule (post-disbursal): [/api/reschedule-loans](/api/reschedule-loans)
+- Application-side schedule preview: [/api/loans](/api/loans) (`?command=calculateLoanSchedule`)
+- Data model: [/models/loan-schedule-entities](/models/loan-schedule-entities)

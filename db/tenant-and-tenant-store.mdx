@@ -1,0 +1,345 @@
+---
+title: "Tenant-Store and Per-Tenant Schemas"
+sidebarTitle: "Tenant & tenant-store"
+description: "Schema reference: the tenant-store routing DB (tenant_server_connections, tenants, timezones), how it has evolved from Mifos X's m_tenants pattern, and the per-tenant schema dump in fineract-db/mifospltaform-tenants-first-time-install.sql."
+---
+
+This page is the schema-level reference for the **two databases Fineract talks to at runtime**.
+The first — the *tenant-store* — is tiny: three tables, one per cluster of organisations the
+instance serves. The second — the *per-tenant business DB* — is enormous: ~830 tables for the
+loan portfolio, savings, accounting, jobs, audit, scheduler, COB locks and everything else.
+
+The current schemas are defined by the Liquibase changelogs documented in
+[Liquibase changelogs](/db/liquibase-changelogs). This page focuses on **what the tables look
+like** column-by-column, with the live `0001_initial_schema.xml` files as the source of truth.
+
+## tenant-store DB — three tables
+
+Spawned by `tenant-store/parts/0001_initial_schema.xml` (3 `createTable` + 2 `createIndex` + 2
+`addForeignKeyConstraint` changesets) and seeded by `0002_initial_data.xml`. The schema name is
+conventionally `fineract_tenants`; the JDBC user only needs access to this database.
+
+### `tenant_server_connections`
+
+The physical-connection details. Every tenant has at least one row here. Read-write and
+read-only routing are split across two FKs from `tenants` so the same physical server can be
+referenced from both.
+
+```xml
+<changeSet author="fineract" id="1">
+    <createTable tableName="tenant_server_connections">
+        <column autoIncrement="true" name="id" type="BIGINT">
+            <constraints nullable="false" primaryKey="true"/>
+        </column>
+        <column defaultValue="localhost" name="schema_server" type="VARCHAR(100)">
+            <constraints nullable="false"/>
+        </column>
+        <column name="schema_name" type="VARCHAR(100)">
+            <constraints nullable="false"/>
+        </column>
+        <column defaultValue="3306" name="schema_server_port" type="VARCHAR(10)">
+            <constraints nullable="false"/>
+        </column>
+        <column defaultValue="root"  name="schema_username" type="VARCHAR(100)"/>
+        <column defaultValue="mysql" name="schema_password" type="VARCHAR(100)"/>
+        <column defaultValueNumeric="1" name="auto_update" type="TINYINT"/>
+        <column defaultValueNumeric="5"     name="pool_initial_size"  type="INT"/>
+        <column defaultValueNumeric="30000" name="pool_validation_interval" type="INT"/>
+        <column defaultValueNumeric="1"     name="pool_remove_abandoned" type="TINYINT"/>
+        <column defaultValueNumeric="60"    name="pool_remove_abandoned_timeout" type="INT"/>
+        <column defaultValueNumeric="1"     name="pool_log_abandoned" type="TINYINT"/>
+        <column defaultValueNumeric="50"    name="pool_abandon_when_percentage_full" type="INT"/>
+        <column defaultValueNumeric="1"     name="pool_test_on_borrow" type="TINYINT"/>
+        <column defaultValueNumeric="40"    name="pool_max_active" type="INT"/>
+        <column defaultValueNumeric="20"    name="pool_min_idle" type="INT"/>
+        <column defaultValueNumeric="10"    name="pool_max_idle" type="INT"/>
+        <column defaultValueNumeric="60"    name="pool_suspect_timeout" type="INT"/>
+        <column defaultValueNumeric="34000" name="pool_time_between_eviction_runs_millis" type="INT"/>
+        <column defaultValueNumeric="60000" name="pool_min_evictable_idle_time_millis" type="INT"/>
+        <column defaultValueNumeric="0"     name="deadlock_max_retries" type="INT"/>
+        <column defaultValueNumeric="1"     name="deadlock_max_retry_interval" type="INT"/>
+        <column name="schema_connection_parameters" type="TEXT"/>
+    </createTable>
+</changeSet>
+```
+
+| Column                                  | Type            | Meaning                                                          |
+|-----------------------------------------|-----------------|------------------------------------------------------------------|
+| `id`                                    | `BIGINT` PK     |                                                                  |
+| `schema_server`                         | `VARCHAR(100)`  | hostname / IP of the database server                             |
+| `schema_server_port`                    | `VARCHAR(10)`   | port                                                             |
+| `schema_name`                           | `VARCHAR(100)`  | per-tenant database name (`mifostenant-default`, etc.)           |
+| `schema_username` / `schema_password`   | `VARCHAR(100)`  | credentials — encrypted in place by `tenant-store/parts/0007_encrypt_existing_tenant_passwords.xml` |
+| `auto_update`                           | `TINYINT`       | run Liquibase on this tenant at boot                             |
+| `pool_*`                                | `INT`/`TINYINT` | Hikari (originally Tomcat-jdbc) pool tuning knobs                |
+| `deadlock_max_retries`                  | `INT`           | wraps statement execution in a retry loop on `Deadlock detected` |
+| `deadlock_max_retry_interval`           | `INT`           | seconds between retries                                          |
+| `schema_connection_parameters`          | `TEXT`          | extra JDBC URL query string (`?useSSL=...`)                      |
+
+Later parts add JDBC-URL columns:
+
+- `parts/0004_readonly_database_connection.xml` — duplicates every field with a `readonly_`
+  prefix so a separate read-replica pool can be configured.
+- `parts/0005_jdbc_connection_string.xml` — adds `jdbc_url` and `readonly_jdbc_url`, allowing the
+  whole URL to be supplied verbatim instead of computing it from host/port/db.
+- `parts/0006_drop_retry_parameter_columns.xml` — drops the deadlock retry knobs in favour of
+  driver-level retry config.
+
+### `tenants`
+
+The directory of tenant identifiers and their FK pointers to one or two connection rows.
+
+```xml
+<changeSet author="fineract" id="2">
+    <createTable tableName="tenants">
+        <column autoIncrement="true" name="id" type="BIGINT">
+            <constraints nullable="false" primaryKey="true"/>
+        </column>
+        <column name="identifier" type="VARCHAR(100)">
+            <constraints nullable="false" unique="true"/>
+        </column>
+        <column name="name"        type="VARCHAR(100)"><constraints nullable="false"/></column>
+        <column name="timezone_id" type="VARCHAR(100)"><constraints nullable="false"/></column>
+        <column defaultValueComputed="NULL" name="country_id" type="INT"/>
+        <column defaultValueComputed="NULL" name="joined_date" type="date"/>
+        <column defaultValueComputed="NULL" name="created_date" type="datetime"/>
+        <column defaultValueComputed="NULL" name="lastmodified_date" type="datetime"/>
+        <column name="oltp_id"   type="BIGINT"><constraints nullable="false"/></column>
+        <column name="report_id" type="BIGINT"><constraints nullable="false"/></column>
+    </createTable>
+</changeSet>
+
+<changeSet author="fineract" id="6">
+    <addForeignKeyConstraint baseColumnNames="oltp_id"   baseTableName="tenants"
+        constraintName="fk_oltp_id"   referencedColumnNames="id"
+        referencedTableName="tenant_server_connections"/>
+</changeSet>
+<changeSet author="fineract" id="7">
+    <addForeignKeyConstraint baseColumnNames="report_id" baseTableName="tenants"
+        constraintName="fk_report_id" referencedColumnNames="id"
+        referencedTableName="tenant_server_connections"/>
+</changeSet>
+```
+
+The `identifier` column is the **value of the `Fineract-Platform-TenantId` HTTP header**. The
+`oltp_id` FK points at the OLTP (transactional) connection used for the per-request data source;
+`report_id` points at a (potentially different) connection used by the Pentaho reporting stack.
+Many installs set them equal.
+
+`timezone_id` (`Asia/Kolkata`, `Europe/London`) is the tenant's business-day timezone — used by
+the business-date subsystem and by every report that joins to `timezones`.
+
+### `timezones`
+
+A static reference table seeded from `parts/0002_initial_data.xml` with the standard IANA
+timezones, ~415 rows ranging from `Europe/Andorra` to `Africa/Harare`. Pure data;
+`tenants.timezone_id` joins to `timezones.timezonename` (not to `id`).
+
+### Seed data
+
+`tenant-store/parts/0002_initial_data.xml` inserts a default tenant pointing at
+`mifostenant-default` so a brand-new install can boot without manual SQL:
+
+```xml
+<insert tableName="tenant_server_connections">
+    <column name="schema_name" value="mifostenant-default"/>
+    ...
+</insert>
+<insert tableName="tenants">
+    <column name="identifier" value="default"/>
+    <column name="name" value="Default Demo"/>
+    <column name="timezone_id" value="Asia/Kolkata"/>
+    <column name="oltp_id" valueNumeric="1"/>
+    <column name="report_id" valueNumeric="1"/>
+</insert>
+```
+
+### Diagram
+
+```mermaid
+erDiagram
+    tenants ||--o| tenant_server_connections : "oltp_id"
+    tenants ||--o| tenant_server_connections : "report_id"
+    tenants {
+        BIGINT id PK
+        VARCHAR identifier "header value"
+        VARCHAR name
+        VARCHAR timezone_id
+        INT country_id
+        DATE joined_date
+        BIGINT oltp_id FK
+        BIGINT report_id FK
+    }
+    tenant_server_connections {
+        BIGINT id PK
+        VARCHAR schema_server
+        VARCHAR schema_server_port
+        VARCHAR schema_name
+        VARCHAR schema_username
+        VARCHAR schema_password
+        TINYINT auto_update
+        INT pool_max_active
+        TEXT schema_connection_parameters
+    }
+    timezones {
+        INT id PK
+        VARCHAR country_code
+        VARCHAR timezonename
+    }
+```
+
+## How tenants is referenced at runtime
+
+The Java mapping for those columns lives in `fineract-core` (see
+[Multi-tenancy](/core/multi-tenancy) for the full walk-through):
+
+```java
+public class FineractPlatformTenant implements Serializable {
+    private final Long id;
+    private final String tenantIdentifier;       // tenants.identifier
+    private final String name;                   // tenants.name
+    private final String timezoneId;             // tenants.timezone_id
+    private final FineractPlatformTenantConnection connection;
+}
+```
+
+`JdbcTenantDetailsService` joins `tenants` to `tenant_server_connections` once at boot, holds the
+result in a `ConcurrentHashMap<String, FineractPlatformTenant>` keyed on `identifier`, and serves
+every subsequent request from memory. There is *no* per-request hit against the tenant-store.
+
+## per-tenant schema — overview
+
+The per-tenant schema is created by:
+
+1. `tenant/parts/0001_initial_schema.xml` (834 changeSets — the entire base schema as of the
+   Flyway-to-Liquibase migration cut-over).
+2. `tenant/parts/0002_initial_data.xml` (reference codes, currencies, jobs, default permissions).
+3. `tenant/parts/0003..0229_*.xml` (incremental changes, see
+   [Liquibase changelogs](/db/liquibase-changelogs)).
+4. Each module's `module-changelog-master.xml`.
+5. `tenant/final-changelog-tenant.xml` → `parts/0146_add_final_constraints.xml`.
+
+The on-disk artefact in `fineract-db/mifospltaform-tenants-first-time-install.sql` is a **MySQL
+dump from 2014** that captures what the tenant-store looked like just before the Liquibase split.
+It is no longer the source of truth — Liquibase is — but it is still shipped as:
+
+- a reference for what minimal hand-rolled DDL looks like, and
+- a starter file for institutions migrating from Mifos X 1.30 who want to bring their
+  `fineract_tenants` data forward.
+
+The file is 160 lines and creates four tables, in this order:
+
+| Object              | Notes                                                                 |
+|---------------------|-----------------------------------------------------------------------|
+| `schema_version`    | The Flyway tracking table — pre-Liquibase. Two rows marking `V1` and `V2` as applied. |
+| `tenants`           | Wide single-table version: includes `schema_server`, `schema_username`, `schema_password`, the full pool tuning columns inline (no FK to a separate `tenant_server_connections`). |
+| `timezones`         | Same IANA reference data as the modern Liquibase schema, ~415 rows.   |
+
+The wide `tenants` definition is interesting because it is **what the schema looked like before
+read-replica support was added**:
+
+```sql
+CREATE TABLE `tenants` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `identifier` varchar(100) NOT NULL,
+  `name` varchar(100) NOT NULL,
+  `schema_name` varchar(100) NOT NULL,
+  `timezone_id` varchar(100) NOT NULL,
+  `country_id` INT DEFAULT NULL,
+  `joined_date` date DEFAULT NULL,
+  `created_date` datetime DEFAULT NULL,
+  `lastmodified_date` datetime DEFAULT NULL,
+  `schema_server` varchar(100) NOT NULL DEFAULT 'localhost',
+  `schema_server_port` varchar(10) NOT NULL DEFAULT '3306',
+  `schema_connection_parameters` text DEFAULT NULL,
+  `schema_username` varchar(100) NOT NULL DEFAULT 'root',
+  `schema_password` varchar(100) NOT NULL DEFAULT 'mysql',
+  `auto_update` tinyint NOT NULL DEFAULT '1',
+  `pool_initial_size` INT DEFAULT 5,
+  `pool_validation_interval` INT DEFAULT 30000,
+  `pool_remove_abandoned` tinyint DEFAULT 1,
+  `pool_remove_abandoned_timeout` INT DEFAULT 60,
+  `pool_log_abandoned` tinyint DEFAULT 1,
+  `pool_abandon_when_percentage_full` INT DEFAULT 50,
+  `pool_test_on_borrow` tinyint DEFAULT 1,
+  `pool_max_active` INT DEFAULT 40,
+  `pool_min_idle` INT DEFAULT 20,
+  `pool_max_idle` INT DEFAULT 10,
+  `pool_suspect_timeout` INT DEFAULT 60,
+  `pool_time_between_eviction_runs_millis` INT DEFAULT 34000,
+  `pool_min_evictable_idle_time_millis` INT DEFAULT 60000,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB AUTO_INCREMENT=9 DEFAULT CHARSET=UTF8MB4;
+```
+
+The seed row matches what modern Liquibase writes (with `Asia/Kolkata` and `mifostenant-default`).
+
+## Adding a new tenant
+
+<Steps>
+  <Step title="Create the empty per-tenant database">
+    On the database server, run `CREATE DATABASE mifostenant-acme;` (MySQL) or `CREATE SCHEMA
+    mifostenant-acme;` (PostgreSQL).
+  </Step>
+  <Step title="Insert the connection details">
+    ```sql
+    USE fineract_tenants;
+
+    INSERT INTO tenant_server_connections
+        (schema_server, schema_server_port, schema_name,
+         schema_username, schema_password, auto_update)
+    VALUES ('db.internal', '3306', 'mifostenant-acme',
+            'fineract_acme', '<encrypted-pw>', 1);
+
+    SET @cid = LAST_INSERT_ID();
+
+    INSERT INTO tenants
+        (identifier, name, timezone_id, oltp_id, report_id)
+    VALUES ('acme', 'ACME Microfinance', 'Africa/Nairobi', @cid, @cid);
+    ```
+    The password column needs to be pre-encrypted with the same algorithm Liquibase used for
+    `parts/0007_encrypt_existing_tenant_passwords.xml`.
+  </Step>
+  <Step title="Restart (or refresh)">
+    `JdbcTenantDetailsService` caches at boot; restart the JVM (or call the tenants admin endpoint
+    that triggers a re-read). On the next request that carries
+    `Fineract-Platform-TenantId: acme`, `RoutingDataSource` will open a pool and Liquibase will
+    apply every changelog under `tenant_db AND !initial_switch` to the new database.
+  </Step>
+  <Step title="Seed reference data">
+    The tenant boots with only the schema; you usually run the institution-specific code values,
+    funds, offices etc. via the standard portfolio APIs. Some installs ship a startup SQL pack —
+    `fineract-db/multi-tenant-demo-backups/<flavour>` shows the convention.
+  </Step>
+</Steps>
+
+## Encryption and security
+
+`parts/0007_encrypt_existing_tenant_passwords.xml`, `0008_encrypt_existing_ro_tenant_passwords.xml`
+and `0009_set_and_encrypt_ro_if_not_exists.xml` reach into the runtime via a Liquibase
+`customChange` callback that:
+
+1. Loads the configured encryption key (see [Encryption & keystore](/security/encryption-and-keystore)).
+2. Decrypts → re-encrypts each `schema_password` / `readonly_schema_password` row in place.
+3. Marks the migration as completed.
+
+The cipher used is AES; the key is set via the `fineract.tenant.encryption.password` system
+property or environment variable. Operators rotating the key need to roll a fresh changelog that
+applies the new key to existing rows.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="DB overview" icon="database" href="/db/overview">
+    The big-picture two-database model and how Liquibase fits in.
+  </Card>
+  <Card title="Liquibase changelogs" icon="layer-group" href="/db/liquibase-changelogs">
+    Where the tables on this page are actually defined and evolved.
+  </Card>
+  <Card title="Multi-tenancy" icon="layer-group" href="/core/multi-tenancy">
+    Runtime walk-through: `Fineract-Platform-TenantId` → `RoutingDataSource` → per-tenant pool.
+  </Card>
+  <Card title="Legacy schema" icon="box-archive" href="/db/legacy-schema">
+    `fineract-db/old-schema-files/` and the demo backups — what's there and when to use them.
+  </Card>
+</CardGroup>

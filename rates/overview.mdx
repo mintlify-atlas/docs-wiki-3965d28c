@@ -1,0 +1,271 @@
+---
+title: "Rates subsystem overview"
+description: "Two unrelated 'rate' concepts in Fineract — the flat Rate add-on and the FloatingRate / FloatingRatePeriod indexing for loans."
+---
+
+Fineract uses the word "rate" in two distinct ways that have separate code paths and separate database
+tables. Both apply only to loans today. Knowing which one a feature uses is the first step in tracing the
+code:
+
+<CardGroup cols={2}>
+  <Card title="Rate (m_rate)" icon="tag">
+    A flat, named **add-on percentage** that lives on `m_rate`. Configured per loan product and added on top
+    of the regular interest. Owns the small `Rate` aggregate in `fineract-core` and the
+    `RateApiResource` REST surface in `fineract-provider`.
+  </Card>
+  <Card title="FloatingRate (m_floating_rates)" icon="chart-line">
+    A **time-indexed reference rate** with periods. Used by loan products configured with
+    `interestRecalculationEnabled` and `isLinkedToFloatingInterestRates = true`. Owns the
+    `fineract-rates` module and `FloatingRatesApiResource`.
+  </Card>
+</CardGroup>
+
+The two systems do not share entities, validators or services. They both happen to be exposed under
+`/v1/rates` and `/v1/floatingrates`.
+
+## Module shape
+
+```
+fineract-rates/
+└── src/main/java/org/apache/fineract/portfolio/floatingrates/
+    ├── api/             FloatingRatesApiResource + Swagger schemas
+    ├── data/            FloatingRateData, FloatingRatePeriodData, FloatingRateDTO,
+    │                    FloatingRateRequest, FloatingRatePeriodRequest, InterestRatePeriodData
+    ├── domain/          FloatingRate, FloatingRatePeriod, repository + wrapper
+    ├── exception/       FloatingRateNotFoundException, FloatingRatePeriodNotFoundException, …
+    ├── handler/         CreateFloatingRateCommandHandler, UpdateFloatingRateCommandHandler
+    ├── serialization/   FloatingRateDataValidator
+    ├── service/         FloatingRatesReadPlatformService + impl, WritePlatformService + impl
+    └── starter/         Spring auto-configuration
+
+fineract-core/.../portfolio/rate/
+    ├── data/RateData.java
+    └── domain/Rate.java + RateAppliesTo.java
+
+fineract-provider/.../portfolio/rate/
+    ├── api/             RateApiResource, RateRequest, RateApiConstants
+    ├── domain/          RateRepository, RateRepositoryWrapper
+    ├── exception/       RateAlreadyExistException, RateNotFoundException
+    ├── handler/         CreateRateCommandHandler, UpdateRateCommandHandler
+    ├── serialization/   RateDefinitionCommandFromApiJsonDeserializer
+    ├── service/         RateAssembler, RateEnumerations, RateReadService, RateWriteService
+    └── starter/         RateConfiguration
+```
+
+`FloatingRate` is the bigger and newer subsystem. `Rate` is small (one entity, two `int` enums total) and
+lives in `fineract-core` because `LoanProduct` references it.
+
+## `Rate` — the flat add-on
+
+`fineract-core/.../portfolio/rate/domain/Rate.java`:
+
+```java
+@Entity
+@Table(name = "m_rate", uniqueConstraints = { @UniqueConstraint(columnNames = { "name" }, name = "name") })
+public class Rate extends AbstractAuditableCustom {
+
+    @Column(name = "name", length = 250, unique = true)
+    private String name;
+
+    @Column(name = "percentage", scale = 10, precision = 2, nullable = false)
+    private BigDecimal percentage;
+
+    @Column(name = "product_apply", length = 100)
+    private Integer productApply;
+
+    @Column(name = "active", nullable = false)
+    private boolean active;
+
+    @ManyToOne
+    @JoinColumn(name = "approve_user", nullable = true)
+    private AppUser approveUser;
+}
+```
+
+Columns:
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `name` | `name` | `String(250)` unique | E.g. "VAT-on-interest", "DST", "Rate Bonus 0.5". |
+| `percentage` | `percentage` | `BigDecimal(2,10)` | The flat percentage. |
+| `product_apply` | `productApply` | `Integer` | `RateAppliesTo` ordinal — today only `LOAN`. |
+| `active` | `active` | `boolean` | Inactive rates cannot be attached to products. |
+| `approve_user` | `approveUser` | `@ManyToOne AppUser` | The user who approved the rate. |
+
+`RateAppliesTo` is tiny:
+
+```java
+public enum RateAppliesTo {
+    INVALID(0, "rateAppliesTo.invalid"),
+    LOAN(1,    "rateAppliesTo.loan");
+
+    public static Object[] validValues() {
+        return new Object[] { LOAN.getValue() };
+    }
+}
+```
+
+### Where `Rate` plugs in
+
+`LoanProduct` references rates via a `m_product_loan_rate` join table, and `Loan` carries an inherited
+`Collection<Rate> rates`. The rates contribute their `percentage` to the per-installment fee
+computation on top of interest. The pre-computation happens in `LoanScheduleAssembler`, and the runtime
+posting happens in `LoanWritePlatformServiceJpaRepositoryImpl` while building `LoanRepaymentScheduleInstallment`
+rows.
+
+### `RateApiResource` — `/v1/rates`
+
+```java
+@Path("/v1/rates")
+@Component
+@Tag(name = "Rate", description = "")
+public class RateApiResource {
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "RATE";
+```
+
+| Method | Path | Operation id | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/v1/rates` | `retrieveAllRates` | List all rates. |
+| `GET` | `/v1/rates/{rateId}` | `retrieveOneRate` | Single rate. |
+| `POST` | `/v1/rates` | `createRate` | Create a rate. |
+| `PUT` | `/v1/rates/{rateId}` | `updateRate` | Update a rate. |
+
+The `RateRequest` body is tiny:
+
+```java
+// RateRequest.java (RateApiResource POST/PUT body)
+private String     name;
+private BigDecimal percentage;
+private Integer    productApply;
+private Boolean    active;
+```
+
+`RateDefinitionCommandFromApiJsonDeserializer` enforces `productApply ∈ RateAppliesTo.validValues()` and
+unique `name`. No `DELETE` is exposed — the `active = false` flag is used to retire a rate. The handlers
+`CreateRateCommandHandler` and `UpdateRateCommandHandler` dispatch to `RateWriteServiceImpl`, which calls
+`Rate.update(...)` from `Rate.java`. `RateReadServiceImpl` is JDBC-backed and uses `RateData`.
+
+## `FloatingRate` — the indexed reference
+
+`fineract-rates/.../domain/FloatingRate.java`:
+
+```java
+@Entity
+@Table(name = "m_floating_rates",
+       uniqueConstraints = { @UniqueConstraint(columnNames = { "name" }, name = "unq_name") })
+public class FloatingRate extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @Column(name = "name", length = 200, unique = true, nullable = false)
+    private String name;
+
+    @Column(name = "is_base_lending_rate", nullable = false)
+    private boolean isBaseLendingRate;
+
+    @Column(name = "is_active", nullable = false)
+    private boolean isActive;
+
+    @OrderBy(value = "fromDate,id")
+    @OneToMany(cascade = CascadeType.ALL, mappedBy = "floatingRate",
+               orphanRemoval = true, fetch = FetchType.EAGER)
+    private List<FloatingRatePeriod> floatingRatePeriods;
+```
+
+It owns a list of **periods**, each with an effective date and a percentage. At runtime the loan schedule
+generator (`LoanScheduleAssembler`, the `interestRecalculation` machinery in `fineract-loan`) walks the
+periods to produce a per-installment effective rate.
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `name` | `name` | `String(200)` unique | E.g. "USD LIBOR", "Base lending rate". |
+| `is_base_lending_rate` | `isBaseLendingRate` | `boolean` | Only **one** rate can be base lending; the rest reference it via the period's `isDifferentialToBaseLendingRate` flag. |
+| `is_active` | `isActive` | `boolean` | Inactive rates can't be picked when assembling a loan product. |
+| (children) | `floatingRatePeriods` | `List<FloatingRatePeriod>` | Cascade ALL, orphan removal, eager. Ordered by `fromDate, id`. |
+
+### Where `FloatingRate` plugs in
+
+`LoanProduct.floatingRates` (`LoanProductFloatingRates` aggregate, `m_product_loan_floating_rates`) references
+one `FloatingRate`. Each loan instance that inherits a floating product carries a `LoanFloatingInterestRate`
+projection.
+
+The runtime read-path is `FloatingRateDTO` — a value object built at schedule-generation time:
+
+```
+FloatingRate + FloatingRateDTO  ─►  List<InterestRatePeriodData>
+                                     │
+                                     └─►  consumed by ScheduleGenerator
+```
+
+`FloatingRateDTO` carries the base lending rate (resolved by walking the configured base-rate `FloatingRate`)
+plus per-product modifiers (`differentialOverBase`, floor, ceiling, min/max age, etc.). See
+[Loans → Interest recalculation](/loans/interest-recalculation) for how it interacts with rescheduling.
+
+### `FloatingRatesApiResource` — `/v1/floatingrates`
+
+| Method | Path | Operation id | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/v1/floatingrates` | `retrieveAllFloatingRates` | List. |
+| `GET` | `/v1/floatingrates/{floatingRateId}` | `retrieveOneFloatingRate` | Single rate with its period list. |
+| `POST` | `/v1/floatingrates` | `createFloatingRate` | Create. |
+| `PUT` | `/v1/floatingrates/{floatingRateId}` | `updateFloatingRate` | Update; past periods are immutable. |
+
+See [Floating rates](/rates/floating-rates) for the full entity model and API.
+
+## Why two systems?
+
+The `Rate` aggregate predates the introduction of floating-interest loans. It is essentially a flat
+"compliance fee" lookup — useful for things like a fixed surcharge that needs to be split out of interest
+for tax purposes. The `FloatingRate` aggregate was added later to support market-indexed interest with a
+full audit trail of rate moves.
+
+Roughly:
+
+| | `Rate` | `FloatingRate` |
+| --- | --- | --- |
+| Module | `fineract-core` + `fineract-provider` | `fineract-rates` |
+| Table | `m_rate` | `m_floating_rates`, `m_floating_rates_periods` |
+| Granularity | One scalar percentage | Per-period percentages, ordered by date |
+| Used by | `LoanProduct.rates`, `Loan.rates` | `LoanProduct.floatingRates`, loan interest recalculation |
+| API | `/v1/rates` | `/v1/floatingrates` |
+| Active toggle | `Rate.active` | `FloatingRate.isActive` + per-period `isActive` |
+| Time travel | No | Yes (via period list + history) |
+
+## Aggregate map
+
+```mermaid
+graph TD
+    LP[LoanProduct]
+    LP -->|m_product_loan_rate| R[Rate<br/>m_rate]
+    LP -->|product_floating_rates| LPFR[LoanProductFloatingRates]
+    LPFR --> FR[FloatingRate<br/>m_floating_rates]
+    FR -->|@OneToMany| FRP[FloatingRatePeriod<br/>m_floating_rates_periods]
+    L[Loan]
+    L -->|m_loan_rate| R
+    L -->|LoanFloatingInterestRate| FR
+    R -->|approve_user| AU[AppUser]
+```
+
+## Permissions
+
+| Permission | Resource |
+| --- | --- |
+| `READ_RATE`, `CREATE_RATE`, `UPDATE_RATE` (+ `_CHECKER`) | `m_rate` |
+| `READ_FLOATINGRATE`, `CREATE_FLOATINGRATE`, `UPDATE_FLOATINGRATE` (+ `_CHECKER`) | `m_floating_rates` |
+
+`RateApiResource` validates `RATE`, `FloatingRatesApiResource` validates `FLOATINGRATE`.
+
+## Related reading
+
+<CardGroup cols={2}>
+  <Card title="Floating rates" href="/rates/floating-rates">
+    `FloatingRate` + `FloatingRatePeriod` entities, the full API, and the validator.
+  </Card>
+  <Card title="Loans → Interest recalculation" href="/loans/interest-recalculation">
+    Where `FloatingRateDTO` enters the schedule generator.
+  </Card>
+  <Card title="Loans → Loan products" href="/loans/loan-products">
+    How a product opts into floating interest or attaches a flat `Rate`.
+  </Card>
+  <Card title="Charges overview" href="/charges/overview">
+    Charges sit alongside rates as the other "add-on" to loan interest.
+  </Card>
+</CardGroup>

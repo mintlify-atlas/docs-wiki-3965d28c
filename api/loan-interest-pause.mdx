@@ -1,0 +1,141 @@
+---
+title: "Loan interest pause — Suspend interest accrual for a date window"
+sidebarTitle: "Interest pause"
+description: "Apache Fineract /v1/loans/{loanId}/interest-pauses — create, read, update, and delete interest-pause periods that halt interest accrual on a loan."
+---
+
+An **interest pause** is a date window during which the loan engine does not accrue
+interest. Use it to model regulator-mandated forbearance, customer hardship, or product
+features such as "interest free first month". Each pause is stored as a
+`LoanTermVariation` of type interest pause; multiple pauses can coexist on a single loan
+and are enforced as the schedule re-runs.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Officer
+    participant API as LoanInterestPauseApiResource
+    participant CmdSvc as PortfolioCommandSourceWritePlatformService
+    participant Loan as Loan
+    Officer->>API: POST /v1/loans/1/interest-pauses { startDate, endDate }
+    API->>CmdSvc: createInterestPause(loanId)
+    CmdSvc->>Loan: addInterestPause(startDate, endDate)
+    Loan-->>Officer: CommandProcessingResult { resourceId: variationId }
+    Officer->>API: GET /v1/loans/1/interest-pauses
+    API-->>Officer: 200 OK [ ...InterestPauseResponseDto ]
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-loan/.../portfolio/interestpauses/api/LoanInterestPauseApiResource.java` | fineract-loan |
+| `fineract-loan/.../portfolio/interestpauses/data/InterestPauseRequestDto.java` | fineract-loan |
+| `fineract-loan/.../portfolio/interestpauses/data/InterestPauseResponseDto.java` | fineract-loan |
+
+Class: `org.apache.fineract.portfolio.interestpauses.api.LoanInterestPauseApiResource`,
+`@Path("/v1/loans")`, `@Tag(name = "Loan Interest Pause")`.
+
+Read permission: `LOAN`. Modify permission: `LOAN` (the `MODIFY_RESOURCE_NAME_FOR_PERMISSIONS`
+constant maps to the same `LOAN` resource, so any user with loan modification rights can
+create / update / delete pauses.)
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| POST | `/v1/loans/{loanId}/interest-pauses` | `createInterestPause` | `LOAN` | Returns CommandProcessingResult |
+| POST | `/v1/loans/external-id/{loanExternalId}/interest-pauses` | by ext id | `LOAN` | |
+| GET | `/v1/loans/{loanId}/interest-pauses` | `retrieveInterestPauses` | `LOAN` | All active variations |
+| GET | `/v1/loans/external-id/{loanExternalId}/interest-pauses` | by ext id | `LOAN` | |
+| PUT | `/v1/loans/{loanId}/interest-pauses/{variationId}` | `updateInterestPause` | `LOAN` | Replace start/end of a single pause |
+| PUT | `/v1/loans/external-id/{loanExternalId}/interest-pauses/{variationId}` | by ext id | `LOAN` | |
+| DELETE | `/v1/loans/{loanId}/interest-pauses/{variationId}` | `deleteInterestPause` | `LOAN` | 204 No Content |
+| DELETE | `/v1/loans/external-id/{loanExternalId}/interest-pauses/{variationId}` | by ext id | `LOAN` | |
+
+## Create a pause
+
+```
+POST /v1/loans/{loanId}/interest-pauses
+```
+
+Body (`InterestPauseRequestDto`):
+
+```json
+{
+  "startDate": "2024-01-01",
+  "endDate": "2024-01-11",
+  "dateFormat": "yyyy-MM-dd",
+  "locale": "en"
+}
+```
+
+Response (`CommandProcessingResult`):
+
+```json
+{
+  "officeId": 1,
+  "clientId": 7,
+  "loanId": 1,
+  "resourceId": 42
+}
+```
+
+`resourceId` is the `LoanTermVariation` (variation) id; this is also the `variationId`
+path-parameter used for subsequent update / delete calls.
+
+## Read pauses
+
+```
+GET /v1/loans/{loanId}/interest-pauses
+```
+
+Response is an array of `InterestPauseResponseDto`:
+
+```json
+[
+  {
+    "id": 1,
+    "startDate": "2024-01-01",
+    "endDate": "2024-01-11",
+    "dateFormat": "yyyy-MM-dd",
+    "locale": "en"
+  }
+]
+```
+
+## Update a pause
+
+```
+PUT /v1/loans/{loanId}/interest-pauses/{variationId}
+```
+
+Body is the same `InterestPauseRequestDto`. The update replaces the date window of the
+existing variation; the schedule is recomputed and the next-due interest is recalculated.
+
+## Delete a pause
+
+```
+DELETE /v1/loans/{loanId}/interest-pauses/{variationId}
+```
+
+Returns HTTP 204 No Content. The variation is removed and interest accrues normally
+for that window again — useful when an operator pauses interest in error.
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 400 | `error.msg.interest.pause.dates.invalid` | `endDate < startDate` or overlap with another pause |
+| 403 | `error.msg.permission.denied` | Missing `LOAN` permission |
+| 404 | `error.msg.loan.id.invalid` | Unknown loanId |
+| 404 | `error.msg.loan.term.variation.id.invalid` | Unknown variationId |
+| 409 | `error.msg.loan.status.not.active` | Pause requested on a non-active loan |
+
+## See also
+
+- Loan term variations / reschedule: [/loans/reschedule-and-modifications](/loans/reschedule-and-modifications)
+- Interest recalculation engine: [/loans/interest-recalculation](/loans/interest-recalculation)
+- Delinquency pauses (different concept) — see `delinquency-actions` on
+  [/api/loans](/api/loans)
+- Data model: [/models/loan-entities](/models/loan-entities)

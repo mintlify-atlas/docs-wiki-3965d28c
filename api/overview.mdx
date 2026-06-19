@@ -1,0 +1,137 @@
+---
+title: "API Reference Overview — Base URL, Tenancy, Versioning"
+sidebarTitle: "Overview"
+description: "Apache Fineract REST API anatomy — base URL, /api/v1 prefix, tenant header, content types, authentication and the top-level resource groups served by the platform."
+---
+
+Apache Fineract exposes a single REST surface over Jersey/JAX-RS, mounted underneath the Spring Boot
+servlet context. Every page in this section maps directly back to a `*ApiResource.java` class in
+`fineract-provider/src/main/java/org/apache/fineract/.../api/` — there is no separate spec file,
+the OpenAPI definition is generated from the annotations on those classes at runtime by the
+`io.swagger.v3` integration. This overview page documents the bits that are common to every
+endpoint: where the API lives, how requests are routed, and how multi-tenancy and authentication
+plug in front of the resource methods.
+
+## Request flow
+
+```mermaid
+sequenceDiagram
+    participant C as HTTP client
+    participant T as TenantAwareTomcat
+    participant F as Security filter chain
+    participant J as Jersey (ApplicationPath "/api")
+    participant R as *ApiResource
+    participant CB as Command bus
+    C->>T: POST /fineract-provider/api/v1/clients
+    T->>F: forward request
+    F->>F: read Fineract-Platform-TenantId
+    F->>F: BasicAuth / OAuth2 / 2FA filter
+    F->>J: principal + tenant attached
+    J->>R: dispatch by @Path
+    R->>CB: build CommandWrapper
+    CB-->>R: CommandProcessingResult
+    R-->>C: 200 + JSON body
+```
+
+## Source files
+
+| Concern | File |
+| --- | --- |
+| Servlet context path | `fineract-provider/src/main/resources/application.properties` (`server.servlet.context-path=/fineract-provider`) |
+| JAX-RS application path | `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/jersey/JerseyConfig.java` (`@ApplicationPath("/api")`) |
+| Tenant header filter | `fineract-core` `TenantAwareBasicAuthenticationFilter` |
+| Auth filter chain | `fineract-security` `WebSecurityConfig` |
+
+## Base URL anatomy
+
+The full URL of a Fineract endpoint is composed from three independently configurable parts:
+
+| Segment | Source | Default |
+| --- | --- | --- |
+| Origin | `server.port` + `server.ssl.enabled` in `application.properties` | `https://localhost:8443` |
+| Servlet context path | `FINERACT_SERVER_SERVLET_CONTEXT_PATH` env / `server.servlet.context-path` | `/fineract-provider` |
+| JAX-RS application path | `@ApplicationPath("/api")` on `JerseyConfig` | `/api` |
+| API version | `@Path("/v1/...")` on each resource class | `/v1` |
+
+Concatenated, the default base URL is:
+
+```
+https://localhost:8443/fineract-provider/api/v1
+```
+
+Every endpoint table in the subsequent API pages lists paths relative to that base; for example
+`GET /clients/{clientId}` is reached at
+`https://localhost:8443/fineract-provider/api/v1/clients/1`.
+
+## Required request headers
+
+| Header | Purpose | Required? |
+| --- | --- | --- |
+| `Fineract-Platform-TenantId` | Selects the tenant database (looked up in `fineract_tenants.tenants`). Without it the request is rejected with `401 invalid.tenant.identifier`. | Yes, on every request |
+| `Authorization` | `Basic` token, `Bearer` JWT (OAuth2 profile) or a 2FA access token. | Yes, except `POST /authentication` and OAuth2 token endpoint |
+| `Fineract-Platform-TFA-Token` | Two-factor access token for users whose role does not bypass 2FA. | When 2FA is enabled and required |
+| `Content-Type` | `application/json` for command bodies; `multipart/form-data` for `uploadtemplate`, document upload, image upload. | On POST/PUT |
+| `Accept` | `application/json`; some endpoints also produce `text/csv` (bulk download templates) and `image/*`. | Recommended |
+| `Accept-Language` | Sets the locale used to translate validation error messages. | Optional |
+
+The tenant identifier defaults to `default` on a fresh install — that is the value seeded by the
+`createDB.sh` script and used in the integration tests.
+
+## Top-level resource groups
+
+| Group | Base path | Primary resource class |
+| --- | --- | --- |
+| Authentication & users | `/v1/authentication`, `/v1/twofactor`, `/v1/userdetails` | `AuthenticationApiResource`, `TwoFactorApiResource`, `UserDetailsApiResource` |
+| Clients | `/v1/clients`, `/v1/client` | `ClientsApiResource`, `ClientIdentifiersApiResource`, `ClientAddressApiResource`, `ClientFamilyMembersApiResource`, `ClientChargesApiResource`, `ClientTransactionsApiResource`, `ClientCollateralManagementApiResource` |
+| Groups & centers | `/v1/groups`, `/v1/centers`, `/v1/grouplevels` | `GroupsApiResource`, `CentersApiResource`, `GroupsLevelApiResource` |
+| Calendars & meetings | `/v1/{entityType}/{entityId}/calendars`, `/v1/{entityType}/{entityId}/meetings` | `CalendarsApiResource`, `MeetingsApiResource` |
+| Loans & savings | `/v1/loans`, `/v1/savingsaccounts`, `/v1/recurringdepositaccounts`, `/v1/fixeddepositaccounts` | `LoansApiResource`, `SavingsAccountsApiResource`, … |
+| Accounting | `/v1/glaccounts`, `/v1/journalentries`, `/v1/financialactivityaccounts` | `GLAccountsApiResource`, `JournalEntriesApiResource`, … |
+| Organisation | `/v1/offices`, `/v1/staff`, `/v1/employees`, `/v1/holidays` | `OfficesApiResource`, `StaffApiResource`, … |
+| System | `/v1/datatables`, `/v1/codes`, `/v1/jobs`, `/v1/configurations` | `DatatablesApiResource`, `CodesApiResource`, … |
+
+This API reference covers Clients, Groups & Centers, Calendars/Meetings, Authentication and the
+cross-cutting conventions in depth — the remaining groups are documented under their respective
+subsystem pages.
+
+## Versioning
+
+The version segment `/v1` is hard-coded in the `@Path` annotation of every resource class. There is
+no `/v2` today; backward-incompatible changes are announced in the release notes (see
+[CHANGELOG.md](https://github.com/apache/fineract/blob/develop/CHANGELOG.md)) and gated by
+feature flags / configuration properties rather than a path bump. Resource classes are free to add
+new query parameters and new endpoints inside `/v1`; old shapes are preserved.
+
+## Content types
+
+| Media | Used for |
+| --- | --- |
+| `application/json` | Default request and response body for every command resource. |
+| `multipart/form-data` | `uploadtemplate` bulk import (clients, groups, centers, loans, savings), document upload, image upload. |
+| `application/octet-stream`, `text/csv` | `downloadtemplate`, document download, image download. |
+| `application/x-www-form-urlencoded` | OAuth2 token endpoint (`/oauth/token`) only. |
+
+## Authentication options
+
+Fineract ships with three coexisting authentication modes, selected at boot by Spring profile:
+
+- **HTTP Basic** (default profile). Username/password verified by `customAuthenticationProvider`
+  via `POST /v1/authentication`. Subsequent calls send `Authorization: Basic <base64>` on every
+  request.
+- **OAuth2 / JWT** (`oauth` profile). `UserDetailsApiResource` exposes `/v1/userdetails` to
+  resolve a bearer token issued by an external authorisation server. See
+  [/security/basic-and-oauth2](/security/basic-and-oauth2).
+- **Two-factor** (`fineract.security.2fa.enabled=true`). After Basic/OAuth, `TwoFactorApiResource`
+  issues an OTP and a TFA access token. See [/security/two-factor-auth](/security/two-factor-auth).
+
+Per-endpoint authorisation is enforced inside each resource method through
+`PlatformSecurityContext.authenticatedUser().validateHasReadPermission(...)` or by the
+command bus when a write command runs.
+
+## Related pages
+
+- [Conventions & pagination](/api/conventions-and-pagination)
+- [Error model](/api/error-model)
+- [Authentication endpoints](/api/authentication-endpoints)
+- [Multi-tenancy](/core/multi-tenancy)
+- [Authentication flow](/security/basic-and-oauth2)

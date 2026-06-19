@@ -1,0 +1,381 @@
+---
+title: "Savings CoB & Spring Batch jobs"
+description: "The savings close-of-business locking infrastructure (SavingsAccountLock, SavingsLockingService, SavingsCOBBusinessStep) and every Spring Batch job that operates on savings and deposit accounts."
+---
+
+The savings/deposit subsystem has two parallel scheduling stories:
+
+- **Close-of-business (CoB)** — a per-account "freeze + advance one day" pipeline that mirrors the
+  loan CoB. It locks each account against parallel writes while it walks an ordered list of business
+  steps for the new business date. The locking primitives live in `fineract-savings`; the actual
+  step implementations live in `fineract-provider`.
+- **Stand-alone Spring Batch jobs** — long-running periodic tasks (interest posting, dormancy,
+  maturity, schedule generation, etc.) under `fineract-provider/.../portfolio/savings/jobs/`.
+
+Both share the same `JobName` enum entries declared in `fineract-core`.
+
+## Savings CoB constants
+
+```java
+// fineract-savings/.../cob/savings/SavingsCOBConstant.java
+public final class SavingsCOBConstant extends COBConstant {
+    public static final String JOB_NAME                   = "SAVINGS_COB";
+    public static final String JOB_HUMAN_READABLE_NAME    = "Savings COB";
+    public static final String SAVINGS_COB_JOB_NAME       = "SAVINGS_CLOSE_OF_BUSINESS";
+    public static final String SAVINGS_COB_PARAMETER      = "savingsCobParameter";
+    public static final String SAVINGS_COB_WORKER_STEP    = "savingsCOBWorkerStep";
+
+    public static final String INLINE_SAVINGS_COB_JOB_NAME  = "INLINE_SAVINGS_COB";
+    public static final String SAVINGS_IDS_PARAMETER_NAME   = "SavingsIds";
+
+    public static final String SAVINGS_COB_PARTITIONER_STEP = "Savings COB partition - Step";
+    public static final String PARTITION_KEY                = "partition";
+}
+```
+
+There are **two** CoB jobs:
+
+- `SAVINGS_COB` — the partitioned, full-tenant run. It picks accounts whose
+  `last_closed_business_date` is behind `businessDate` and walks them in chunks.
+- `INLINE_SAVINGS_COB` — a synchronous run for a small `SavingsIds` list, used when a savings
+  write API needs the account up-to-date before applying its own transaction.
+
+## Business step contract
+
+```java
+// fineract-savings/.../cob/savings/SavingsCOBBusinessStep.java
+public interface SavingsCOBBusinessStep extends COBBusinessStep<SavingsAccount> { }
+```
+
+A savings CoB step receives a `SavingsAccount` and is expected to leave it in a consistent state for
+the new business date. Concrete steps are discovered by Spring at boot and ordered through the
+shared CoB ordering mechanism — the partitioner builds the chain, the worker step iterates each
+chunk's accounts through the chain.
+
+<Tip>
+  In the current revision the open-source repository exposes the `SavingsCOBBusinessStep`
+  interface, the locking primitives and the partition retrieval service, but does **not** ship a
+  long list of concrete business steps the way `fineract-loan` does. Most periodic deposit work is
+  done by the standalone batch jobs documented below; the CoB plumbing exists for distributions and
+  forks that need to plug additional steps in.
+</Tip>
+
+## Locking
+
+`SavingsAccountLock` (in `fineract-savings/.../cob/savings/SavingsAccountLock.java`) is a row in
+`m_savings_account_locks`:
+
+```java
+@Entity @Table(name = "m_savings_account_locks")
+public class SavingsAccountLock {
+
+    @Id   @Column(name = "savings_id")   private Long          savingsId;
+    @Version @Column(name = "version")   private Long          version;
+    @Enumerated(EnumType.STRING)
+    @Column(name = "lock_owner")         private SavingsLockOwner lockOwner;
+    @Column(name = "lock_placed_on")     private OffsetDateTime lockPlacedOn;
+    @Column(name = "error")              private String          error;
+    @Column(name = "stacktrace")         private String          stacktrace;
+    @Column(name = "lock_placed_on_cob_business_date") private LocalDate lockPlacedOnCobBusinessDate;
+}
+```
+
+The lock owner enum has two values:
+
+```java
+public enum SavingsLockOwner {
+    SAVINGS_COB_CHUNK_PROCESSING,
+    SAVINGS_INLINE_COB_PROCESSING;
+}
+```
+
+`SAVINGS_COB_CHUNK_PROCESSING` is taken by `SAVINGS_COB` chunks. `SAVINGS_INLINE_COB_PROCESSING` is
+taken by the inline run. Inline always **upgrades** the lock when it runs on top of an already
+chunk-locked account — see `SavingsLockingService.upgradeLock(...)`.
+
+### `SavingsLockingService`
+
+```java
+// fineract-savings/.../cob/savings/SavingsLockingService.java
+public interface SavingsLockingService {
+    void upgradeLock(List<Long> accountsToLock, SavingsLockOwner lockOwner);
+    void deleteBySavingsIdInAndLockOwner(List<Long> savingsIds, SavingsLockOwner lockOwner);
+    List<SavingsAccountLock> findAllBySavingsIdIn(List<Long> savingsIds);
+    SavingsAccountLock findBySavingsIdAndLockOwner(Long savingsId, SavingsLockOwner lockOwner);
+    List<SavingsAccountLock> findAllBySavingsIdInAndLockOwner(List<Long> savingsIds, SavingsLockOwner lockOwner);
+    void applyLock(List<Long> savingsIds, SavingsLockOwner lockOwner);
+}
+```
+
+Workflow:
+
+1. `applyLock(...)` inserts new `SavingsAccountLock` rows for a chunk before processing.
+2. The chunk runs every step. On failure the row's `error` / `stacktrace` columns are populated so
+   the lock survives — the account stays locked and is reported by
+   `findAllStayedLockedByCobBusinessDate(...)`.
+3. On success the chunk calls `deleteBySavingsIdInAndLockOwner(...)`.
+4. After the entire job, a sweep emits `SavingsAccountsStayedLockedBusinessEvent` with
+   `SavingsAccountsStayedLockedData` (id, external id, account no for every account still locked).
+
+A failed lock attempt raises `SavingsLockCannotBeAppliedException`.
+
+### Partition discovery — `RetrieveSavingsIdService`
+
+```java
+// fineract-savings/.../cob/savings/RetrieveSavingsIdService.java
+public interface RetrieveSavingsIdService {
+    List<COBPartition> retrieveSavingsCOBPartitions(Long numberOfDays, LocalDate businessDate,
+                                                    boolean isCatchUp, int partitionSize);
+    List<COBIdAndLastClosedBusinessDate> retrieveSavingsIdsBehindDate(LocalDate businessDate, List<Long> savingsIds);
+    List<COBIdAndLastClosedBusinessDate> retrieveSavingsIdsBehindDateOrNull(LocalDate businessDate, List<Long> savingsIds);
+    List<COBIdAndLastClosedBusinessDate> retrieveSavingsIdsOldestCobProcessed(LocalDate businessDate);
+    List<Long> retrieveAllNonClosedSavingsByLastClosedBusinessDateAndMinAndMaxSavingsId(COBParameter p, boolean isCatchUp);
+    List<COBIdAndExternalIdAndAccountNo> findAllStayedLockedByCobBusinessDate(LocalDate cobBusinessDate);
+}
+```
+
+The JDBC implementation `RetrieveSavingsIdServiceImpl`
+(`fineract-provider/.../cob/savings/RetrieveSavingsIdServiceImpl.java`) issues a partition query
+against `m_savings_account` that walks every non-closed account whose
+`last_closed_business_date` is either null or one day behind `businessDate`:
+
+```java
+String sql = """
+    select min(id) as min, max(id) as max, page, count(id) as count from
+    (select floor(((row_number() over(order by id))-1) / :pageSize) as page, t.* from
+    (select id from m_savings_account where status_enum in (:statusIds) and
+""";
+if (isCatchUp) {
+    sql += " last_closed_business_date = :businessDate ";
+} else {
+    sql += " (last_closed_business_date = :businessDate or last_closed_business_date is null) ";
+}
+sql += " order by id) t) t2 group by page order by page";
+```
+
+`NON_CLOSED_SAVINGS_STATUSES` filters out `WITHDRAWN_BY_APPLICANT`, `REJECTED`, `CLOSED`,
+`PRE_MATURE_CLOSURE` and `MATURED` — the CoB sweep only matters for live accounts.
+
+`last_closed_business_date` on the aggregate is the marker the CoB pipeline keeps current — once a
+chunk finishes successfully, it stamps the current business date on every account in the chunk.
+
+## Spring Batch jobs
+
+Every job lives in its own package under `fineract-provider/.../portfolio/savings/jobs/`. Each
+package follows the same Spring Batch idiom: a `*Config` class declares the `Job` and `Step`, a
+`*Tasklet` does the work.
+
+```mermaid
+graph LR
+    SCHED[ScheduledJobRunner] -->|JobName.POST_INTEREST_FOR_SAVINGS| PIJ[postInterestForSavingJob]
+    SCHED -->|JobName.APPLY_ANNUAL_FEE_FOR_SAVINGS| AAFJ[applyAnnualFeeForSavingsJob]
+    SCHED -->|JobName.PAY_DUE_SAVINGS_CHARGES| PDC[payDueSavingsChargesJob]
+    SCHED -->|JobName.UPDATE_DEPOSITS_ACCOUNT_MATURITY_DETAILS| UDM[updateDepositsAccountMaturityDetailsJob]
+    SCHED -->|JobName.UPDATE_SAVINGS_DORMANT_ACCOUNTS| USD[updateSavingsDormantAccountsJob]
+    SCHED -->|JobName.GENERATE_RD_SCEHDULE| GRD[generateRdScheduleJob]
+    SCHED -->|JobName.TRANSFER_INTEREST_TO_SAVINGS| TIS[transferInterestToSavingsJob]
+    SCHED -->|JobName.ADD_PERIODIC_ACCRUAL_ENTRIES_FOR_SAVINGS_WITH_INCOME_POSTED_AS_TRANSACTIONS| ACC[addAccrualTransactionForSavingsJob]
+    SCHED -->|JobName.GENERATE_ADHOC_CLIENT_SCHEDULE| GAS[generateAdhocClientScheduleJob]
+```
+
+### `POST_INTEREST_FOR_SAVINGS` (`postinterestforsavings`)
+
+```java
+// PostInterestForSavingConfig.java
+@Bean
+public Job postInterestForSavingJob(PostInterestForSavingTasklet postInterestForSavingTasklet) {
+    return new JobBuilder(JobName.POST_INTEREST_FOR_SAVINGS.name(), jobRepository)
+        .start(postInterestForSavingStep(postInterestForSavingTasklet))
+        .incrementer(new RunIdIncrementer())
+        .build();
+}
+```
+
+The tasklet is the most interesting one — it parallelises interest posting:
+
+```java
+@RequiredArgsConstructor
+@Component
+public class PostInterestForSavingTasklet implements Tasklet {
+
+    private final SavingsAccountReadPlatformService savingAccountReadPlatformService;
+    private final ConfigurationDomainService        configurationDomainService;
+    private final ApplicationContext                applicationContext;
+    @Qualifier(TaskExecutorConstant.CONFIGURABLE_TASK_EXECUTOR_BEAN_NAME)
+    private final ThreadPoolTaskExecutor            taskExecutor;
+
+    @Override
+    public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) throws Exception {
+        final int threadPoolSize = Integer.parseInt((String) chunkContext.getStepContext()
+            .getJobParameters().get("thread-pool-size"));
+        taskExecutor.setCorePoolSize(threadPoolSize);
+        taskExecutor.setMaxPoolSize(threadPoolSize);
+        final int batchSize = Integer.parseInt((String) chunkContext.getStepContext()
+            .getJobParameters().get("batch-size"));
+        final int pageSize = batchSize * threadPoolSize;
+        Long maxSavingsIdInList = 0L;
+        final boolean backdatedTxnsAllowedTill = this.configurationDomainService.retrievePivotDateConfig();
+        // ... read SavingsAccountData pages, submit batches to SavingsSchedularInterestPosterTask
+    }
+}
+```
+
+Each worker pulls a page of `SavingsAccountData` (active accounts, ordered by id) and submits
+`SavingsSchedularInterestPosterTask` runnables to the configurable thread pool. Each task posts
+interest for one batch of accounts via `SavingsAccountWritePlatformService.postInterest(...)`,
+which ultimately invokes `SavingsAccount.postInterest(...)` — see
+[Savings transactions](/savings/savings-transactions#interest-posting-flow).
+
+### `APPLY_ANNUAL_FEE_FOR_SAVINGS` (`applyannualfeeforsavings`)
+
+```java
+@Override
+public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) throws Exception {
+    final Collection<SavingsAccountAnnualFeeData> annualFeeData = savingsAccountChargeReadPlatformService
+            .retrieveChargesWithAnnualFeeDue();
+    for (final SavingsAccountAnnualFeeData savingsAccountReference : annualFeeData) {
+        try {
+            savingsAccountWritePlatformService.applyAnnualFee(
+                savingsAccountReference.getId(), savingsAccountReference.getAccountId());
+        } catch (final PlatformApiDataValidationException e) {
+            // log and continue
+        }
+    }
+    return RepeatStatus.FINISHED;
+}
+```
+
+Walks every `SavingsAccountCharge` flagged as an annual fee whose due date is today and writes an
+`ANNUAL_FEE (5)` transaction.
+
+### `PAY_DUE_SAVINGS_CHARGES` (`payduesavingscharges`)
+
+Same shape as the annual-fee tasklet, but uses
+`savingsAccountChargeReadPlatformService.retrieveChargesWithDue()` and calls
+`savingsAccountWritePlatformService.applyChargeDue(...)`. It collects failures into a list and
+throws a `JobExecutionException` at the end if any failed, so the orchestrator can mark the job
+failed even though it completed every account.
+
+### `UPDATE_DEPOSITS_ACCOUNT_MATURITY_DETAILS` (`updatedepositsaccountmaturitydetails`)
+
+```java
+@Override
+public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) throws Exception {
+    final Collection<DepositAccountData> depositAccounts = depositAccountReadPlatformService
+            .retrieveForMaturityUpdate();
+    for (final DepositAccountData depositAccount : depositAccounts) {
+        try {
+            final DepositAccountType depositAccountType = DepositAccountType
+                    .fromInt(depositAccount.getDepositType().getId().intValue());
+            depositAccountWritePlatformService.updateMaturityDetails(depositAccount.getId(), depositAccountType);
+        } catch (final PlatformApiDataValidationException e) {
+            // log and continue
+        }
+    }
+    return RepeatStatus.FINISHED;
+}
+```
+
+Walks every FD/RD whose maturity date is the current business date; sets the account `MATURED`,
+posts the closing interest period, and runs the on-closure action
+(`WITHDRAW_DEPOSIT` / `TRANSFER_TO_SAVINGS` / `REINVEST_*`).
+
+### `UPDATE_SAVINGS_DORMANT_ACCOUNTS` (`updatesavingsdormantaccounts`)
+
+```java
+@Override
+public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) throws Exception {
+    LocalDate tenantLocalDate = DateUtils.getBusinessLocalDate();
+
+    List<Long> savingsPendingInactive = savingAccountReadPlatformService.retrieveSavingsIdsPendingInactive(tenantLocalDate);
+    for (Long savingsId : savingsPendingInactive) savingsAccountWritePlatformService.setSubStatusInactive(savingsId);
+
+    List<Long> savingsPendingDormant  = savingAccountReadPlatformService.retrieveSavingsIdsPendingDormant(tenantLocalDate);
+    for (Long savingsId : savingsPendingDormant)  savingsAccountWritePlatformService.setSubStatusDormant(savingsId);
+
+    List<Long> savingsPendingEscheat  = savingAccountReadPlatformService.retrieveSavingsIdsPendingEscheat(tenantLocalDate);
+    for (Long savingsId : savingsPendingEscheat)  savingsAccountWritePlatformService.escheat(savingsId);
+
+    return RepeatStatus.FINISHED;
+}
+```
+
+Three sweeps for the three dormancy thresholds on the product (`daysToInactive`, `daysToDormancy`,
+`daysToEscheat`). Escheated accounts get an `ESCHEAT (19)` transaction; inactive and dormant
+transitions update `sub_status_enum` only.
+
+### `GENERATE_RD_SCEHDULE` (`generaterdschedule`)
+
+Iterates active recurring deposits whose schedule's tail is approaching and INSERTs new
+`m_mandatory_savings_schedule` rows directly via JDBC to avoid the JPA round trip cost on large
+tenants. It uses `DepositAccountUtils.calculateNextDepositDate(...)` to compute the next dates so it
+stays consistent with the in-domain generator.
+
+### `TRANSFER_INTEREST_TO_SAVINGS` (`transferinteresttosavings`)
+
+For FDs marked "transfer interest to linked savings", this job materialises the periodic transfer
+through `AccountTransfersWritePlatformService.transferFunds(...)`:
+
+```java
+Collection<AccountTransferDTO> accountTransferData = depositAccountReadPlatformService
+        .retrieveDataForInterestTransfer();
+for (AccountTransferDTO accountTransferDTO : accountTransferData) {
+    try {
+        accountTransfersWritePlatformService.transferFunds(accountTransferDTO);
+    } catch (PlatformApiDataValidationException | InsufficientAccountBalanceException e) {
+        errors.add(e);
+    }
+}
+```
+
+### `ADD_PERIODIC_ACCRUAL_ENTRIES_FOR_SAVINGS_WITH_INCOME_POSTED_AS_TRANSACTIONS` (`addaccrualtransactionforsavings`)
+
+```java
+@Override
+public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) throws Exception {
+    try {
+        savingsAccrualWritePlatformService.addAccrualEntries(DateUtils.getBusinessLocalDate());
+    } catch (MultiException e) {
+        throw new JobExecutionException(e);
+    }
+    return RepeatStatus.FINISHED;
+}
+```
+
+Adds `ACCRUAL (10)` transactions up to the current business date for accounts using
+"accrual periodic" accounting with `incomePostedAsTransactions = true`. See
+[Accrual accounting](/accounting/accrual-accounting) for what these accruals book in the GL.
+
+### `GENERATE_ADHOC_CLIENT_SCHEDULE` (`generateadhocclientschhedule`)
+
+Walks active `m_adhoc` rows and runs each adhoc client schedule query. It is colocated with the
+savings jobs because the most common adhoc reports populate per-client mandatory-savings schedules.
+
+## CoB vs jobs — when does which run?
+
+<CardGroup cols={2}>
+  <Card title="Close-of-business pipeline">
+    Runs **once per day** as `SAVINGS_COB`. Holds an exclusive `SavingsAccountLock` per account,
+    walks every `SavingsCOBBusinessStep`, advances `last_closed_business_date`. Use this if a step
+    needs the account locked against parallel writes (e.g. a step that mutates the balance series).
+  </Card>
+  <Card title="Standalone Spring Batch">
+    Runs **on cron schedule** (interest posting, charges, maturity, etc.) without locking the
+    account. Tasks that target a small set of accounts (charges due today, maturities today) skip
+    the lock cost and let the domain service's normal validations protect concurrency.
+  </Card>
+</CardGroup>
+
+The inline savings CoB job exists so that a write endpoint can synchronously bring a specific
+account up-to-date before applying a transaction; see `INLINE_SAVINGS_COB_JOB_NAME` and the
+"upgrade lock" branch on `SavingsLockingService`.
+
+## See also
+
+- [CoB pipeline overview](/cob/savings-cob-pipeline) — the cross-subsystem CoB description.
+- [Savings account domain](/savings/savings-account-domain) — `last_closed_business_date` and the
+  per-aggregate operations CoB and the jobs invoke.
+- [Savings transactions](/savings/savings-transactions) — every transaction type the jobs emit.
+- [Accounting overview](/accounting/overview) — journal-entry impact of interest, charges, accruals
+  and escheat.
+- [Loans CoB & jobs](/loans/loan-jobs-and-cob) — the loan-side sibling.

@@ -1,0 +1,95 @@
+---
+title: "Entity Field Configuration API"
+sidebarTitle: "Entity Field Configuration"
+description: "EntityFieldConfigurationApiResource — per-entity field metadata (enabled / mandatory / regex), today wired to the Address subsystem, at /v1/fieldconfiguration/{entity}."
+---
+
+`EntityFieldConfigurationApiResource` (`fineract-provider/.../portfolio/address/api/EntityFieldConfigurationApiResource.java`) is a thin read-only resource exposing the `m_field_configuration` table. Each row describes a **field on an entity / sub-entity** with three flags the UI must respect: `isEnabled`, `isMandatory`, and `validationRegex`.
+
+Today this resource is consumed by the **Address** UI (the resource permission name is literally `Address`) but the table is shared across modules and the path parameter `{entity}` is the filter.
+
+```java
+@Path("/v1/fieldconfiguration/{entity}")
+@Component
+@Tag(name = "Entity Field Configuration", description = "Entity Field configuration API is a generic and extensible \n"
+        + "wherein various entities and subentities can be related.\n"
+        + "Also it gives the user an ability to enable/disable fields,\n"
+        + "add regular expression for validation")
+@RequiredArgsConstructor
+public class EntityFieldConfigurationApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "Address";
+    private final PlatformSecurityContext context;
+    private final FieldConfigurationReadPlatformService readPlatformServicefld;
+```
+
+The reader runs `select … from m_field_configuration fld where fld.entity = ?` — no joins, no pagination. The entity name in the path must match the `entity` column verbatim (the existing seed data ships `"ADDRESS"`).
+
+```mermaid
+flowchart LR
+    UI[Address form] -->|GET /v1/fieldconfiguration/ADDRESS| API
+    API -->|select … where entity=?| DB[(m_field_configuration)]
+    DB --> API
+    API -->|FieldConfigurationData[]| UI
+    UI -->|hides field| F1[country_id]
+    UI -->|enforces required| F2[postal_code]
+    UI -->|regex check| F3[street]
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../portfolio/address/api/EntityFieldConfigurationApiResource.java` | JAX-RS resource. |
+| `.../portfolio/address/data/FieldConfigurationData.java` | `record FieldConfigurationData(Long fieldConfigurationId, String entity, String subentity, String field, boolean isEnabled, boolean isMandatory, String validationRegex)`. |
+| `.../portfolio/address/service/FieldConfigurationReadPlatformService(Impl).java` | JDBC reader against `m_field_configuration`. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| `GET` | `/v1/fieldconfiguration/{entity}` | `getAddresses` | `READ_Address` |
+
+## `GET /v1/fieldconfiguration/{entity}`
+
+### Path parameters
+
+| Name | Type | Notes |
+| --- | --- | --- |
+| `entity` | string | Matches the `entity` column in `m_field_configuration`. Today the seeded value is `ADDRESS`. |
+
+### Response
+
+```json
+[
+  { "fieldConfigurationId": 1, "entity": "ADDRESS", "subentity": "",        "field": "addressType",   "isEnabled": true,  "isMandatory": true,  "validationRegex": "" },
+  { "fieldConfigurationId": 2, "entity": "ADDRESS", "subentity": "",        "field": "street",        "isEnabled": true,  "isMandatory": false, "validationRegex": "^[a-zA-Z0-9 ,.-]{0,100}$" },
+  { "fieldConfigurationId": 3, "entity": "ADDRESS", "subentity": "",        "field": "postalCode",    "isEnabled": true,  "isMandatory": true,  "validationRegex": "^[A-Z0-9- ]{3,10}$" },
+  { "fieldConfigurationId": 4, "entity": "ADDRESS", "subentity": "",        "field": "countryId",     "isEnabled": true,  "isMandatory": true,  "validationRegex": "" },
+  { "fieldConfigurationId": 5, "entity": "ADDRESS", "subentity": "",        "field": "stateProvinceId","isEnabled": false, "isMandatory": false, "validationRegex": "" }
+]
+```
+
+### Field-by-field meaning
+
+| Field | Notes |
+| --- | --- |
+| `fieldConfigurationId` | PK of the row. |
+| `entity` | Echo of the path param. |
+| `subentity` | Used when several sub-forms share an entity (empty for the standard address screen). |
+| `field` | JSON property name on the address payload. |
+| `isEnabled` | UI must hide the input when `false`. The backend still accepts the value when present. |
+| `isMandatory` | UI must mark the field as required. The address create/update handlers re-validate server-side. |
+| `validationRegex` | If non-empty, applied client-side before submit. The same regex is enforced by the `ClientAddressWritePlatformServiceImpl`. |
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 200 | — | Empty array if the entity has no field configuration. (The endpoint does not 404.) |
+| 403 | `error.msg.no.permission` | Missing `READ_Address`. |
+
+## See also
+
+- [Clients API → addresses](/api/client-identifiers-and-addresses) — the UI surface that reads this configuration.
+- [Datatables API](/api/datatables) — for fully dynamic forms keyed off the datatable schema rather than a fixed table.

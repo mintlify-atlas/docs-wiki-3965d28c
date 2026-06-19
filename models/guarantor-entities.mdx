@@ -1,0 +1,129 @@
+---
+title: "Guarantor, funding detail and transaction entities"
+sidebarTitle: "Guarantors"
+description: "Persistent model for loan guarantors, their funding pledges from savings accounts and the on-hold transactions that move money."
+---
+
+A guarantor in Fineract may be an existing customer, an existing group, a staff member or an external
+person. When the loan product is configured with `hold_guarantee_funds = true`, the guarantor's pledge
+is materialised as an on-hold balance on one of their savings accounts via
+`GuarantorFundingDetails`, and each on-hold movement (place / release / transfer) is recorded as a
+`GuarantorFundingTransaction`.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_loan ||--o{ m_guarantor : "loan_id"
+    m_code_value ||--o{ m_guarantor : "client_reln_cv_id"
+    m_guarantor ||--o{ m_guarantor_funding_details : "guarantor_id"
+    m_portfolio_account_associations ||--o{ m_guarantor_funding_details : "account_associations_id"
+    m_guarantor_funding_details ||--o{ m_guarantor_transaction : "guarantor_fund_detail_id"
+    m_loan_transaction ||--o{ m_guarantor_transaction : "loan_transaction_id"
+    m_deposit_account_on_hold_transaction ||--|| m_guarantor_transaction : "deposit_on_hold_transaction_id"
+```
+
+## `Guarantor` — `m_guarantor`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/loanaccount/guarantor/domain/Guarantor.java`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `loan_id` | `loan` → `Loan` | `BIGINT` | NO | |
+| `client_reln_cv_id` | `clientRelationshipType` → `CodeValue` | `BIGINT` | NO | Code: `Relationship` |
+| `type_enum` | `gurantorType` | `INT` | NO | `GuarantorType.value` |
+| `entity_id` | `entityId` | `BIGINT` | YES | FK to `m_client` / `m_staff` / `m_group` depending on `type_enum` |
+| `firstname` | `firstname` | `VARCHAR(50)` | YES | For EXTERNAL guarantors |
+| `lastname` | `lastname` | `VARCHAR(50)` | YES | For EXTERNAL guarantors |
+| `dob` | `dob` | `DATE` | YES | |
+| `address_line_1` | `addressLine1` | `VARCHAR(500)` | YES | |
+| `address_line_2` | `addressLine2` | `VARCHAR(500)` | YES | |
+| `city` | `city` | `VARCHAR(50)` | YES | |
+| `state` | `state` | `VARCHAR(50)` | YES | |
+| `country` | `country` | `VARCHAR(50)` | YES | |
+| `zip` | `zip` | `VARCHAR(20)` | YES | |
+| `house_phone_number` | `housePhoneNumber` | `VARCHAR(20)` | YES | |
+| `mobile_number` | `mobileNumber` | `VARCHAR(20)` | YES | |
+| `comment` | `comment` | `VARCHAR(500)` | YES | |
+| `is_active` | `active` | `BOOLEAN` | NO | |
+
+### Collections
+
+| Mapping | Target | Cascade | Fetch |
+| --- | --- | --- | --- |
+| `@OneToMany(mappedBy="guarantor", orphanRemoval=true)` | `Set<GuarantorFundingDetails>` | ALL | EAGER |
+
+The `entity_id` column is polymorphic; for EXTERNAL guarantors it is null and the personal-name and
+address fields are populated instead.
+
+## `GuarantorType` enum
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/guarantor/domain/GuarantorType.java`
+
+| Code | dbValue | Code key | `entity_id` points at |
+| --- | --- | --- | --- |
+| `CUSTOMER` | 1 | `guarantor.existing.customer` | `m_client.id` |
+| `STAFF` | 2 | `guarantor.staff` | `m_staff.id` |
+| `EXTERNAL` | 3 | `guarantor.external` | (null — personal fields populated) |
+| `GROUP` | 4 | `guarantor.existing.group` | `m_group.id` |
+
+## `GuarantorFundingDetails` — `m_guarantor_funding_details`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/loanaccount/guarantor/domain/GuarantorFundingDetails.java`
+
+One row per (guarantor, savings-account, status) — captures how much of the savings balance is pledged
+against the loan and how much is still held.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `guarantor_id` | `guarantor` → `Guarantor` | `BIGINT` | NO | |
+| `account_associations_id` | `accountAssociations` → `AccountAssociations` | `BIGINT` | NO | Link to the savings account |
+| `status_enum` | `status` | `INT` | NO | `GuarantorFundStatusType` — ACTIVE / WITHDRAWN / RELEASED / COMPLETED |
+| `amount` | `amount` | `DECIMAL(19,6)` | NO | Total pledged |
+| `amount_released_derived` | `amountReleased` | `DECIMAL(19,6)` | YES | Released back on repayments |
+| `amount_remaining_derived` | `amountRemaining` | `DECIMAL(19,6)` | YES | Still on hold |
+| `amount_transfered_derived` | `amountTransfered` | `DECIMAL(19,6)` | YES | Transferred to cover loss |
+
+### Collections
+
+| Mapping | Target | Cascade | Fetch |
+| --- | --- | --- | --- |
+| `@OneToMany(mappedBy="guarantorFundingDetails", orphanRemoval=true)` | `Set<GuarantorFundingTransaction>` | ALL | EAGER |
+
+## `GuarantorFundingTransaction` — `m_guarantor_transaction`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/loanaccount/guarantor/domain/GuarantorFundingTransaction.java`
+
+Every place / release / transfer of guarantor funds is recorded here, linked both to the loan
+transaction (if any) that caused the change and to the `DepositAccountOnHoldTransaction` that moved
+the balance on the savings side.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `guarantor_fund_detail_id` | `guarantorFundingDetails` → `GuarantorFundingDetails` | `BIGINT` | NO | |
+| `loan_transaction_id` | `loanTransaction` → `LoanTransaction` | `BIGINT` | YES | Null for initial place-on-hold |
+| `deposit_on_hold_transaction_id` | `depositAccountOnHoldTransaction` → `DepositAccountOnHoldTransaction` | `BIGINT` | NO | Unique 1:1 |
+| `is_reversed` | `reversed` | `BOOLEAN` | NO | |
+
+## Indexes and constraints
+
+None of these tables declares a table-level `@UniqueConstraint`. The schema relies on the standard
+foreign keys:
+
+- `m_guarantor.loan_id → m_loan(id)`
+- `m_guarantor_funding_details.guarantor_id → m_guarantor(id)`
+- `m_guarantor_funding_details.account_associations_id → m_portfolio_account_associations(id)`
+- `m_guarantor_transaction.guarantor_fund_detail_id → m_guarantor_funding_details(id)`
+- `m_guarantor_transaction.deposit_on_hold_transaction_id → m_deposit_account_on_hold_transactions(id)`
+- `m_guarantor_transaction.loan_transaction_id → m_loan_transaction(id)`
+
+The `@OneToOne` on `deposit_on_hold_transaction_id` means a single on-hold transaction can be referenced
+by at most one guarantor transaction.
+
+## Cross-references
+
+- The guaranteed loan: [Loan entities](/models/loan-entities)
+- Product configuration: [Loan product entities](/models/loan-product-entities) (`LoanProductGuaranteeDetails`)
+- The savings side: [Savings account entities](/models/savings-account-entities)
+- Domain narrative: [Guarantors](/loans/guarantors)
+- REST API: [Guarantors](/api/guarantors), [Deposit on-hold fund transactions](/api/deposit-onhold-fund-transactions)

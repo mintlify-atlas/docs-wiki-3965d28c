@@ -1,0 +1,245 @@
+---
+title: "Standing Instructions API"
+sidebarTitle: "Standing instruction"
+description: "StandingInstructionApiResource — create, list, retrieve, update and delete recurring account-to-account transfer rules at /v1/standinginstructions."
+---
+
+`StandingInstructionApiResource` (`fineract-provider/.../portfolio/account/api/StandingInstructionApiResource.java`) maintains the **recurring transfer rules** that the daily standing-instructions job uses to issue automatic account transfers.
+
+```java
+@Path("/v1/standinginstructions")
+@Component
+@Tag(name = "Standing Instructions", description = "Standing instructions (or standing orders) refer to instructions a bank account holder (\"the payer\") gives to his or her bank to pay a set amount at regular intervals to another's (\"the payee's\") account.\n"
+        + "\nNote: At present only savings account to savings account and savings account to Loan account transfers are permitted.")
+@RequiredArgsConstructor
+public class StandingInstructionApiResource {
+```
+
+Read endpoints validate the `STANDING_INSTRUCTION_RESOURCE_NAME = "standinginstruction"` permission; writes flow through the command bus.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as StandingInstructionApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateStandingInstructionHandler
+    participant Job as Standing Instructions Job
+    participant XFER as Account transfer
+
+    Client->>API: POST /v1/standinginstructions {...}
+    API->>CB: createStandingInstruction().withJson(...)
+    CB-->>API: CommandWrapper(CREATE_STANDINGINSTRUCTION)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H-->>Bus: CommandProcessingResult(resourceId=1)
+    API-->>Client: 200 OK { "resourceId": 1 }
+
+    Note over Job: Each business day
+    Job->>XFER: issue AccountTransferTransaction
+    XFER->>XFER: append history row
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-provider/.../portfolio/account/api/StandingInstructionApiResource.java` | JAX-RS resource. |
+| `fineract-provider/.../portfolio/account/api/StandingInstructionApiConstants.java` | Allowed JSON parameter names. |
+| `fineract-provider/.../portfolio/account/api/StandingInstructionApiResourceSwagger.java` | Schemas. |
+| `fineract-provider/.../portfolio/account/data/request/StandingInstructionCreationRequest.java` | DTO. |
+| `fineract-provider/.../portfolio/account/data/request/StandingInstructionUpdatesRequest.java` | DTO. |
+| `fineract-provider/.../portfolio/account/domain/AccountTransferStandingInstruction.java` | JPA entity. |
+
+## Allowed JSON parameters
+
+```java
+public static final String STANDING_INSTRUCTION_RESOURCE_NAME = "standinginstruction";
+public static final String nameParamName            = "name";
+public static final String priorityParamName        = "priority";
+public static final String instructionTypeParamName = "instructionType";
+public static final String statusParamName          = "status";
+public static final String amountParamName          = "amount";
+public static final String validFromParamName       = "validFrom";
+public static final String validTillParamName       = "validTill";
+public static final String recurrenceTypeParamName        = "recurrenceType";
+public static final String recurrenceFrequencyParamName   = "recurrenceFrequency";
+public static final String recurrenceIntervalParamName    = "recurrenceInterval";
+public static final String recurrenceOnMonthDayParamName  = "recurrenceOnMonthDay";
+public static final String monthDayFormatParamName        = "monthDayFormat";
+```
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/standinginstructions/template` | `retrieveTemplateStandingInstruction` | `READ_STANDINGINSTRUCTION` | Dropdowns scoped by `from*` / `to*` query params. |
+| `POST` | `/v1/standinginstructions` | `createStandingInstruction` | `CREATE_STANDINGINSTRUCTION` | |
+| `GET` | `/v1/standinginstructions` | `retrieveAllStandingInstructions` | `READ_STANDINGINSTRUCTION` | Paged. |
+| `GET` | `/v1/standinginstructions/{standingInstructionId}` | `retrieveOneStandingInstruction` | `READ_STANDINGINSTRUCTION` | `?associations=all` adds transactions + template. |
+| `PUT` | `/v1/standinginstructions/{standingInstructionId}?command=update` | `updateStandingInstruction` | `UPDATE_STANDINGINSTRUCTION` | |
+| `PUT` | `/v1/standinginstructions/{standingInstructionId}?command=delete` | `updateStandingInstruction` | `DELETE_STANDINGINSTRUCTION` | Soft-deletes (sets status to deleted). |
+
+The `PUT` endpoint multiplexes between **update** and **delete** by `?command=` — the routing table is held in a `CommandHandlerRegistry`:
+
+```java
+private static final CommandHandlerRegistry<String, Long, String, CommandWrapper> COMMAND_HANDLER_REGISTRY =
+    new CommandHandlerRegistry<>(Map.of(
+        CommandParameterUtil.UPDATE_COMMAND_VALUE,
+            (id, json) -> new CommandWrapperBuilder().updateStandingInstruction(id).withJson(json).build(),
+        CommandParameterUtil.DELETE_COMMAND_VALUE,
+            (id, json) -> new CommandWrapperBuilder().deleteStandingInstruction(id).withJson(json).build()));
+```
+
+## `GET /v1/standinginstructions/template`
+
+Returns the same `from/to` dropdowns as `/v1/accounttransfers/template`, plus the `priorityOptions`, `instructionTypeOptions`, `statusOptions` and `recurrenceTypeOptions` enums.
+
+### Query parameters (`StandingInstructionSearchParam`)
+
+| Name | Type | Notes |
+| --- | --- | --- |
+| `fromOfficeId` / `fromClientId` / `fromAccountType` / `fromAccountId` | various | Progressive filters. |
+| `toOfficeId` / `toClientId` / `toAccountType` / `toAccountId` | various | |
+| `transferType` | int | `1` = AccountTransfer, `2` = LoanRepayment. |
+
+## `POST /v1/standinginstructions`
+
+```java
+@RequestBody(required = true, content = @Content(schema = @Schema(implementation = StandingInstructionCreationRequest.class)))
+public CommandProcessingResult create(@Parameter(hidden = true) StandingInstructionCreationRequest creationRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().createStandingInstruction()
+            .withJson(toApiJsonSerializer.serialize(creationRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+### Request body
+
+```json
+{
+  "name": "Monthly rent",
+  "fromOfficeId": 1,
+  "fromClientId": 1,
+  "fromAccountType": 2,
+  "fromAccountId": 1,
+  "toOfficeId": 1,
+  "toClientId": 1,
+  "toAccountType": 2,
+  "toAccountId": 2,
+  "transferType": 1,
+  "priority": 1,
+  "instructionType": 1,
+  "status": 1,
+  "amount": 1500,
+  "validFrom": "01 January 2024",
+  "validTill": "31 December 2024",
+  "recurrenceType": 1,
+  "recurrenceFrequency": 2,
+  "recurrenceInterval": 1,
+  "recurrenceOnMonthDay": "01 01",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "monthDayFormat": "dd MM"
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `name` | string | yes | Unique per `fromClientId`. |
+| `transferType` | int | yes | 1 = AccountTransfer, 2 = LoanRepayment. |
+| `priority` | int | yes | 1=Urgent, 2=High, 3=Medium, 4=Low. |
+| `instructionType` | int | yes | 1=Fixed, 2=DuesAmount. `2` ignores `amount` and pays the loan's due. |
+| `status` | int | yes | 1=Active, 2=Disabled, 3=Deleted. |
+| `amount` | BigDecimal | conditional | Required when `instructionType=1`. |
+| `validFrom` | string | yes | |
+| `validTill` | string | no | |
+| `recurrenceType` | int | yes | 1=Periodic, 2=AsPerDues. |
+| `recurrenceFrequency` | int | conditional | 0=Days, 1=Weeks, 2=Months, 3=Years (used when `recurrenceType=1`). |
+| `recurrenceInterval` | int | conditional | Every-N units. |
+| `recurrenceOnMonthDay` | string | conditional | For monthly cadence, e.g. `"01 01"`. |
+
+### Response
+
+```json
+{ "clientId": 1, "savingsId": 1, "resourceId": 1 }
+```
+
+## `GET /v1/standinginstructions`
+
+### Query parameters
+
+| Name | Type | Notes |
+| --- | --- | --- |
+| `externalId` | string | |
+| `transferType` | int | |
+| `clientId` / `clientName` | long / string | |
+| `fromAccountId` / `fromAccountType` | long / int | |
+| `offset` / `limit` / `orderBy` / `sortOrder` | various | |
+
+### Response
+
+```json
+{
+  "totalFilteredRecords": 1,
+  "pageItems": [
+    {
+      "id": 1,
+      "name": "Monthly rent",
+      "fromClient": { "id": 1, "displayName": "Small shop", "officeId": 1, "officeName": "HO" },
+      "fromAccount": { "id": 1, "accountNo": "000000001" },
+      "fromAccountType": { "id": 2, "code": "accountType.savings", "value": "SAVINGS" },
+      "toClient": { "id": 1 },
+      "toAccount": { "id": 2, "accountNo": "000000002" },
+      "toAccountType": { "id": 2, "code": "accountType.savings", "value": "SAVINGS" },
+      "transferType": { "id": 1, "code": "accountTransferType.accountTransfer", "value": "ACCOUNT_TRANSFER" },
+      "priority": { "id": 1, "code": "priority.urgent", "value": "Urgent" },
+      "instructionType": { "id": 1, "code": "instructionType.fixed", "value": "Fixed" },
+      "status": { "id": 1, "code": "status.active", "value": "Active" },
+      "amount": 1500,
+      "validFrom": [2024, 1, 1],
+      "validTill": [2024, 12, 31],
+      "recurrenceType": { "id": 1, "code": "recurrenceType.periodic", "value": "Periodic" }
+    }
+  ]
+}
+```
+
+## `GET /v1/standinginstructions/{standingInstructionId}`
+
+Returns a single instruction. `?associations=transactions,template` (or `?associations=all`) attaches the past transfers and the same dropdown bundle as `/template`.
+
+## `PUT /v1/standinginstructions/{standingInstructionId}?command=update`
+
+### Request body
+
+```json
+{
+  "amount": 2000,
+  "status": 1,
+  "locale": "en"
+}
+```
+
+Only the parameters that changed need to be sent. Response includes a `changes` map.
+
+## `PUT /v1/standinginstructions/{standingInstructionId}?command=delete`
+
+Soft-delete: sets `status = 3` (Deleted). The row remains in the table for audit. Body can be empty `{}`.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.standinginstruction.name.cannot.be.blank` | Missing name. |
+| 400 | `error.msg.standinginstruction.validTill.cannot.be.before.validFrom` | Invalid range. |
+| 400 | `error.msg.standinginstruction.amount.required` | `instructionType=1` without `amount`. |
+| 400 | `error.msg.invalid.queryParam` | `?command=` not `update` or `delete`. |
+| 403 | `error.msg.no.permission` | Missing `*_STANDINGINSTRUCTION`. |
+| 404 | `error.msg.standinginstruction.id.invalid` | Unknown id. |
+
+## See also
+
+- [Portfolio → Account transfers & standing instructions](/portfolio/account-transfers-and-standing-instructions) for the domain model.
+- [Account transfers API](/api/account-transfers) — each scheduled run produces one transfer.
+- [Standing instruction history API](/api/standing-instruction-history) — execution log.

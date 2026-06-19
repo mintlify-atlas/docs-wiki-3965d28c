@@ -1,0 +1,234 @@
+---
+title: "Financial Activity Accounts API"
+sidebarTitle: "Financial activity accounts"
+description: "FinancialActivityAccountsApiResource — map organisation-level financial activities (asset transfer, liability transfer, opening balances contra) to GL accounts."
+---
+
+`FinancialActivityAccountsApiResource` (`fineract-accounting/.../accounting/financialactivityaccount/api/FinancialActivityAccountsApiResource.java`) exposes the mapping table `acc_gl_financial_activity_account`. Each row pairs a **financial activity** (an enum constant) with a single `GLAccount` to use for that activity at the organisation level — most importantly the suspense accounts used when an account transfer crosses module boundaries.
+
+```java
+@Path("/v1/financialactivityaccounts")
+@Component
+@Tag(name = "Mapping Financial Activities to Accounts", description = """
+        Organization Level Financial Activities like Asset and Liability Transfer can be mapped to GL Account.
+        Integrated accounting takes these accounts into consideration when an Account transfer is made between
+        a savings to loan/savings account and vice-versa
+        """)
+@RequiredArgsConstructor
+public class FinancialActivityAccountsApiResource {
+```
+
+Permission resource is declared in `FinancialActivityAccountsConstants`:
+
+```java
+public static final String RESOURCE_NAME_FOR_PERMISSION = "FINANCIALACTIVITYACCOUNT";
+```
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as FinancialActivityAccountsApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateFinancialActivityAccountMappingHandler
+    participant Repo as FinancialActivityAccountRepository
+
+    Client->>API: POST /v1/financialactivityaccounts {financialActivityId: 200, glAccountId: 2}
+    API->>API: validateHasReadPermission(FINANCIALACTIVITYACCOUNT)
+    API->>CB: createOfficeToGLAccountMapping().withJson(...)
+    CB-->>API: CommandWrapper(CREATE_FINANCIALACTIVITYACCOUNT)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>Repo: save(new FinancialActivityAccount(glAccount, 200))
+    H-->>Bus: CommandProcessingResult(resourceId=1)
+    API-->>Client: 200 OK { "resourceId": 1 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-accounting/.../accounting/financialactivityaccount/api/FinancialActivityAccountsApiResource.java` | JAX-RS resource. |
+| `fineract-accounting/.../accounting/financialactivityaccount/api/FinancialActivityAccountsApiResourceSwagger.java` | Schemas. |
+| `fineract-accounting/.../accounting/financialactivityaccount/api/FinancialActivityAccountsConstants.java` | Permission name. |
+| `fineract-accounting/.../accounting/financialactivityaccount/api/FinancialActivityAccountsJsonInputParams.java` | Allowed JSON parameter names. |
+| `fineract-core/.../accounting/common/AccountingConstants.java` | `FinancialActivity` enum. |
+| `fineract-accounting/.../accounting/financialactivityaccount/domain/FinancialActivityAccount.java` | JPA entity. |
+
+## `FinancialActivity` enum
+
+`AccountingConstants.FinancialActivity` declares the activity codes you can map. The integer is the value sent as `financialActivityId`:
+
+| Value | Constant | Code | Default GL type |
+| --- | --- | --- | --- |
+| 100 | `ASSET_TRANSFER` | `assetTransfer` | ASSET |
+| 101 | `CASH_AT_MAINVAULT` | `cashAtMainVault` | ASSET |
+| 102 | `CASH_AT_TELLER` | `cashAtTeller` | ASSET |
+| 103 | `ASSET_FUND_SOURCE` | `fundSource` | ASSET |
+| 200 | `LIABILITY_TRANSFER` | `liabilityTransfer` | LIABILITY |
+| 201 | `PAYABLE_DIVIDENDS` | `payableDividends` | LIABILITY |
+| 300 | `OPENING_BALANCES_TRANSFER_CONTRA` | `openingBalancesTransferContra` | EQUITY |
+
+The validator refuses any GL account whose `type` does not match the activity's `mappedGLAccountType`.
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/financialactivityaccounts/template` | — | `READ_FINANCIALACTIVITYACCOUNT` | Returns available `financialActivityOptions` and `glAccountOptions`. |
+| `GET` | `/v1/financialactivityaccounts` | — | `READ_FINANCIALACTIVITYACCOUNT` | Lists every mapping. |
+| `GET` | `/v1/financialactivityaccounts/{mappingId}` | — | `READ_FINANCIALACTIVITYACCOUNT` | `?template=true` adds dropdowns. |
+| `POST` | `/v1/financialactivityaccounts` | `createGLAccountMappingFinancialActivityAccount` | `CREATE_FINANCIALACTIVITYACCOUNT` | One mapping per activity. |
+| `PUT` | `/v1/financialactivityaccounts/{mappingId}` | `updateGLAccountMappingFinancialActivityAccount` | `UPDATE_FINANCIALACTIVITYACCOUNT` | Change `glAccountId` for an activity. |
+| `DELETE` | `/v1/financialactivityaccounts/{mappingId}` | `deleteGLAccountMappingFinancialActivityAccount` | `DELETE_FINANCIALACTIVITYACCOUNT` | |
+
+## `GET /v1/financialactivityaccounts/template`
+
+```java
+public FinancialActivityAccountData retrieveTemplate() {
+    context.authenticatedUser().validateHasReadPermission(FinancialActivityAccountsConstants.RESOURCE_NAME_FOR_PERMISSION);
+    return financialActivityAccountReadPlatformService.getFinancialActivityAccountTemplate();
+}
+```
+
+Response shape:
+
+```json
+{
+  "financialActivityData": null,
+  "glAccountData": null,
+  "financialActivityOptions": [
+    { "id": 100, "code": "assetTransfer", "mappedGLAccountType": "ASSET" },
+    { "id": 200, "code": "liabilityTransfer", "mappedGLAccountType": "LIABILITY" },
+    { "id": 300, "code": "openingBalancesTransferContra", "mappedGLAccountType": "EQUITY" }
+  ],
+  "glAccountOptions": { /* GL accounts grouped by type */ }
+}
+```
+
+## `GET /v1/financialactivityaccounts`
+
+```java
+public List<FinancialActivityAccountData> retrieveAll() {
+    context.authenticatedUser().validateHasReadPermission(FinancialActivityAccountsConstants.RESOURCE_NAME_FOR_PERMISSION);
+    return financialActivityAccountReadPlatformService.retrieveAll();
+}
+```
+
+### Response
+
+```json
+[
+  {
+    "id": 1,
+    "financialActivityData": { "id": 200, "code": "liabilityTransfer", "mappedGLAccountType": "LIABILITY" },
+    "glAccountData": { "id": 2, "name": "Liability Transfer Suspense", "glCode": "200010" }
+  }
+]
+```
+
+## `GET /v1/financialactivityaccounts/{mappingId}`
+
+`?template=true` re-merges dropdown options onto the response so a UI can render an edit form in a single call.
+
+## `POST /v1/financialactivityaccounts`
+
+```java
+@Operation(summary = "Create a new Financial Activity to Accounts Mapping",
+    operationId = "createGLAccountMappingFinancialActivityAccount",
+    description = "Mandatory Fields\nfinancialActivityId, glAccountId")
+@RequestBody(content = @Content(schema = @Schema(implementation = FinancialActivityAccountsApiResourceSwagger.PostFinancialActivityAccountsRequest.class)))
+public CommandProcessingResult createGLAccount(@Parameter(hidden = true) FinancialActivityAccRequest activityAccRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().createOfficeToGLAccountMapping()
+            .withJson(apiJsonSerializerService.serialize(activityAccRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+### Request body
+
+```json
+{
+  "financialActivityId": 200,
+  "glAccountId": 2
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `financialActivityId` | int | yes | Value from `FinancialActivity` enum. |
+| `glAccountId` | long | yes | Must be a DETAIL GL account whose type matches the activity's `mappedGLAccountType`. |
+
+### Response
+
+```json
+{ "resourceId": 1 }
+```
+
+There can only be **one** mapping per `financialActivityId` — creating a second one returns `error.msg.financial.activity.account.duplicate`.
+
+## `PUT /v1/financialactivityaccounts/{mappingId}`
+
+### Request body
+
+```json
+{
+  "financialActivityId": 200,
+  "glAccountId": 3
+}
+```
+
+### Response
+
+```json
+{
+  "officeId": null,
+  "resourceId": 1,
+  "changes": {
+    "glAccountId": 3
+  }
+}
+```
+
+## `DELETE /v1/financialactivityaccounts/{mappingId}`
+
+```json
+{ "resourceId": 1 }
+```
+
+Removing the `LIABILITY_TRANSFER` mapping breaks savings→loan account transfers when accounting is enabled — make sure no in-flight standing instructions need it.
+
+## How these mappings are used
+
+Account transfers between modules (savings → loan, savings → savings via a different product) cannot post a single balanced journal entry because the debit and credit live in separate product mappings. Fineract uses these activity accounts as a *contra*:
+
+```mermaid
+sequenceDiagram
+    participant Savings as Savings withdrawal
+    participant Liab as Liability transfer suspense
+    participant Asset as Asset transfer suspense
+    participant Loan as Loan repayment
+
+    Savings->>Liab: Dr customer deposit, Cr liability transfer
+    Liab->>Asset: Dr asset transfer, Cr liability transfer (offset)
+    Asset->>Loan: Dr loan portfolio, Cr asset transfer
+```
+
+The two suspense rows always net to zero across a transaction. `OPENING_BALANCES_TRANSFER_CONTRA` is used by `POST /v1/journalentries?command=defineOpeningBalance` so each office can be balanced as a stand-alone trial balance.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.financialactivityaccount.glaccount.type.mismatch` | GL account type does not match the activity's `mappedGLAccountType`. |
+| 400 | `error.msg.financial.activity.account.duplicate` | Mapping already exists for this `financialActivityId`. |
+| 403 | `error.msg.no.permission` | Missing `*_FINANCIALACTIVITYACCOUNT`. |
+| 404 | `error.msg.financialActivityAccount.id.invalid` | Unknown mapping id. |
+| 404 | `error.msg.glaccount.id.invalid` | Unknown `glAccountId`. |
+
+## See also
+
+- [Accounting → Financial activity accounts](/accounting/financial-activity-accounts) for the long-form mapping table reference.
+- [GL accounts API](/api/gl-accounts) for the `glAccountId` referenced here.
+- [Account transfers API](/api/account-transfers) — these mappings are required for cross-module transfers.
+- [Journal entries API](/api/journal-entries) — opening balance flow uses `OPENING_BALANCES_TRANSFER_CONTRA`.

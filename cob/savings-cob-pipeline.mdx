@@ -1,0 +1,272 @@
+---
+title: "Savings CoB pipeline"
+description: "The savings close‑of‑business plumbing — job names, lock entity, retrieve service, stayed‑locked event, and the SavingsCOBBusinessStep extension point."
+---
+
+The savings CoB lives under `fineract-savings/src/main/java/org/apache/fineract/cob/savings/`. Unlike the loan pipeline it does **not** ship with built‑in business‑step implementations — the module provides the *contract*, the *lock entity*, the *retrieve service interface*, and the *stayed‑locked event*, leaving the actual day‑end logic to downstream consumers who plug in their own `SavingsCOBBusinessStep` beans.
+
+<Info>
+If you don't add at least one `SavingsCOBBusinessStep` `@Component` and a corresponding `m_batch_business_steps` row with `job_name='SAVINGS_CLOSE_OF_BUSINESS'`, the partitioner will stop the savings CoB job immediately — running CoB with zero steps would silently mark every savings account as closed for the day without doing any work.
+</Info>
+
+## Module inventory
+
+Every file under `fineract-savings/.../cob/savings/`:
+
+| File                                     | Purpose                                                                                       |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `SavingsCOBBusinessStep`                 | Marker sub‑interface `extends COBBusinessStep<SavingsAccount>`. The extension point.          |
+| `SavingsCOBConstant`                     | Job name, batch step config name, partitioner step name, inline job name.                     |
+| `SavingsAccountLock`                     | JPA `@Entity` mapped to `m_savings_account_locks`.                                            |
+| `SavingsAccountLockRepository`           | Spring Data repository for `SavingsAccountLock`.                                              |
+| `SavingsLockOwner`                       | Enum: `SAVINGS_COB_CHUNK_PROCESSING`, `SAVINGS_INLINE_COB_PROCESSING`.                        |
+| `SavingsLockingService`                  | Locking SPI (apply / upgrade / delete / find) — savings parallel of `LockingService<LoanAccountLock>`. |
+| `SavingsLockCannotBeAppliedException`    | Checked exception thrown by the apply‑lock tasklet on failure.                                |
+| `SavingsReadException`                   | Thrown by readers when a savings account cannot be loaded (e.g. lock owned by another process). |
+| `SavingsAccountsStayedLockedBusinessEvent` | The "didn't get processed today" event raised at the end of the manager job.                |
+| `SavingsAccountsStayedLockedData`        | Payload of the stayed‑locked event.                                                           |
+| `RetrieveSavingsIdService`               | Partitioner / reader SPI (`retrieveSavingsCOBPartitions`, `retrieveSavingsIdsBehindDate`, …). |
+
+The provider module adds:
+
+| File                                     | Purpose                                                                                       |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `RetrieveSavingsIdServiceImpl`           | Concrete implementation that queries `m_savings_account` by `last_closed_business_date`.       |
+
+## Job identifiers — `SavingsCOBConstant`
+
+```java
+public final class SavingsCOBConstant extends COBConstant {
+    public static final String JOB_NAME                   = "SAVINGS_COB";
+    public static final String JOB_HUMAN_READABLE_NAME    = "Savings COB";
+    public static final String SAVINGS_COB_JOB_NAME       = "SAVINGS_CLOSE_OF_BUSINESS";
+    public static final String SAVINGS_COB_PARAMETER      = "savingsCobParameter";
+    public static final String SAVINGS_COB_WORKER_STEP    = "savingsCOBWorkerStep";
+    public static final String INLINE_SAVINGS_COB_JOB_NAME = "INLINE_SAVINGS_COB";
+    public static final String SAVINGS_IDS_PARAMETER_NAME = "SavingsIds";
+    public static final String SAVINGS_COB_PARTITIONER_STEP = "Savings COB partition - Step";
+    public static final String PARTITION_KEY              = "partition";
+}
+```
+
+Two names to remember:
+
+- `SAVINGS_COB` — the Fineract scheduler job name (matches `JobName.SAVINGS_COB`).
+- `SAVINGS_CLOSE_OF_BUSINESS` — the value stored in `m_batch_business_steps.job_name` for savings step ordering.
+
+## The SPI — `SavingsCOBBusinessStep`
+
+```java
+public interface SavingsCOBBusinessStep extends COBBusinessStep<SavingsAccount> {
+}
+```
+
+That's all. Inherit the three methods from `COBBusinessStep<SavingsAccount>`:
+
+```java
+SavingsAccount execute(SavingsAccount input);
+String getEnumStyledName();
+String getHumanReadableName();
+```
+
+A worked example you might add yourself:
+
+```java
+@Component
+@RequiredArgsConstructor
+public class PostInterestSavingsBusinessStep implements SavingsCOBBusinessStep {
+
+    private final SavingsAccountInterestPostingService interestPostingService;
+
+    @Override
+    public SavingsAccount execute(SavingsAccount account) {
+        interestPostingService.postInterestIfDue(account);
+        return account;
+    }
+
+    @Override public String getEnumStyledName()   { return "POST_SAVINGS_INTEREST"; }
+    @Override public String getHumanReadableName() { return "Post savings interest"; }
+}
+```
+
+Then register it via:
+
+```bash
+curl -X PUT "$BASE/v1/jobs/SAVINGS_COB/steps" \
+  -H 'Content-Type: application/json' \
+  -d '{"businessSteps":[ {"stepName":"POST_SAVINGS_INTEREST","order":10} ]}'
+```
+
+…or by inserting into `m_batch_business_steps` directly.
+
+## Lock entity — `SavingsAccountLock`
+
+Mirror of `LoanAccountLock` but standalone (not extending the abstract `AccountLock`):
+
+```java
+@Entity
+@Table(name = "m_savings_account_locks")
+public class SavingsAccountLock {
+
+    @Id  @Column(name = "savings_id")               private Long savingsId;
+    @Version @Column(name = "version")              private Long version;
+    @Enumerated(EnumType.STRING)
+    @Column(name = "lock_owner")                    private SavingsLockOwner lockOwner;
+    @Column(name = "lock_placed_on")                private OffsetDateTime  lockPlacedOn;
+    @Column(name = "error")                         private String          error;
+    @Column(name = "stacktrace")                    private String          stacktrace;
+    @Column(name = "lock_placed_on_cob_business_date") private LocalDate    lockPlacedOnCobBusinessDate;
+
+    public void setError(String errorMessage, String stacktrace) { /* ... */ }
+    public void setNewLockOwner(SavingsLockOwner newLockOwner)   { /* ... */ }
+}
+```
+
+The semantics are identical to the loan side:
+
+| Column                                  | Meaning                                                                                |
+| --------------------------------------- | -------------------------------------------------------------------------------------- |
+| `savings_id`                            | The account being locked.                                                              |
+| `version`                               | JPA optimistic lock token.                                                             |
+| `lock_owner`                            | Which CoB flavour took the lock — chunk vs inline.                                     |
+| `lock_placed_on`                        | Wall‑clock instant.                                                                    |
+| `lock_placed_on_cob_business_date`      | The COB date this lock is associated with — drives the stayed‑locked sweep.            |
+| `error` / `stacktrace`                  | Populated when a business step throws — non‑null = hard locked.                        |
+
+## Lock owners
+
+```java
+public enum SavingsLockOwner {
+    SAVINGS_COB_CHUNK_PROCESSING,    // Nightly chunked job
+    SAVINGS_INLINE_COB_PROCESSING;   // INLINE_SAVINGS_COB job
+}
+```
+
+The same two‑lock‑owner model as loans: chunk owns nightly, inline owns the on‑demand catch‑up that runs synchronously before a user write.
+
+## Locking service — `SavingsLockingService`
+
+The savings module declares its own SPI (a near‑clone of `LockingService<LoanAccountLock>`):
+
+```java
+public interface SavingsLockingService {
+    void upgradeLock(List<Long> accountsToLock, SavingsLockOwner lockOwner);
+    void deleteBySavingsIdInAndLockOwner(List<Long> savingsIds, SavingsLockOwner lockOwner);
+    List<SavingsAccountLock> findAllBySavingsIdIn(List<Long> savingsIds);
+    SavingsAccountLock findBySavingsIdAndLockOwner(Long savingsId, SavingsLockOwner lockOwner);
+    List<SavingsAccountLock> findAllBySavingsIdInAndLockOwner(List<Long> savingsIds, SavingsLockOwner lockOwner);
+    void applyLock(List<Long> savingsIds, SavingsLockOwner lockOwner);
+}
+```
+
+Implementations of this interface (typically named `SavingsLockingServiceImpl` in the provider module) batch‑insert into `m_savings_account_locks` using `INSERT ... VALUES (?,?,?,?,?)` chopped by `query.inClauseParameterSizeLimit`.
+
+## Partitioning SPI — `RetrieveSavingsIdService`
+
+```java
+public interface RetrieveSavingsIdService {
+
+    List<COBPartition> retrieveSavingsCOBPartitions(
+            Long numberOfDays, LocalDate businessDate, boolean isCatchUp, int partitionSize);
+
+    List<COBIdAndLastClosedBusinessDate> retrieveSavingsIdsBehindDate(
+            LocalDate businessDate, List<Long> savingsIds);
+
+    List<COBIdAndLastClosedBusinessDate> retrieveSavingsIdsBehindDateOrNull(
+            LocalDate businessDate, List<Long> savingsIds);
+
+    List<COBIdAndLastClosedBusinessDate> retrieveSavingsIdsOldestCobProcessed(LocalDate businessDate);
+
+    List<Long> retrieveAllNonClosedSavingsByLastClosedBusinessDateAndMinAndMaxSavingsId(
+            COBParameter savingsCOBParameter, boolean isCatchUp);
+
+    List<COBIdAndExternalIdAndAccountNo> findAllStayedLockedByCobBusinessDate(LocalDate cobBusinessDate);
+}
+```
+
+The methods mirror `RetrieveLoanIdService` exactly:
+
+| Method                                                                | Used by                                                |
+| --------------------------------------------------------------------- | ------------------------------------------------------ |
+| `retrieveSavingsCOBPartitions`                                         | The savings partitioner (via `CommonPartitioner`).     |
+| `retrieveSavingsIdsBehindDate` / `OrNull`                              | The catch‑up service and the inline trigger to discover which savings accounts are behind. |
+| `retrieveSavingsIdsOldestCobProcessed`                                 | `GET .../oldest-cob-closed` (the savings counterpart of `LoanCOBCatchUpApiResource`). |
+| `retrieveAllNonClosedSavingsByLastClosedBusinessDateAndMinAndMaxSavingsId` | The reader's `BeforeStepLockingItemReaderHelper`.   |
+| `findAllStayedLockedByCobBusinessDate`                                 | `StayedLockedSavingsTasklet` (the manager's last step). |
+
+## The stayed‑locked event
+
+```java
+public class SavingsAccountsStayedLockedBusinessEvent
+        extends AbstractBusinessEvent<SavingsAccountsStayedLockedData> {
+
+    private static final String CATEGORY = "Savings COB";
+    private static final String TYPE     = "SavingsAccountsStayedLockedBusinessEvent";
+    // ...
+}
+```
+
+Emitted at the end of the savings CoB manager job whenever the locks query returns rows whose `lock_placed_on_cob_business_date <= COB_DATE`. The payload is `SavingsAccountsStayedLockedData` — a list of `{id, externalId, accountNo}` triples so ops can chase them up.
+
+## Architecture (same shape as loans)
+
+```mermaid
+flowchart TB
+    subgraph Manager["Manager node — SAVINGS_COB"]
+        Resolve["resolveCustomJobParametersStep"]
+        Resolve --> Part["savingsCOBStep<br/>(savings partitioner)"]
+        Part -->|outboundRequests| Ch[(Spring Integration channel)]
+        Part --> Stayed["stayedLockedStep<br/>(SavingsAccountsStayedLockedBusinessEvent)"]
+    end
+    subgraph Worker["Worker node — savingsCOBWorkerStep"]
+        Ch -->|inboundRequests| W[savingsCOBWorkerStep]
+        W --> I[initialisationStep]
+        I --> L["applyLockStep<br/>writes m_savings_account_locks"]
+        L --> B["savingsBusinessStep<br/>chunk(reader, processor, writer)"]
+        B --> R[resetContextStep]
+    end
+    B -.->|"COBBusinessStepService.run"| Steps["SavingsCOBBusinessStep<br/>(extension @Components)"]
+```
+
+Each piece has a savings‑specific concrete class (`SavingsCOBManagerConfiguration`, `SavingsCOBWorkerConfiguration`, `SavingsCOBPartitioner`, etc.) that follows the **exact same template** as the loan side documented in [Loan CoB pipeline](/cob/loan-cob-pipeline) — just substitute `Savings` for `Loan` everywhere:
+
+| Loan class                            | Savings counterpart                  |
+| ------------------------------------- | ------------------------------------ |
+| `LoanCOBManagerConfiguration`         | `SavingsCOBManagerConfiguration`     |
+| `LoanCOBWorkerConfiguration`          | `SavingsCOBWorkerConfiguration`      |
+| `LoanCOBPartitioner`                  | `SavingsCOBPartitioner`              |
+| `ApplyLoanLockTasklet`                | `ApplySavingsLockTasklet`            |
+| `LoanItemReader / Processor / Writer` | `SavingsItemReader / Processor / Writer` |
+| `LoanInlineCOBConfig`                 | `SavingsInlineCOBConfig`             |
+| `StayedLockedLoansTasklet`            | `StayedLockedSavingsTasklet`         |
+| `LockOwner.LOAN_COB_CHUNK_PROCESSING` | `SavingsLockOwner.SAVINGS_COB_CHUNK_PROCESSING` |
+| `LoanCOBBusinessStep`                 | `SavingsCOBBusinessStep`             |
+
+The core orchestration is shared in `fineract-cob`:
+
+- `CommonPartitioner.getPartitions(...)` produces the partition map.
+- `ApplyCommonLockTasklet<T extends AccountLock>` is the apply‑lock parent class.
+- `COBBusinessStepService.run(...)` walks the configured steps.
+- `BusinessDateResolver` / `CatchUpFlagResolver` pull the dates from the execution context.
+- `InitialisationTasklet` and `ResetContextTasklet` bracket every partition.
+
+## Failure semantics
+
+Mirror of the loan side:
+
+```mermaid
+flowchart LR
+    Step["SavingsCOBBusinessStep.execute<br/>throws"] --> Lst["chunk skip listener"]
+    Lst -->|"writes error+stacktrace"| Lock[(m_savings_account_locks)]
+    Lock --> Stayed[StayedLockedSavingsTasklet]
+    Stayed --> Ev["SavingsAccountsStayedLockedBusinessEvent"]
+```
+
+A skipped account keeps its lock row with `error` and `stacktrace` populated. The next morning's manager job's `StayedLockedSavingsTasklet` raises the event, and the inline savings catch‑up job can re‑attempt the account.
+
+## See also
+
+- [Business steps](/cob/business-steps) — how the SPI is wired.
+- [Loan CoB pipeline](/cob/loan-cob-pipeline) — the reference implementation; everything documented there applies analogously to savings.
+- [Catch‑up and locking](/cob/catch-up-and-locking) — how stuck accounts get cleared.
+- [Working‑capital loan CoB](/cob/working-capital-loan-cob) — the third flavour, with its own concrete step implementations.

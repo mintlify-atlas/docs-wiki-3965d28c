@@ -1,0 +1,603 @@
+---
+title: "External Asset Owners & Transfers"
+description: "The `ExternalAssetOwner` and `ExternalAssetOwnerTransfer` JPA entities, the transfer-details snapshot, and the validation / state-machine implemented by `ExternalAssetOwnersWriteServiceImpl` for sale, intermediary sale, buyback and cancel commands."
+---
+
+This page is the deep dive on the **persistent ownership model**: who an investor is, what one transfer row encodes, and how the write service guarantees that at most one active transfer ever exists per loan at any business date.
+
+## `ExternalAssetOwner` — the investor
+
+An investor is a thin row keyed by an immutable, tenant-unique `external_id`:
+
+```java
+// fineract-investor/.../domain/ExternalAssetOwner.java
+@Getter
+@Setter
+@Entity
+@NoArgsConstructor
+@Table(name = "m_external_asset_owner")
+public class ExternalAssetOwner extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @Column(name = "external_id", nullable = false, length = 100, unique = true)
+    private ExternalId externalId;
+}
+```
+
+There is no name, address or contact information here — the row exists only to give the tenant something to point to from a transfer. Whatever business attributes a back-office system needs (legal entity, custodian, settlement account…) live outside Fineract and are looked up by `external_id`.
+
+Owners are created in two ways:
+
+<AccordionGroup>
+<Accordion title="Explicitly via POST /v1/external-asset-owners">
+    Body: `{ "ownerExternalId": "INV-0001" }`. The request is validated by `ExternalAssetOwnerValidator`:
+
+    ```java
+    // fineract-investor/.../serialization/ExternalAssetOwnerValidator.java
+    public void validateForCreate(JsonCommand command) {
+        final String json = command.json();
+        validateRequestBody(json);
+        validateForSupportedParameters(json,
+            List.of(ExternalTransferRequestParameters.OWNER_EXTERNAL_ID), fromApiJsonHelper);
+        final JsonElement element = this.fromApiJsonHelper.parse(json);
+
+        Validator.validateOrThrow("externalAssetOwner", baseDataValidator -> {
+            final String ownerExternalId = this.fromApiJsonHelper.extractStringNamed(
+                ExternalTransferRequestParameters.OWNER_EXTERNAL_ID, element);
+            baseDataValidator.reset()
+                .parameter(ExternalTransferRequestParameters.OWNER_EXTERNAL_ID)
+                .value(ownerExternalId).notNull();
+        });
+    }
+    ```
+</Accordion>
+<Accordion title="Implicitly during a sale, by `ExternalAssetOwnerHelper.findOrCreateId`">
+    ```java
+    // fineract-investor/.../service/ExternalAssetOwnerHelper.java
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public Long findOrCreateId(final ExternalId externalId) {
+        return repository.findIdByExternalId(externalId).orElseGet(() -> {
+            final ExternalAssetOwner owner = new ExternalAssetOwner();
+            owner.setExternalId(externalId);
+            return repository.saveAndFlush(owner).getId();
+        });
+    }
+    ```
+
+    The `REQUIRES_NEW` propagation is deliberate: if a parallel transaction races to insert the same `external_id` and the unique constraint fires, the failure stays isolated to this nested transaction. The outer sale transaction is **not** marked rollback-only and is free to retry the lookup.
+</Accordion>
+</AccordionGroup>
+
+The repository exposes only the two methods the module actually needs:
+
+```java
+// fineract-investor/.../domain/ExternalAssetOwnerRepository.java
+public interface ExternalAssetOwnerRepository
+        extends JpaRepository<ExternalAssetOwner, Long>,
+                JpaSpecificationExecutor<ExternalAssetOwner> {
+
+    Optional<ExternalAssetOwner> findByExternalId(ExternalId externalId);
+
+    @Query("SELECT e.id FROM ExternalAssetOwner e WHERE e.externalId = :externalId")
+    Optional<Long> findIdByExternalId(ExternalId externalId);
+}
+```
+
+## `ExternalAssetOwnerTransfer` — one event in the ownership timeline
+
+Every ownership change goes through one new row in `m_external_asset_owner_transfer`. The shape of the row tells the story of what happened:
+
+```java
+// fineract-investor/.../domain/ExternalAssetOwnerTransfer.java
+@Getter @Setter
+@Table(name = "m_external_asset_owner_transfer")
+@NoArgsConstructor @Entity
+public class ExternalAssetOwnerTransfer extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @ManyToOne @JoinColumn(name = "owner_id", nullable = false)
+    private ExternalAssetOwner owner;
+
+    @OneToOne(mappedBy = "externalAssetOwnerTransfer", cascade = CascadeType.ALL)
+    private ExternalAssetOwnerTransferDetails externalAssetOwnerTransferDetails;
+
+    @Column(name = "external_id", length = 100, nullable = false)
+    private ExternalId externalId;          // unique transfer id supplied by client
+
+    @Column(name = "status", length = 50, nullable = false)
+    @Enumerated(EnumType.STRING) private ExternalTransferStatus status;
+
+    @Column(name = "sub_status", length = 50)
+    @Enumerated(EnumType.STRING) private ExternalTransferSubStatus subStatus;
+
+    @Column(name = "purchase_price_ratio", length = 50, nullable = false)
+    private String purchasePriceRatio;       // e.g. "1.00", "0.95"
+
+    @Column(name = "settlement_date", nullable = false)   private LocalDate settlementDate;
+    @Column(name = "effective_date_from", nullable = false) private LocalDate effectiveDateFrom;
+    @Column(name = "effective_date_to",   nullable = false) private LocalDate effectiveDateTo;
+
+    @Column(name = "loan_id", nullable = false)            private Long loanId;
+    @Column(name = "external_loan_id", length = 100)       private ExternalId externalLoanId;
+    @Column(name = "external_group_id", length = 100)      private ExternalId externalGroupId;
+
+    @ManyToOne @JoinColumn(name = "previous_owner_id")
+    private ExternalAssetOwner previousOwner;
+}
+```
+
+Two columns deserve attention:
+
+- **`settlement_date`** — the calendar date on which the transfer *should* take effect. Pending rows live here, waiting for COB to find them.
+- **`effective_date_from` / `effective_date_to`** — a bitemporal range that is closed open on creation and *expired* on settlement. The COB step expires the previous row by setting its `effective_date_to` to the settlement date, and inserts a successor with `effective_date_from = settlementDate + 1` and `effective_date_to = 9999-12-31`. The "infinity" sentinel is hard-coded:
+
+```java
+// fineract-investor/.../cob/loan/LoanAccountOwnerTransferBusinessStep.java
+public static final LocalDate FUTURE_DATE_9999_12_31 = LocalDate.of(9999, 12, 31);
+```
+
+`previousOwner` is populated only when the transfer is the result of an owner-to-owner switch (delayed-settlement intermediarySale, or a buyback that immediately re-sells), so investor-facing systems can audit "this transfer moved the loan from `previousOwner` to `owner`".
+
+### Lifetime invariant
+
+For any given `loan_id`, at most one row satisfies `effective_date_to = 9999-12-31`. That row is the **active** state. All other rows are historical: either earlier owners (expired by a later settlement) or terminal states (DECLINED, CANCELLED, BUYBACK closed by settlement).
+
+The `ExternalAssetOwnerTransferLoanMapping` table is the **physical index** for that invariant: there is one row per externally-owned loan, and it always points at the active transfer.
+
+```java
+// fineract-investor/.../domain/ExternalAssetOwnerTransferLoanMapping.java
+@Getter @Setter
+@Table(name = "m_external_asset_owner_transfer_loan_mapping")
+@NoArgsConstructor @Entity
+public class ExternalAssetOwnerTransferLoanMapping extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @Column(name = "loan_id", nullable = false)
+    private Long loanId;
+
+    @ManyToOne @JoinColumn(name = "owner_transfer_id", nullable = false)
+    private ExternalAssetOwnerTransfer ownerTransfer;
+}
+```
+
+When the loan is sold internally → externally, the mapping is **inserted**. When it is bought back to internal, the mapping is **deleted**. When ownership switches from one external owner to another, the mapping row is deleted (for the old owner-transfer) and a new mapping row is inserted (for the new owner-transfer). The repository encapsulates exactly the operations the business logic needs:
+
+```java
+// fineract-investor/.../domain/ExternalAssetOwnerTransferLoanMappingRepository.java
+void deleteByLoanIdAndOwnerTransfer(Long loanId, ExternalAssetOwnerTransfer t);
+Optional<ExternalAssetOwnerTransferLoanMapping> findByLoanId(Long loanId);
+
+@Query("SELECT mapping FROM ExternalAssetOwnerTransferLoanMapping mapping "
+     + "WHERE mapping.ownerTransfer.externalLoanId = :externalLoanId")
+Optional<ExternalAssetOwnerTransferLoanMapping> findByLoanExternalId(@Param("externalLoanId") ExternalId externalLoanId);
+
+@Query("SELECT mapping FROM ExternalAssetOwnerTransferLoanMapping mapping "
+     + "WHERE mapping.ownerTransfer.externalId = :externalTransferId")
+Optional<ExternalAssetOwnerTransferLoanMapping> findByTransferExternalId(@Param("externalTransferId") ExternalId externalTransferId);
+```
+
+## `ExternalAssetOwnerTransferDetails` — the balance snapshot
+
+When a sale or buyback **settles**, Fineract takes a snapshot of the loan's outstanding balance and saves it next to the transfer row:
+
+```java
+// fineract-investor/.../domain/ExternalAssetOwnerTransferDetails.java
+@Getter
+@Table(name = "m_external_asset_owner_transfer_details")
+@NoArgsConstructor @Entity
+public class ExternalAssetOwnerTransferDetails extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @Setter
+    @OneToOne(cascade = CascadeType.ALL)
+    @JoinColumn(name = "asset_owner_transfer_id", referencedColumnName = "id")
+    private ExternalAssetOwnerTransfer externalAssetOwnerTransfer;
+
+    @Column(name = "total_outstanding_derived",         scale = 6, precision = 19, nullable = false) private BigDecimal totalOutstanding;
+    @Column(name = "principal_outstanding_derived",     scale = 6, precision = 19, nullable = false) private BigDecimal totalPrincipalOutstanding;
+    @Column(name = "interest_outstanding_derived",      scale = 6, precision = 19, nullable = false) private BigDecimal totalInterestOutstanding;
+    @Column(name = "fee_charges_outstanding_derived",   scale = 6, precision = 19, nullable = false) private BigDecimal totalFeeChargesOutstanding;
+    @Column(name = "penalty_charges_outstanding_derived", scale = 6, precision = 19, nullable = false) private BigDecimal totalPenaltyChargesOutstanding;
+    @Column(name = "total_overpaid_derived",            scale = 6, precision = 19, nullable = false) private BigDecimal totalOverpaid;
+
+    public void setTotalPrincipalOutstanding(BigDecimal v) {
+        this.totalPrincipalOutstanding = Objects.requireNonNullElse(v, BigDecimal.ZERO);
+        updateTotalOutstanding();
+    }
+    // …setters for interest / fee / penalty all call updateTotalOutstanding()…
+
+    private void updateTotalOutstanding() {
+        this.totalOutstanding = MathUtil.add(getTotalPrincipalOutstanding(),
+            getTotalInterestOutstanding(),
+            getTotalFeeChargesOutstanding(),
+            getTotalPenaltyChargesOutstanding());
+    }
+}
+```
+
+The setters maintain `total_outstanding_derived` automatically by recomputing it after any component is set, so the column is always coherent with its parts.
+
+The snapshot is **not** maintained over time; it is the value the investor purchased (or had bought back), frozen at settlement. The COB step builds it via:
+
+```java
+// fineract-investor/.../cob/loan/LoanAccountOwnerTransferBusinessStep.java
+private ExternalAssetOwnerTransferDetails createAssetOwnerTransferDetails(
+        Loan loan, ExternalAssetOwnerTransfer transfer) {
+    ExternalAssetOwnerTransferDetails details = new ExternalAssetOwnerTransferDetails();
+    details.setExternalAssetOwnerTransfer(transfer);
+    details.setTotalPrincipalOutstanding(loan.getSummary().getTotalPrincipalOutstanding());
+    final BigDecimal interestAmount =
+        externalAssetOwnerTransferOutstandingInterestCalculation.calculateOutstandingInterest(loan);
+    details.setTotalInterestOutstanding(interestAmount);
+    details.setTotalFeeChargesOutstanding(loan.getSummary().getTotalFeeChargesOutstanding());
+    details.setTotalPenaltyChargesOutstanding(loan.getSummary().getTotalPenaltyChargesOutstanding());
+    details.setTotalOverpaid(loan.getTotalOverpaid());
+    return details;
+}
+```
+
+Notice that `interestAmount` does **not** come straight from `loan.getSummary()`: it is delegated to `ExternalAssetOwnerTransferOutstandingInterestCalculation`, a strategy SPI that lets a tenant plug in their own outstanding-interest convention without forking the COB step. The same delegation is repeated in `LoanAccountOwnerTransferServiceImpl.createAssetOwnerTransferDetails` (used when the asset-externalisation-of-non-active-loans configuration applies).
+
+## Ownership transfer flow (sale)
+
+The write side starts in `ExternalAssetOwnersApiResource`. The four mutating commands are dispatched through a `CommandHandlerRegistry` keyed on the `?command=` query parameter:
+
+```java
+// fineract-investor/.../api/ExternalAssetOwnersApiResource.java
+private static final CommandHandlerRegistry<String, Long, String, CommandWrapper>
+    COMMAND_HANDLER_REGISTRY = new CommandHandlerRegistry<>(
+        Map.of(
+            CANCEL_COMMAND_VALUE,
+                (id, json) -> new CommandWrapperBuilder().cancelTransactionByIdToExternalAssetOwner(id).build(),
+            INTERMEDIARY_SALE_COMMAND_VALUE,
+                (id, json) -> new CommandWrapperBuilder().withJson(json).intermediarySaleLoanToExternalAssetOwner(id).build(),
+            SALE_COMMAND_VALUE,
+                (id, json) -> new CommandWrapperBuilder().withJson(json).saleLoanToExternalAssetOwner(id).build(),
+            BUY_BACK_COMMAND_VALUE,
+                (id, json) -> new CommandWrapperBuilder().withJson(json).buybackLoanToExternalAssetOwner(id).build(),
+            CREATE_COMMAND_VALUE,
+                (id, json) -> new CommandWrapperBuilder().withJson(json).createExternalAssetOwner().build()));
+```
+
+Each command becomes a `CommandWrapper`, is logged via [the command source pipeline](/command/overview), and is finally dispatched to a `NewCommandSourceHandler`. The handlers themselves are pure pass-through:
+
+```java
+// fineract-investor/.../service/SaleLoanToExternalAssetOwnerHandler.java
+@RequiredArgsConstructor
+@Service
+@CommandType(entity = "LOAN", action = "SALE")
+public class SaleLoanToExternalAssetOwnerHandler implements NewCommandSourceHandler {
+
+    private final ExternalAssetOwnersWriteService externalAssetOwnersWriteService;
+
+    @Override
+    public CommandProcessingResult processCommand(JsonCommand command) {
+        return externalAssetOwnersWriteService.saleLoanByLoanId(command);
+    }
+}
+```
+
+Equivalent thin handlers exist for `BUYBACK` (`BuybackLoanFromExternalAssetOwnerHandler`), `INTERMEDIARY_SALE` (`IntermediarySaleToExternalAssetOwnerHandler`), `CANCEL` (`CancelTransactionFromExternalAssetOwnerHandler`) and `CREATE` (`CreateExternalAssetOwnerHandler`). All of them delegate to `ExternalAssetOwnersWriteServiceImpl`.
+
+### Step-by-step: `saleLoanByLoanId`
+
+```java
+// fineract-investor/.../service/ExternalAssetOwnersWriteServiceImpl.java
+@Override
+@Transactional
+public CommandProcessingResult saleLoanByLoanId(JsonCommand command) {
+    final JsonElement json = fromApiJsonHelper.parse(command.json());
+    final LoanDataForExternalTransfer loanDataForExternalTransfer =
+        fetchAndValidateLoanDataForExternalTransfer(command.getLoanId());
+    final boolean isDelayedSettlementEnabled = delayedSettlementAttributeService
+        .isEnabled(loanDataForExternalTransfer.getLoanProductId());
+    validateSaleRequestBody(command.json());
+    ExternalId externalId = getTransferExternalIdFromJson(json);
+    validateExternalId(externalId);
+    Long loanId = command.getLoanId();
+    validateLoanStatus(loanDataForExternalTransfer, isDelayedSettlementEnabled);
+    ExternalAssetOwnerTransfer externalAssetOwnerTransfer = createSaleTransfer(loanId, json,
+            loanDataForExternalTransfer.getExternalId());
+    validateSale(externalAssetOwnerTransfer, isDelayedSettlementEnabled);
+    externalAssetOwnerTransferRepository.saveAndFlush(externalAssetOwnerTransfer);
+    return buildResponseData(externalAssetOwnerTransfer);
+}
+```
+
+The validation chain enforces several invariants. The most important is the **uniqueness of the transfer external id** — clients drive idempotency by sending the same `transferExternalId` on retries:
+
+```java
+private void validateExternalId(ExternalId externalId) {
+    boolean alreadyExists = externalAssetOwnerTransferRepository
+        .exists((root, query, criteriaBuilder) ->
+            criteriaBuilder.equal(root.get("externalId"), externalId));
+    if (alreadyExists) {
+        throw new ExternalAssetOwnerInitiateTransferException(String.format(
+            "Already existing an asset transfer with the provided transfer external id: %s",
+            externalId.getValue()));
+    }
+}
+```
+
+The second is that the loan must not already have a sale in flight. `validateEffectiveTransferForSale` reads every transfer whose `effective_date_to > business date` and rejects the request if any is in an incompatible state:
+
+```java
+private void validateEffectiveTransferForSale(final List<ExternalAssetOwnerTransfer> effectiveTransfers) {
+    if (effectiveTransfers.size() == 2) {
+        throw new ExternalAssetOwnerInitiateTransferException(
+            "This loan cannot be sold, there is already an in progress transfer");
+    } else if (effectiveTransfers.size() == 1) {
+        ExternalAssetOwnerTransfer transfer = effectiveTransfers.getFirst();
+        ExternalTransferStatus transferStatus = transfer.getStatus();
+        if (PENDING.equals(transferStatus)) {
+            throw new ExternalAssetOwnerInitiateTransferException(
+                "External asset owner transfer is already in PENDING state for this loan");
+        }
+        if (!ExternalTransferStatus.ACTIVE.equals(transferStatus)) {
+            throw new ExternalAssetOwnerInitiateTransferException(String.format(
+                "This loan cannot be sold, because it is incorrect state! (transferId = %s)",
+                transfer.getId()));
+        }
+    }
+}
+```
+
+So a fresh sale is allowed when:
+
+- There are zero effective transfers for the loan (the loan is currently internal), **or**
+- There is exactly one effective transfer, in `ACTIVE` state (a true owner-to-owner sale).
+
+`PENDING`, `BUYBACK`, or two effective rows all fail.
+
+### Building the pending row
+
+`createSaleTransfer` reads the JSON body once and assembles the entity. The status it picks depends on whether the loan product is in delayed-settlement mode and on which command was used:
+
+| Command | Delayed off | Delayed on |
+| --- | --- | --- |
+| `sale` | `PENDING` | `PENDING` (sale from intermediate to final investor) |
+| `intermediarySale` | rejected (`Delayed Settlement Configuration is not enabled…`) | `PENDING_INTERMEDIATE` |
+
+`intermediarySaleLoanByLoanId` is gated explicitly:
+
+```java
+if (!delayedSettlementAttributeService.isEnabled(loanDataForExternalTransfer.getLoanProductId())) {
+    throw new ExternalAssetOwnerInitiateTransferException(
+        String.format("Delayed Settlement Configuration is not enabled for the loan product: %s",
+            loanDataForExternalTransfer.getLoanProductShortName()));
+}
+```
+
+### Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as ExternalAssetOwnersApiResource
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant H as SaleLoanToExternalAssetOwnerHandler
+    participant Svc as ExternalAssetOwnersWriteServiceImpl
+    participant Helper as ExternalAssetOwnerHelper
+    participant DB as DB
+
+    Client->>API: POST /transfers/loans/{loanId}?command=sale<br/>{ ownerExternalId, transferExternalId, settlementDate, purchasePriceRatio }
+    API->>Cmd: logCommandSource(saleLoanToExternalAssetOwner)
+    Cmd->>H: processCommand
+    H->>Svc: saleLoanByLoanId(command)
+    Svc->>DB: findLoanDataForExternalTransferByLoanId
+    Svc->>Svc: validateSaleRequestBody / validateLoanStatus
+    Svc->>DB: existsByExternalId(transferExternalId)
+    DB-->>Svc: false
+    Svc->>Helper: findOrCreateId(ownerExternalId)
+    Helper->>DB: REQUIRES_NEW: insert m_external_asset_owner if missing
+    DB-->>Helper: owner.id
+    Helper-->>Svc: owner.id
+    Svc->>DB: findEffectiveTransfersOrderByIdDesc(loanId, today)
+    DB-->>Svc: 0 or 1 rows
+    Svc->>Svc: validateEffectiveTransferForSale(...)
+    Svc->>DB: saveAndFlush(new ExternalAssetOwnerTransfer{<br/>status=PENDING, settlementDate, effectiveDateFrom=today, effectiveDateTo=9999-12-31})
+    Svc-->>H: CommandProcessingResult{ entityId, externalId, subEntityId=loanId }
+    H-->>Cmd: result
+    Cmd-->>API: result
+    API-->>Client: 200 OK
+```
+
+What lands in the DB after a successful sale request:
+
+```
+m_external_asset_owner:
+  id=42, external_id="INV-0001"          -- (created on first reference)
+
+m_external_asset_owner_transfer:
+  id=1001, owner_id=42, loan_id=777,
+  external_id="TR-1001",
+  status=PENDING, sub_status=NULL,
+  purchase_price_ratio="0.95",
+  settlement_date=2025-06-01,
+  effective_date_from=2025-05-20, effective_date_to=9999-12-31,
+  previous_owner_id=NULL
+```
+
+Note that `ExternalAssetOwnerTransferLoanMapping` is **not** written yet. The mapping is created only when the COB step promotes `PENDING → ACTIVE`. Until then, the loan is "earmarked for sale" but still internally owned for journal-entry-listener purposes.
+
+## Buyback
+
+The symmetric command consumes an active transfer:
+
+```java
+// fineract-investor/.../service/ExternalAssetOwnersWriteServiceImpl.java
+@Override
+@Transactional
+public CommandProcessingResult buybackLoanByLoanId(JsonCommand command) {
+    final JsonElement json = fromApiJsonHelper.parse(command.json());
+    validateBuybackRequestBody(command.json());
+    LoanDataForExternalTransfer loanDataForExternalTransfer =
+        fetchAndValidateLoanDataForExternalTransfer(command.getLoanId());
+    LocalDate settlementDate = getSettlementDateFromJson(json);
+    ExternalId externalId = getTransferExternalIdFromJson(json);
+    validateSettlementDate(settlementDate);
+    validateExternalId(externalId);
+    ExternalAssetOwnerTransfer effectiveTransfer =
+        fetchAndValidateEffectiveTransferForBuyback(loanDataForExternalTransfer, settlementDate);
+    ExternalAssetOwnerTransfer externalAssetOwnerTransfer =
+        createBuybackTransfer(effectiveTransfer, settlementDate, externalId);
+    externalAssetOwnerTransferRepository.saveAndFlush(externalAssetOwnerTransfer);
+    return buildResponseData(externalAssetOwnerTransfer);
+}
+```
+
+The status of the new row is computed from the status it is buying back:
+
+```java
+private ExternalTransferStatus determineStatusAfterBuyback(ExternalAssetOwnerTransfer effectiveTransfer) {
+    return switch (effectiveTransfer.getStatus()) {
+        case PENDING, ACTIVE -> ExternalTransferStatus.BUYBACK;
+        case ACTIVE_INTERMEDIATE -> ExternalTransferStatus.BUYBACK_INTERMEDIATE;
+        default -> throw new ExternalAssetOwnerInitiateTransferException(String.format(
+            "This loan cannot be bought back, effective transfer is not in right state: %s",
+            effectiveTransfer.getStatus()));
+    };
+}
+```
+
+The eligibility rules differ depending on the settlement model:
+
+- **Default**: there must be exactly one effective transfer in `PENDING` or `ACTIVE`; settlement date cannot be earlier than the existing transfer's settlement.
+- **Delayed**: only `ACTIVE_INTERMEDIATE` and `ACTIVE` are valid starting points. If both `ACTIVE_INTERMEDIATE` and `PENDING` rows exist (i.e. an intermediary sale is itself pending), the buyback is refused with "external asset owner sale is pending".
+
+`fetchAndValidateEffectiveTransferForBuybackWithDelayedSettlement` enumerates the forbidden status-set combinations explicitly so the operator gets a precise error message:
+
+```java
+if (Set.of(ExternalTransferStatus.ACTIVE_INTERMEDIATE, ExternalTransferStatus.PENDING)
+        .equals(effectiveTransferStatuses)) {
+    throw new ExternalAssetOwnerInitiateTransferException(
+        "This loan cannot be bought back, external asset owner sale is pending");
+} else if (Set.of(ExternalTransferStatus.ACTIVE_INTERMEDIATE, ExternalTransferStatus.BUYBACK_INTERMEDIATE)
+        .equals(effectiveTransferStatuses)
+        || Set.of(ExternalTransferStatus.ACTIVE, ExternalTransferStatus.BUYBACK).equals(effectiveTransferStatuses)) {
+    throw new ExternalAssetOwnerInitiateTransferException(
+        "This loan cannot be bought back, external asset owner buyback transfer is already in progress");
+}
+```
+
+## Cancel
+
+Cancelling an in-flight transfer is the simplest path:
+
+```java
+@Override
+public CommandProcessingResult cancelTransactionById(JsonCommand command) {
+    ExternalAssetOwnerTransfer externalAssetOwnerTransfer =
+        fetchAndValidateEffectiveTransferForCancel(command.entityId());
+    externalAssetOwnerTransfer.setEffectiveDateTo(DateUtils.getBusinessLocalDate());
+    ExternalAssetOwnerTransfer cancelTransfer = createCancelTransfer(externalAssetOwnerTransfer);
+    externalAssetOwnerTransferRepository.save(cancelTransfer);
+    externalAssetOwnerTransferRepository.save(externalAssetOwnerTransfer);
+    return buildResponseData(cancelTransfer);
+}
+```
+
+Eligibility is enforced in `fetchAndValidateEffectiveTransferForCancel`:
+
+- The transfer id must exist.
+- It must be the **latest** effective row for the loan (you cannot cancel an old row that has already been superseded).
+- Its status must be `PENDING` or `BUYBACK`. `ACTIVE`, `ACTIVE_INTERMEDIATE`, etc. cannot be cancelled — they would need a fresh buyback.
+
+The resulting `CANCELLED` row is annotated with `sub_status = USER_REQUESTED` (vs `SAMEDAY_TRANSFERS` and `UNSOLD`, both produced by the COB step):
+
+```java
+private ExternalAssetOwnerTransfer createCancelTransfer(ExternalAssetOwnerTransfer effectiveTransfer) {
+    ExternalAssetOwnerTransfer t = new ExternalAssetOwnerTransfer();
+    t.setExternalId(effectiveTransfer.getExternalId());
+    t.setStatus(ExternalTransferStatus.CANCELLED);
+    t.setSubStatus(ExternalTransferSubStatus.USER_REQUESTED);
+    t.setLoanId(effectiveTransfer.getLoanId());
+    t.setExternalLoanId(effectiveTransfer.getExternalLoanId());
+    t.setExternalGroupId(effectiveTransfer.getExternalGroupId());
+    t.setOwner(effectiveTransfer.getOwner());
+    t.setSettlementDate(effectiveTransfer.getSettlementDate());
+    t.setEffectiveDateFrom(effectiveTransfer.getEffectiveDateFrom());
+    t.setEffectiveDateTo(effectiveTransfer.getEffectiveDateTo());
+    t.setPurchasePriceRatio(effectiveTransfer.getPurchasePriceRatio());
+    return t;
+}
+```
+
+Cancellation does **not** post journal entries. A pending sale never moved money to the asset-transfer account in the first place; cancelling it just inserts a `CANCELLED` row and the loan stays internally owned.
+
+## Loan status changes that cascade
+
+When a loan transitions out of the `ACTIVE` status (closed, written off, overpaid…), pending or buyback transfers for that loan become inconsistent. `ExternalAssetOwnerLoanStatusChangePlatformServiceImpl` listens for `LoanStatusChangedBusinessEvent` and cleans them up — but only when a global configuration flag is on:
+
+```java
+// fineract-investor/.../service/ExternalAssetOwnerLoanStatusChangePlatformServiceImpl.java
+private static final String ASSET_EXTERNALIZATION_OF_NON_ACTIVE_LOANS =
+    "asset-externalization-of-non-active-loans";
+
+@PostConstruct
+public void addListeners() {
+    businessEventNotifierService.addPostBusinessEventListener(LoanStatusChangedBusinessEvent.class, event -> {
+        final Loan loan = event.get();
+        if (configurationReadPlatformService.retrieveGlobalConfiguration(ASSET_EXTERNALIZATION_OF_NON_ACTIVE_LOANS).isEnabled()
+                && (event.getOldStatus().isActive() && (loan.isClosed() || loan.getStatus().isOverpaid()))) {
+            loanAccountOwnerTransferService.handleLoanClosedOrOverpaid(loan);
+        }
+    });
+}
+```
+
+The handler `LoanAccountOwnerTransferServiceImpl.handleLoanClosedOrOverpaid` mirrors the COB step's behaviour but is triggered out-of-band:
+
+| In-flight state | Action when loan closes / overpays |
+| --- | --- |
+| Exactly one `PENDING` / `PENDING_INTERMEDIATE` | Marked `DECLINED` (sub-status `BALANCE_ZERO` or `BALANCE_NEGATIVE` depending on `totalOverpaid`). |
+| Exactly one `BUYBACK` / `BUYBACK_INTERMEDIATE` | Executed immediately — active row expired, mapping deleted, journal entries posted via `LoanJournalEntryPoster`. |
+| Two rows on the same settlement date | All cancelled with sub-status `SAMEDAY_TRANSFERS`. |
+| Two rows on different dates | First (older) declined, rest cancelled with `UNSOLD`. |
+
+In every branch a `LoanOwnershipTransferBusinessEvent` is published so external systems can react to the resolution.
+
+## Repository surface in summary
+
+```java
+// fineract-investor/.../domain/ExternalAssetOwnerTransferRepository.java
+Page<ExternalAssetOwnerTransfer> findAllByLoanId(Long loanId, PageRequest pageable);
+Page<ExternalAssetOwnerTransfer> findAllByExternalLoanId(ExternalId externalLoanId, PageRequest pageable);
+Page<ExternalAssetOwnerTransfer> findAllByExternalId(ExternalId externalId, PageRequest pageable);
+
+@Query("select e from ExternalAssetOwnerTransfer e where e.loanId = :loanId "
+     + "and e.id = (select max(ex.id) from ExternalAssetOwnerTransfer ex where ex.loanId = :loanId)")
+Optional<ExternalAssetOwnerTransfer> findLatestByLoanId(@Param("loanId") Long loanId);
+
+@Query("select m.ownerTransfer from ExternalAssetOwnerTransferLoanMapping m "
+     + "inner join fetch m.ownerTransfer o where m.loanId = :loanId")
+Optional<ExternalAssetOwnerTransfer> findActiveByLoanId(@Param("loanId") Long loanId);
+
+@Query("select m.ownerTransfer.owner from ExternalAssetOwnerTransferLoanMapping m where m.loanId = :loanId")
+Optional<ExternalAssetOwner> findActiveOwnerByLoanId(@Param("loanId") Long loanId);
+
+@Query("SELECT t FROM ExternalAssetOwnerTransfer t "
+     + "WHERE t.loanId = :loanId AND t.effectiveDateTo > :effectiveDate order by t.id desc")
+List<ExternalAssetOwnerTransfer> findEffectiveTransfersOrderByIdDesc(
+        @Param("loanId") Long loanId, @Param("effectiveDate") LocalDate effectiveDate);
+```
+
+Three of these read-paths matter most:
+
+- **`findActiveByLoanId`** — the canonical "who owns this loan today?" query, joining through the mapping table.
+- **`findActiveOwnerByLoanId`** — same but returns only the owner, used by the [enrichers](/investor/loan-attributes-and-enricher).
+- **`findEffectiveTransfersOrderByIdDesc`** — the set of rows that have not yet been expired; used by every validation that needs to check what is in flight today.
+
+## Cross-references
+
+<CardGroup cols={2}>
+<Card title="Investor COB & accounting" icon="calculator" href="/investor/investor-cob-and-accounting">
+    What `LoanAccountOwnerTransferBusinessStep` does to PENDING / BUYBACK rows on the settlement date and which journal entries the `AccountingServiceImpl` posts.
+</Card>
+<Card title="Loan overview" icon="hand-holding-dollar" href="/loans/overview">
+    The borrower-side lifecycle that the investor module runs alongside — the loan never knows it has been sold.
+</Card>
+<Card title="External Asset Owners API" icon="plug" href="/api/external-asset-owners">
+    REST reference for the `POST /v1/external-asset-owners*` endpoints driven by the resource class.
+</Card>
+<Card title="Command bus" icon="bolt" href="/command/overview">
+    How the `?command=sale|buyback|cancel|intermediarySale` requests are logged, dispatched and (optionally) maker-checked.
+</Card>
+</CardGroup>

@@ -1,0 +1,175 @@
+---
+title: "Client, Group & Office Avro Schemas"
+sidebarTitle: "Client / group / office events"
+description: "Every .avsc under client/v1/, group/v1/ and office/v1/: ClientDataV1, ClientTimelineDataV1, ClientCollateralManagementV1, GroupGeneralDataV1, GroupRoleDataV1 and OfficeDataV1 — the parties referenced by every loan, savings, and accounting event."
+---
+
+The party-side schemas in `fineract-avro-schemas` are intentionally narrow. The four "what" tables
+of microfinance — clients, groups, offices, staff — only emit a handful of business events
+(create, activate, transfer, undo, close), so the Avro payloads are simple. They are also widely
+*embedded* by other domains: every loan and savings schema dereferences `ClientDataV1` and
+`OfficeDataV1`, every group loan adds a `GroupGeneralDataV1`.
+
+This page enumerates all 6 records across `client/v1/`, `group/v1/` and `office/v1/`.
+
+## client/v1/ — 3 records
+
+| `.avsc` file                          | Record                            | Fields | Used by                                                                |
+|---------------------------------------|-----------------------------------|-------:|------------------------------------------------------------------------|
+| `ClientDataV1.avsc`                   | `ClientDataV1`                    | **34** | Payload for `Client*BusinessEvent`; embedded in every loan / savings event |
+| `ClientTimelineDataV1.avsc`           | `ClientTimelineDataV1`            | 12     | Application timeline (submit / activate / close)                       |
+| `ClientCollateralManagementV1.avsc`   | `ClientCollateralManagementDataV1`| 7      | Collateral row attached to a client                                    |
+
+### `ClientDataV1` (34 fields)
+
+The flagship client snapshot. Used as payload for every "client did X" event
+(`ClientActivatedBusinessEvent`, `ClientRejectBusinessEvent`, `ClientWithdrawBusinessEvent`,
+`ClientCloseBusinessEvent`), and also embedded into every loan / savings record so a downstream
+consumer never has to look up the borrower out-of-band.
+
+```text
+id, accountNo, externalId,
+status: EnumOptionDataV1, subStatus: CodeValueDataV1,
+active, activationDate,
+firstname, middlename, lastname, fullname, displayName, mobileNo, emailAddress,
+dateOfBirth, gender: CodeValueDataV1,
+clientType: CodeValueDataV1, clientClassification: CodeValueDataV1,
+legalForm: EnumOptionDataV1,
+officeId, officeName, transferToOfficeId, transferToOfficeName,
+staffId, staffName,
+groups: array<GroupGeneralDataV1>,
+timeline: ClientTimelineDataV1,
+savingsProductId, savingsProductName, savingsAccountId,
+isStaff,
+clientNonPersonDetails, ...
+```
+
+The `groups` array carries every group the client belongs to, so a borrower-of-a-group-loan
+payload contains everything a consumer needs without a separate group lookup.
+
+### `ClientTimelineDataV1` (12 fields)
+
+The standard timeline format: for each of `submitted`, `activated`, `closed` a `<event>OnDate`
+plus the three actor fields (`username`, `firstname`, `lastname`) → 4 × 3 = 12 fields total.
+
+```text
+submittedOnDate, submittedByUsername, submittedByFirstname, submittedByLastname,
+activatedOnDate, activatedByUsername, activatedByFirstname, activatedByLastname,
+closedOnDate,    closedByUsername,    closedByFirstname,    closedByLastname
+```
+
+### `ClientCollateralManagementDataV1` (7 fields)
+
+Loan collateral expressed as a client-owned asset:
+
+```text
+quantity, id, pctToBase, unitPrice, total, totalCollateral, name
+```
+
+Embedded into loan payloads when the loan has client-collateral attached. (Note: the schema name
+in the file is `ClientCollateralManagementDataV1` even though the file is named
+`ClientCollateralManagementV1.avsc` without the `Data` suffix — a historical artefact.)
+
+## group/v1/ — 2 records
+
+| `.avsc` file                  | Record                  | Fields | Used by                                                                |
+|-------------------------------|-------------------------|-------:|------------------------------------------------------------------------|
+| `GroupGeneralDataV1.avsc`     | `GroupGeneralDataV1`    | **18** | Payload for `Group*BusinessEvent`; embedded in client/loan payloads    |
+| `GroupRoleDataV1.avsc`        | `GroupRoleDataV1`       | 4      | Role assignment within a group                                         |
+
+### `GroupGeneralDataV1` (18 fields)
+
+```text
+id, accountNo, name, externalId,
+status: EnumOptionDataV1, active, activationDate,
+officeId, officeName,
+centerId, centerName, hierarchy,
+parentId, parentName,
+groupLevel,
+staffId, staffName,
+clientMembers: array<ClientDataV1>
+```
+
+A center-and-group structure can therefore be reconstructed in one event — `centerId` /
+`centerName` point at the parent group when the record represents a sub-group.
+
+### `GroupRoleDataV1` (4 fields)
+
+```text
+id, role: CodeValueDataV1, clientId, clientName
+```
+
+A single member's role within the group (chairperson, secretary, treasurer, …). The role names
+are code-values (`m_code` / `m_code_value`), so each tenant can define their own.
+
+## office/v1/ — 1 record
+
+### `OfficeDataV1` (9 fields)
+
+```text
+id, name, nameDecorated, externalId,
+openingDate,
+hierarchy, parentId, parentName,
+allowedParents: array<OfficeDataV1>
+```
+
+The recursive `allowedParents` field gives the full reporting tree above this office — a payload
+for `OfficeCreatedBusinessEvent` or `OfficeChangeBusinessEvent` includes the breadcrumbs back to
+the head office.
+
+`hierarchy` is a materialised path (e.g. `"1.2.4."`) — much faster to filter than a recursive
+join on the parent FK and used in dashboard queries to "give me everything under office 4".
+
+## How the parties show up in other events
+
+```mermaid
+flowchart LR
+    L[LoanAccountDataV1] --> C[ClientDataV1]
+    L --> O[OfficeDataV1]
+    L --> G[GroupGeneralDataV1]
+    S[SavingsAccountDataV1] --> C
+    S --> O
+    S --> G
+    AT[AccountTransferDataV1] --> C
+    AT --> O
+    GG[GroupGeneralDataV1] --> C
+    C --> G
+```
+
+The cyclic-looking `Client ↔ Group` link is allowed because Avro embeds by *name*, not by
+shared instance — each side carries its own slice of data, with `clientMembers` listing each
+member at the time the event was raised.
+
+## Notes on missing schemas
+
+There is **no** `StaffDataV1` and **no** `CenterGeneralDataV1`. Staff information is
+denormalised inline (`staffId`, `staffName` columns) wherever needed; centers are modelled as
+groups with `parentId = null`. If a future event requires the full staff record, it would land as
+its own `.avsc`; today the staff "footprint" in events is the two-column reference.
+
+## Common embedded types
+
+```text
+org.apache.fineract.avro.generic.v1.EnumOptionDataV1
+org.apache.fineract.avro.generic.v1.CodeValueDataV1
+```
+
+That's it — the client/group/office records do not pull in monetary types. Once a client or
+group is referenced from inside a loan event, the loan record provides `CurrencyDataV1`.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Avro overview" icon="circle-info" href="/avro/overview">
+    The envelope and how `dataschema` lets consumers route on `org.apache.fineract.avro.client.v1.ClientDataV1` etc.
+  </Card>
+  <Card title="Client subsystem" icon="user" href="/portfolio/clients">
+    The Java side — `Client`, `Group`, `Office` aggregates.
+  </Card>
+  <Card title="Loan events" icon="hand-holding-dollar" href="/avro/loan-events">
+    Where `ClientDataV1` / `GroupGeneralDataV1` / `OfficeDataV1` are embedded.
+  </Card>
+  <Card title="Events overview" icon="bolt" href="/events/overview">
+    The publishing pipeline.
+  </Card>
+</CardGroup>

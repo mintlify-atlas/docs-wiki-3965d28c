@@ -1,0 +1,184 @@
+---
+title: "Charge — fees & penalties catalog"
+sidebarTitle: "Charges"
+description: "Persistent model for the m_charge template that drives every loan, savings, share and client fee/penalty. Includes the four enum dimensions: ChargeAppliesTo, ChargeTimeType, ChargeCalculationType and ChargePaymentMode."
+---
+
+`m_charge` is the **catalog** of every fee and penalty Fineract knows how to levy. Per-account
+rows (e.g. `LoanCharge`, `SavingsAccountCharge`, `ShareAccountCharge`, `ClientCharge`) all `@ManyToOne`
+back to a single `m_charge` row that supplies the defaults and the calculation strategy. The same
+catalog row is reused across product templates via join tables like `m_product_loan_charge`,
+`m_savings_product_charge` and `m_share_product_charge`.
+
+A single `Charge` is characterised by four enum dimensions:
+
+- **`ChargeAppliesTo`** — what kind of account it can attach to (loan / savings / client / shares).
+- **`ChargeTimeType`** — when it fires (disbursement, due date, installment, overdue, activation, …).
+- **`ChargeCalculationType`** — how the amount is computed (flat or `%` of amount/interest/principal).
+- **`ChargePaymentMode`** — how the customer pays it (regular debit or account transfer).
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_charge ||--o{ m_loan_charge : "charge_id"
+    m_charge ||--o{ m_savings_account_charge : "charge_id"
+    m_charge ||--o{ m_share_account_charge : "charge_id"
+    m_charge ||--o{ m_client_charge : "charge_id"
+    m_product_loan ||--o{ m_product_loan_charge : "product_loan_id"
+    m_charge ||--o{ m_product_loan_charge : "charge_id"
+    m_savings_product ||--o{ m_savings_product_charge : "savings_product_id"
+    m_charge ||--o{ m_savings_product_charge : "charge_id"
+    m_share_product ||--o{ m_share_product_charge : "product_id"
+    m_charge ||--o{ m_share_product_charge : "charge_id"
+    m_tax_group ||--o{ m_charge : "tax_group_id"
+    m_payment_type ||--o{ m_charge : "payment_type_id"
+    acc_gl_account ||--o{ m_charge : "income_or_liability_account_id"
+```
+
+## `Charge` — `m_charge`
+
+- Source: `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/Charge.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint `name` on `(name)`
+
+### Identity & amount
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR(100)` | YES | Unique, customer-visible |
+| `amount` | `amount` | `DECIMAL(19,6)` | NO | Either a flat money amount or a percentage, depending on `charge_calculation_enum` |
+| `currency_code` | `currencyCode` | `VARCHAR(3)` | YES | |
+| `min_cap` / `max_cap` | `minCap` / `maxCap` | `DECIMAL(19,6)` | YES | Caps for percentage-based charges |
+
+### Dimensions (the four enums)
+
+| Column | Field | Enum | Notes |
+| --- | --- | --- | --- |
+| `charge_applies_to_enum` | `chargeAppliesTo` | `ChargeAppliesTo` | What kind of account this can attach to |
+| `charge_time_enum` | `chargeTimeType` | `ChargeTimeType` | When it fires |
+| `charge_calculation_enum` | `chargeCalculation` | `ChargeCalculationType` | How the amount is computed |
+| `charge_payment_mode_enum` | `chargePaymentMode` | `ChargePaymentMode` | How it is paid (loans/shares) |
+
+### Recurrence / scheduling
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `fee_on_day` / `fee_on_month` | `feeOnDay` / `feeOnMonth` | `INT` | Anchor day/month for annual or monthly fees |
+| `fee_interval` | `feeInterval` | `INT` | E.g. every 2 months |
+| `fee_frequency` | `feeFrequency` | `INT` | `PeriodFrequencyType` for overdue penalty recurrence |
+
+### Flags
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `is_penalty` | `penalty` | True → penalty (counted separately from fee totals in transactions/schedules) |
+| `is_active` | `active` | Soft-disable on the catalog row |
+| `is_deleted` | `deleted` | Soft delete |
+
+### Free-withdrawal (savings)
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `is_free_withdrawal` | `enableFreeWithdrawal` | Toggle |
+| `free_withdrawal_charge_frequency` | `freeWithdrawalFrequency` | Free withdrawals per period |
+| `restart_frequency` | `restartFrequency` | Reset counter every N periods |
+| `restart_frequency_enum` | `restartFrequencyEnum` | `PeriodFrequencyType` |
+
+### Payment-type & accounting
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `is_payment_type` | `enablePaymentType` | Charge fires only on a specific payment type |
+| `payment_type_id` | `paymentType` → `PaymentType` | The payment type that triggers it |
+| `income_or_liability_account_id` | `account` → `GLAccount` | Posted income (or liability for upfront receipts) GL |
+| `tax_group_id` | `taxGroup` → `TaxGroup` | Optional tax group; see [Tax entities](/models/tax-entities) |
+
+## `ChargeAppliesTo`
+
+- Source: `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargeAppliesTo.java`
+
+| Value | Name | Notes |
+| --- | --- | --- |
+| 0 | `INVALID` | |
+| 1 | `LOAN` | |
+| 2 | `SAVINGS` | |
+| 3 | `CLIENT` | |
+| 4 | `SHARES` | |
+
+The validator in `Charge` rejects illegal combinations — e.g. a `LOAN`-applies charge with
+`SAVINGS_ACTIVATION` time, or a savings charge with `PERCENT_OF_INTEREST` calculation.
+
+## `ChargeTimeType`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargeTimeType.java`
+
+| Value | Name | Applies-to |
+| --- | --- | --- |
+| 0 | `INVALID` | — |
+| 1 | `DISBURSEMENT` | loan |
+| 2 | `SPECIFIED_DUE_DATE` | loan, savings |
+| 3 | `SAVINGS_ACTIVATION` | savings |
+| 4 | `SAVINGS_CLOSURE` | savings |
+| 5 | `WITHDRAWAL_FEE` | savings |
+| 6 | `ANNUAL_FEE` | savings |
+| 7 | `MONTHLY_FEE` | savings |
+| 8 | `INSTALMENT_FEE` | loan |
+| 9 | `OVERDUE_INSTALLMENT` | loan |
+| 10 | `OVERDRAFT_FEE` | savings |
+| 11 | `WEEKLY_FEE` | savings |
+| 12 | `TRANCHE_DISBURSEMENT` | loan |
+| 13 | `SHAREACCOUNT_ACTIVATION` | shares |
+| 14 | `SHARE_PURCHASE` | shares |
+| 15 | `SHARE_REDEEM` | shares |
+| 16 | `SAVINGS_NOACTIVITY_FEE` | savings |
+
+`ChargeTimeType.DISBURSEMENT` and `TRANCHE_DISBURSEMENT` cannot be marked as a penalty
+(`Charge.isAllowedLoanChargeTime()` plus `ChargeDueAtDisbursementCannotBePenaltyException`).
+
+## `ChargeCalculationType`
+
+- Source: `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargeCalculationType.java`
+
+| Value | Name | Meaning |
+| --- | --- | --- |
+| 0 | `INVALID` | |
+| 1 | `FLAT` | `amount` is taken as money |
+| 2 | `PERCENT_OF_AMOUNT` | `%` of outstanding principal portion |
+| 3 | `PERCENT_OF_AMOUNT_AND_INTEREST` | `%` of principal + interest portion |
+| 4 | `PERCENT_OF_INTEREST` | `%` of interest only |
+| 5 | `PERCENT_OF_DISBURSEMENT_AMOUNT` | `%` of original disbursed amount (loans only) |
+
+Combined with `min_cap` and `max_cap`, this drives `LoanCharge.amount` /
+`SavingsAccountCharge.amount` at row-creation time.
+
+## `ChargePaymentMode`
+
+- Source: `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargePaymentMode.java`
+
+| Value | Name | Meaning |
+| --- | --- | --- |
+| 0 | `REGULAR` | Charged against the account itself |
+| 1 | `ACCOUNT_TRANSFER` | Customer must pay it from a linked savings account |
+
+`ACCOUNT_TRANSFER` mode requires a `SavingsAccount` to be wired up on the parent loan/share account
+— otherwise the write service raises a validation error.
+
+## Lifecycle
+
+1. Admin creates a `Charge` row via `POST /v1/charges` — see [Charges API](/api/charges).
+2. The row is attached as a template:
+   - To a [`LoanProduct`](/models/loan-product-entities) via `m_product_loan_charge` — automatically copied onto every new loan as [`LoanCharge`](/models/loan-charge-entities).
+   - To a `SavingsProduct` via `m_savings_product_charge` — copied as `SavingsAccountCharge`.
+   - To a [`ShareProduct`](/models/share-entities#shareproduct--m_share_product) via `m_share_product_charge` — copied as [`ShareAccountCharge`](/models/share-entities#shareaccountcharge--m_share_account_charge).
+   - Directly to a client as `ClientCharge` for client-level fees.
+3. At account events (`DISBURSEMENT`, `WITHDRAWAL_FEE`, `OVERDUE_INSTALLMENT` triggered by COB, …)
+   the engine reads the parent `Charge.chargeTimeType` / `chargeCalculation` to decide what to post.
+
+## Related pages
+
+- [Loan charges](/charges/loan-charges), [Savings charges](/charges/savings-charges), [Share charges](/charges/share-charges)
+- [LoanCharge entity](/models/loan-charge-entities) — per-loan instance of `Charge`
+- [ShareAccountCharge](/models/share-entities#shareaccountcharge--m_share_account_charge) — per-share-account instance
+- [Tax entities](/models/tax-entities) — `Charge.taxGroup` joins here
+- [Charges API](/api/charges)

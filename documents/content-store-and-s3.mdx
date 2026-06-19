@@ -1,0 +1,575 @@
+---
+title: "Content store and S3"
+description: "ContentStoreService, FileContentStoreService, S3ContentStoreService, the policy chain, path sanitization and the S3 client wiring (AmazonS3Config, LocalstackS3ClientCustomizer)."
+---
+
+The content store is the **storage half** of `fineract-document`. It defines a tiny three-method interface, provides two implementations (disk and S3), wraps every call in a policy chain (traversal, whitelist, MIME re-check), and isolates the S3 client wiring behind conditional Spring configuration.
+
+This page walks through the interface, both implementations, the policy and detector chain, the path sanitization/randomization utilities, and the S3 client beans.
+
+## The interface
+
+```java
+// org.apache.fineract.infrastructure.contentstore.service.ContentStoreService
+public interface ContentStoreService {
+
+    String EXTENSION_REGEX = "^.+\\..+$";
+    String DELIMITER       = "/";
+
+    InputStream download(String path);
+    String      upload(String path, InputStream is, String mimeType);
+    void        delete(String path);
+
+    ContentStoreType getType();
+    default String   getDelimiter() { return DELIMITER; }
+}
+```
+
+Three operations, two metadata getters. `getType()` returns the enum stamped onto every `m_document.storage_type_enum`:
+
+```java
+public enum ContentStoreType {
+    FILE_SYSTEM(1),
+    S3(2);
+}
+```
+
+`getDelimiter()` is always `/`. It exists so that callers — like `DocumentWritePlatformServiceImpl.getPath(...)` — can build the logical path without committing to a specific store at compile time.
+
+## `FileContentStoreService` — local disk
+
+```java
+@Slf4j @RequiredArgsConstructor @Service
+@ConditionalOnProperty(name = "fineract.content.filesystem.enabled", havingValue = "true")
+public class FileContentStoreService implements ContentStoreService {
+
+    private final ContentPathSanitizer            pathSanitizer;
+    private final ContentPathRandomizer           pathRandomizer;
+    private final DefaultDownloadContentPolicy    downloadContentPolicy;
+    private final DefaultPreUploadContentPolicy   preUploadContentPolicy;
+    private final DefaultPostUploadContentPolicy  postUploadContentPolicy;
+    private final DefaultDeleteContentPolicy      deleteContentPolicy;
+    private final ContentDetectorManager          contentDetectorManager;
+    private final FineractProperties              properties;
+}
+```
+
+The bean is created **only** when `fineract.content.filesystem.enabled=true`. The relevant `FineractProperties` block:
+
+```java
+public static class FineractContentFilesystemProperties {
+    private Boolean enabled;
+    private String  rootFolder;
+}
+```
+
+### Tenant-scoped root path
+
+```java
+private Path getRootPath() {
+    return Path.of(properties.getContent().getFilesystem().getRootFolder(),
+                   ThreadLocalContextUtil.getTenant().getName().replaceAll(" ", "").trim());
+}
+```
+
+Every tenant gets its own sub-folder under `rootFolder`, named after the tenant (spaces stripped). That's how the disk-backed store enforces tenant isolation — the same logical path `documents/clients/42/passport.pdf` resolves to two completely different files for tenant `default` and tenant `acme`.
+
+See [Core → Multi-tenancy](/core/multi-tenancy) for `ThreadLocalContextUtil.getTenant()`.
+
+### Upload — sanitize, store, re-check
+
+```java
+@Override
+public String upload(String path, InputStream is, String mimeType) {
+    requireNonNull(path, "Path missing");
+    requireNonNull(is,   "Data missing");
+
+    if (StringUtils.isEmpty(mimeType)) {
+        mimeType = Optional.ofNullable(
+                contentDetectorManager.detect(ContentDetectorContext.builder().fileName(path).build()))
+                .map(ContentDetectorContext::getMimeType)
+                .orElse(APPLICATION_OCTET_STREAM_VALUE);
+    }
+
+    preUploadContentPolicy.check(ContentPolicyContext.builder().path(path).mimeType(mimeType).build());
+
+    var safePath = pathSanitizer.sanitize(path);
+    final var target = Files.exists(getPath(safePath, false))
+                       ? getPath(safePath, false)
+                       : getPath(safePath, true);   // randomize if collision
+
+    try (var in = is) {
+        IOUtils.copy(in, new FileOutputStream(target.toString()));
+    } catch (Exception e) {
+        throw new ContentStoreException(e);
+    }
+
+    final var relativePath = getRelativePath(target);
+
+    try {
+        postUploadContentPolicy.check(ContentPolicyContext.builder()
+                .path(path).inputStream(getInputStream(target)).mimeType(mimeType).build());
+    } catch (ContentPolicyException e) {
+        log.warn("Delete file because it didn't comply with the post-upload policy check: {} - {}",
+                 target, e.getMessage());
+        delete(relativePath.toString());
+        throw e;
+    }
+    return relativePath.toString();
+}
+```
+
+Step by step:
+
+1. **MIME defaulting** — if the caller didn't supply a `mimeType`, derive one from the filename via Tika. If even that fails, fall back to `application/octet-stream`.
+2. **Pre-upload policy** — runs `TraversalContentPolicy` and `WhitelistContentPolicy`. If either rejects the path or MIME, the call throws before any bytes are read.
+3. **Sanitize** — normalises the path (collapses `./` and `../` segments via `Path.normalize()`).
+4. **Collision handling** — if the target path already exists, a new path is built by inserting a 16-character random alphabetic segment between the parent directory and the file name (`documents/clients/42/AbCdEfGh…/passport.pdf`). The non-randomized path is preferred when there's no collision.
+5. **Stream the bytes** — `IOUtils.copy` straight into a new `FileOutputStream`; the input stream is closed via try-with-resources.
+6. **Post-upload policy** — `MimeContentPolicy` re-opens the just-written file, runs Tika over it, and compares the detected MIME against the claimed MIME. If they differ, the file is deleted and the upload fails.
+
+The returned `relativePath.toString()` (without the tenant-specific root) is what gets stored in `m_document.location`.
+
+### Download
+
+```java
+@Override
+public InputStream download(String path) {
+    downloadContentPolicy.check(ContentPolicyContext.builder().path(path).build());
+
+    final var safePath = pathSanitizer.sanitize(path);
+
+    try {
+        final var target = getPath(safePath, false);
+        return Files.newInputStream(target);
+    } catch (IOException e) {
+        throw new ContentStoreException(e);
+    }
+}
+```
+
+The download policy chain today is just `DefaultDownloadContentPolicy` — a stub that doesn't actually reject anything, but is reserved for future per-tenant download limits.
+
+### Delete — and prune empty parents
+
+```java
+@Override
+public void delete(String path) {
+    deleteContentPolicy.check(ContentPolicyContext.builder().path(path).build());
+
+    final var safePath = pathSanitizer.sanitize(path);
+
+    try {
+        final var target = getPath(safePath, false);
+        final boolean deleted = Files.deleteIfExists(target);
+
+        if (!hasFiles(target.getParent())) {
+            Files.deleteIfExists(target.getParent());
+        }
+
+        if (!deleted) {
+            log.warn("Unable to delete file {}", safePath);
+        }
+    } catch (Exception e) {
+        throw new ContentStoreException(e);
+    }
+}
+```
+
+After deleting the file, the directory it lived in is also removed *if* it's empty. That keeps the on-disk layout tidy after a randomised filename: a single-file `documents/clients/42/AbCdEfGh…/` folder cleans itself up on delete. Failing to actually delete the file is logged as a warning but is **not** thrown — the database row will have been removed first by the calling write service, so the only consequence is a stranded blob.
+
+## `S3ContentStoreService` — AWS S3 (or LocalStack)
+
+```java
+@Slf4j @RequiredArgsConstructor @Service
+@ConditionalOnProperty(name = "fineract.content.s3.enabled", havingValue = "true")
+public class S3ContentStoreService implements ContentStoreService {
+
+    private final S3Client                        s3Client;
+    private final ContentPathSanitizer            pathSanitizer;
+    private final DefaultDownloadContentPolicy    downloadContentPolicy;
+    private final DefaultPreUploadContentPolicy   preUploadContentPolicy;
+    private final DefaultPostUploadContentPolicy  postUploadContentPolicy;
+    private final DefaultDeleteContentPolicy      deleteContentPolicy;
+    private final ContentDetectorManager          contentDetectorManager;
+    private final FineractProperties              properties;
+}
+```
+
+The S3 properties block:
+
+```java
+public static class FineractContentS3Properties {
+    private Boolean enabled;
+    private String  bucketName;
+    private String  accessKey;
+    private String  secretKey;
+    private String  region;
+    private String  endpoint;
+    private Boolean pathStyleAddressingEnabled;
+}
+```
+
+### Download
+
+```java
+@Override
+public InputStream download(String path) {
+    downloadContentPolicy.check(ContentPolicyContext.builder().path(path).build());
+    final var safePath = pathSanitizer.sanitize(path);
+
+    try {
+        return s3Client
+                .getObject(GetObjectRequest.builder()
+                        .bucket(properties.getContent().getS3().getBucketName())
+                        .key(safePath)
+                        .build(),
+                    ResponseTransformer.toBytes())
+                .asInputStream();
+    } catch (Exception e) {
+        throw new ContentStoreException(e);
+    }
+}
+```
+
+Object content is fetched as `ResponseTransformer.toBytes()` and then converted to an `InputStream` — meaning the full object is buffered in memory before the caller sees it. That's acceptable for the typical document size (a few MB) but worth being aware of for very large blobs.
+
+### Upload
+
+```java
+@Override
+public String upload(String path, InputStream is, String mimeType) {
+    requireNonNull(path, "Path missing");
+    requireNonNull(is,   "Data missing");
+
+    preUploadContentPolicy.check(ContentPolicyContext.builder().path(path).mimeType(mimeType).build());
+
+    var safePath = pathSanitizer.sanitize(path);
+
+    try {
+        final var p = safePath;
+        s3Client.putObject(
+            builder -> builder.bucket(properties.getContent().getS3().getBucketName()).key(p),
+            RequestBody.fromContentProvider(ContentStreamProvider.fromInputStream(is), mimeType));
+    } catch (Exception e) {
+        throw new ContentStoreException(e);
+    }
+
+    try {
+        // TODO: verify if this is working; maybe there is a better way (e.g. temporary storage on file system)
+        postUploadContentPolicy.check(ContentPolicyContext.builder()
+                .path(path).inputStream(download(safePath)).mimeType(mimeType).build());
+    } catch (ContentPolicyException e) {
+        log.warn("Delete file because it didn't comply with the post-upload policy check: {} - {}",
+                 safePath, e.getMessage());
+        delete(safePath);
+        throw e;
+    }
+    return safePath;
+}
+```
+
+Two differences from the disk implementation:
+
+- **No collision handling.** S3 lets you overwrite an object at the same key, so there is no randomized fallback path. If the caller chose a duplicate path, the previous object is silently replaced — that's by design because the upstream `DocumentWritePlatformServiceImpl` already incorporates the entity id into the path.
+- **Post-upload re-download.** Because `is` was already consumed by the put, the post-upload MIME check has to fetch the object back from S3 to verify its content. That's the round-trip the code comments flag as a TODO.
+
+### Delete
+
+```java
+@Override
+public void delete(String path) {
+    deleteContentPolicy.check(ContentPolicyContext.builder().path(path).build());
+    final var safePath = pathSanitizer.sanitize(path);
+
+    try {
+        s3Client.deleteObject(builder ->
+                builder.bucket(properties.getContent().getS3().getBucketName()).key(safePath));
+    } catch (Exception e) {
+        throw new ContentStoreException(e);
+    }
+}
+```
+
+S3 deletes are idempotent: deleting a non-existent key still returns success, so there's no "unable to delete" warning equivalent to the disk store.
+
+<Note>
+Unlike the disk store, the S3 store does **not** prefix its keys with the tenant name. Tenant separation on S3 is expected to be done either per-bucket (`bucketName` already varies by deployment) or via a key prefix added at the `DocumentWritePlatformServiceImpl` level — the content-store interface does not enforce it.
+</Note>
+
+## The policy chain
+
+The four policy contexts (`Pre`, `Post`, `Download`, `Delete`) are simple composites:
+
+```java
+@Component
+public class DefaultPreUploadContentPolicy implements ContentPolicy {
+    private final WhitelistContentPolicy whitelistContentPolicy;
+    private final TraversalContentPolicy traversalContentPolicy;
+
+    @Override
+    public void check(ContentPolicyContext ctx) {
+        traversalContentPolicy.check(ctx);
+        whitelistContentPolicy.check(ctx);
+    }
+}
+
+@Component
+public class DefaultPostUploadContentPolicy implements ContentPolicy {
+    private final MimeContentPolicy mimeContentPolicy;
+
+    @Override
+    public void check(ContentPolicyContext ctx) {
+        mimeContentPolicy.check(ctx);
+    }
+}
+```
+
+`DefaultDownloadContentPolicy` and `DefaultDeleteContentPolicy` are currently no-op stubs that exist so the codebase can add future restrictions without touching every call-site.
+
+### `TraversalContentPolicy`
+
+```java
+private final Pattern overwriteSiblingsPattern = Pattern.compile(".*((\\.)?\\./+)+(/+)?.*");
+
+@Override
+public void check(ContentPolicyContext ctx) {
+    if (overwriteSiblingsPattern.matcher(ctx.getPath()).matches()) {
+        throw new ContentPolicyException(String.format("Trying to overwrite a sibling file: %s", ctx.getPath()));
+    }
+}
+```
+
+The regex catches `./`, `../`, `..//`, etc. anywhere in the path. Combined with the `Path.normalize()` call inside `DefaultContentPathSanitizer`, this stops a malicious caller from supplying a `documents/clients/42/../../../etc/passwd` filename.
+
+### `WhitelistContentPolicy`
+
+```java
+@Override
+public void check(ContentPolicyContext ctx) {
+    if (properties.getContent().isRegexWhitelistEnabled()) {
+        final var fileName = FilenameUtils.getName(ctx.getPath());
+        boolean matches = regexWhitelist.stream().anyMatch(p -> p.matcher(fileName).matches());
+        if (!matches) {
+            throw new ContentPolicyException(String.format("File name not allowed: %s", fileName));
+        }
+    }
+
+    if (properties.getContent().isMimeWhitelistEnabled()) {
+        final var fileName = FilenameUtils.getName(ctx.getPath());
+
+        if (StringUtils.isEmpty(ctx.getMimeType())) {
+            throw new ContentPolicyException(String.format("Could not detect mime type for filename %s!", fileName));
+        }
+
+        if (!properties.getContent().getMimeWhitelist().contains(ctx.getMimeType())) {
+            throw new ContentPolicyException(
+                String.format("Detected mime type %s for filename %s not allowed!", ctx.getMimeType(), fileName));
+        }
+    }
+}
+```
+
+Two independent toggles:
+
+- **Filename regex whitelist** — `fineract.content.regexWhitelistEnabled=true` activates a list of patterns compiled at startup. Typical config: allow `*.pdf`, `*.png`, `*.jpg`.
+- **MIME whitelist** — `fineract.content.mimeWhitelistEnabled=true` activates a list of explicit MIME strings. Typical config: `application/pdf`, `image/png`, `image/jpeg`.
+
+Both are off by default — a production deployment that accepts uploads from end users should enable at least one.
+
+### `MimeContentPolicy` — the post-upload anti-spoof check
+
+```java
+@Override
+public void check(ContentPolicyContext ctx) {
+    if (ctx.getInputStream() != null) {
+        var result = contentDetectorManager.detect(ContentDetectorContext.builder()
+                .inputStream(ctx.getInputStream())
+                .inputStreamEnabled(true)
+                .build());
+
+        if (!Strings.CI.equals(result.getMimeType(), ctx.getMimeType())) {
+            throw new ContentPolicyException(String.format(
+                "Detected file type (%s), but mime type (%s) was provided. Mismatch!",
+                result.getMimeType(), ctx.getMimeType()));
+        }
+    }
+}
+```
+
+After the bytes have been stored, this policy reads them back, runs Tika over the actual content, and compares the detected MIME with the one the client (and the whitelist policy) accepted. **Renaming `evil.exe` to `evil.pdf`** is caught here — Tika will detect `application/x-msdownload`, not `application/pdf`, and the upload is rolled back.
+
+## Path utilities
+
+### `DefaultContentPathSanitizer`
+
+```java
+@Override
+public String sanitize(String path) {
+    final var sanitizedPath = Path.of(path).normalize().toString();
+    if (log.isDebugEnabled()) {
+        final var fileName = FilenameUtils.getName(sanitizedPath).toLowerCase();
+        log.debug("Path: {} -> {} ({})", path, sanitizedPath, fileName);
+    }
+    return sanitizedPath;
+}
+```
+
+A thin wrapper around `Path.of(...).normalize()`. Combined with `TraversalContentPolicy`, this is the entire defence against directory traversal — there is no chroot, no native isolation, just careful path manipulation.
+
+### `DefaultContentPathRandomizer`
+
+```java
+@Override
+public String randomize() {
+    // TODO: make length configurable
+    return RandomStringUtils.secureStrong().nextAlphabetic(16);
+}
+```
+
+A 16-character random alphabetic string, sourced from `SecureRandom`. Used by `FileContentStoreService` to dodge file-name collisions; not used by the S3 store.
+
+## S3 client wiring
+
+The `S3Client` Spring bean lives in `infrastructure/s3`, not in the documents module — partly because the same client is shared with the report-export service.
+
+### `AmazonS3Config`
+
+```java
+@Configuration
+@Conditional(AmazonS3ConfigCondition.class)
+public class AmazonS3Config {
+
+    @Bean
+    public DefaultCredentialsProvider awsCredentialsProvider() {
+        return DefaultCredentialsProvider.create();
+    }
+
+    @Bean
+    public AwsRegionProvider awsRegionProvider() {
+        return DefaultAwsRegionProviderChain.builder().build();
+    }
+
+    @Bean("s3Client")
+    public S3Client s3Client(DefaultCredentialsProvider awsCredentialsProvider,
+                             AwsRegionProvider awsRegionProvider,
+                             List<S3ClientCustomizer> customizers) {
+        S3ClientBuilder builder = S3Client.builder()
+                .credentialsProvider(awsCredentialsProvider)
+                .region(awsRegionProvider.getRegion());
+        customizers.forEach(customizer -> customizer.customize(builder));
+        return builder.build();
+    }
+
+    @Bean
+    @ConditionalOnBean(S3Client.class)
+    public S3DatatableReportExportServiceImpl s3DatatableReportExportServiceImpl(...) { ... }
+}
+```
+
+Three things to note:
+
+1. **Credentials and region come from the AWS default provider chain** — environment variables, the EC2 instance profile, `~/.aws/credentials`, etc. No bespoke property is required for those.
+2. **The condition is `AmazonS3ConfigCondition`** — see below — which checks that the report-export feature is enabled *and* that the default credential chain actually resolves. This means the S3 client only spins up if S3 is genuinely usable.
+3. **Customizers are auto-detected.** Any Spring component implementing `S3ClientCustomizer` is injected as a list and given a chance to mutate the builder. `LocalstackS3ClientCustomizer` is the only one shipped today.
+
+### `AmazonS3ConfigCondition`
+
+```java
+public class AmazonS3ConfigCondition extends PropertiesCondition {
+
+    @Override
+    protected boolean matches(FineractProperties properties) {
+        FineractProperties.FineractExportS3Properties s3ReportExportProperties =
+                properties.getReport().getExport().getS3();
+        return s3ReportExportProperties.getEnabled()
+            && StringUtils.isNotBlank(s3ReportExportProperties.getBucketName())
+            && isAwsCredentialValid();
+    }
+
+    private boolean isAwsCredentialValid() {
+        try {
+            DefaultCredentialsProvider.create().resolveCredentials();
+            DefaultAwsRegionProviderChain.builder().build().getRegion();
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+}
+```
+
+This condition gates the *creation* of the `S3Client` bean. The condition currently keys off `fineract.report.export.s3.*` — the report-export feature flag. If you want to use S3 only for documents (and not for report export), the property still has to be set, which is a small wart.
+
+### `LocalstackS3ClientCustomizer`
+
+```java
+@Component
+@RequiredArgsConstructor
+@Profile(FineractProfiles.TEST)
+public class LocalstackS3ClientCustomizer implements S3ClientCustomizer {
+
+    private final Environment environment;
+
+    @Override
+    public void customize(S3ClientBuilder builder) {
+        String env = environment.getProperty("AWS_ENDPOINT_URL", "");
+        if (StringUtil.isNotBlank(env)) {
+            builder.endpointOverride(URI.create(env)).forcePathStyle(true);
+        }
+    }
+}
+```
+
+Only active under the `test` profile. If `AWS_ENDPOINT_URL` is set — which LocalStack does automatically — the customizer points the S3 client at it and forces path-style addressing (`http://localhost:4566/my-bucket/key` instead of `http://my-bucket.s3.amazonaws.com/key`). That's how the Fineract integration tests run against LocalStack without touching real AWS.
+
+## Where the chain runs end-to-end
+
+```mermaid
+sequenceDiagram
+  participant Svc as DocumentWritePlatformService
+  participant Store as ContentStoreService (File or S3)
+  participant Pre as PreUploadPolicy
+  participant San as PathSanitizer
+  participant Rand as PathRandomizer (file only)
+  participant Fs as Disk / S3
+  participant Post as PostUploadPolicy
+  participant Tika as TikaContentDetector
+
+  Svc->>Store: upload(path, stream, mime)
+  Store->>Pre: traversal + whitelist
+  Pre-->>Store: ok
+  Store->>San: sanitize
+  San-->>Store: safePath
+  Store->>Rand: randomize (file, on collision)
+  Rand-->>Store: collision-free path
+  Store->>Fs: write bytes
+  Fs-->>Store: stored
+  Store->>Post: MIME re-check via Tika
+  Post->>Tika: detect(actual bytes)
+  Tika-->>Post: actualMime
+  Post-->>Store: ok / fail
+  alt fail
+    Store->>Fs: delete bytes
+    Store-->>Svc: throw ContentPolicyException
+  else ok
+    Store-->>Svc: stored path
+  end
+```
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Document management" href="/documents/document-management" icon="file-lines">
+    The `Document` entity and the upload/download REST flow that calls into this content store.
+  </Card>
+  <Card title="Documents overview" href="/documents/overview" icon="folder">
+    Module-level architecture.
+  </Card>
+  <Card title="Multi-tenancy" href="/core/multi-tenancy" icon="layer-group">
+    How `ThreadLocalContextUtil.getTenant()` scopes the disk root.
+  </Card>
+  <Card title="Boot and Spring config" href="/core/boot-and-spring-config" icon="gear">
+    `FineractProperties.FineractContentProperties` and how the `@ConditionalOnProperty` toggles map to YAML.
+  </Card>
+</CardGroup>

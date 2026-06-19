@@ -1,0 +1,406 @@
+---
+title: "Loan Repayment Flow"
+description: "Trace POST /loans/{id}/transactions?command=repayment through validation, the transaction processor, allocation, and journal entry posting."
+---
+
+Repayment is the most frequently traversed write path in Fineract. Every cash collection, every payment-rail callback, every standing instruction, and every CoB-triggered down-payment funnels through the same domain method: `LoanAccountDomainServiceJpa.makeRepayment(...)`. This page walks the entire pipeline for the canonical call:
+
+```
+POST /fineract-provider/api/v1/loans/{loanId}/transactions?command=repayment
+Headers:
+  Fineract-Platform-TenantId: default
+  Authorization: Basic ...
+  Idempotency-Key: 9e1b...
+Body: { "transactionDate": "2024-09-15", "transactionAmount": "500.00", "paymentTypeId": 3, ... }
+```
+
+## Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant J as Jersey
+    participant TR as LoanTransactionsApiResource
+    participant B as CommandWrapperBuilder
+    participant P as PortfolioCommandSourceWritePlatformServiceImpl
+    participant S as SynchronousCommandProcessingService
+    participant H as LoanRepaymentCommandHandler
+    participant WPS as LoanWritePlatformServiceJpaRepositoryImpl
+    participant V as LoanTransactionValidator
+    participant LA as LoanAssembler
+    participant PD as PaymentDetailWritePlatformService
+    participant LD as LoanAccountDomainServiceJpa
+    participant TP as LoanRepaymentScheduleTransactionProcessor
+    participant JE as LoanJournalEntryPoster
+    participant E as BusinessEventNotifierService
+    participant DB as Tenant DB
+
+    C->>J: POST /loans/{id}/transactions?command=repayment
+    J->>TR: executeLoanTransaction(loanId, "repayment", json)
+    TR->>B: builder.loanRepaymentTransaction(loanId).withJson(json).build()
+    TR->>P: logCommandSource(wrapper)
+    P->>S: executeCommand(wrapper, command, false)
+    S->>H: handler.processCommand(command)
+    H->>WPS: makeLoanRepayment(REPAYMENT, loanId, command, false)
+    WPS->>V: validateNewRepaymentTransaction(command.json())
+    WPS->>LA: assembleFrom(loanId)
+    WPS->>PD: createAndPersistPaymentDetail(command, changes)
+    WPS->>LD: makeRepayment(REPAYMENT, loan, txnDate, amount, paymentDetail, ...)
+    LD->>E: notifyPreBusinessEvent(LoanTransactionMakeRepaymentPreBusinessEvent)
+    LD->>LD: build ScheduleGeneratorDTO (recalculateFrom / recalculateTill)
+    LD->>V: validateRepaymentDateIsOnHoliday/NonWorkingDay
+    LD->>LD: makeRepayment(loan, newRepaymentTransaction, scheduleGeneratorDTO)
+    LD->>TP: handleTransaction(newRepaymentTransaction, installments, charges)
+    TP-->>LD: allocation across installments
+    LD->>DB: saveAndFlush LoanTransaction + Loan
+    LD->>LD: setLoanDelinquencyTag(loan, transactionDate)
+    LD->>JE: postJournalEntriesForLoanTransaction(newRepaymentTransaction, false, false)
+    LD->>E: notifyPostBusinessEvent(LoanBalanceChangedBusinessEvent)
+    LD->>E: notifyPostBusinessEvent(LoanTransactionMakeRepaymentPostBusinessEvent)
+    LD-->>WPS: LoanTransaction
+    WPS-->>H: CommandProcessingResult
+    H-->>S: result
+    S->>DB: UPDATE m_portfolio_command_source -> PROCESSED
+    S-->>P: result
+    P-->>TR: JSON
+    TR-->>C: 200 OK
+```
+
+## Stage 1 — Resource
+
+`fineract-provider/.../portfolio/loanaccount/api/LoanTransactionsApiResource.java`:
+
+```java
+@POST
+@Path("{loanId}/transactions")
+@Consumes({ MediaType.APPLICATION_JSON })
+@Produces({ MediaType.APPLICATION_JSON })
+@Operation(summary = "Significant Loan Transactions",
+   description = "loans/1/transactions?command=repayment | Make a Repayment | \n"
+               + "loans/1/transactions?command=merchantIssuedRefund | Merchant Issued Refund | \n"
+               + "loans/1/transactions?command=chargeRefund | Charge Refund | \n"
+               + "...")
+public String executeLoanTransaction(@PathParam("loanId") final Long loanId,
+                                     @QueryParam("command") final String commandParam,
+                                     final String apiRequestBodyAsJson) {
+    return executeTransaction(loanId, null, commandParam, apiRequestBodyAsJson);
+}
+```
+
+The dispatch helper (same file) maps the query param to a `CommandWrapperBuilder` method:
+
+| `?command=` | Builder method | Effect |
+| --- | --- | --- |
+| `repayment` | `loanRepaymentTransaction(loanId)` | Standard repayment |
+| `merchantIssuedRefund` | `loanMerchantIssuedRefundTransaction(loanId)` | Merchant-issued refund |
+| `payoutRefund` | `loanPayoutRefundTransaction(loanId)` | Payout refund |
+| `goodwillCredit` | `loanGoodwillCreditTransaction(loanId)` | Goodwill credit |
+| `chargeRefund` | `loanChargeRefundTransaction(loanId)` | Charge refund |
+| `waiveinterest` | `waiveInterestOnLoan(loanId)` | Interest waiver |
+| `writeoff` | `writeOffLoanTransaction(loanId)` | Write-off |
+| `close-rescheduled` | `closeLoanAsRescheduled(loanId)` | Close as rescheduled |
+| `close` | `closeLoanAsObligationsMet(loanId)` | Close |
+| `undowriteoff` | `undoWriteOffLoanTransaction(loanId)` | Undo write-off |
+| `recoverypayment` | `loanRecoveryPaymentTransaction(loanId)` | Recovery payment |
+| `refundByCash` | `refundLoanTransactionByCash(loanId)` | Active-loan refund |
+| `foreclosure` | `loanForeclosure(loanId)` | Foreclosure |
+| `creditBalanceRefund` | `creditBalanceRefund(loanId)` | Credit-balance refund |
+| `charge-off` | `chargeOff(loanId)` | Charge-off |
+| `downPayment` | `loanDownPaymentTransaction(loanId)` | Down payment |
+
+All of them ultimately call the same `LoanAccountDomainServiceJpa.makeRepayment(...)` — only `LoanTransactionType` and a couple of flags differ.
+
+## Stage 2 — `LoanRepaymentCommandHandler`
+
+```java
+@Service
+@CommandType(entity = "LOAN", action = "REPAYMENT")
+@RequiredArgsConstructor
+public class LoanRepaymentCommandHandler implements NewCommandSourceHandler {
+    private final LoanWritePlatformService writePlatformService;
+
+    @Override @Transactional
+    public CommandProcessingResult processCommand(JsonCommand command) {
+        final boolean isRecoveryRepayment = false;
+        return writePlatformService.makeLoanRepayment(
+            LoanTransactionType.REPAYMENT, command.entityId(), command, isRecoveryRepayment);
+    }
+}
+```
+
+## Stage 3 — `LoanWritePlatformServiceJpaRepositoryImpl.makeLoanRepaymentWithChargeRefundChargeType`
+
+The overload chosen by `makeLoanRepayment(...)` (non-charge-refund flavour) does the same essential setup:
+
+```java
+this.loanUtilService.validateRepaymentTransactionType(repaymentTransactionType);
+this.loanTransactionValidator.validateNewRepaymentTransaction(command.json());
+
+final LocalDate transactionDate = command.localDateValueOfParameterNamed("transactionDate");
+final BigDecimal transactionAmount = command.bigDecimalValueOfParameterNamed("transactionAmount");
+final ExternalId txnExternalId = externalIdFactory.createFromCommand(command, LoanApiConstants.externalIdParameterName);
+
+final Map<String, Object> changes = new LinkedHashMap<>();
+changes.put("transactionDate", command.stringValueOfParameterNamed("transactionDate"));
+changes.put("transactionAmount", command.stringValueOfParameterNamed("transactionAmount"));
+changes.put("locale", command.locale());
+changes.put("dateFormat", command.dateFormat());
+changes.put("paymentTypeId", command.longValueOfParameterNamed("paymentTypeId"));
+
+Loan loan = this.loanAssembler.assembleFrom(loanId);
+final PaymentDetail paymentDetail = this.paymentDetailWritePlatformService.createAndPersistPaymentDetail(command, changes);
+
+LoanTransaction loanTransaction = this.loanAccountDomainService.makeRepayment(
+    repaymentTransactionType, loan, transactionDate, transactionAmount,
+    paymentDetail, noteText, txnExternalId, isRecoveryRepayment,
+    chargeRefundChargeType, /*isAccountTransfer*/ false,
+    /*holidayDetailDto*/ null, /*isHolidayValidationDone*/ false);
+```
+
+`PaymentDetail` is persisted up-front because the inner repayment may need its id immediately. `LoanAssembler.assembleFrom(loanId)` rehydrates the full aggregate including transactions, schedule, charges, and collateral.
+
+## Stage 4 — `LoanAccountDomainServiceJpa.makeRepayment`
+
+The full body (file `fineract-provider/.../portfolio/loanaccount/domain/LoanAccountDomainServiceJpa.java`):
+
+```java
+@Transactional
+@Override
+public LoanTransaction makeRepayment(final LoanTransactionType repaymentTransactionType, Loan loan,
+        final LocalDate transactionDate, final BigDecimal transactionAmount, final PaymentDetail paymentDetail,
+        final String noteText, final ExternalId txnExternalId,
+        final boolean isRecoveryRepayment, final String chargeRefundChargeType, boolean isAccountTransfer,
+        HolidayDetailDTO holidayDetailDto, Boolean isHolidayValidationDone, final boolean isLoanToLoanTransfer) {
+
+    checkClientOrGroupActive(loan);
+    loanTransactionValidator.validateLoanNotClosedOrOverpaidForTransactions(loan, repaymentTransactionType);
+
+    LoanBusinessEvent repaymentEvent = getLoanRepaymentTypeBusinessEvent(repaymentTransactionType, isRecoveryRepayment, loan);
+    businessEventNotifierService.notifyPreBusinessEvent(repaymentEvent);
+
+    final Money repaymentAmount = Money.of(loan.getCurrency(), transactionAmount);
+    LoanTransaction newRepaymentTransaction;
+    if (isRecoveryRepayment) {
+        newRepaymentTransaction = LoanTransaction.recoveryRepayment(loan.getOffice(), repaymentAmount, paymentDetail,
+                transactionDate, txnExternalId);
+    } else {
+        newRepaymentTransaction = LoanTransaction.repaymentType(repaymentTransactionType, loan.getOffice(),
+                repaymentAmount, paymentDetail, transactionDate, txnExternalId, chargeRefundChargeType);
+    }
+
+    LocalDate recalculateFrom = loan.isInterestBearingAndInterestRecalculationEnabled() ? transactionDate : null;
+    final ScheduleGeneratorDTO scheduleGeneratorDTOForPrepay = this.loanUtilService.buildScheduleGeneratorDTO(loan,
+            recalculateFrom, transactionDate, holidayDetailDto);
+    LocalDate recalculateTill = loanAccountDomainServiceJpaHelper.calculateRecalculateTillDate(loan, transactionDate,
+            scheduleGeneratorDTOForPrepay, repaymentAmount);
+    final ScheduleGeneratorDTO scheduleGeneratorDTO = this.loanUtilService.buildScheduleGeneratorDTO(loan,
+            recalculateFrom, recalculateTill, holidayDetailDto);
+
+    if (!isHolidayValidationDone) {
+        final HolidayDetailDTO holidayDetailDTO = scheduleGeneratorDTO.getHolidayDetailDTO();
+        loanTransactionValidator.validateRepaymentDateIsOnHoliday(newRepaymentTransaction.getTransactionDate(),
+                holidayDetailDTO.isAllowTransactionsOnHoliday(), holidayDetailDTO.getHolidays());
+        loanTransactionValidator.validateRepaymentDateIsOnNonWorkingDay(newRepaymentTransaction.getTransactionDate(),
+                holidayDetailDTO.getWorkingDays(), holidayDetailDTO.isAllowTransactionsOnNonWorkingDay());
+    }
+    final LoanEvent event = isRecoveryRepayment ? LoanEvent.LOAN_RECOVERY_PAYMENT : LoanEvent.LOAN_REPAYMENT_OR_WAIVER;
+    loanTransactionValidator.validateActivityNotBeforeLastTransactionDate(loan,
+            newRepaymentTransaction.getTransactionDate(), event);
+    loanDownPaymentTransactionValidator.validateRepaymentTypeAccountStatus(loan, newRepaymentTransaction, event);
+    loanTransactionValidator.validateActivityNotBeforeClientOrGroupTransferDate(loan, event,
+            newRepaymentTransaction.getTransactionDate());
+
+    makeRepayment(loan, newRepaymentTransaction, scheduleGeneratorDTO);
+
+    if (loan.isInterestBearingAndInterestRecalculationEnabled()) {
+        loanAccrualsProcessingService.reprocessExistingAccruals(loan, true);
+        loanAccrualsProcessingService.processIncomePostingAndAccruals(loan, true);
+    }
+
+    loanAccountService.saveLoanTransactionWithDataIntegrityViolationChecks(newRepaymentTransaction);
+    loan = loanAccountService.saveAndFlushLoanWithDataIntegrityViolationChecks(loan);
+
+    if (StringUtils.isNotBlank(noteText)) {
+        final Note note = Note.loanTransactionNote(loan, newRepaymentTransaction, noteText);
+        this.noteRepository.save(note);
+    }
+
+    loanAccrualsProcessingService.processAccrualsOnInterestRecalculation(loan,
+            loan.isInterestBearingAndInterestRecalculationEnabled(), true);
+
+    setLoanDelinquencyTag(loan, transactionDate);
+
+    journalEntryPoster.postJournalEntriesForLoanTransaction(newRepaymentTransaction, isAccountTransfer, isLoanToLoanTransfer);
+    if (!repaymentTransactionType.isChargeRefund()) {
+        final LoanTransactionBusinessEvent transactionRepaymentEvent = getTransactionRepaymentTypeBusinessEvent(
+                repaymentTransactionType, isRecoveryRepayment, newRepaymentTransaction);
+        businessEventNotifierService.notifyPostBusinessEvent(new LoanBalanceChangedBusinessEvent(loan));
+        businessEventNotifierService.notifyPostBusinessEvent(transactionRepaymentEvent);
+    }
+
+    disableStandingInstructionsLinkedToClosedLoan(loan);
+    return newRepaymentTransaction;
+}
+```
+
+The inner `makeRepayment(loan, newRepaymentTransaction, scheduleGeneratorDTO)` is the **allocation step**. It:
+
+1. Calls `loan.fetchPrepaymentDetail(scheduleGeneratorDTO, transactionDate)` to compute the prepayment amount when the transaction is a foreclosure / close.
+2. Invokes the configured `LoanRepaymentScheduleTransactionProcessor` (selected by `m_product_loan.loan_transaction_strategy_code`):
+
+   ```java
+   processor.handleTransaction(newRepaymentTransaction, loan.getRepaymentScheduleInstallments(),
+                               loan.charges(), loan.fetchDisbursementDetails());
+   ```
+
+3. Each installment's `principal_completed_derived`, `interest_completed_derived`, `fee_charges_completed_derived`, `penalty_charges_completed_derived`, and `obligations_met_on_date` are updated.
+4. The loan status flips to `OVERPAID` / `CLOSED_OBLIGATIONS_MET` when applicable; standing instructions linked to the closed loan are disabled afterwards.
+
+## Transaction processors
+
+The active processor is one of:
+
+| Strategy code | Bean | Enabled flag |
+| --- | --- | --- |
+| `creocore` | `CreocoreLoanRepaymentScheduleTransactionProcessor` | `fineract.loan.transactionprocessor.creocore.enabled` |
+| `early-repayment` | `EarlyRepaymentStrategyLoanRepaymentScheduleTransactionProcessor` | `fineract.loan.transactionprocessor.early-repayment.enabled` |
+| `mifos-standard-strategy` | `FineractStyleLoanRepaymentScheduleTransactionProcessor` | `fineract.loan.transactionprocessor.mifos-standard.enabled` |
+| `heavensfamily-strategy` | `HeavensFamilyLoanRepaymentScheduleTransactionProcessor` | `fineract.loan.transactionprocessor.heavensfamily.enabled` |
+| `interest-principal-penalties-fees-order-strategy` | `InterestPrincipalPenaltiesFeesOrderLoanRepaymentScheduleTransactionProcessor` | `fineract.loan.transactionprocessor.interest-principal-penalties-fees.enabled` |
+| `principal-interest-penalties-fees-order-strategy` | `PrincipalInterestPenaltiesFeesOrderLoanRepaymentScheduleTransactionProcessor` | `fineract.loan.transactionprocessor.principal-interest-penalties-fees.enabled` |
+| `rbi-india-strategy` | `RBIIndiaLoanRepaymentScheduleTransactionProcessor` | `fineract.loan.transactionprocessor.rbi-india.enabled` |
+| `due-penalty-fee-interest-principal-in-advance-principal-penalty-fee-interest-strategy` | corresponding processor | matching property |
+| `due-penalty-interest-principal-fee-in-advance-penalty-interest-principal-fee-strategy` | corresponding processor | matching property |
+| `advanced-payment-allocation-strategy` | `AdvancedPaymentScheduleTransactionProcessor` | `fineract.loan.transactionprocessor.advanced-payment-strategy.enabled` |
+
+If the configured strategy is disabled and `fineract.loan.transactionprocessor.error-not-found-fail=true` (default), the bean lookup throws and the repayment fails. Set it `false` to fall back silently.
+
+## Persisted rows
+
+Per repayment, in one transaction:
+
+1. **`m_payment_detail`** — payment-type id, account number, check number, routing code (when supplied).
+2. **`m_loan_transaction`** — type `2` (REPAYMENT), with derived columns `principal_portion_derived`, `interest_portion_derived`, `fee_charges_portion_derived`, `penalty_charges_portion_derived`, `overpayment_portion_derived`, `outstanding_loan_balance_derived`.
+3. **`m_loan_repayment_schedule`** — installments touched by the allocation get updated completion columns.
+4. **`m_loan`** — `total_repayment_derived`, `principal_repaid_derived`, etc.; status flips to `CLOSED_OBLIGATIONS_MET (600)` or `OVERPAID (700)` when applicable.
+5. **`m_loan_arrears_aging`** — recomputed (delinquency tag also touches `m_loan_delinquency_tag_history`).
+6. **`m_loan_charge`** / **`m_loan_installment_charge`** — `is_paid_derived`/`amount_paid_derived` updated for any charges paid.
+7. **`acc_gl_journal_entry`** — debit Fund Source (Cash/Bank), credit Loan Portfolio + Interest Income + Fee Income + Penalty Income lines (the exact split depends on `acc_product_mapping`).
+8. **`m_note`** — if a `note` was provided.
+9. **`m_portfolio_command_source`** — finalised by the command bus epilogue.
+
+## Allocation rules
+
+The processor walks installments **due-date ascending** and allocates the transaction amount in the configured priority order. The default `mifos-standard-strategy` priority is:
+
+```
+Penalties → Fees → Interest → Principal
+```
+
+while `advanced-payment-allocation-strategy` (introduced for the new product line) reads the allocation rule from `m_loan_payment_allocation_rule`. See [Loan transaction processors](/loans/transaction-processors).
+
+When the transaction date is **before** the current schedule:
+
+- `recalculateFrom = transactionDate` if interest recalculation is enabled.
+- The schedule is regenerated from `recalculateFrom` to `recalculateTill` (the next outstanding installment after the transaction).
+
+When the transaction overflows (i.e. amount > outstanding balance):
+
+- The processor records the overflow as `overpayment_portion_derived`.
+- Loan status moves to `OVERPAID (700)`.
+- A future `creditBalanceRefund` transaction is required to return the surplus.
+
+## Journal entries
+
+`journalEntryPoster.postJournalEntriesForLoanTransaction(newRepaymentTransaction, isAccountTransfer, isLoanToLoanTransfer)`:
+
+- Reads `acc_product_mapping` for the loan's product to find the configured GL accounts.
+- Splits the transaction by component (principal, interest, fees, penalties, overpayment).
+- Writes `acc_gl_journal_entry` rows tagged `entity_type=LOAN`, `entity_id=loanId`, `transaction_id=loanTxnId`, `manual_entry=false`.
+
+| Component | Debit | Credit |
+| --- | --- | --- |
+| Principal | Fund Source (e.g. Cash) | Loan Portfolio |
+| Interest | Fund Source | Interest Income (or Interest Receivable for accrual products) |
+| Fees | Fund Source | Fee Income (or Fee Receivable) |
+| Penalties | Fund Source | Penalty Income |
+| Overpayment | Fund Source | Overpayment Liability |
+
+## Business events
+
+- **Pre**: `LoanTransactionMakeRepaymentPreBusinessEvent`, `LoanTransactionMerchantIssuedRefundPreBusinessEvent`, `LoanRefundPreBusinessEvent`, `LoanRecoveryRepaymentBusinessEvent`, etc. depending on `repaymentTransactionType`.
+- **Post**: `LoanBalanceChangedBusinessEvent` + matching `LoanTransaction*PostBusinessEvent`.
+
+When external events are enabled, these become outbox rows on `external_event` and eventually Kafka or JMS messages — see [`flows/external-event-publishing`](/flows/external-event-publishing).
+
+## Delinquency tagging
+
+`setLoanDelinquencyTag(loan, transactionDate)`:
+
+- Reads `m_delinquency_bucket` for the loan product.
+- Computes the new bucket based on the oldest unpaid installment after the repayment.
+- Inserts a row into `m_loan_delinquency_tag_history` when the tag changes.
+- Emits `LoanDelinquencyRangeChangeBusinessEvent`.
+
+This is the same logic the daily `Loan Delinquency Classification` CoB step uses.
+
+## Account-transfer source
+
+When a repayment is **funded** from a savings account (standing instruction or manual transfer):
+
+- `isAccountTransfer=true` is passed all the way down.
+- The savings side runs `SavingsAccountDomainServiceJpa.handleWithdrawal(...)` first.
+- The loan side posts the repayment.
+- A single `m_account_transfer_transaction` row links the two transactions.
+
+## Down-payment auto-repayment
+
+The disbursal flow can spawn an automatic down-payment that uses this exact code path with `repaymentTransactionType=DOWN_PAYMENT`. The pre/post events are `LoanTransactionDownPaymentPreBusinessEvent` / `LoanTransactionDownPaymentPostBusinessEvent`.
+
+## CommandProcessingResult
+
+Returned to the client by the resource:
+
+```json
+{
+  "officeId": 1,
+  "clientId": 42,
+  "loanId": 123,
+  "resourceId": 901234,           // LoanTransaction id
+  "resourceExternalId": "f6a9...",
+  "changes": {
+    "transactionDate": "15 September 2024",
+    "transactionAmount": "500.00",
+    "paymentTypeId": 3,
+    "locale": "en",
+    "dateFormat": "dd MMMM yyyy",
+    "externalId": "..."
+  }
+}
+```
+
+## Adjusting / reversing a repayment
+
+`POST /loans/{loanId}/transactions/{transactionId}` (the `adjustLoanTransaction(...)` resource methods) reverses the original and creates the replacement. The pre-event is `LoanAdjustTransactionBusinessEvent`; the post-event is `LoanTransaction*PostBusinessEvent` for the new transaction. Internally this calls `LoanWritePlatformServiceJpaRepositoryImpl.adjustLoanTransaction(...)`, which is built on top of the same `makeRepayment` pipeline.
+
+## Failure scenarios
+
+| Error | Cause |
+| --- | --- |
+| `LoanTransactionValidationException` | `transactionDate` before disbursement, in the future, on a non-working day with `allow-transactions-on-non_workingday=false` |
+| `InvalidLoanStateTransitionException` | Loan closed / written off |
+| `InsufficientAccountBalanceException` | Standing instruction / repayment-from-savings missing balance |
+| `LoanForeclosureException` | Foreclosure rules violated |
+| `MultipleLoanTransactionsFoundException` | Adjust hits an already-reversed transaction |
+| Optimistic-lock retry | Two threads writing same loan; resilience4j retries via `executeCommand` |
+
+## Related pages
+
+- [Loans overview](/loans/overview)
+- [Loan disbursal flow](/flows/loan-disbursal-flow)
+- [Loan transaction processors](/loans/transaction-processors)
+- [Journal entries](/accounting/journal-entries)
+- [Command execution](/flows/command-execution)
+- [External event publishing](/flows/external-event-publishing)
+- [Loan COB pipeline](/cob/loan-cob-pipeline)

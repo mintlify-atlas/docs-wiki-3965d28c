@@ -1,0 +1,181 @@
+---
+title: "Delinquency & arrears"
+description: "Delinquency ranges, buckets, tagging in CoB and the arrears-ageing pipeline."
+---
+
+Fineract tracks how late a loan is in two complementary ways:
+
+1. **Delinquency** — categorical, based on `DelinquencyRange`s grouped into a `DelinquencyBucket` attached
+   to the product. Drives CRM-style status tags ("0-30 days", "31-60", etc.).
+2. **Arrears ageing** — quantitative, the actual rupee / dollar amounts in arrears stored on
+   `m_loan_arrears_aging` (one row per active loan). Drives reports and NPA calculations.
+
+## Domain — under `portfolio/delinquency/`
+
+The delinquency module lives in `fineract-loan/src/main/java/org/apache/fineract/portfolio/delinquency/`
+and supplies:
+
+| Entity | Description |
+| --- | --- |
+| `DelinquencyRange` | `(minimumAgeDays, maximumAgeDays, classification)` triplet, e.g. `(1, 30, "Stage 1")`. |
+| `DelinquencyBucket` | Named ordered list of ranges. Attached to a `LoanProduct` via `delinquency_bucket_id`. |
+| `LoanDelinquencyTag` | History of which range the loan is currently in. |
+| `LoanDelinquencyAction` | Pauses or resumes delinquency tracking; produced by the API below. |
+| `LoanInstallmentDelinquency` | Installment-level delinquency when product enables `enable_installment_level_delinquency`. |
+
+## REST API — `DelinquencyApiResource`
+
+```
+@Path("/v1/delinquency")
+```
+
+Configuration endpoints (administrators):
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/ranges` | List all `DelinquencyRange`s |
+| GET | `/ranges/{delinquencyRangeId}` | Retrieve one |
+| POST | `/ranges` | Create |
+| PUT | `/ranges/{delinquencyRangeId}` | Update |
+| DELETE | `/ranges/{delinquencyRangeId}` | Delete (if not used) |
+| GET | `/buckets/template` | Template for bucket creation |
+| GET | `/buckets` | List buckets |
+| GET | `/buckets/{delinquencyBucketId}` | Retrieve |
+| POST | `/buckets` | Create |
+| PUT | `/buckets/{delinquencyBucketId}` | Update |
+| DELETE | `/buckets/{delinquencyBucketId}` | Delete |
+
+Per-loan delinquency actions are surfaced via `LoansApiResource`:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/v1/loans/{loanId}/delinquencytags` | Read tag history |
+| GET | `/v1/loans/{loanId}/delinquency-actions` | Read pause/resume actions |
+| POST | `/v1/loans/{loanId}/delinquency-actions` | Create a pause / resume action |
+| GET | `/v1/loans/external-id/{loanExternalId}/delinquencytags` | by external id |
+| GET | `/v1/loans/external-id/{loanExternalId}/delinquency-actions` | by external id |
+| POST | `/v1/loans/external-id/{loanExternalId}/delinquency-actions` | by external id |
+
+## CoB step — `SetLoanDelinquencyTagsBusinessStep`
+
+```java
+@Component
+public class SetLoanDelinquencyTagsBusinessStep implements LoanCOBBusinessStep {
+
+    private final LoanAccountDomainService loanAccountDomainService;
+    private final DelinquencyEffectivePauseHelper delinquencyEffectivePauseHelper;
+    private final DelinquencyReadPlatformService delinquencyReadPlatformService;
+    private final BusinessEventNotifierService businessEventNotifierService;
+
+    @Override public Loan execute(Loan loan) {
+        ThreadLocalContextUtil.setActionContext(ActionContext.DEFAULT);
+
+        final List<LoanDelinquencyAction> savedDelinquencyList =
+                delinquencyReadPlatformService.retrieveLoanDelinquencyActions(loan.getId());
+        List<LoanDelinquencyActionData> effectiveDelinquencyList =
+                delinquencyEffectivePauseHelper.calculateEffectiveDelinquencyList(savedDelinquencyList);
+
+        if (!isDelinquencyOnPause(loan, effectiveDelinquencyList)) {
+            loanAccountDomainService.setLoanDelinquencyTag(loan,
+                    DateUtils.getBusinessLocalDate(), effectiveDelinquencyList);
+        }
+        return loan;
+    }
+
+    @Override public String getEnumStyledName()    { return "LOAN_DELINQUENCY_CLASSIFICATION"; }
+    @Override public String getHumanReadableName() { return "Loan Delinquency Classification"; }
+}
+```
+
+It:
+
+1. Reads the loan's delinquency-pause actions and computes the "effective" pause windows via
+   `DelinquencyEffectivePauseHelper`.
+2. If the loan is currently in an active pause window, skips re-tagging.
+3. Otherwise calls `LoanAccountDomainService.setLoanDelinquencyTag(loan, businessDate, pauses)`. The
+   domain service:
+   - Computes the days overdue based on the oldest unpaid installment, minus any pause time.
+   - Finds the matching `DelinquencyRange` in the product's bucket.
+   - Inserts a `LoanDelinquencyTag` row capturing the transition (with `from_date` / `to_date`).
+   - Updates `Loan.isNpa` / `installmentLevelDelinquency` when applicable.
+4. Emits `LoanDelinquencyRangeChangeBusinessEvent` on transitions.
+
+The step is also exposed as a Spring Batch job — `SetLoanDelinquencyTagsConfig` /
+`SetLoanDelinquencyTagsTasklet` in `fineract-loan/.../jobs/setloandelinquencytags/`.
+
+## CoB step — `UpdateLoanArrearsAgingBusinessStep`
+
+```java
+@Component
+public class UpdateLoanArrearsAgingBusinessStep implements LoanCOBBusinessStep {
+    private final LoanArrearsAgeingUpdateHandler loanArrearsAgeingUpdateHandler;
+
+    @Override public Loan execute(Loan loan) {
+        Long loanId = loan.getId();
+        loanArrearsAgeingUpdateHandler.updateLoanArrearsAgeingDetails(Arrays.asList(loanId));
+        return loan;
+    }
+
+    @Override public String getEnumStyledName()    { return "UPDATE_LOAN_ARREARS_AGING"; }
+    @Override public String getHumanReadableName() { return "Update loan arrears aging"; }
+}
+```
+
+`LoanArrearsAgeingUpdateHandler` (in `fineract-loan/.../jobs/updateloanarrearsageing/`) updates the
+`m_loan_arrears_aging` row for the loan. The columns are: `loan_id`, `principal_overdue_derived`,
+`interest_overdue_derived`, `fee_charges_overdue_derived`, `penalty_charges_overdue_derived`,
+`total_overdue_derived`, `overdue_since_date_derived`.
+
+Equivalents in `LoanArrearsAgingServiceImpl` exist for one-off recalculation during write transactions.
+
+## Spring Batch jobs
+
+| Job | Config class | Tasklet |
+| --- | --- | --- |
+| Update loan arrears ageing | `UpdateLoanArrearsAgeingConfig` | `UpdateLoanArrearsAgeingTasklet` |
+| Set loan delinquency tags | `SetLoanDelinquencyTagsConfig` | `SetLoanDelinquencyTagsTasklet` |
+| Add periodic accrual entries | `AddPeriodicAccrualEntriesConfig` | `AddPeriodicAccrualEntriesTasklet` |
+
+These are tasklet-based (single-step) jobs invoked by the scheduler outside the CoB chain — typically used
+for catch-up runs.
+
+## Per-loan arrears state on `Loan`
+
+| Field | Source |
+| --- | --- |
+| `Loan.isNpa` | Set by `UpdateLoanArrearsAgingBusinessStep` when overdue days ≥ product's `overdue_days_for_npa`. |
+| `Loan.enableInstallmentLevelDelinquency` | Copied from product; when true, `LoanInstallmentDelinquency` rows are produced per overdue installment. |
+| `LoanSummary.totalOverdue` | Recomputed in arrears aging. |
+
+## Delinquency pause
+
+`LoansApiResource` POSTs to `/v1/loans/{loanId}/delinquency-actions` create
+`LoanDelinquencyAction` rows:
+
+| Field | Notes |
+| --- | --- |
+| `action` | `PAUSE` or `RESUME` |
+| `start_date` | When the pause starts |
+| `end_date` | When the pause ends (nullable for `RESUME`) |
+
+`DelinquencyEffectivePauseHelper` collapses overlapping or sequential pause windows into the effective
+list the CoB step uses to subtract days from the overdue count.
+
+## `LoanAccountDomainService.setLoanDelinquencyTag`
+
+The single public entry point for "decide the right delinquency tag now":
+
+```java
+void setLoanDelinquencyTag(Loan loan, LocalDate businessDate,
+                            List<LoanDelinquencyActionData> effectivePauseList);
+```
+
+It is reused outside CoB whenever a transaction (repayment, write-off, reschedule) might change the
+classification immediately.
+
+## Cross references
+
+- [CoB pipeline](/cob/loan-cob-pipeline) — orchestrator that drives these business steps.
+- [Loan jobs and CoB](/loans/loan-jobs-and-cob) — full inventory of jobs and business steps.
+- [Loan products](/loans/loan-products) — `delinquency_bucket_id`, `enable_installment_level_delinquency`.
+- [Loan domain model](/loans/loan-domain-model) — `isNpa`, `enableInstallmentLevelDelinquency`.

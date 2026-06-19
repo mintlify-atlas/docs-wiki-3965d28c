@@ -1,0 +1,152 @@
+---
+title: "fineract-core — Shared Library Foundations Reference"
+sidebarTitle: "Core overview"
+description: "Tour of fineract-core: persistence base classes, tenant context, JSON serialization, Jersey integration, exception model, auditing fields, and the in-process business event bus."
+---
+
+The `fineract-core` Gradle module is the shared library every other Fineract module depends on. It lives under `fineract-core/src/main/java/org/apache/fineract/` and exports the abstractions that turn a Spring Boot application into a multi-tenant, multi-module loan/savings/accounting platform — without bringing in HTTP, scheduling, or any specific business domain. Concrete bindings (Hikari pools, Jersey config, JPA factory, exception mappers wired as Spring beans) live in `fineract-provider`; `fineract-core` defines the contracts.
+
+## What this module actually contains
+
+The package `org.apache.fineract.infrastructure.core` is the heart of the module. Browsing `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/` shows the layout:
+
+| Package | Role | Key types |
+| --- | --- | --- |
+| `boot/` | Profile constants for Spring Boot. | `FineractProfiles` |
+| `config/` | Property classes (`fineract.*` keys). | `FineractProperties`, `MapstructMapperConfig` |
+| `domain/` | JPA base classes, tenant context. | `AbstractPersistableCustom`, `AbstractAuditableCustom`, `FineractPlatformTenant`, `FineractContext` |
+| `service/` | `ThreadLocalContextUtil`, `DateUtils`, `MathUtil`, `JdbcTemplateFactory`. | Routing data source under `service/database/` |
+| `serialization/` | Gson-based JSON helpers. | `FromJsonHelper`, `ToApiJsonSerializer`, `JsonParserHelper` |
+| `exception/` | Internationalised platform exceptions. | `AbstractPlatformException`, `AbstractPlatformDomainRuleException`, `ErrorHandler` |
+| `exceptionmapper/` | JAX-RS `ExceptionMapper` implementations. | One mapper per platform exception class |
+| `filters/` | Servlet filters for batching, idempotency, correlation IDs. | `CorrelationHeaderFilter`, `IdempotencyStoreFilter` |
+| `api/` | API helpers shared across resources. | `JsonCommand`, `ApiParameterHelper` |
+| `persistence/` | EclipseLink / transaction extensions. | `ExtendedJpaTransactionManager`, `DatabaseSelectingPersistenceUnitPostProcessor` |
+| `jpa/` | Criteria query helpers. | `CriteriaQueryFactory` |
+| `diagnostics/performance/` | Stopwatch utilities. | `MeasuringUtil` |
+| `logging/`, `aop/`, `annotation/`, `condition/` | Cross-cutting infra. | Custom conditions and pointcuts |
+
+The peer module `fineract-provider` (under `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/`) brings the concrete `@Configuration` classes (`HikariCpConfig`, `JdbcConfig`, `JPAConfig`, `JerseyConfig`, `SpringConfig`, `MetricsConfig`, `ContentS3Config`, `OkHttp3Config`, `TaskExecutorConfig`, `CompatibilityConfig`, `FineractStartupValidationConfig`, `SecurityValidationConfig`) plus the auditing, debug, and diagnostics wiring.
+
+## Layer diagram
+
+```mermaid
+flowchart TB
+    subgraph HTTP["HTTP layer (fineract-provider)"]
+        JerseyConfig["JerseyConfig\n/api ApplicationPath"]
+        Filters["filters/*\nCorrelationHeaderFilter\nIdempotencyStoreFilter"]
+        Mappers["exceptionmapper/*\nJAX-RS ExceptionMapper"]
+    end
+    subgraph Serialize["Serialization"]
+        FromJson["FromJsonHelper\nJsonParserHelper"]
+        ToJson["ToApiJsonSerializer\nDefaultToApiJsonSerializer"]
+    end
+    subgraph Context["Tenant context"]
+        TLC["ThreadLocalContextUtil"]
+        Tenant["FineractPlatformTenant\nFineractPlatformTenantConnection"]
+        Routing["service/database/\nRoutingDataSource\nTomcatJdbcDataSourcePerTenantService"]
+    end
+    subgraph Persistence["JPA + EclipseLink"]
+        Base["AbstractPersistableCustom\nAbstractAuditableCustom"]
+        JPA["JPAConfig (provider)\nDatabaseSelectingPersistenceUnitPostProcessor"]
+        Audit["JpaAuditingHandlerRegistrar\nAuditorAwareImpl\nCustomDateTimeProvider"]
+    end
+    subgraph Events["In-process events"]
+        Bus["BusinessEventNotifierService"]
+        Evt["BusinessEvent<T>"]
+        Listeners["BusinessEventListener<T>"]
+    end
+    subgraph Errors["Errors"]
+        Ex["AbstractPlatformException\nAbstractPlatformDomainRuleException"]
+        EH["ErrorHandler"]
+    end
+
+    HTTP --> Serialize
+    HTTP --> Context
+    Context --> Persistence
+    Persistence --> Audit
+    HTTP --> Errors
+    Errors --> Mappers
+    HTTP --> Events
+    Events --> Listeners
+```
+
+The arrows roughly trace a request: Jersey deserialises the body via `FromJsonHelper`, the tenant filter populates `ThreadLocalContextUtil`, JPA queries route through `RoutingDataSource`, listeners react to `BusinessEvent`s, and any `AbstractPlatformException` is rendered by an `ExceptionMapper`.
+
+## Why these abstractions exist
+
+<CardGroup cols={2}>
+<Card title="Single shared persistence base" icon="database">
+Every entity in every module extends `AbstractPersistableCustom<Long>` (or `AbstractAuditableCustom`) defined in `infrastructure/core/domain/`. The base classes own the `@Id`, the `@PrePersist`/`@PostLoad` lifecycle for the `isNew` flag, and the four audit columns.
+</Card>
+<Card title="Tenant context as ThreadLocal" icon="users">
+`ThreadLocalContextUtil` keeps the current `FineractPlatformTenant`, auth token, business dates, and `ActionContext` in `ThreadLocal`s. Filters set it on the way in; the routing `DataSource` reads it on every JDBC `getConnection()`.
+</Card>
+<Card title="Uniform JSON command pipeline" icon="braces">
+All write APIs pass through a `JsonCommand` parsed by `FromJsonHelper`. Read responses go through `ToApiJsonSerializer`, which honours per-request field-selection settings in `ApiRequestJsonSerializationSettings`.
+</Card>
+<Card title="Internationalised error model" icon="triangle-exclamation">
+Every platform exception in `infrastructure/core/exception/` carries a `globalisationMessageCode` and a `defaultUserMessage`. Each `@Provider` in `exceptionmapper/` knows the HTTP status to emit and uses `ApiGlobalErrorResponse` to shape the body.
+</Card>
+</CardGroup>
+
+## The deep-dive pages
+
+<CardGroup cols={2}>
+<Card title="Boot and Spring configuration" href="/core/boot-and-spring-config" icon="rocket">
+The `@Configuration` classes under `fineract-provider/.../infrastructure/core/config/` that wire Hikari, JDBC, JPA, security, task executors, metrics, OkHttp3 and S3 content storage.
+</Card>
+<Card title="Multi-tenancy" href="/core/multi-tenancy" icon="layer-group">
+`FineractPlatformTenant`, `RoutingDataSource`, `TomcatJdbcDataSourcePerTenantService`, the `tenants` master DB and per-tenant databases, plus the `fineract.tenant.*` properties.
+</Card>
+<Card title="JPA and persistence" href="/core/jpa-and-persistence" icon="server">
+`AbstractPersistableCustom`, `AbstractAuditableCustom`, EclipseLink static weaving, `persistence.xml`, `JPAConfig`, and the Hikari pool.
+</Card>
+<Card title="Serialization and JSON" href="/core/serialization-and-json" icon="code">
+`FromJsonHelper`, `JsonParserHelper`, `ToApiJsonSerializer`, `AbstractFromApiJsonDeserializer`, Gson exclusion strategies, and the `gson/` adapters.
+</Card>
+<Card title="API platform & Jersey" href="/core/api-platform-jersey" icon="globe">
+`JerseyConfig`, `@Path` resource scan, `PageableParamProvider`, multipart, validation, and the standard `*ApiResource` JAX-RS pattern.
+</Card>
+<Card title="Exception handling" href="/core/exception-handling" icon="circle-exclamation">
+The `AbstractPlatformException` family, `ErrorHandler`, and the full table of `exceptionmapper/*` providers.
+</Card>
+<Card title="Auditing" href="/core/auditing" icon="user-clock">
+`AuditorAwareImpl`, `JpaAuditingHandlerRegistrar`, `CustomAuditingHandler`, `CustomDateTimeProvider`, and the `@CreatedBy`/`@LastModifiedBy` fields on `AbstractAuditableCustom`.
+</Card>
+<Card title="Messaging and events" href="/core/messaging-and-events" icon="bell">
+`BusinessEventNotifierService`, `BusinessEvent<T>`, `BusinessEventListener<T>`, and how the in-process bus differs from external event production.
+</Card>
+<Card title="Cache and metrics" href="/core/cache-and-metrics" icon="gauge">
+`CacheConfig` with JCache/Ehcache, `TransactionBoundCacheManager`, `MetricsConfig`, Micrometer `TimedAspect`, and the tenant connection-pool tracker.
+</Card>
+<Card title="Diagnostics and debug" href="/core/diagnostics-and-debug" icon="bug">
+`MeasuringUtil`, `DiagnosticsEntityManager`, `StatementLoggingCustomizer`, `SecurityFilterChainDiagnostics`, and the `EchoHeadersApiResource`.
+</Card>
+<Card title="Utilities" href="/core/utilities" icon="wrench">
+`DateUtils`, `MathUtil`, `StringUtil`, `IpAddressUtils`, `PaginationHelper`, `MDCWrapper`, `LoopGuard`, and the `util/` package.
+</Card>
+</CardGroup>
+
+## How `fineract-core` is consumed
+
+Every other Gradle module declares `api project(":fineract-core")` (or `implementation`). At runtime, classes from this module are loaded in the same JVM as `fineract-provider`, but the separation matters for two reasons:
+
+1. **Static weaving.** EclipseLink processes the entities listed in `fineract-core/src/main/resources/jpa/static-weaving/module/fineract-core/persistence.xml` at compile time of this module. The build system documented in `STATIC_WEAVING.md` then weaves entities from `fineract-loan`, `fineract-savings`, etc. in their own modules. The runtime `LocalContainerEntityManagerFactoryBean` created by `JPAConfig` discovers all woven classes by package scan.
+2. **Spring component scan.** `FineractWebApplicationConfiguration` in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/boot/` declares `@ComponentScan(basePackages = "org.apache.fineract.**")`, so beans from `fineract-core` (filters, exception mappers, the routing `DataSource`) are auto-registered.
+
+<Note>
+`fineract-core` does not contain `@SpringBootApplication`. The boot class lives at `fineract-provider/.../infrastructure/core/boot/ServerApplication` (registered through `FineractWebApplicationConfiguration`). See [Runtime and entry points](/overview/runtime-and-entry-points) for the bootstrap order.
+</Note>
+
+## Cross-references
+
+The sub-pages link out to the wider docs where these primitives are consumed:
+
+- [Security overview](/security/overview) — uses `AuditorAwareImpl`, the tenant filter, and the auth ThreadLocal.
+- [Command pattern overview](/command/overview) — every write API hands a `JsonCommand` to a `CommandSource` writer; the JSON helpers come from `serialization/`.
+- [Database overview](/db/overview) — the `tenants` master DB schema (read by `JdbcTenantDetailsService`) and per-tenant schemas.
+- [Jobs and scheduler](/infrastructure/jobs-and-scheduler) — Spring Batch jobs reuse the `TaskExecutorConfig` thread pools and the tenant context.
+- [Multi-tenant routing flow](/flows/multi-tenant-routing) — the end-to-end request flow that exercises the components on this page.
+
+If you are new to the codebase, start with [Multi-tenancy](/core/multi-tenancy) and [JPA and persistence](/core/jpa-and-persistence); together they explain how a single Spring context safely serves many isolated tenant schemas.

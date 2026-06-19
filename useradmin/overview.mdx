@@ -1,0 +1,279 @@
+---
+title: "User Administration — Overview"
+description: "AppUser, Role, Permission and PasswordValidationPolicy model: how Fineract joins office-scoped users to permission codes via roles."
+---
+
+User administration is the slice of Fineract that owns *who can do what*. It lives in `fineract-provider/useradministration/` and `fineract-core/useradministration/domain/`, and defines four core entities:
+
+<CardGroup cols={2}>
+  <Card title="AppUser" icon="user">
+    A login (`m_appuser`) with a username, an office, optional linked staff member, a set of roles, and password lifecycle metadata.
+  </Card>
+  <Card title="Role" icon="users">
+    A named bundle of permissions (`m_role`). Roles can be disabled. Many-to-many to permissions.
+  </Card>
+  <Card title="Permission" icon="key">
+    A single action code (`m_permission`). The code is `{action}_{entity}` (e.g. `APPROVE_LOAN`). May also be maker-checker-flaggable.
+  </Card>
+  <Card title="PasswordValidationPolicy" icon="lock">
+    A regex + description (`m_password_validation_policy`). Exactly one row is active at a time and governs password complexity for all users.
+  </Card>
+</CardGroup>
+
+Everything that calls `context.authenticatedUser().validateHasReadPermission("USER")` or similar checks in any Fineract API is consulting this graph.
+
+## Module layout
+
+```
+fineract-provider/.../useradministration/
+  api/
+    UsersApiResource.java           ── /v1/users
+    RolesApiResource.java           ── /v1/roles
+    PermissionsApiResource.java     ── /v1/permissions
+    PasswordPreferencesApiResource.java ── /v1/passwordpreferences
+    AppUserApiConstant.java
+  command/
+    PermissionsCommand.java         ── DTO carrying the Map<code, enabled> payload
+  data/
+    PasswordValidationPolicyData.java
+  domain/                           (in fineract-core)
+    AppUserRepository.java          ── Spring Data wrapper
+    AppUserRepositoryWrapper.java   ── findOneWithNotFoundDetection convenience
+    AppUserPreviousPassword.java    ── history for "different from last N" rule
+    AppUserPreviousPasswordRepository.java
+    JpaUserDomainService.java       ── high-level user lifecycle
+    UserDomainService.java          ── interface
+    PasswordValidationPolicy.java
+    PasswordValidationPolicyRepository.java
+    PermissionRepository.java
+    RoleRepository.java
+  exception/                        ── PasswordMustBeDifferentException, RoleAssociatedException, etc.
+  handler/
+    CreateUserCommandHandler.java   ── 12 @CommandType handlers
+    UpdateUserCommandHandler.java
+    DeleteUserCommandHandler.java
+    ChangeUserPasswordCommandHandler.java
+    CreateRoleCommandHandler.java
+    UpdateRoleCommandHandler.java
+    DeleteRoleCommandHandler.java
+    DisableRoleCommandHandler.java
+    EnableRoleCommandHandler.java
+    UpdateRolePermissionsCommandHandler.java
+    UpdateMakerCheckerPermissionsCommandHandler.java
+    UpdatePasswordPreferencesCommandHandler.java
+  serialization/
+    PermissionsCommandFromApiJsonDeserializer.java
+  service/                          ── read & write platform services, data validators
+  starter/UserAdministrationConfiguration.java
+```
+
+The entity definitions (`AppUser`, `Role`, `Permission`, `PasswordValidationPolicy`) live in `fineract-core/.../useradministration/domain/` because [security](/security/overview), [command bus](/command/overview), and many infrastructure modules need to reference them.
+
+## Entity-relationship model
+
+```mermaid
+erDiagram
+  m_appuser ||--o| m_office : "office_id"
+  m_appuser ||--o| m_staff  : "staff_id"
+  m_appuser ||--o{ m_appuser_role : ""
+  m_role    ||--o{ m_appuser_role : ""
+  m_role    ||--o{ m_role_permission : ""
+  m_permission ||--o{ m_role_permission : ""
+  m_appuser ||--o{ m_appuser_previous_password : ""
+  m_password_validation_policy ||--|| m_appuser : "active policy validates passwords"
+
+  m_appuser {
+    bigint id PK
+    varchar username UK
+    varchar email
+    varchar firstname
+    varchar lastname
+    varchar password
+    bool    enabled
+    bool    nonexpired
+    bool    nonlocked
+    bool    nonexpired_credentials
+    bool    firsttime_login_remaining
+    bool    is_deleted
+    bool    password_never_expires
+    bool    cannot_change_password
+    bool    password_reset_required
+    bool    is_login_retries_enabled
+    int     failed_login_attempts
+    date    last_time_password_updated
+    bigint  office_id FK
+    bigint  staff_id FK
+  }
+  m_role {
+    bigint id PK
+    varchar name UK
+    varchar description
+    bool    is_disabled
+  }
+  m_permission {
+    bigint id PK
+    varchar grouping
+    varchar code
+    varchar entity_name
+    varchar action_name
+    bool    can_maker_checker
+  }
+  m_role_permission {
+    bigint role_id FK
+    bigint permission_id FK
+  }
+  m_appuser_role {
+    bigint appuser_id FK
+    bigint role_id FK
+  }
+  m_password_validation_policy {
+    bigint id PK
+    varchar regex
+    varchar description
+    bool    active
+  }
+  m_appuser_previous_password {
+    bigint id PK
+    bigint user_id FK
+    varchar password
+    timestamp removal_date
+  }
+```
+
+`m_appuser` is office-scoped via the mandatory `office_id` foreign key. The optional `staff_id` link lets the user appear as a loan officer in portfolio listings.
+
+## Permission codes — the naming convention
+
+Permission codes follow the pattern `{actionName}_{entityName}`:
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/useradministration/domain/Permission.java
+public Permission(final String grouping, final String entityName, final String actionName) {
+    this.grouping = grouping;
+    this.entityName = entityName;
+    this.actionName = actionName;
+    this.code = actionName + "_" + entityName;
+    this.canMakerChecker = false;
+}
+```
+
+| Code | Means |
+| --- | --- |
+| `READ_CLIENT` | Read client records |
+| `CREATE_CLIENT` | Create a new client |
+| `APPROVE_LOAN` | Approve a pending loan |
+| `DISBURSE_LOAN` | Disburse an approved loan |
+| `ALL_FUNCTIONS` | Super-permission — bypasses every specific check |
+| `ALL_FUNCTIONS_READ` | Read-only super-permission (limited to GETs) |
+| `CHECKER_APPROVE_LOAN` | Maker-checker approval grant for `APPROVE_LOAN` |
+| `BYPASS_LOAN_WRITE_PROTECTION` | Loan write-protection bypass — see `AppUser.bypassLoanWriteProtection()` |
+
+The `grouping` column slots permissions into UI tabs (e.g. "portfolio", "configuration", "transaction_loan"). The full catalogue is shipped via Liquibase changelogs in `fineract-db/` and lives in `m_permission`.
+
+`AppUser.hasAnyPermission(...)` walks the user's roles, the roles' permissions, and short-circuits on `ALL_FUNCTIONS` for write actions / `ALL_FUNCTIONS_READ` for reads.
+
+## The authentication side
+
+```mermaid
+flowchart LR
+  HTTP[HTTP request] --> F[Spring Security filters]
+  F --> AUTH{Auth scheme?}
+  AUTH -->|Basic| BC[BasicAuthenticationFilter]
+  AUTH -->|OAuth2| OF[BearerTokenAuthenticationFilter]
+  BC --> CP[CustomAuthenticationProvider]
+  OF --> JWT[JWT decoder]
+  CP --> UDS[CustomUserDetailsService]
+  JWT --> UDS
+  UDS --> APR[AppUserRepository.findByUsername]
+  APR --> AU[AppUser]
+  AU --> CTX[PlatformSecurityContext]
+  CTX --> RES[ApiResource methods]
+  RES --> CHK["AppUser.validateHasReadPermission / hasAnyPermission"]
+```
+
+`AppUser` implements Spring Security's `PlatformUser` interface — it is itself the principal. See [security overview](/security/overview) for the filter chain detail; this page focuses on the model.
+
+## Roles & disabling
+
+Roles are containers of permissions, not bundles of users. The same user can hold many roles; the same role can be granted to many users. Two flavours:
+
+| State | Behaviour |
+| --- | --- |
+| `is_disabled = false` | Active. Grants its permissions to anyone holding it. |
+| `is_disabled = true` | Inactive. The role is still on users but contributes nothing to permission checks. |
+
+A role with users attached cannot be deleted — `RoleAssociatedException` is thrown by `DeleteRoleCommandHandler` if you try. Disabling is the soft alternative.
+
+## Password lifecycle
+
+A user's password has its own state machine:
+
+```mermaid
+stateDiagram-v2
+  [*] --> AutoGenerated: createUser
+  AutoGenerated --> FirstTimeLogin: first POST /authentication
+  FirstTimeLogin --> Active: POST /users/&#123;id&#125;/pwd
+  Active --> Active: pwd update (passes policy + previous-password check)
+  Active --> ResetRequired: password_reset_required = true
+  ResetRequired --> Active: POST /users/&#123;id&#125;/pwd
+  Active --> Expired: last_time_password_updated > N days (config)
+  Expired --> Active: POST /users/&#123;id&#125;/pwd
+```
+
+The validation regex used for "Active → Active" transitions comes from the *active* `m_password_validation_policy` row. The previous-password check (`PasswordPreviouslyUsedException`) is enforced against `m_appuser_previous_password`.
+
+The active policy is managed at `/v1/passwordpreferences` — see [Password preferences](/useradmin/password-preferences).
+
+## The four REST resources
+
+| Path | Resource | Purpose |
+| --- | --- | --- |
+| `/v1/users` | `UsersApiResource` | CRUD on users, password change, bulk import |
+| `/v1/roles` | `RolesApiResource` | CRUD on roles, enable/disable, manage role permissions |
+| `/v1/permissions` | `PermissionsApiResource` | List permissions, toggle maker-checker flag |
+| `/v1/passwordpreferences` | `PasswordPreferencesApiResource` | Read & switch the active password policy |
+| `/v1/userdetails` | `UserDetailsApiResource` | Read the *authenticated user's* profile + notification badge — separate from `/users` |
+
+Each resource builds a `CommandWrapper` via `CommandWrapperBuilder` and runs it through `commandsSourceWritePlatformService.logCommandSource(...)`. Twelve `@CommandType` handlers receive the dispatched commands. See [Users & roles](/useradmin/users-and-roles), [Permissions](/useradmin/permissions), [Password preferences](/useradmin/password-preferences).
+
+## Command flow — change a user's password
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant UI as Web UI
+  participant API as UsersApiResource
+  participant CB as Command bus
+  participant H as ChangeUserPasswordCommandHandler
+  participant WPS as AppUserWritePlatformService
+  participant U as AppUser
+  participant POL as PasswordValidationPolicy
+  participant PRV as PreviousPasswordRepository
+
+  UI->>API: POST /v1/users/42/pwd { password, repeatPassword }
+  API->>CB: CommandWrapperBuilder.changeUserPassword(42)
+  CB->>H: processCommand(JsonCommand)
+  H->>WPS: changeUserPassword(42, command)
+  WPS->>U: changePassword(command, encoder)
+  U->>POL: validate against active policy
+  U->>PRV: check not in previous N passwords
+  U-->>WPS: { actualChanges }
+  WPS-->>H: CommandProcessingResult
+  H-->>CB: result
+  CB-->>API: result
+  API-->>UI: 200 { resourceId: 42, changes: { password: true } }
+```
+
+## Multi-tenancy & office scope
+
+A user always belongs to **one** office. The recipient-filter for notifications, the visibility of clients in lists, and many other "who can see what" decisions consult `AppUser.getOffice()`. The model itself doesn't enforce cross-office permission denial — that's done in the data-access layer (`OfficeHierarchyValidator`, business rules). The user-admin module just records the association.
+
+## See also
+
+- [Users & roles](/useradmin/users-and-roles) — entities + handler details
+- [Permissions](/useradmin/permissions) — permission entity, maker-checker toggle, `/v1/permissions`
+- [Password preferences](/useradmin/password-preferences) — policy entity + `/v1/passwordpreferences`
+- [Security — users, roles & permissions](/security/users-roles-permissions) — runtime use by `PlatformSecurityContext`
+- [Security — password preferences](/security/password-preferences) — security perspective on the same policy
+- [Maker-checker](/command/maker-checker) — the `can_maker_checker` flag and `CHECKER_` permissions
+- [Users API (REST)](/api/users) — request / response schemas

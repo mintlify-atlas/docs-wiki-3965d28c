@@ -1,0 +1,508 @@
+---
+title: "fineract-command — Core SPIs Reference"
+sidebarTitle: "Command core"
+description: "Every public type in fineract-command/core/: Command envelope, CommandHandler, CommandDispatcher, CommandHandlerManager, CommandHookManager, CommandStore, CommandState, properties, built-in hooks, and the default Spring wiring."
+---
+
+The `fineract-command` Gradle module is the **substrate** for Fineract’s pluggable command bus. It does not depend on any other Fineract module. Concrete bindings — JPA persistence, async execution, Disruptor batching, audit hooks — live in `fineract-command-jdbc`, `fineract-command-async`, `fineract-command-disruptor`, `fineract-command-audit`. This page lists every public type in `fineract-command/src/main/java/org/apache/fineract/command/` and shows how the default sync wiring boots itself up.
+
+## Module layout
+
+```
+fineract-command/src/main/java/org/apache/fineract/command/
+├── core/
+│   ├── Command.java
+│   ├── CommandConstants.java
+│   ├── CommandDispatcher.java
+│   ├── CommandHandler.java
+│   ├── CommandHandlerManager.java
+│   ├── CommandHookAfter.java
+│   ├── CommandHookBefore.java
+│   ├── CommandHookError.java
+│   ├── CommandHookManager.java
+│   ├── CommandProperties.java
+│   ├── CommandState.java
+│   ├── CommandStore.java
+│   └── exception/
+│       ├── CommandHandlerNotFoundException.java
+│       ├── CommandIllegalArgumentException.java
+│       └── CommandPolicyException.java
+├── hook/
+│   ├── ServletHeadersCommandHook.java
+│   ├── TimestampCommandHook.java
+│   └── UsernameCommandHook.java
+├── implementation/
+│   ├── DefaultCommandHandlerManager.java
+│   ├── DefaultCommandHookManager.java
+│   └── SynchronousCommandDispatcher.java
+└── starter/
+    ├── CommandAutoConfiguration.java
+    └── CommandConfiguration.java
+```
+
+Three layers: the contract (`core/`), the default implementations (`implementation/`, `hook/`), and the Spring Boot starter (`starter/`).
+
+## The envelope: `Command<T>`
+
+```java title="fineract-command/.../core/Command.java"
+@Data
+@FieldNameConstants
+public class Command<T> implements Serializable {
+
+    private Long commandId;
+    private String idempotencyKey;
+    private String ipAddress;
+
+    private Instant createdAt;
+    private Instant updatedAt;
+    private Instant executedAt;
+    private Instant approvedAt;
+    private Instant rejectedAt;
+
+    private String initiatedByUsername;
+    private String executedByUsername;
+    private String approvedByUsername;
+    private String rejectedByUsername;
+
+    private String error;
+    private T payload;
+}
+```
+
+The envelope carries the **identity, audit metadata, and payload** of one command. Everything that is not the business request itself lives on the envelope, not on the payload, which keeps payloads small and serialisable.
+
+<CardGroup cols={2}>
+<Card title="Identity" icon="fingerprint">
+- `commandId` is the surrogate id assigned by `CommandStore` after the first persist.
+- `idempotencyKey` is the dedup key. The `ServletHeadersCommandHook` reads it from the configured HTTP header (default `Idempotency-Key`).
+</Card>
+<Card title="Audit trail in-flight" icon="user-clock">
+Five timestamps and four usernames track who did what, when. Hooks (servlet/timestamp/username/audit) populate them. The `createdAt` is set by `TimestampCommandHook`, `initiatedByUsername` by `UsernameCommandHook`, and `executedAt` + `executedByUsername` by `AuditCommandHookBefore/After`.
+</Card>
+<Card title="Outcome" icon="circle-check">
+- `error` holds the throwable message on failure (filled by `AuditCommandHookError`).
+- `payload` is the typed business request.
+</Card>
+<Card title="Why a plain bean?" icon="code">
+`@Data` makes it a Lombok mutable bean — hooks need to mutate fields like `createdAt`. `@FieldNameConstants` generates a `Command.Fields.idempotencyKey` constant suite, which is what MapStruct and the JPA-side mappers reference.
+</Card>
+</CardGroup>
+
+## Lifecycle: `CommandState`
+
+```java title="fineract-command/.../core/CommandState.java"
+public enum CommandState {
+    INVALID, PROCESSED, AWAITING_APPROVAL, REJECTED, UNDER_PROCESSING, ERROR, UNKNOWN
+}
+```
+
+Mirrors the legacy `CommandProcessingResultType` enum in `fineract-core`:
+
+| `CommandState` | `CommandProcessingResultType` | Meaning |
+| --- | --- | --- |
+| `INVALID` | `INVALID (0)` | Wrapper failed validation before persistence. |
+| `PROCESSED` | `PROCESSED (1)` | Handler returned a response. |
+| `AWAITING_APPROVAL` | `AWAITING_APPROVAL (2)` | Maker-checker enabled; row sits awaiting a checker. |
+| `REJECTED` | `REJECTED (3)` | A checker rejected it. |
+| `UNDER_PROCESSING` | `UNDER_PROCESSING (4)` | Persisted, handler in flight (also used for crash recovery). |
+| `ERROR` | `ERROR (5)` | Handler threw; row holds error message. |
+| `UNKNOWN` | — | `CommandStore` lookup didn’t find the id. |
+
+The `UNKNOWN` state is unique to the new stack — it is what `CommandStore.getStateById(Long)` returns when the row does not exist, so callers don’t have to use `Optional`.
+
+## Constants
+
+```java title="fineract-command/.../core/CommandConstants.java"
+public static final String COMMAND_JSON_CLASS_ATTRIBUTE = "@class";
+public static final String COMMAND_HTTP_HEADER_REQUEST_ID = "x-fineract-request-id";
+public static final String COMMAND_HTTP_HEADER_TENANT_ID = "Fineract-Platform-TenantId";
+public static final String COMMAND_HTTP_HEADER_IP = "IP";
+
+public static final int COMMAND_HOOK_ORDER_HEADERS = 10;
+public static final int COMMAND_HOOK_ORDER_TIMESTAMP = 11;
+public static final int COMMAND_HOOK_ORDER_USERNAME = 12;
+```
+
+Three groups:
+
+1. **Header names** — used by `ServletHeadersCommandHook` and by tests to thread the tenant/request id through.
+2. **Hook orders** — Spring `@Order` values. Lower runs first. The audit module reserves `20` (see [Audit trail](/command/audit-trail)).
+3. **`@class`** — the JSON property `JdbcCommandStore` injects to remember the payload’s canonical class name so it can be deserialised back into the right type.
+
+## The router: `CommandHandler<REQ,RES>` and `CommandHandlerManager`
+
+```java title="fineract-command/.../core/CommandHandler.java"
+public interface CommandHandler<REQ, RES> {
+
+    RES handle(Command<REQ> command);
+
+    @SneakyThrows
+    default RES fallback(Command<REQ> command, Throwable t) {
+        throw t;
+    }
+
+    default boolean matches(Command<REQ> command) {
+        TypeToken<REQ> handlerType = new TypeToken<>(getClass()) {};
+        return handlerType.getRawType().isAssignableFrom(command.getPayload().getClass());
+    }
+}
+```
+
+Three contract points:
+
+- `handle(Command<REQ>)` — the business logic. By convention annotated with `@Retry(name = "commandX", fallbackMethod = "fallback")` if you want Resilience4j-backed retries — see `DummyCommandHandler` in `fineract-command-test`.
+- `fallback(Command<REQ>, Throwable)` — Resilience4j fallback hook. Default rethrows.
+- `matches(Command<REQ>)` — type-based discrimination. `DefaultCommandHandlerManager` calls it for every registered handler and picks the first match.
+
+```java title="fineract-command/.../implementation/DefaultCommandHandlerManager.java"
+@Component
+@ConditionalOnMissingBean(value = CommandHandlerManager.class,
+                         ignored = DefaultCommandHandlerManager.class)
+public class DefaultCommandHandlerManager implements CommandHandlerManager {
+
+    private final List<CommandHandler> handlers;
+
+    @Override
+    public <REQ, RES> RES handle(Command<REQ> command) {
+        CommandHandler<REQ, RES> handler = lookup(command);
+        return handler.handle(command);
+    }
+
+    private <REQ, RES> CommandHandler<REQ, RES> lookup(Command<REQ> command) {
+        if (command == null) {
+            throw new CommandHandlerNotFoundException(command);
+        }
+        return handlers.stream()
+            .filter(handler -> handler.matches(command))
+            .findFirst()
+            .orElseThrow(() -> new CommandHandlerNotFoundException(command));
+    }
+}
+```
+
+<Note>
+The `@ConditionalOnMissingBean(... ignored = DefaultCommandHandlerManager.class)` idiom appears throughout the module. It means *"register me as the default, but step aside if anyone supplies a custom bean"*. That is how `fineract-command-async` and `fineract-command-disruptor` replace the default sync dispatcher without explicit excludes.
+</Note>
+
+There is no entity/action map here — payload type is the routing key. This is different from the legacy stack, where the entity name and action name strings are the routing key. The new SPI is type-safe (compile-time enforced REQ/RES); the legacy SPI is configuration-driven.
+
+## The pipeline: `CommandDispatcher` and `SynchronousCommandDispatcher`
+
+```java title="fineract-command/.../core/CommandDispatcher.java"
+public interface CommandDispatcher {
+    <REQ, RES> Supplier<RES> dispatch(Command<REQ> command);
+}
+```
+
+The return type is `Supplier<RES>`, not `RES` directly. That single decision is what makes the SPI agnostic to sync vs. async execution: a sync dispatcher returns a supplier that runs eagerly when called; an async or Disruptor-backed dispatcher returns a supplier that joins a `CompletableFuture`.
+
+```java title="fineract-command/.../implementation/SynchronousCommandDispatcher.java"
+@Component
+@ConditionalOnMissingBean(value = CommandDispatcher.class,
+                         ignored = SynchronousCommandDispatcher.class)
+public class SynchronousCommandDispatcher implements CommandDispatcher {
+
+    private final CommandHandlerManager handlerManager;
+    private final CommandHookManager hookManager;
+
+    @Override
+    public <REQ, RES> Supplier<RES> dispatch(final Command<REQ> command) {
+        requireNonNull(command, "Command must not be null");
+        return () -> {
+            try {
+                hookManager.before(command);
+                RES response = handlerManager.handle(command);
+                hookManager.after(command, response);
+                return response;
+            } catch (Exception e) {
+                hookManager.error(command, e);
+                throw e;
+            }
+        };
+    }
+}
+```
+
+Three rules to remember:
+
+1. **Hooks always wrap the handler.** Before-hooks run before the handler; after-hooks run after a successful response; error-hooks run on every exception. The pattern is identical across sync, async, and Disruptor dispatchers.
+2. **Exceptions are not swallowed.** Error-hooks observe; they do not consume. The exception is rethrown so callers can map it to HTTP status codes.
+3. **`Supplier<RES>` is the return.** The Jersey resource (or whatever) decides when to evaluate.
+
+## Hooks: `CommandHookBefore/After/Error` + `CommandHookManager`
+
+The three hook SPIs are single-method functional interfaces:
+
+```java title="fineract-command/.../core/CommandHookBefore.java"
+@FunctionalInterface
+public interface CommandHookBefore<REQ> {
+    void onBefore(Command<REQ> command);
+}
+```
+
+```java title="fineract-command/.../core/CommandHookAfter.java"
+@FunctionalInterface
+public interface CommandHookAfter<REQ, RES> {
+    void onAfter(Command<REQ> command, RES response);
+}
+```
+
+```java title="fineract-command/.../core/CommandHookError.java"
+@FunctionalInterface
+public interface CommandHookError<REQ> {
+    void onError(Command<REQ> command, Throwable error);
+}
+```
+
+The manager fans out:
+
+```java title="fineract-command/.../implementation/DefaultCommandHookManager.java"
+@Component
+@ConditionalOnMissingBean(value = CommandHookManager.class,
+                         ignored = DefaultCommandHookManager.class)
+public class DefaultCommandHookManager implements CommandHookManager {
+
+    private final List<CommandHookBefore> beforeHooks;
+    private final List<CommandHookAfter> afterHooks;
+    private final List<CommandHookError> errorHooks;
+
+    @Override public void before(Command command) {
+        beforeHooks.forEach(processor -> processor.onBefore(command));
+    }
+
+    @Override public void after(Command command, Object response) {
+        afterHooks.forEach(processor -> processor.onAfter(command, response));
+    }
+
+    @Override public void error(Command command, Throwable error) {
+        errorHooks.forEach(processor -> processor.onError(command, error));
+    }
+}
+```
+
+Spring assembles the three lists in `@Order` order. Each hook is gated by a property under `fineract.command.hooks.*` so deployments opt in.
+
+### The three built-in before-hooks
+
+```java title="fineract-command/.../hook/ServletHeadersCommandHook.java"
+@Component
+@Order(COMMAND_HOOK_ORDER_HEADERS)  // 10
+@ConditionalOnProperty(value = "fineract.command.hooks.servlet-header-pre", havingValue = "true")
+final class ServletHeadersCommandHook implements CommandHookBefore<Object> {
+
+    private final CommandProperties properties;
+
+    @Override
+    public void onBefore(Command<Object> command) {
+        if (StringUtils.isEmpty(command.getIpAddress())) {
+            command.setIpAddress(getHeader(COMMAND_HTTP_HEADER_IP, false));
+        }
+        if (StringUtils.isEmpty(command.getIdempotencyKey())) {
+            command.setIdempotencyKey(getHeader(properties.getIdemPotencyKeyHeaderName(), false));
+        }
+    }
+    // ... getHeader(...) reads from RequestContextHolder
+}
+```
+
+```java title="fineract-command/.../hook/TimestampCommandHook.java"
+@Component
+@Order(COMMAND_HOOK_ORDER_TIMESTAMP)  // 11
+@ConditionalOnProperty(value = "fineract.command.hooks.timestamp-pre", havingValue = "true")
+final class TimestampCommandHook implements CommandHookBefore<Object> {
+    @Override
+    public void onBefore(Command<Object> command) {
+        if (command.getCreatedAt() == null) {
+            command.setCreatedAt(Instant.now());
+        }
+    }
+}
+```
+
+```java title="fineract-command/.../hook/UsernameCommandHook.java"
+@Component
+@Order(COMMAND_HOOK_ORDER_USERNAME)  // 12
+@ConditionalOnProperty(value = "fineract.command.hooks.username-pre", havingValue = "true")
+final class UsernameCommandHook implements CommandHookBefore<Object> {
+
+    private static final String DEFAULT_USERNAME = "unknown";
+
+    @Override
+    public void onBefore(Command<Object> command) {
+        if (StringUtils.isEmpty(command.getInitiatedByUsername())) {
+            command.setInitiatedByUsername(getUsername());
+        }
+    }
+
+    private String getUsername() {
+        final var context = SecurityContextHolder.getContext();
+        if (context != null) {
+            final var auth = context.getAuthentication();
+            if (auth != null) {
+                return auth.getName();
+            }
+        }
+        return DEFAULT_USERNAME;
+    }
+}
+```
+
+Note the **idempotent guards** (`if (... == null)` / `if (StringUtils.isEmpty(...))`) — these hooks are safe to chain after another hook has already populated the field, which matters when a Disruptor consumer re-runs a partially-populated envelope.
+
+## Persistence façade: `CommandStore`
+
+```java title="fineract-command/.../core/CommandStore.java"
+public interface CommandStore {
+
+    <T> T getRequestById(Long id);
+    <T> T getResponseById(Long id);
+    CommandState getStateById(Long id);
+
+    <T> T getRequestByKey(String key);
+    <T> T getResponseByKey(String key);
+    CommandState getStateByKey(String key);
+
+    void store(Command<?> command, Object response, CommandState state);
+}
+```
+
+Six lookup methods + one writer. The writer takes the *state* as a parameter rather than computing it, so the same `store(...)` call is reused from `AuditCommandHookBefore` (passes `UNDER_PROCESSING`), `AuditCommandHookAfter` (`PROCESSED`), and `AuditCommandHookError` (`ERROR`). The new `m_command` row is keyed both by surrogate id and by the idempotency key; callers can look up either way.
+
+The reference implementation, `JdbcCommandStore`, is in the `fineract-command-jdbc` module — see [JDBC backend](/command/jdbc-backend).
+
+## Exceptions
+
+```
+core/exception/
+├── CommandHandlerNotFoundException
+├── CommandIllegalArgumentException
+└── CommandPolicyException
+```
+
+| Exception | Thrown by | Meaning |
+| --- | --- | --- |
+| `CommandHandlerNotFoundException` | `DefaultCommandHandlerManager.lookup(...)` | No `CommandHandler.matches(command)` returned `true`. |
+| `CommandIllegalArgumentException` | Caller validation utilities. | Payload failed a contract precondition (placeholder for module-specific use). |
+| `CommandPolicyException` | Custom policy hooks. | Cross-cutting rule (e.g. tenant quota, batch entry guard) refused the command. |
+
+All three extend `RuntimeException` so the legacy Jersey exception mapping pipeline can map them to HTTP 4xx — see [Exception handling](/core/exception-handling).
+
+## Configuration
+
+```java title="fineract-command/.../core/CommandProperties.java"
+@ConfigurationProperties(prefix = "fineract.command")
+public final class CommandProperties implements Serializable {
+
+    @Builder.Default
+    private Boolean enabled = true;
+
+    @Builder.Default
+    private Map<String, Boolean> hooks = new HashMap<>();
+
+    @Builder.Default
+    private String idemPotencyKeyHeaderName = "Idempotency-Key";
+}
+```
+
+| Property | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `fineract.command.enabled` | `Boolean` | `true` | Module-level kill switch. |
+| `fineract.command.hooks.<name>` | `Boolean` | empty map | Per-hook enable flag, e.g. `fineract.command.hooks.servlet-header-pre`. Used by `@ConditionalOnProperty` on each built-in hook. |
+| `fineract.command.idem-potency-key-header-name` | `String` | `Idempotency-Key` | HTTP header name `ServletHeadersCommandHook` reads. |
+
+The hook names recognised today:
+
+| Hook name | Backing class | Module |
+| --- | --- | --- |
+| `servlet-header-pre` | `ServletHeadersCommandHook` | `fineract-command` |
+| `timestamp-pre` | `TimestampCommandHook` | `fineract-command` |
+| `username-pre` | `UsernameCommandHook` | `fineract-command` |
+| `audit-pre` | `AuditCommandHookBefore` | `fineract-command-audit` |
+| `audit-post` | `AuditCommandHookAfter` | `fineract-command-audit` |
+| `audit-error` | `AuditCommandHookError` | `fineract-command-audit` |
+
+## Boot wiring
+
+```java title="fineract-command/.../starter/CommandAutoConfiguration.java"
+@AutoConfiguration
+@Import({ CommandConfiguration.class })
+public class CommandAutoConfiguration {}
+```
+
+```java title="fineract-command/.../starter/CommandConfiguration.java"
+@Configuration
+@EnableConfigurationProperties(CommandProperties.class)
+@ComponentScan("org.apache.fineract.command.core")
+@ComponentScan("org.apache.fineract.command.hook")
+@ComponentScan("org.apache.fineract.command.implementation")
+class CommandConfiguration {}
+```
+
+The starter registers itself in `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` so just having `fineract-command` on the classpath:
+
+1. Binds `CommandProperties`.
+2. Component-scans `core` (no beans there today — interfaces only), `hook` (the three built-in before-hooks), and `implementation` (the default sync dispatcher + hook manager + handler manager).
+3. Gates each hook on a property — if you do not opt in, no hooks run and the dispatcher executes the handler raw.
+
+The same `META-INF` pattern is used by every other `fineract-command-*` starter — see their per-page entries.
+
+## Putting it together: the default sync wiring
+
+```mermaid
+flowchart TB
+    subgraph "Spring context (default)"
+        D[SynchronousCommandDispatcher] --> HM[DefaultCommandHookManager]
+        D --> CM[DefaultCommandHandlerManager]
+        HM --> H1[ServletHeadersCommandHook<br/>@Order 10]
+        HM --> H2[TimestampCommandHook<br/>@Order 11]
+        HM --> H3[UsernameCommandHook<br/>@Order 12]
+        CM --> CH1[DummyCommandHandler]
+        CM --> CH2[OtherCommandHandler ...]
+    end
+    Caller[Caller] -- "Command<DummyRequest>" --> D
+    D -- "Supplier<DummyResponse>" --> Caller
+```
+
+A test in `fineract-command-test/CommandBaseTest` invokes the dispatcher like this:
+
+```java title="fineract-command-test/.../sample/handler/DummyCommandHandler.java"
+@Component
+public class DummyCommandHandler implements CommandHandler<DummyRequest, DummyResponse> {
+
+    private final DummyService dummyService;
+
+    @Retry(name = "commandDummy", fallbackMethod = "fallback")
+    @Override
+    public DummyResponse handle(Command<DummyRequest> command) {
+        return dummyService.process(command.getPayload());
+    }
+
+    @Override
+    public DummyResponse fallback(Command<DummyRequest> command, Throwable t) {
+        return CommandHandler.super.fallback(command, t);
+    }
+}
+```
+
+The `@Retry` annotation is resolved by Resilience4j Spring Boot starter; if `dummyService.process(...)` throws, Resilience4j retries per the `commandDummy` config and finally invokes `fallback(...)`. Because the dispatcher returns a `Supplier`, this all happens lazily when the test code calls `.get()`.
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="JDBC backend" href="/command/jdbc-backend" icon="database">
+Pair the SPI with a `CommandStore` backed by `m_command` and MapStruct mappers.
+</Card>
+<Card title="Audit trail" href="/command/audit-trail" icon="clipboard-list">
+Use the audit-pre/post/error hooks to wire the SPI into the legacy `m_portfolio_command_source` story or its successor `m_command`.
+</Card>
+<Card title="Async execution" href="/command/async-execution" icon="hourglass-half">
+Replace `SynchronousCommandDispatcher` with `AsyncCommandDispatcher`.
+</Card>
+<Card title="Disruptor pipeline" href="/command/disruptor-pipeline" icon="circle-dot">
+Replace `SynchronousCommandDispatcher` with the LMAX Disruptor-backed dispatcher.
+</Card>
+</CardGroup>
+
+<Note>
+The legacy `CommandWrapper` / `CommandHandlerProvider` / `NewCommandSourceHandler` story lives in `fineract-core` and `fineract-provider` and is covered in [Handlers and annotations](/command/handlers-and-annotations). The two APIs coexist; this page is the new substrate.
+</Note>

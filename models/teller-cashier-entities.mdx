@@ -1,0 +1,191 @@
+---
+title: "Teller, Cashier, CashierTransaction, TellerTransaction entities"
+sidebarTitle: "Tellers & Cashiers"
+description: "Persistent model for branch teller windows, the staff allocations that run them, and the cash-handling and customer-facing transactions they record."
+---
+
+The teller subsystem is Fineract's representation of a physical branch cash window. A `Teller`
+row is the window itself — bound to one office and to GL accounts for debit and credit posting.
+A `Cashier` row allocates a `Staff` member to that window for a date/time range. Two transaction
+tables sit underneath: `m_cashier_transactions` captures cash flowing *between the vault and the
+cashier's till* (allocate, settle, ad-hoc cash in/out), and `m_teller_transactions` captures
+customer-facing operations posted *through* the till.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_office ||--o{ m_tellers : "office_id"
+    m_tellers ||--o{ m_cashiers : "teller_id"
+    m_staff ||--o{ m_cashiers : "staff_id"
+    m_cashiers ||--o{ m_cashier_transactions : "cashier_id"
+    m_tellers ||--o{ m_teller_transactions : "teller_id"
+    m_cashiers ||--o{ m_teller_transactions : "cashier_id"
+    m_office ||--o{ m_teller_transactions : "office_id"
+    m_client ||--o{ m_teller_transactions : "client_id"
+    acc_gl_account ||--o{ m_tellers : "debit_account_id"
+    acc_gl_account ||--o{ m_tellers : "credit_account_id"
+```
+
+## `Teller` — `m_tellers`
+
+- Source: `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/Teller.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint `ux_tellers_name` on `name`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `office_id` | `office` → `Office` | `BIGINT` | NO | Branch hosting the window |
+| `debit_account_id` | `debitAccount` → `GLAccount` | `BIGINT` | YES | EAGER fetch; used for cash-debit postings |
+| `credit_account_id` | `creditAccount` → `GLAccount` | `BIGINT` | YES | EAGER fetch; used for cash-credit postings |
+| `name` | `name` | `VARCHAR(100)` | NO | Unique window name (e.g. "Front Desk 1") |
+| `description` | `description` | `VARCHAR(500)` | YES | |
+| `valid_from` | `startDate` | `DATE` | YES | Window first usable date |
+| `valid_to` | `endDate` | `DATE` | YES | Window decommissioned after this date |
+| `state` | `status` | `INT` | NO | `TellerStatus.value` — `100/300/400/600` |
+
+### Relationships
+
+| Mapping | Target | Fetch |
+| --- | --- | --- |
+| `@ManyToOne @JoinColumn(name="office_id", nullable=false)` | `Office office` | LAZY |
+| `@ManyToOne @JoinColumn(name="debit_account_id")` | `GLAccount debitAccount` | EAGER |
+| `@ManyToOne @JoinColumn(name="credit_account_id")` | `GLAccount creditAccount` | EAGER |
+| `@OneToMany(mappedBy="teller")` | `Set<Cashier> cashiers` | LAZY |
+
+### Behaviour
+
+- `fromJson(office, command)` builds a new teller via the Lombok `@Accessors(chain=true)` setters.
+- `update(office, command)` returns the conventional `Map<String, Object>` of changes for the
+  command bus.
+- `initializeLazyCollections()` is invoked before serialization to materialise `office.id` and the
+  `cashiers` collection in a single transaction.
+
+## `TellerStatus` enum
+
+Source: `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/TellerStatus.java`
+
+| Constant | Value | Code |
+| --- | --- | --- |
+| `INVALID` | 0 | `tellerStatusType.invalid` |
+| `PENDING` | 100 | `tellerStatusType.pending` |
+| `ACTIVE` | 300 | `tellerStatusType.active` |
+| `INACTIVE` | 400 | `tellerStatusType.inactive` |
+| `CLOSED` | 600 | `tellerStatusType.closed` |
+
+The enum exposes `fromInt(Integer)` for the JPA round-trip plus `isPending/isActive/isClosed/
+isInactive` predicates. Any integer outside the four valid values resolves to `INVALID` and the
+update path silently ignores the change.
+
+## `Cashier` — `m_cashiers`
+
+- Source: `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/Cashier.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint `ux_cashiers_staff_teller` on (`staff_id`, `teller_id`) — a staff member can
+  only have one open allocation against a given window
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `staff_id` | `staff` → `Staff` | `BIGINT` | NO | Cashier identity |
+| `teller_id` | `teller` → `Teller` | `BIGINT` | NO | Allocated window |
+| `description` | `description` | `VARCHAR(500)` | YES | |
+| `start_date` | `startDate` | `DATE` | NO | Allocation window start |
+| `end_date` | `endDate` | `DATE` | NO | Allocation window end |
+| `full_day` | `isFullDay` | `BOOLEAN` | YES | If true, ignores start/end time |
+| `start_time` | `startTime` | `VARCHAR(10)` | YES | `HH:mm`, only meaningful when `full_day=false` |
+| `end_time` | `endTime` | `VARCHAR(10)` | YES | `HH:mm` |
+
+The `office` field is `@Transient` — the office is derived from `teller.office` and is held only
+as a navigational convenience after `fromJson(...)`.
+
+### Time-of-day helpers
+
+`Cashier` exposes `getHourFromStartTime()`, `getMinFromStartTime()`, `getHourFromEndTime()` and
+`getMinFromEndTime()` that parse the `HH:mm` strings via Guava `Splitter`. These are called by
+`update(JsonCommand)` to detect changes when the API passes separate `hourStartTime` / `minStartTime`
+parameters. When `isFullDay` flips to true the existing start/end strings remain in the database
+but are ignored.
+
+## `CashierTransaction` — `m_cashier_transactions`
+
+- Source: `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/CashierTransaction.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `cashier_id` | `cashier` → `Cashier` | `BIGINT` | NO | Owning allocation |
+| `txn_type` | `txnType` | `INT` | NO | `CashierTxnType.id` (101/102/103/104) |
+| `txn_date` | `txnDate` | `DATE` | NO | Business date of the cash movement |
+| `txn_amount` | `txnAmount` | `DECIMAL(19,6)` | NO | |
+| `txn_note` | `txnNote` | `VARCHAR` | YES | Free text |
+| `entity_type` | `entityType` | `VARCHAR` | YES | Optional: client/loan/savings reference for in/out |
+| `entity_id` | `entityId` | `BIGINT` | YES | |
+| `created_date` | `createdDate` | `DATETIME` | NO | Defaulted to `DateUtils.getLocalDateTimeOfSystem()` on construction |
+| `currency_code` | `currencyCode` | `VARCHAR` | YES | Free string (no FK into `m_currency`) |
+
+Both `office` and `teller` on this class are `@Transient` — they are populated by the read
+service when an API caller asks for the navigational summary, but the on-disk row only stores
+the FK to the cashier.
+
+## `CashierTxnType` (value object)
+
+Source: `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/CashierTxnType.java`
+
+Not an enum — a `final` class with `int id` and `String value`. The constants:
+
+| Constant | id | Display |
+| --- | --- | --- |
+| `ALLOCATE` | 101 | Allocate Cash |
+| `SETTLE` | 102 | Settle Cash |
+| `INWARD_CASH_TXN` | 103 | Cash In |
+| `OUTWARD_CASH_TXN` | 104 | Cash Out |
+
+`getCashierTxnType(Integer)` is the reverse lookup; unknown ids return `null` rather than a
+sentinel.
+
+## `TellerTransaction` — `m_teller_transactions`
+
+- Source: `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/TellerTransaction.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `office_id` | `office` → `Office` | `BIGINT` | NO | Branch where the transaction was posted |
+| `teller_id` | `teller` → `Teller` | `BIGINT` | NO | |
+| `cashier_id` | `cashier` → `Cashier` | `BIGINT` | NO | |
+| `client_id` | `client` → `Client` | `BIGINT` | NO | Customer touching the till |
+| `type` | `type` | `INT` | NO | Application-defined transaction type code |
+| `amount` | `amount` | `DOUBLE` | NO | Raw double — no currency stored on this row |
+| `posting_date` | `postingDate` | `DATE` | NO | |
+
+`TellerTransaction` is the bridge between the teller cluster and the portfolio: every customer
+operation booked through the cash window is recorded here, alongside the matching loan or
+savings transaction in `m_loan_transaction` / `m_savings_account_transaction`. It is intentionally
+thin (no currency, no FX) — multi-currency teller posting is out of scope.
+
+## Lifecycle and cross-links
+
+- A `Teller` moves through `PENDING → ACTIVE → INACTIVE → CLOSED` over its lifetime. Only
+  `ACTIVE` windows accept new `Cashier` allocations.
+- Cash allocation is a four-step flow:
+  1. Open a `Teller` (status `ACTIVE`).
+  2. Allocate a `Cashier` for the date range.
+  3. Post `ALLOCATE` `CashierTransaction`s from the vault to fund the till; post
+     `INWARD_CASH_TXN` / `OUTWARD_CASH_TXN` for ad-hoc movement during the day.
+  4. Post `SETTLE` at end-of-day to return remaining cash to the vault.
+- `TellerTransaction` rows are written in lockstep with the loan/savings transaction that funds
+  or draws the cash — there is no automatic accounting glue inside this entity; the journal entry
+  is produced by the loan/savings posting handler reading `Teller.debitAccount` / `creditAccount`.
+- See the operational documentation in [Branch › Teller and cashier flow](/branch/teller-and-cashier).
+- The REST surface is at `/tellers`, `/tellers/{id}/cashiers`, `/tellers/{id}/cashiers/{cashierId}/allocate`,
+  `/tellers/{id}/cashiers/{cashierId}/settle`. See the [Tellers API reference](/api/tellers).
+
+## Schema reminders
+
+- `m_cashiers` ties the cluster to `m_staff` and `m_tellers`. There is no soft-delete flag;
+  ending an allocation is done by deleting the row (the unique constraint allows re-allocation of
+  the same staff once the prior row is removed).
+- `m_cashier_transactions.currency_code` is a free-text column. It is *not* an FK to
+  `m_currency.code` — callers must align manually with the configured organisation currency. See
+  [Currency & Holiday entities](/models/currency-and-holiday-entities).
+- `m_teller_transactions.amount` is a JDBC `DOUBLE`; rounding is the caller's responsibility.

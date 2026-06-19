@@ -1,0 +1,185 @@
+---
+title: "GLClosure — period locks"
+sidebarTitle: "GL Closures"
+description: "Persistent model for GL period closures — soft-deletable per-office locks that prevent journal posting on or before a closing date."
+---
+
+`GLClosure` is Fineract's mechanism for sealing an accounting period at branch (office) level.
+A non-deleted closure with `closing_date = D` for office `O` means **no journal entry may be
+posted on or before `D` for office `O`** (or any of its descendants in the office hierarchy).
+The cluster is small — a single `@Entity` — but it interacts with virtually every accounting
+write path because every `JournalEntry` create handler must consult it before persisting.
+
+<Info>
+For the REST surface that opens and re-opens periods see the
+[GL Closures API](/api/gl-closures). For the operational concept (year-end and month-end
+close, re-opening, audit trail) see [Accounting › Closures](/accounting/closures).
+</Info>
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_office ||--o{ acc_gl_closure : "office_id"
+    m_appuser ||--o{ acc_gl_closure : "createdby_id (audit)"
+    m_appuser ||--o{ acc_gl_closure : "lastmodifiedby_id (audit)"
+```
+
+The only first-class relationship is the office FK; auditing columns are inherited from
+`AbstractAuditableCustom` and join `m_appuser` for the created/modified-by ids.
+
+## `GLClosure` — `acc_gl_closure`
+
+- Source: `fineract-accounting/src/main/java/org/apache/fineract/accounting/closure/domain/GLClosure.java`
+- Extends `AbstractAuditableCustom` (auditing columns: `created_date`, `lastmodified_date`, `createdby_id`, `lastmodifiedby_id`)
+- Unique constraint: `(office_id, closing_date)` (`office_id_closing_date`) — a branch may have at most one closure per date, including soft-deleted ones
+
+### Columns
+
+| Column | Field | Type | Nullable | Default | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | NO | — | PK |
+| `office_id` | `office` → `Office` | `BIGINT` | NO | — | The branch being closed |
+| `closing_date` | `closingDate` | `DATE` | YES | — | All business dates ≤ this value are locked while `is_deleted = false` |
+| `is_deleted` | `deleted` | `BOOLEAN` | NO | `true` | **Logical delete** flag — note the field defaults to `true` in the no-arg constructor; the public constructor flips it to `false` |
+| `comments` | `comments` | `VARCHAR(500)` | YES | — | Free text — the post-close auditor's note |
+
+The audit columns from `AbstractAuditableCustom`:
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `created_date` | inherited | When the closure was first created |
+| `createdby_id` | inherited → `AppUser` | Operator who closed the period |
+| `lastmodified_date` | inherited | Updated whenever `comments` or `is_deleted` changes |
+| `lastmodifiedby_id` | inherited → `AppUser` | Last editor (often the same as creator) |
+
+### Construction & update
+
+The protected no-arg constructor leaves `deleted = true` to satisfy JPA. The public constructor
+(used by `fromJson`) sets `deleted = false`, normalises the comment (`StringUtils.defaultIfEmpty`
+→ trim), and persists. The factory:
+
+```java
+public static GLClosure fromJson(final Office office, final JsonCommand command) {
+    final LocalDate closingDate = command.localDateValueOfParameterNamed(
+        GLClosureJsonInputParams.CLOSING_DATE.getValue());
+    final String comments = command.stringValueOfParameterNamed(
+        GLClosureJsonInputParams.COMMENTS.getValue());
+    return new GLClosure(office, closingDate, comments);
+}
+```
+
+The only mutable field once the row exists is `comments` — `update(JsonCommand)` only ever
+returns a change map for the comment, and the closing date is immutable:
+
+```java
+public Map<String, Object> update(final JsonCommand command) {
+    final Map<String, Object> actualChanges = new LinkedHashMap<>(5);
+    handlePropertyUpdate(command, actualChanges,
+        GLClosureJsonInputParams.COMMENTS.getValue(), this.comments);
+    return actualChanges;
+}
+```
+
+`PUT /glclosures/{id}` therefore accepts only a new `comments` payload. To "move" a closure you
+delete the existing one and create a new one for the desired date.
+
+## Soft delete (re-opening a period)
+
+`DELETE /glclosures/{id}` does **not** remove the row — it flips `is_deleted` to `true`. The
+unique constraint on `(office_id, closing_date)` therefore tolerates one **active** closure per
+date but historically rejected re-creating the exact same `(office, date)` pair after deletion;
+recent migrations relax this so an admin can re-close a previously re-opened period (deployment
+schemas vary — check your Liquibase changelog).
+
+A "re-open" workflow:
+
+<Steps>
+<Step title="Soft-delete the existing closure">
+  `DELETE /glclosures/{id}` sets `is_deleted = true`. The `lastmodifiedby_id` audit columns
+  capture who re-opened the period and when.
+</Step>
+<Step title="Post the correcting journals">
+  With the closure inactive, manual or reversal journals may now be posted on or before the
+  previously locked date.
+</Step>
+<Step title="Re-close">
+  `POST /glclosures` creates a fresh row for the same `(office, date)` pair with new
+  `comments` describing the correction. The original soft-deleted row remains in history.
+</Step>
+</Steps>
+
+## Enforcement: how journal posting checks closures
+
+The check lives in the journal entry write-platform service. Before persisting a balanced set of
+`JournalEntry` rows it queries `GLClosureRepository` for the **latest non-deleted closure** for
+the target office (and its parents in the office hierarchy), and rejects the posting if
+`transaction_date <= closing_date`.
+
+Pseudocode of the guard:
+
+```text
+latestClosure = GLClosureRepository
+    .getLatestGLClosureByBranch(officeId)   // filters is_deleted = false
+if (latestClosure != null
+    && !transactionDate.isAfter(latestClosure.closing_date)) {
+    throw new JournalEntryInvalidException(GL_CLOSURE);
+}
+```
+
+The same guard fires for:
+
+- Manual `POST /journalentries`
+- Loan disbursement / repayment / waiver / write-off (Cash + Accrual processors)
+- Savings deposit / withdrawal / interest posting
+- Share account transactions
+- Provisioning entries that opt in to journal creation (`journal_entry_created = true`)
+- Inter-office transfers via the `FinancialActivityAccount` mapping
+
+Reversing an existing journal is also rejected if the reversal date would fall inside a closed
+period — operators must re-open the period (or post the reversal on a later date) before the
+correction can be applied.
+
+## Office hierarchy semantics
+
+A closure on a parent office implicitly closes the period for all child offices — the read
+helper walks the office hierarchy (`m_office.hierarchy` materialised path) and returns the
+strictest applicable `closing_date`. Closing only a child branch does **not** prevent posting
+at the parent, only at the child.
+
+## JSON input parameters
+
+`GLClosureJsonInputParams` (in `fineract-accounting`) defines:
+
+| Wire name | Maps to | Mutable on update? |
+| --- | --- | --- |
+| `officeId` | `office` | No |
+| `closingDate` | `closingDate` | No |
+| `comments` | `comments` | Yes |
+| `locale`, `dateFormat` | parsing helpers (not persisted) | — |
+
+The locale/date-format parameters are used to parse `closingDate` and are not stored on the
+entity.
+
+## Operational notes
+
+<Tip>
+Year-end close is implemented as N+1 separate `GLClosure` rows — one per branch, all sharing
+the same `closing_date` (e.g. `2024-12-31`). There is no system-wide "single global close" row.
+For audit purposes, query `acc_gl_closure` filtered by `closing_date` to verify every active
+office was closed.
+</Tip>
+
+<Warning>
+Adjusting opening balances (via the `OPENING_BALANCES_TRANSFER_CONTRA` financial activity)
+must respect closures — there is no bypass. If you need to revise opening balances after
+closing, you must re-open the prior period first.
+</Warning>
+
+## Cross-references
+
+- [GL Account entities](/models/gl-account-entities) — the chart of accounts that closures lock down.
+- [Journal Entry entities](/models/journal-entry-entities) — the create paths that consult `GLClosure` before writing.
+- [Accrual entities](/models/accrual-entities) — periodic accrual posting that respects closures.
+- [Accounting › Closures](/accounting/closures) — concept guide.
+- [GL Closures API](/api/gl-closures) — REST reference.

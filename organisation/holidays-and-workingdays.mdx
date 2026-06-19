@@ -1,0 +1,246 @@
+---
+title: "Holidays and Working Days"
+description: "How m_holiday and m_working_days drive the calendar logic that reshapes loan and savings schedules."
+---
+
+Fineract's schedule engine treats every repayment date as a *candidate* — it has to be checked against the institution's calendar before being committed. Two entities carry that calendar information:
+
+- **`WorkingDays`** — a tenant-wide singleton describing which days of the week are working days and what to do when a scheduled date falls on a non-working day.
+- **`Holiday`** — a named date range, scoped to one or more offices, that overrides the working-days rule for one-off events: bank holidays, ad-hoc closures, etc.
+
+Together they let a repayment schedule generator answer the question *"is my candidate date X actually a business day; if not, where should I move it?"*.
+
+## `WorkingDays`
+
+```java
+// org.apache.fineract.organisation.workingdays.domain.WorkingDays
+@Builder @Getter @Setter
+@Entity @NoArgsConstructor @AllArgsConstructor @FieldNameConstants
+@Table(name = "m_working_days")
+public class WorkingDays extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "recurrence", length = 100)
+    private String recurrence;
+
+    @Setter
+    @Column(name = "repayment_rescheduling_enum", nullable = false)
+    private Integer repaymentReschedulingType;
+
+    @Column(name = "extend_term_daily_repayments",  nullable = false)
+    private Boolean extendTermForDailyRepayments;
+
+    @Column(name = "extend_term_holiday_repayment", nullable = false)
+    private Boolean extendTermForRepaymentsOnHolidays;
+}
+```
+
+| Column | Meaning |
+| --- | --- |
+| `recurrence` | iCalendar RRULE-style string, e.g. `FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR` — encodes which days of the week are working days. |
+| `repayment_rescheduling_enum` | What to do when a candidate date is *not* a working day. See `RepaymentRescheduleType` below. |
+| `extend_term_daily_repayments` | If `true`, daily-frequency loans extend their term when a non-working day is encountered, instead of compressing two payments into one. |
+| `extend_term_holiday_repayment` | Same flag, but for the holiday-driven branch of the logic. |
+
+There is **only ever one row** in `m_working_days` per tenant — it's a configuration singleton. The starter Liquibase migration inserts the default `Mon–Fri` recurrence.
+
+### `RepaymentRescheduleType`
+
+```java
+public enum RepaymentRescheduleType {
+    INVALID(0,                                "RepaymentRescheduleType.invalid"),
+    SAME_DAY(1,                               "RepaymentRescheduleType.same.day"),
+    MOVE_TO_NEXT_WORKING_DAY(2,               "RepaymentRescheduleType.move.to.next.working.day"),
+    MOVE_TO_NEXT_REPAYMENT_MEETING_DAY(3,     "RepaymentRescheduleType.move.to.next.repayment.meeting.day"),
+    MOVE_TO_PREVIOUS_WORKING_DAY(4,           "RepaymentRescheduleType.move.to.previous.working.day"),
+    MOVE_TO_NEXT_MEETING_DAY(5,               "RepaymentRescheduleType.move.to.next.meeting.day");
+}
+```
+
+| Value | Effect on a non-working candidate date |
+| --- | --- |
+| `SAME_DAY` | Leave the date as-is (the schedule keeps the formal date but the cashier will receive cash on the next working day). |
+| `MOVE_TO_NEXT_WORKING_DAY` | Roll forward to the next day allowed by `recurrence`. |
+| `MOVE_TO_NEXT_REPAYMENT_MEETING_DAY` | Roll forward to the next repayment date — useful for group loans bound to a meeting day. |
+| `MOVE_TO_PREVIOUS_WORKING_DAY` | Roll backward to the previous working day. |
+| `MOVE_TO_NEXT_MEETING_DAY` | Same as `MOVE_TO_NEXT_REPAYMENT_MEETING_DAY` but ignoring the loan-product setting. |
+
+The actual rolling logic lives in `WorkingDaysUtil` (in `fineract-core`), which is called from both the loan and savings schedule generators. It also consults the `Holiday` set for the same dates — holidays take precedence over the weekly rule, then the working-days rule is applied to what's left.
+
+### REST surface — `WorkingDaysApiResource`
+
+```java
+@Path("/v1/workingdays")
+public class WorkingDaysApiResource { ... }
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/v1/workingdays`          | Read the current singleton — `WorkingDaysData`. |
+| `PUT` | `/v1/workingdays`          | Update — typed `WorkingDaysUpdateRequest`, response `WorkingDaysUpdateResponse`. |
+| `GET` | `/v1/workingdays/template` | Lookup tables (the `RepaymentRescheduleType` options for UI dropdowns). |
+
+There is no create or delete — the row is seeded at install time and edited in place.
+
+The update is dispatched through a single handler:
+
+```java
+// UpdateWorkingDaysCommandHandler
+@CommandType(entity = "WORKINGDAYS", action = "UPDATE")
+public class UpdateWorkingDaysCommandHandler implements NewCommandSourceHandler { ... }
+```
+
+Like every other mutating action, it goes via `m_portfolio_command_source` so the change is auditable.
+
+## `Holiday`
+
+```java
+// org.apache.fineract.organisation.holiday.domain.Holiday
+@Entity
+@Table(name = "m_holiday", uniqueConstraints = {
+        @UniqueConstraint(columnNames = { "name" }, name = "holiday_name") })
+public class Holiday extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "name",     unique = true, nullable = false, length = 100) private String  name;
+    @Column(name = "from_date", nullable = false) private LocalDate fromDate;
+    @Column(name = "to_date",   nullable = false) private LocalDate toDate;
+    @Column(name = "repayments_rescheduled_to")   private LocalDate repaymentsRescheduledTo;
+
+    @Column(name = "rescheduling_type", nullable = false) private int     reschedulingType;
+    @Column(name = "status_enum",       nullable = false) private Integer status;
+    @Column(name = "processed",         nullable = false) private boolean processed;
+    @Column(name = "description", length = 100)           private String  description;
+
+    @ManyToMany(fetch = FetchType.EAGER)
+    @JoinTable(name = "m_holiday_office",
+               joinColumns        = @JoinColumn(name = "holiday_id"),
+               inverseJoinColumns = @JoinColumn(name = "office_id"))
+    private Set<Office> offices;
+}
+```
+
+| Column | Notes |
+| --- | --- |
+| `name` | Globally unique label. |
+| `from_date` / `to_date` | Inclusive date range. |
+| `repayments_rescheduled_to` | Single target date used when `reschedulingType = RESCHEDULETOSPECIFICDATE`. |
+| `rescheduling_type` | `1 = RESCHEDULETONEXTREPAYMENTDATE`, `2 = RESCHEDULETOSPECIFICDATE`. |
+| `status_enum` | Lifecycle — see `HolidayStatusType` below. |
+| `processed` | Flag flipped by the COB-time apply-holidays job once the holiday has been pushed into existing schedules. |
+| `m_holiday_office` | Many-to-many: a holiday applies to a *set* of offices. |
+
+### `RescheduleType` — per-holiday policy
+
+```java
+public enum RescheduleType {
+    INVALID(0,                          "rescheduletype.invalid"),
+    RESCHEDULETOSPECIFICDATE(2,         "rescheduletype.rescheduletospecificdate"),
+    RESCHEDULETONEXTREPAYMENTDATE(1,    "rescheduletype.rescheduletonextrepaymentdate");
+}
+```
+
+- `RESCHEDULETOSPECIFICDATE` — all repayments falling inside the holiday range are moved to the single `repayments_rescheduled_to` date.
+- `RESCHEDULETONEXTREPAYMENTDATE` — each affected repayment is moved to the next regularly scheduled repayment date for its loan.
+
+That setting **overrides** `WorkingDays.repaymentReschedulingType` for the duration of the holiday — the holiday-level decision wins.
+
+### `HolidayStatusType` — lifecycle
+
+```java
+public enum HolidayStatusType {
+    INVALID(0,                  "holidayStatusType.invalid"),
+    PENDING_FOR_ACTIVATION(100, "holidayStatusType.pending.for.activation"),
+    ACTIVE(300,                 "holidayStatusType.active"),
+    DELETED(600,                "savingsAccountStatusType.transfer.in.progress"); // historical naming
+}
+```
+
+Holidays start in `PENDING_FOR_ACTIVATION` so admins can prepare them in advance; an explicit activate command bumps the status to `ACTIVE` and from that point the schedule-recalc logic will pick them up. `DELETED` is a soft-delete marker — the row stays in the DB to preserve history (the malformed status code `600` originates from a copy-paste in early versions and is preserved for backwards compatibility).
+
+### Editability and `currentStatus.isPendingActivation()`
+
+The `update(...)` method on `Holiday` enforces an important invariant:
+
+```java
+if (currentStatus.isPendingActivation()) {
+    // ... dates, offices, descriptions are freely editable
+} else {
+    if (command.isChangeInLocalDateParameterNamed(fromDateParamName, getFromDate())) {
+        baseDataValidator.reset().parameter(fromDateParamName)
+                         .failWithCode("cannot.edit.holiday.in.active.state");
+    }
+    // ... same for toDate, repaymentsRescheduledTo, offices
+    if (!dataValidationErrors.isEmpty()) {
+        throw new PlatformApiDataValidationException(dataValidationErrors);
+    }
+}
+```
+
+In short:
+
+- **Before activation** — name, description, dates, target date, office set are all editable.
+- **After activation** — only metadata (name, description, rescheduling type) can change. Any attempt to shift dates or change the office set fails with `cannot.edit.holiday.in.active.state`.
+
+That guarantees that once schedules have been rebuilt for a holiday, no-one can silently move the goalposts.
+
+### REST surface — `HolidaysApiResource`
+
+```java
+@Path("/v1/holidays")
+public class HolidaysApiResource { ... }
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST`   | `/v1/holidays`              | Create a holiday (status starts at `PENDING_FOR_ACTIVATION`). |
+| `POST`   | `/v1/holidays/{holidayId}`  | Command handler — `?command=activate` flips status to `ACTIVE`. |
+| `GET`    | `/v1/holidays?officeId=`    | List holidays for an office. |
+| `GET`    | `/v1/holidays/{holidayId}`  | Read one. |
+| `PUT`    | `/v1/holidays/{holidayId}`  | Update (subject to the rules above). |
+| `DELETE` | `/v1/holidays/{holidayId}`  | Soft-delete — sets `status = DELETED`. |
+| `GET`    | `/v1/holidays/template`     | Returns `RescheduleType` options for the UI. |
+
+## How the two interact
+
+```mermaid
+flowchart TD
+  CandidateDate[Candidate repayment date]
+  CandidateDate --> InHoliday{In an ACTIVE Holiday for this office?}
+  InHoliday -- yes --> HolidayPolicy{Holiday.reschedulingType}
+  HolidayPolicy -- 1 RESCHEDULETONEXTREPAYMENTDATE --> NextRepayment[Move to next scheduled repayment]
+  HolidayPolicy -- 2 RESCHEDULETOSPECIFICDATE --> SpecificDate[Move to repayments_rescheduled_to]
+  InHoliday -- no --> InWorkingDay{Matches WorkingDays.recurrence?}
+  InWorkingDay -- yes --> Keep[Keep the date]
+  InWorkingDay -- no --> WD{WorkingDays.repaymentReschedulingType}
+  WD -- SAME_DAY --> Keep
+  WD -- MOVE_TO_NEXT_WORKING_DAY --> Next[Roll forward]
+  WD -- MOVE_TO_PREVIOUS_WORKING_DAY --> Prev[Roll backward]
+  WD -- MOVE_TO_NEXT_REPAYMENT_MEETING_DAY --> NextRepayment
+  WD -- MOVE_TO_NEXT_MEETING_DAY --> NextRepayment
+```
+
+The schedule generators in `fineract-loan` and `fineract-savings` follow this flowchart for each instalment. The COB (close-of-business) batch contains a tasklet that, once a holiday becomes `ACTIVE`, re-runs the algorithm for **every existing** schedule that intersects the holiday range, updating instalment dates accordingly. The `processed` flag is then flipped to `true` so the COB doesn't reprocess the same holiday on subsequent days.
+
+## Schedule recalc rules — summary
+
+- **Holidays beat working days.** If a date falls inside an active holiday, the holiday's `reschedulingType` wins.
+- **Holidays are per-office.** A holiday only affects loans owned by clients/groups in the offices listed in `m_holiday_office`. A national holiday usually has all branches in the join table.
+- **Working days are global.** There's no per-office override for `WorkingDays`; it's the same singleton everywhere in the tenant.
+- **Schedules already past their first repayment are reprocessed by the COB**, not by the activate command. The activate command flips the status; the COB picks up active-but-unprocessed holidays the next time it runs.
+- **`extendTermForDailyRepayments` and `extendTermForRepaymentsOnHolidays`** decide whether moving an instalment forward should *also* push every subsequent instalment forward by the same offset (term extension), or simply collapse two instalments onto one date.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Offices" href="/organisation/offices" icon="building">
+    The office set referenced by `m_holiday_office`.
+  </Card>
+  <Card title="Loan schedule" href="/loans/loan-schedule" icon="calendar">
+    Where the recalc logic actually runs.
+  </Card>
+  <Card title="COB / batch jobs" href="/cob/scheduler-and-batch-jobs" icon="gears">
+    The apply-holidays tasklet that rewrites historical schedules.
+  </Card>
+  <Card title="Working days API" href="/api/offices" icon="calendar-week">
+    The OpenAPI surface for `/v1/holidays` and `/v1/workingdays`.
+  </Card>
+</CardGroup>

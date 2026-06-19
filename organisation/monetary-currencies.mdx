@@ -1,0 +1,248 @@
+---
+title: "Monetary and Currencies"
+description: "ApplicationCurrency, OrganisationCurrency, MonetaryCurrency and Money — the three-table currency model and the value-objects that ride on top of it."
+---
+
+Currency in Fineract is split across **three** related concepts so that the *master list* of currencies known to the platform stays decoupled from the *selected* set that any given MFI uses, and from the *embedded* currency value that travels with every monetary column.
+
+| Type | Layer | Table | Role |
+| --- | --- | --- | --- |
+| `ApplicationCurrency` | Catalogue | `m_currency` | Every ISO currency Fineract knows about, regardless of whether anyone uses it. |
+| `OrganisationCurrency` | Selection | `m_organisation_currency` | The subset the current tenant has chosen to enable. |
+| `MonetaryCurrency` | Embedded value | — (embedded) | The `(code, digitsAfterDecimal, inMultiplesOf)` triple stamped onto every loan, savings, charge, etc. row. |
+| `Money` | Value-object | — (transient) | An amount + currency pair used for arithmetic. Never persisted directly. |
+
+All four live in `fineract-core`, package `org.apache.fineract.organisation.monetary`.
+
+## `ApplicationCurrency` — the catalogue
+
+```java
+// org.apache.fineract.organisation.monetary.domain.ApplicationCurrency
+@Entity
+@Table(name = "m_currency")
+public class ApplicationCurrency extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "code",                         nullable = false, length = 3)  private String  code;
+    @Column(name = "decimal_places",               nullable = false)              private Integer decimalPlaces;
+    @Column(name = "currency_multiplesof")                                        private Integer inMultiplesOf;
+    @Column(name = "name",                         nullable = false, length = 50) private String  name;
+    @Column(name = "internationalized_name_code",  nullable = false, length = 50) private String  nameCode;
+    @Column(name = "display_symbol",               length = 10)                   private String  displaySymbol;
+}
+```
+
+| Column | Meaning |
+| --- | --- |
+| `code` | ISO 4217 three-letter code (`USD`, `EUR`, `KES`, `XOF`). |
+| `decimal_places` | How many digits after the decimal point (0 for JPY, 2 for USD, 3 for JOD). |
+| `currency_multiplesof` | Optional rounding base — `5` means amounts are rounded to multiples of 5 of the smallest unit (used when minting accepts only round amounts of, say, 50 cents). |
+| `name` | Human-readable English name. |
+| `internationalized_name_code` | i18n key resolved by the UI to a localised name. |
+| `display_symbol` | `$`, `€`, `KSh`, … |
+
+This table is seeded at install time by a Liquibase migration and rarely changes.
+
+The class is immutable apart from `setCode`. Three factory methods are notable:
+
+```java
+public static ApplicationCurrency from(final ApplicationCurrency currency,
+                                       final int decimalPlaces,
+                                       final Integer inMultiplesOf) { ... }
+
+public CurrencyData       toData()               { /* DTO */ }
+public OrganisationCurrency toOrganisationCurrency() {
+    return new OrganisationCurrency(code, name, decimalPlaces, inMultiplesOf, nameCode, displaySymbol);
+}
+```
+
+`toOrganisationCurrency()` is how a row gets promoted from the catalogue into the tenant's selection.
+
+## `OrganisationCurrency` — the selected set
+
+```java
+// org.apache.fineract.organisation.monetary.domain.OrganisationCurrency
+@Entity
+@Table(name = "m_organisation_currency")
+public class OrganisationCurrency extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "code",          nullable = false, length = 3)  private String  code;
+    @Column(name = "decimal_places",nullable = false)              private Integer decimalPlaces;
+    @Column(name = "currency_multiplesof")                         private Integer inMultiplesOf;
+    @Column(name = "name",          nullable = false, length = 50) private String  name;
+    @Column(name = "internationalized_name_code", nullable = false, length = 50) private String nameCode;
+    @Column(name = "display_symbol",length = 10)                   private String  displaySymbol;
+}
+```
+
+Schema-wise it duplicates `ApplicationCurrency`. **The duplication is intentional** — once a tenant has selected a currency, its `decimal_places` and `inMultiplesOf` are *frozen* and cannot be silently changed by editing the catalogue row. Edits to the catalogue propagate only when an admin re-selects the currency.
+
+`toMonetaryCurrency()` projects the row down to the embeddable triple used inside business entities:
+
+```java
+public final MonetaryCurrency toMonetaryCurrency() {
+    return new MonetaryCurrency(this.code, this.decimalPlaces, this.inMultiplesOf);
+}
+```
+
+### Currency selection — REST surface
+
+```java
+@Path("/v1/currencies")
+@Component
+@Tag(name = "Currency",
+     description = "Application related configuration around viewing/updating the currencies permitted for use within the MFI.")
+public class CurrenciesApiResource {
+
+    private final OrganisationCurrencyReadPlatformService readPlatformService;
+    private final CommandDispatcher dispatcher;
+
+    @GET  public CurrencyConfigurationData retrieveCurrencies() {
+        return readPlatformService.retrieveCurrencyConfiguration();
+    }
+
+    @PUT  public CurrencyUpdateResponse updateCurrencies(@Valid CurrencyUpdateRequest request) {
+        final var command = new CurrencyUpdateCommand();
+        command.setPayload(request);
+        return dispatcher.dispatch(command).get();
+    }
+}
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/v1/currencies` | Returns `CurrencyConfigurationData` — the selected list **and** the available-but-not-selected list. |
+| `PUT` | `/v1/currencies` | Replaces the selected list. Body: `{ "currencies": ["USD", "KES"] }`. |
+
+The `PUT` is implemented via the modern `CommandDispatcher` pipeline (not the legacy `CommandSource` queue) — see [Command Processing → Dispatching and handlers](/command/dispatching-and-handlers). `CurrencyUpdateCommand` carries a `CurrencyUpdateRequest` payload; the handler resolves the codes, copies catalogue rows into `m_organisation_currency` and removes rows that are no longer selected.
+
+<Warning>
+Removing a currency that's still in use on existing loans, savings or charges will fail at the foreign-key level — the validation logic walks dependent tables first and rejects the change with a `currency-in-use` error.
+</Warning>
+
+## `MonetaryCurrency` — the embedded triple
+
+```java
+// org.apache.fineract.organisation.monetary.domain.MonetaryCurrency
+@Embeddable
+@Getter
+public class MonetaryCurrency {
+
+    @Column(name = "currency_code",        length = 3, nullable = false) private String code;
+    @Column(name = "currency_digits",      nullable = false)             private int    digitsAfterDecimal;
+    @Column(name = "currency_multiplesof")                               private Integer inMultiplesOf;
+
+    @Getter(AccessLevel.PRIVATE)
+    private transient CurrencyData currencyData;
+}
+```
+
+`MonetaryCurrency` is `@Embeddable` — every business entity that holds a monetary amount embeds it. You'll see it stamped onto `m_loan`, `m_savings_account`, `m_charge`, `m_office_transaction` and many others. The three columns are always:
+
+- `currency_code` (3 char ISO code)
+- `currency_digits` (decimal places at the moment the row was written)
+- `currency_multiplesof` (rounding base at the moment the row was written)
+
+By keeping these on every row, a loan's behaviour cannot drift if the catalogue is later edited. The price you pay is a tiny amount of denormalisation — recovered by `Money`, which does all the arithmetic.
+
+Two factory methods knit the three currency classes together:
+
+```java
+public static MonetaryCurrency fromApplicationCurrency(ApplicationCurrency applicationCurrency) {
+    return new MonetaryCurrency(applicationCurrency.getCode(),
+                                applicationCurrency.getDecimalPlaces(),
+                                applicationCurrency.getCurrencyInMultiplesOf());
+}
+
+public static MonetaryCurrency fromCurrencyData(final CurrencyData currencyData) {
+    return new MonetaryCurrency(currencyData);
+}
+```
+
+`currencyData` is a *transient* (non-persisted) cache populated by `toData()` on first call — it gives DTO layers cheap access to the canonical `CurrencyData` view.
+
+## `Money` — the arithmetic value-object
+
+`Money` is never persisted. It exists to make `amount` and `currency` travel together and to centralise rounding rules.
+
+```java
+public class Money implements Comparable<Money> {
+
+    private final BigDecimal  amount;
+    private final CurrencyData currency;
+    private final transient MathContext mc;
+
+    private Money(final CurrencyData currency, final BigDecimal amount, final MathContext mc) {
+        this.currency = currency;
+        this.mc = mc;
+
+        final BigDecimal amountZeroed = defaultToZeroIfNull(amount);
+        BigDecimal amountScaled = amountZeroed.stripTrailingZeros();
+
+        // round monetary amounts into multiples of say 20/50.
+        if (currency.getInMultiplesOf() != null
+                && currency.getDecimalPlaces() == 0
+                && currency.getInMultiplesOf() > 0
+                && MathUtil.isGreaterThanZero(amountScaled)) {
+            amountScaled = roundToMultiplesOf(amountScaled, currency.getInMultiplesOf());
+        }
+        this.amount = amountScaled.setScale(currency.getDecimalPlaces(), getMc().getRoundingMode());
+    }
+
+    public static Money total(final Money... monies) { ... }
+    public static Money total(final Iterable<? extends Money> monies) { ... }
+}
+```
+
+Three rules baked into the constructor:
+
+1. **Null amounts become zero** — defensively so arithmetic never NPEs.
+2. **Trailing zeros are stripped** before scale is applied — so `1.5000` becomes `1.50` (at `decimalPlaces = 2`).
+3. **If `decimalPlaces == 0` and `inMultiplesOf > 0`**, the amount is rounded to that multiple. This is the same rule that means a `1000`-multiple cash account can only hold round-thousand amounts.
+
+The companion `MoneyHelper` provides static delegate methods (`getRoundingMode()`, `getMc()`) and reads the global `MathContext` from configuration so that all monetary arithmetic uses the same rounding mode.
+
+## Relationships at a glance
+
+```mermaid
+graph LR
+  AC[ApplicationCurrency<br/>m_currency<br/>catalogue]
+  OC[OrganisationCurrency<br/>m_organisation_currency<br/>selected]
+  MC[MonetaryCurrency<br/>@Embeddable]
+  Money[Money<br/>value-object]
+  Loan[Loan<br/>currency_code, currency_digits, currency_multiplesof]
+  Sav[SavingsAccount<br/>same triple]
+
+  AC -- toOrganisationCurrency --> OC
+  OC -- toMonetaryCurrency --> MC
+  AC -- fromApplicationCurrency --> MC
+  Loan -. embeds .- MC
+  Sav  -. embeds .- MC
+  MC -- fromCurrencyData --> Money
+```
+
+## Why three classes instead of one?
+
+It's tempting to ask why Fineract doesn't have a single `Currency` entity. The answer is that the three classes have **three different lifecycles**:
+
+- The **catalogue** changes when Liquibase migrations add new ISO codes. Rare.
+- The **selected set** changes when an MFI admin clicks "enable USD". Occasional.
+- The **embedded triple** is written *once per row* and must never be retro-actively rewritten — otherwise a historical loan amortisation schedule could silently change its rounding behaviour.
+
+By making the embedded triple frozen at write time and the catalogue a separate concern, Fineract avoids the entire class of bugs where currency reconfiguration breaks historical balances.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Offices" href="/organisation/offices" icon="building">
+    `OfficeTransaction` embeds `MonetaryCurrency` too.
+  </Card>
+  <Card title="GL Accounts" href="/accounting/gl-accounts" icon="book">
+    Where the embedded currency travels with every `JournalEntry`.
+  </Card>
+  <Card title="Loan products" href="/loans/loan-product" icon="hand-holding-dollar">
+    Each loan product is bound to a single currency.
+  </Card>
+  <Card title="Command processing" href="/command/dispatching-and-handlers" icon="bolt">
+    How `PUT /v1/currencies` flows through `CommandDispatcher`.
+  </Card>
+</CardGroup>

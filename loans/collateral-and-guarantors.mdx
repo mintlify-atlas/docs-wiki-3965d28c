@@ -1,0 +1,210 @@
+---
+title: "Collateral & guarantors"
+description: "LoanCollateralManagement, guarantor entities, on-hold funds, and the supporting APIs."
+---
+
+A loan can be backed by **collateral** (an asset pledged by the borrower) and / or **guarantors** (another
+party promising to pay if the borrower defaults). Both branches plug into the `Loan` aggregate but have
+their own entities, services and REST endpoints.
+
+## Collateral
+
+The current implementation uses the **collateral management** subsystem — `ClientCollateralManagement`
+records the borrower's pledgeable assets, and `LoanCollateralManagement` ties a specific quantity of one
+asset to a loan.
+
+### `LoanCollateralManagement`
+
+`fineract-loan/.../loanaccount/domain/LoanCollateralManagement.java`, table `m_loan_collateral_management`.
+
+```java
+@Entity
+@Table(name = "m_loan_collateral_management")
+public class LoanCollateralManagement extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "quantity", nullable = false, scale = 5, precision = 20)
+    private BigDecimal quantity;
+
+    @ManyToOne()
+    @JoinColumn(name = "transaction_id")
+    private LoanTransaction loanTransaction;
+
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "loan_id", referencedColumnName = "id", nullable = false)
+    private Loan loan;
+
+    @Column(name = "is_released", nullable = false)
+    private boolean isReleased;
+
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "client_collateral_id", nullable = false)
+    private ClientCollateralManagement clientCollateralManagement;
+}
+```
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `quantity` | `quantity` | How many units of the collateral are pledged |
+| `transaction_id` | `loanTransaction` | Set when collateral is released against a transaction |
+| `loan_id` | `loan` | The loan |
+| `is_released` | `isReleased` | True once the collateral has been released |
+| `client_collateral_id` | `clientCollateralManagement` | The underlying client-owned collateral |
+
+Quantity × `ClientCollateralManagement.total_collateral_value` (per-asset price) gives the pledged value.
+The pledged value cap is enforced when the loan application is created.
+
+### `ClientCollateralManagement`
+
+The client-side anchor (owned by the clients module). Holds the per-client list of collateral items and
+their unit values, types and quantities. Multiple loans can pledge against the same item, as long as the
+sum of pledged quantities doesn't exceed the available quantity.
+
+### `LoanCollateralManagementRepository`
+
+Spring Data repository with custom queries:
+
+- `findByLoan(Loan)` — all collateral attached to a loan.
+- `findByClientCollateralIdAndIsReleased(Long, boolean)` — to release a specific asset.
+
+Releasing collateral is part of:
+- Reject / withdraw at submission (handled by `releaseAttachedCollaterals(loan)` in
+  `LoanApplicationWritePlatformServiceJpaRepositoryImpl`).
+- Loan close / write-off — `LoanCollateralManagement` rows get `is_released = true` and reference the
+  closing `LoanTransaction`.
+
+### Collateral on the application JSON
+
+The application payload accepts `collateral: [{ "clientCollateralId": ..., "quantity": ... }, ...]`.
+`LoanCollateralAssembler` (in `fineract-provider`) parses these into `LoanCollateralManagement` rows
+attached to the `Loan` aggregate.
+
+## Guarantors
+
+Guarantors are a parallel module under `portfolio/loanaccount/guarantor/`. They support two flavours:
+
+1. **External guarantor** — a person/entity who is not a Fineract `Client`. Stored fully on `Guarantor`.
+2. **Existing client guarantor** — a Fineract `Client` (optionally with their savings account placed
+   on-hold) backing the loan via `GuarantorFundingDetails`.
+
+### `Guarantor`
+
+`fineract-provider/.../loanaccount/guarantor/domain/Guarantor.java`, table `m_guarantor`.
+
+| Column | Field |
+| --- | --- |
+| `loan_id` | `loan` |
+| `client_reln_cv_id` | `clientRelationshipType` (`CodeValue`) |
+| `type_enum` | `gurantorType` (`CUSTOMER`, `STAFF`, `EXTERNAL` — `GuarantorType` enum) |
+| `entity_id` | `entityId` (client or staff id when not external) |
+| `firstname` / `lastname` | name fields |
+| `dob`, `address_line_1`, `address_line_2`, `city`, `state`, `country`, `zip`, `house_phone_number`, `mobile_number` | demographics |
+| `comment` | free text |
+| `is_active` | `active` |
+
+```java
+@OneToMany(cascade = ALL, mappedBy = "guarantor", orphanRemoval = true, fetch = EAGER)
+private List<GuarantorFundingDetails> guarantorFundingDetails;
+```
+
+### `GuarantorFundingDetails`
+
+`fineract-provider/.../guarantor/domain/GuarantorFundingDetails.java`, table `m_guarantor_funding_details`.
+
+| Column | Field |
+| --- | --- |
+| `guarantor_id` | `guarantor` |
+| `account_associations_id` | `accountAssociations` (link to the savings account holding the guarantee) |
+| `status_enum` | `status` (`GuarantorFundStatusType`: `ACTIVE`, `WITHDRAWN`, `RELEASED`, `COMPLETED`, …) |
+| `amount` | `amount` (the pledged amount) |
+| `amount_released_derived` | `amountReleased` |
+| `amount_remaining_derived` | `amountRemaining` |
+| `amount_transfered_derived` | `amountTransferred` |
+
+```java
+@OneToMany(cascade = ALL, mappedBy = "guarantorFundingDetails", orphanRemoval = true, fetch = EAGER)
+private List<GuarantorFundingTransaction> guarantorFundingTransactions;
+```
+
+### `GuarantorFundingTransaction`
+
+Each on-hold / release event is captured here. It points back to a `SavingsAccountTransaction` (on the
+guarantor's savings) and a `LoanTransaction` (when funds are eventually transferred to the loan to settle
+arrears). Repository: `GuarantorFundingTransactionRepository`.
+
+## On-hold flow
+
+When a loan product has `hold_guarantee_funds = true` and a `LoanProductGuaranteeDetails`
+configuration (`minimumGuaranteeFromOwnFunds`, `minimumGuaranteeFromGuarantor`, `mandatoryGuarantee`), the
+guarantee flow runs as:
+
+```mermaid
+sequenceDiagram
+    participant LWPS as LoanWritePlatformService
+    participant GDS as GuarantorDomainServiceImpl
+    participant SAVE as Guarantor's SavingsAccount
+    participant LOAN as Loan
+
+    Note over LWPS,GDS: Approve loan
+    LWPS->>GDS: validateGuarantorBusinessRules(loan)
+    GDS->>GDS: ensure ∑ funding ≥ mandatoryGuarantee
+    Note over LWPS,GDS: Disburse loan
+    LWPS->>GDS: assignGuarantor(loan)
+    GDS->>SAVE: holdAmount(amount) — savings on-hold
+    LOAN->>LOAN: guaranteeAmountDerived += amount
+    Note over LWPS: Repayment received
+    LWPS->>GDS: releaseGuarantor(loan, repaymentAmount)
+    GDS->>SAVE: releaseAmount(proRata)
+```
+
+`GuarantorDomainServiceImpl` is the orchestrator. Key operations:
+
+| Method | Effect |
+| --- | --- |
+| `validateGuarantorBusinessRules(Loan)` | Sums all active `GuarantorFundingDetails` and ensures the loan's `LoanProductGuaranteeDetails` minimums are met. |
+| `assignGuarantor(Loan, LocalDate)` | Calls savings to place the pledged amount on-hold; updates `LoanInterestRecalculationDetails.guaranteeAmountDerived`. |
+| `releaseGuarantor(Loan, BigDecimal)` | Releases proportional amounts back to each guarantor when principal is repaid. |
+| `transferFundsFromGuarantor(Loan)` | When the loan defaults, moves funds from the on-hold savings to the loan. |
+| `holdGuarantorFunds(Loan)` | Re-holds on undo events. |
+
+The savings side uses `SavingsAccountTransactionType.AMOUNT_HOLD` / `AMOUNT_RELEASE` transactions —
+visible in the savings transaction history.
+
+## Read services
+
+| Service | Used for |
+| --- | --- |
+| `GuarantorReadPlatformServiceImpl` | Lists `GuarantorData` per loan; resolves names from clients/staff |
+| `LoanReadPlatformServiceImpl` (collateral methods) | Returns `LoanCollateralManagementData` rows attached to the loan |
+
+## REST API — `GuarantorsApiResource`
+
+```
+@Path("/v1/loans/{loanId}/guarantors")
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/template` | Drop-downs (relationship types, client savings options) |
+| GET | `/` | List guarantors |
+| GET | `/{guarantorId}` | Retrieve one |
+| POST | `/` | Create |
+| PUT | `/{guarantorId}` | Update / add funding details |
+| DELETE | `/{guarantorId}` | Soft-delete (mark inactive, release funds) |
+| GET | `/accounts/template` | Savings options available for funding |
+| GET | `/downloadtemplate` | XLSX template for bulk upload |
+| POST | `/uploadtemplate` | Bulk upload guarantors via XLSX |
+
+Write operations go through `GuarantorWritePlatformServiceJpaRepositoryIImpl`.
+
+### Collateral routes
+
+Collateral on a loan is created/modified through the `LoansApiResource` `collateral[]` JSON branch (at
+submission and modify time). Stand-alone management of `ClientCollateralManagement` lives in the clients
+module.
+
+## Cross references
+
+- [Loan domain model](/loans/loan-domain-model) — `loanCollateralManagements` collection.
+- [Loan application & approval](/loans/loan-application-and-approval) — collateral validation + release on reject/withdraw.
+- [Loan products](/loans/loan-products) — `LoanProductGuaranteeDetails` configuration.
+- [Models — loan entities ERD](/models/loan-entities) — collateral + guarantor schema diagram.

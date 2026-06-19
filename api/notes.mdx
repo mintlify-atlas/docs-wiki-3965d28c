@@ -1,0 +1,115 @@
+---
+title: "Notes — polymorphic comments on clients, loans, savings, groups"
+sidebarTitle: "Notes"
+description: "Add, list, update and delete free-text notes against clients, groups, loans, loan transactions, savings accounts and savings transactions."
+---
+
+Notes are short free-text comments attached to a parent entity. The URL is **polymorphic** — `/v1/{resourceType}/{resourceId}/notes` — and the `resourceType` segment maps to a [`NoteType`](#note-type-mapping) enumeration value that determines which table the note row is linked to. The full list of supported resource types and their numeric values is fixed in source. Notes are returned in **descending `createdOn` order**, carry `createdByUsername`/`updatedByUsername`/timestamps automatically, and are validated against the parent's existence on write. Use `?fields=note,createdOn,createdByUsername` to slim responses when polling.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Officer
+    participant API as /v1/clients/1/notes
+    participant Dispatcher
+    Officer->>API: POST /v1/clients/1/notes { note:"KYC call done" }
+    API->>API: resolve NoteType from "clients" → CLIENT(100)
+    API->>Dispatcher: NoteCreateCommand
+    Dispatcher-->>API: NoteCreateResponse { resourceId: 76 }
+    Officer->>API: GET /v1/clients/1/notes
+    API-->>Officer: [ NoteData ] (newest first)
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/note/api/NotesApiResource.java` | `fineract-provider` |
+| `NoteType` enum | `fineract-core/.../portfolio/note/domain/NoteType.java` |
+| `NoteCreateCommand`, `NoteUpdateCommand`, `NoteDeleteCommand` | `portfolio.note.command` |
+| `NoteResourceNotSupportedException` | thrown when `resourceType` is unknown. |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/{resourceType}/{resourceId}/notes` | Retrieve a Resource's notes | resource-type-specific (e.g. `READ_CLIENTNOTE`) | Newest first. |
+| GET | `/v1/{resourceType}/{resourceId}/notes/{noteId}` | Retrieve a Resource Note | resource-type-specific | |
+| POST | `/v1/{resourceType}/{resourceId}/notes` | Add a Resource Note | e.g. `CREATE_CLIENTNOTE` | Body `{ note: "..." }`. |
+| PUT | `/v1/{resourceType}/{resourceId}/notes/{noteId}` | Update a Resource Note | e.g. `UPDATE_CLIENTNOTE` | |
+| DELETE | `/v1/{resourceType}/{resourceId}/notes/{noteId}` | Delete a Resource Note | e.g. `DELETE_CLIENTNOTE` | |
+
+### Note Type mapping
+
+The `resourceType` path segment is mapped through `NoteType.fromApiUrl`:
+
+| URL segment (`resourceType`) | Enum | Value | Description |
+|------------------------------|------|-------|-------------|
+| `clients` | `CLIENT` | 100 | Client note |
+| `loans` | `LOAN` | 200 | Loan note |
+| `loanTransactions` | `LOAN_TRANSACTION` | 300 | Loan transaction note |
+| `savings` | `SAVING_ACCOUNT` | 500 | Savings account note |
+| `groups` | `GROUP` | 600 | Group note |
+| `accounts/share` | `SHARE_ACCOUNT` | 700 | Share account note |
+| `savingsTransactions` | `SAVINGS_TRANSACTION` | 800 | Savings transaction note |
+
+Any other value raises **400 `NoteResourceNotSupportedException`**.
+
+### GET /v1/clients/1/notes
+
+```json
+[
+  {
+    "id": 76,
+    "clientId": 1,
+    "noteType": { "id": 100, "code": "noteType.client", "value": "Client note" },
+    "note": "KYC call done — passport scan attached",
+    "createdById": 1,
+    "createdByUsername": "mifos",
+    "createdOn": "2024-01-10T10:15:00Z"
+  }
+]
+```
+
+### POST /v1/clients/1/notes
+
+```json
+{ "note": "KYC call done — passport scan attached" }
+```
+
+Response:
+
+```json
+{ "resourceId": 76 }
+```
+
+### PUT /v1/clients/1/notes/76
+
+```json
+{ "note": "KYC call done — passport scan attached (updated)" }
+```
+
+Response:
+
+```json
+{ "resourceId": 76, "changes": { "note": "KYC call done — passport scan attached (updated)" } }
+```
+
+### DELETE /v1/clients/1/notes/76
+
+```json
+{ "resourceId": 76 }
+```
+
+## Errors
+
+- **400** — `resourceType` not in the table above.
+- **403** — note-specific permission missing for the resource type.
+- **404** — `noteId` does not belong to that `(resourceType, resourceId)` pair.
+
+## Related
+
+- [Clients](/api/clients), [Loans](/api/loans), [Savings](/api/savings) — the typical parent entities.
+- [Note subsystem](/portfolio/note)
+- [`NoteData`](/models/note)

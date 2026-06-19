@@ -1,0 +1,211 @@
+---
+title: "Database — Overview"
+sidebarTitle: "Overview"
+description: "Fineract's two-database model: a tenant-store schema that lists tenants and their JDBC connections, and one per-tenant schema per organisation, managed end-to-end by Liquibase changelogs under fineract-provider/src/main/resources/db/changelog and seeded by the SQL scripts under fineract-db/."
+---
+
+Fineract physically separates **tenant-routing metadata** from **per-organisation business data**.
+Every running Fineract instance talks to two databases (logical schemas):
+
+<CardGroup cols={2}>
+  <Card title="Tenant-store DB" icon="building-columns">
+    Holds the list of tenants and their JDBC connection details. The application opens a single
+    connection pool to it at startup. Schema name conventionally `fineract_tenants`.
+  </Card>
+  <Card title="Per-tenant DB" icon="building">
+    One schema per organisation (`mifostenant-default`, `mifostenant-tenant1`, …) holding the
+    actual loans, savings, clients, accounting, jobs, audit, everything. A `RoutingDataSource`
+    picks the right one per request.
+  </Card>
+</CardGroup>
+
+Both schemas are versioned by **Liquibase** rather than maintained by hand. The master changelog
+lives at `fineract-provider/src/main/resources/db/changelog/db.changelog-master.xml` and is invoked
+on startup with one of two Liquibase contexts — `tenant_store_db` or `tenant_db` — depending on
+which schema is being upgraded. See [Liquibase changelogs](/db/liquibase-changelogs) for a full
+walk-through.
+
+## The two-database model
+
+```mermaid
+flowchart LR
+    subgraph App["Fineract JVM"]
+        TS["TenantDetailsService<br/>connected to tenant-store"]
+        RDS["RoutingDataSource<br/>per-tenant Hikari pools"]
+        REQ["HTTP request<br/>Fineract-Platform-TenantId header"]
+    end
+
+    REQ --> TS
+    TS -->|resolve| RDS
+    RDS --> P1[(mifostenant-default)]
+    RDS --> P2[(mifostenant-tenant1)]
+    RDS --> P3[(mifostenant-...)]
+    TS --> TSDB[(fineract_tenants)]
+
+    subgraph TSDB_Tables["tenant-store schema"]
+        T1[tenants]
+        T2[tenant_server_connections]
+        T3[timezones]
+    end
+
+    TSDB --> T1
+    TSDB --> T2
+    TSDB --> T3
+```
+
+The flow is documented in detail in [Multi-tenancy](/core/multi-tenancy); the database side is:
+
+1. At boot, `JdbcTenantDetailsService` opens a connection to the tenant-store DB and caches all
+   `tenants` rows.
+2. Each request reads the `Fineract-Platform-TenantId` header, looks up the matching tenant from
+   the cache, and stashes it in `ThreadLocalContextUtil`.
+3. `RoutingDataSource` returns the per-tenant Hikari pool keyed by the resolved tenant identifier.
+   If none exists yet, one is created from the row's connection columns.
+
+## Where the schema definitions live
+
+```text
+fineract-provider/src/main/resources/db/changelog/
+├── db.changelog-master.xml         ← the entry point Liquibase parses
+├── tenant-store/                   ← schema for the tenants/connections DB
+│   ├── changelog-tenant-store.xml
+│   ├── initial-switch-changelog-tenant-store.xml
+│   ├── parts/                      ← 11 numbered XML changelogs
+│   └── upgrades/                   ← 1 multi-version upgrade script
+└── tenant/                         ← schema for each tenant's business DB
+    ├── changelog-tenant.xml
+    ├── initial-switch-changelog-tenant.xml
+    ├── final-changelog-tenant.xml
+    ├── parts/                      ← 229 numbered XML changelogs (and growing)
+    └── upgrades/                   ← legacy upgrade scripts to 1.5 / 1.6
+```
+
+Plus per-module changelogs included from the master file:
+
+```text
+fineract-loan/...               module/loan/module-changelog-master.xml
+fineract-investor/...           module/investor/module-changelog-master.xml
+fineract-savings/...            module/savings/parts/module-changelog-master.xml
+fineract-progressive-loan/...   module/progressiveloan/module-changelog-master.xml
+fineract-loan-origination/...   module/loanorigination/module-changelog-master.xml
+fineract-command-jdbc/...       module/command/module-changelog-master.xml
+fineract-working-capital-loan/. module/workingcapitalloan/module-changelog-master.xml
+```
+
+This module split followed the wider "explode the monolith" refactor — historically every CREATE
+TABLE lived in the monolithic `tenant/parts/0001_initial_schema.xml`, but new modules now own their
+own DDL and are pulled in from the master file. See
+[Liquibase changelogs](/db/liquibase-changelogs).
+
+## Where the legacy SQL dumps live
+
+The companion `fineract-db/` module is **not** loaded at runtime. It is a museum of historical
+schema artefacts kept for two reasons:
+
+- **Bootstrapping the tenant-store** from an MFI's existing Mifos X 1.30/1.40 install. The script
+  `fineract-db/mifospltaform-tenants-first-time-install.sql` is a MySQL dump of the original
+  `fineract_tenants` schema circa Mifos 1.30.
+- **Demonstration backups** in `fineract-db/multi-tenant-demo-backups/` — full
+  `mysqldump` snapshots of populated tenant DBs (a Latin America cohort, India "GK-Maarg", Ceda
+  trial, a stripped-down "bare-bones" tenant, and the standard `default-demo` reference set).
+
+The directory layout is covered in [Legacy schema](/db/legacy-schema).
+
+## Schema lifecycle on first boot
+
+<Steps>
+  <Step title="Empty databases">
+    Two databases exist with the right users and CREATE privileges; both are empty.
+  </Step>
+  <Step title="Liquibase context: tenant_store_db AND initial_switch">
+    From `db.changelog-master.xml`:
+    ```xml
+    <include file="tenant-store/initial-switch-changelog-tenant-store.xml"
+             context="tenant_store_db AND initial_switch"/>
+    ```
+    This includes `parts/0001_initial_schema.xml` (creates `tenant_server_connections`, `tenants`,
+    `timezones`) and `parts/0002_initial_data.xml` (seeds the `default` tenant pointing at
+    `mifostenant-default`). The `initial_switch` context is the Flyway-to-Liquibase migration
+    marker — described in detail in [Tenant & tenant-store](/db/tenant-and-tenant-store).
+  </Step>
+  <Step title="Liquibase context: tenant_store_db (no initial_switch)">
+    All later `tenant-store/parts/000{3..11}_*.xml` files run, adding read-replica columns,
+    encrypting passwords in place, dropping retry parameters, etc.
+  </Step>
+  <Step title="Liquibase context: tenant_db AND initial_switch">
+    For each tenant, runs `tenant/parts/0001_initial_schema.xml` (834 changeSets — every base
+    table) and `0002_initial_data.xml` (reference data: currencies, code values, jobs).
+  </Step>
+  <Step title="Liquibase context: tenant_db (no initial_switch)">
+    Runs the full `tenant/parts/` stack (0003 through 0229 at time of writing) plus every module's
+    `module-changelog-master.xml`, then finishes with `tenant/final-changelog-tenant.xml`.
+  </Step>
+</Steps>
+
+Subsequent boots only run any newly-added changelogs; Liquibase tracks completed changeSets in
+the `DATABASECHANGELOG` table.
+
+## Why the model looks like it does
+
+<AccordionGroup>
+<Accordion title="Why two databases?" icon="question">
+The split is older than Fineract — Mifos X chose it so that a single shared SaaS instance can
+host multiple MFIs without ever risking cross-tenant data leaks at the JDBC level. Each tenant's
+JDBC user can be locked down to only its own database; the only cross-tenant code path is the
+boot-time read of `fineract_tenants`.
+</Accordion>
+
+<Accordion title="Why Liquibase and not Flyway?" icon="rotate-right">
+Fineract started on Flyway (you can still see vestigial `schema_version` tables in the legacy
+dumps). The migration to Liquibase happened in stages — hence the `initial_switch` Liquibase
+context that runs the original Flyway-era SQL once, marks the `DATABASECHANGELOG` table accordingly,
+and then leaves it to normal Liquibase from then on. The single `initial-switch-changelog-*.xml`
+file isolates the migration boundary.
+</Accordion>
+
+<Accordion title="Why both MySQL and PostgreSQL?" icon="database">
+The master changelog declares context-conditional properties:
+
+```xml
+<property name="current_date" value="CURDATE()"     context="mysql"/>
+<property name="current_date" value="CURRENT_DATE"  context="postgresql"/>
+<property name="uuid"         value="uuid()"        context="mysql"/>
+<property name="uuid"         value="uuid_generate_v4()" context="postgresql"/>
+```
+
+The default-demo dumps in `fineract-db/multi-tenant-demo-backups/` are MySQL artefacts; production
+deployments increasingly use PostgreSQL and a small number of `parts/*_postgresql_*.xml`
+changesets keep the two flavours in sync.
+</Accordion>
+</AccordionGroup>
+
+## Tooling and management
+
+- **Schema upgrades** happen automatically on boot via the Liquibase Spring integration
+  configured in `fineract-core` (`LiquibaseConfig` and `TenantDataSourceFactory`). Set
+  `fineract.tenant.auto-update=true` (default in dev profiles) to enable.
+- **Adding a new tenant** is documented in [Tenant & tenant-store](/db/tenant-and-tenant-store) —
+  insert a row into `tenants` + a `tenant_server_connections` row, create the empty database,
+  restart (or call the tenants admin API) and Liquibase will run.
+- **Manual rollback** uses Liquibase's `rollbackCount` against the master changelog. There is no
+  built-in admin CLI; you run `liquibase` directly with the same XML files.
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Liquibase changelogs" icon="layer-group" href="/db/liquibase-changelogs">
+    Full walk-through of `db/changelog/`: the master file, the tenant and tenant-store sub-trees,
+    the 229 numbered parts, the module changelogs, and the `initial_switch` migration trick.
+  </Card>
+  <Card title="Tenant & tenant-store schema" icon="server" href="/db/tenant-and-tenant-store">
+    Column-by-column reference for `tenants` and `tenant_server_connections`, plus a tour of the
+    per-tenant skeleton in `mifospltaform-tenants-first-time-install.sql`.
+  </Card>
+  <Card title="Legacy schema" icon="box-archive" href="/db/legacy-schema">
+    Inventory of `fineract-db/old-schema-files/` and `multi-tenant-demo-backups/` — what each
+    bundle represents and when you might still need it.
+  </Card>
+  <Card title="Multi-tenancy" icon="layer-group" href="/core/multi-tenancy">
+    How the runtime resolves a tenant from a request, opens its pool, and routes JDBC traffic.
+  </Card>
+</CardGroup>

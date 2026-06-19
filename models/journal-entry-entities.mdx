@@ -1,0 +1,173 @@
+---
+title: "JournalEntry, JournalEntryType & association parameters"
+sidebarTitle: "Journal Entries"
+description: "Persistent model for double-entry GL postings — every system or manual debit / credit lives in acc_gl_journal_entry."
+---
+
+`JournalEntry` is the workhorse of Fineract accounting. Every loan disbursement, repayment,
+accrual posting, savings deposit, share purchase, charge-off, manual adjustment and inter-office
+transfer expands into one or more rows in `acc_gl_journal_entry`. Each row carries one side of a
+double-entry (debit or credit) against one `GLAccount`. The other leg(s) share the same
+`transaction_id`, so a balanced set of journals can be reconstructed by grouping on that column.
+
+This page documents the `JournalEntry` `@Entity` plus the `JournalEntryType` enum and the
+read-only `JournalEntryAssociationParametersData` value object that flags which optional fields
+the query API should hydrate.
+
+<Info>
+For the REST surface that posts, queries and reverses journals see the
+[Journal Entries API](/api/journal-entries). For the conceptual guide on Fineract's double-entry
+flow see [Accounting › Journal Entries](/accounting/journal-entries).
+</Info>
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    acc_gl_account ||--o{ acc_gl_journal_entry : "account_id"
+    m_office ||--o{ acc_gl_journal_entry : "office_id"
+    m_payment_detail ||--o{ acc_gl_journal_entry : "payment_details_id"
+    acc_gl_journal_entry ||--o| acc_gl_journal_entry : "reversal_id (self-ref)"
+    m_loan_transaction ||--o{ acc_gl_journal_entry : "loan_transaction_id"
+    m_savings_account_transaction ||--o{ acc_gl_journal_entry : "savings_transaction_id"
+    m_client_transaction ||--o{ acc_gl_journal_entry : "client_transaction_id"
+    m_share_account_transactions ||--o{ acc_gl_journal_entry : "share_transaction_id"
+```
+
+## `JournalEntry` — `acc_gl_journal_entry`
+
+- Source: `fineract-accounting/src/main/java/org/apache/fineract/accounting/journalentry/domain/JournalEntry.java`
+- Extends `AbstractAuditableWithUTCDateTimeCustom<Long>` (auditing + UTC `created_on_utc`, `last_modified_on_utc`)
+
+### Identity & dimensions
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | NO | PK |
+| `office_id` | `office` → `Office` | `BIGINT` | NO | Branch the entry belongs to |
+| `account_id` | `glAccount` → `GLAccount` | `BIGINT` | NO | Must be a **detail** account |
+| `currency_code` | `currencyCode` | `VARCHAR(3)` | NO | ISO 4217 (the account is currency-agnostic; the journal carries the currency) |
+| `payment_details_id` | `paymentDetail` → `PaymentDetail` | `BIGINT` | YES | Cheque number, routing code, receipt number for manual cash entries |
+
+### Transaction grouping
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `transaction_id` | `transactionId` | **Logical id shared by all legs of one accounting transaction.** Format varies by origin — e.g. `L1234` for loan transactions, `M1234` for manual journals, `S1234` for savings, etc. |
+| `entity_type_enum` | `entityType` | `PortfolioProductType.value` — `1`=LOAN, `2`=SAVING, `3`=CLIENT, `4`=PROVISIONING, `5`=SHARES, `6`=WORKING_CAPITAL_LOAN. `null` for manual entries. |
+| `entity_id` | `entityId` | The loan / savings / share / client account id, when applicable |
+| `loan_transaction_id` | `loanTransactionId` | FK into `m_loan_transaction` (set only for loan-originated journals) |
+| `savings_transaction_id` | `savingsTransactionId` | FK into `m_savings_account_transaction` |
+| `client_transaction_id` | `clientTransactionId` | FK into `m_client_transaction` (used for client-level charges) |
+| `share_transaction_id` | `shareTransactionId` | FK into `m_share_account_transactions` |
+| `ref_num` | `referenceNumber` | Optional human reference for manual entries |
+| `description` | `description` | Free-text narrative; `null`-coalesced via `StringUtils.defaultIfEmpty` |
+
+Exactly one of `loan_transaction_id`, `savings_transaction_id`, `client_transaction_id`,
+`share_transaction_id` is populated for system-generated journals; all four are `null` for manual
+entries.
+
+### Type, amount & dates
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `type_enum` | `type` | `INT` | `JournalEntryType.value` — `1`=CREDIT, `2`=DEBIT |
+| `amount` | `amount` | `DECIMAL(19,6)` | Unsigned magnitude; sign is implied by `type_enum` |
+| `entry_date` | `transactionDate` | `DATE` | Business date the entry is effective on |
+| `submitted_on_date` | `submittedOnDate` | `DATE` | Operating system date the entry was recorded (`DateUtils.getBusinessLocalDate()` at create time) |
+| `manual_entry` | `manualEntry` | `BOOLEAN` | `true` for entries created via `POST /journalentries`; `false` for any system-generated posting |
+
+### Reversal
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `reversed` | `reversed` | `true` once the entry has been reversed; reversed rows are skipped by the trial balance |
+| `reversal_id` | `reversalJournalEntry` → `JournalEntry` | Self-FK pointing at the equal-and-opposite entry that reversed this one |
+
+Reversing a balanced set works by creating mirror entries (debit ↔ credit, same amount, same
+`account_id`, new `transaction_id`) and updating both rows so `reversed = true` and each row's
+`reversal_id` points at its mate. The platform never deletes journal rows.
+
+### Helpers on the entity
+
+```java
+public boolean isDebitEntry() { return JournalEntryType.DEBIT.getValue().equals(this.type); }
+public boolean isCreditEntry() { return JournalEntryType.CREDIT.getValue().equals(this.type); }
+```
+
+Construction is via the static factory:
+
+```java
+JournalEntry.createNew(office, paymentDetail, glAccount, currencyCode, transactionId,
+    manualEntry, transactionDate, journalEntryType, amount, description, entityType, entityId,
+    referenceNumber, loanTransactionId, savingsTransactionId, clientTransactionId,
+    shareTransactionId);
+```
+
+The constructor is `protected` — callers must go through the factory which sets
+`submittedOnDate = DateUtils.getBusinessLocalDate()` and `reversed = false`.
+
+## `JournalEntryType`
+
+Source: `fineract-core/src/main/java/org/apache/fineract/accounting/journalentry/domain/JournalEntryType.java`
+
+| Value | Name | Code | Sign on Asset/Expense | Sign on Liability/Equity/Income |
+| --- | --- | --- | --- | --- |
+| `1` | `CREDIT` | `journalEntryType.credit` | Decreases | Increases |
+| `2` | `DEBIT` | `journalEntrytType.debit` *(sic)* | Increases | Decreases |
+
+The enum exposes `isDebitType()` / `isCreditType()` plus the standard `fromInt(Integer)`. The
+slightly misspelled `journalEntrytType.debit` code is preserved verbatim from the Java source
+because translations and external systems already consume it.
+
+## `JournalEntryAssociationParametersData`
+
+Source: `fineract-accounting/src/main/java/org/apache/fineract/accounting/journalentry/data/JournalEntryAssociationParametersData.java`
+
+Not an `@Entity` — this is the read-side flag bundle that the journal entry query API uses to
+decide which optional joins to perform:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `transactionDetailsRequired` | `false` | Hydrate the `PaymentDetail` and the originating `LoanTransaction` / `SavingsAccountTransaction` |
+| `runningBalanceRequired` | `false` | Compute the running GL balance per account up to `entry_date` (expensive on busy accounts) |
+
+A no-arg constructor defaults both flags to `false`; a `@RequiredArgsConstructor` accepts both as
+positional arguments. The read service inspects the data class to decide whether to add the
+extra subselects to the SQL it issues.
+
+## How journals are emitted
+
+System-generated entries are produced by the accounting processors keyed off
+`PortfolioProductType` and the product's accounting rule:
+
+| `entity_type_enum` | Producer | Accounting rules |
+| --- | --- | --- |
+| `1` LOAN | `CashBasedAccountingProcessorForLoan`, `AccrualBasedAccountingProcessorForLoan`, `UpfrontAccrualBasedAccountingProcessorForLoan` | None / Cash / Accrual periodic / Accrual upfront |
+| `2` SAVING | `CashBasedAccountingProcessorForSavings`, `AccrualBasedAccountingProcessorForSavings` | None / Cash / Accrual |
+| `3` CLIENT | Client charge service | Driven by the linked charge's account mapping |
+| `4` PROVISIONING | `ProvisioningEntriesWritePlatformService` | Optional — journal entries are posted only when `journal_entry_created = true` |
+| `5` SHARES | `CashBasedAccountingProcessorForShares` | None / Cash |
+
+Manual entries (`POST /journalentries`) bypass the processors entirely and write straight to
+`acc_gl_journal_entry` with `manual_entry = true`, `entity_type_enum = null`. They still must
+balance per `transaction_id` and per `office_id`.
+
+## Balancing rules
+
+Every business transaction enforces:
+
+- ∑ debits = ∑ credits within the same `transaction_id` and `currency_code`
+- All rows in the group share the same `office_id` and `transaction_date`
+- The target `GLAccount.usage` must be `DETAIL` (`1`)
+- The target `GLAccount.manualEntriesAllowed` must be `true` for `manual_entry = true` rows
+- The entry must not fall on or before the latest non-deleted [`GLClosure`](/models/closure-entities) for the office (covered in detail on the closures page)
+
+## Cross-references
+
+- [GL Account entities](/models/gl-account-entities) — the FK target for `account_id`.
+- [Closure entities](/models/closure-entities) — period locks that gate journal posting.
+- [Accrual entities](/models/accrual-entities) — the loan/savings columns that drive accrual journals.
+- [Product mapping entities](/models/product-mapping-entities) — resolves which GL account each journal leg targets per product.
+- [Accounting › Journal Entries](/accounting/journal-entries) — concept guide.
+- [Journal Entries API](/api/journal-entries) — REST reference.

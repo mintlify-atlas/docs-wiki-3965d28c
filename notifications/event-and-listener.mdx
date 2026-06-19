@@ -1,0 +1,339 @@
+---
+title: "Notifications — Events & Listeners"
+description: "The eventandlistener/ package: Spring vs ActiveMQ publishers, FineractEvent wrapping, JMS message conversion, and listener-side tenant context restore."
+---
+
+The `org.apache.fineract.notification.eventandlistener` package is the asynchronous fan-out layer for in-app notifications. It exists in two interchangeable shapes — a pure in-process Spring `ApplicationEvent` flavour and a JMS/ActiveMQ flavour — selected by a Spring profile. Both expose a single `NotificationEventPublisher` interface, and both feed the same downstream `NotificationEventListener.receive(...)` which calls into the write platform service.
+
+This page walks through the seven classes in the package and the configuration in `notification/config/MessagingConfiguration.java` that wires the broker together.
+
+## Package contents
+
+```
+notification/eventandlistener/
+  NotificationEvent.java                   ── Spring ApplicationEvent wrapper around NotificationData
+  NotificationEventPublisher.java          ── interface broadcastNotification(NotificationData)
+  NotificationEventListener.java           ── shared "receive" entrypoint (calls UserNotificationService)
+  SpringNotificationEventPublisher.java    ── @Profile("!activeMqEnabled")  in-process
+  SpringNotificationEventListener.java     ── ApplicationListener<NotificationEvent>
+  ActiveMQNotificationEventPublisher.java  ── @Profile("activeMqEnabled")    JmsTemplate
+  ActiveMQNotificationEventListener.java   ── SessionAwareMessageListener on NotificationQueue
+```
+
+The seven files split cleanly into:
+
+<CardGroup cols={2}>
+  <Card title="Publisher side" icon="paper-plane">
+    `NotificationEventPublisher` interface plus two implementations. Only one is active at a time.
+  </Card>
+  <Card title="Listener side" icon="ear-listen">
+    The shared `NotificationEventListener` is wrapped by either a Spring `ApplicationListener` or an ActiveMQ `MessageListener`. Same downstream call.
+  </Card>
+</CardGroup>
+
+## The publisher contract
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/notification/eventandlistener/NotificationEventPublisher.java
+public interface NotificationEventPublisher {
+    void broadcastNotification(NotificationData notificationData);
+}
+```
+
+Trivial. The caller (`UserNotificationServiceImpl.notifyUsers(...)`) doesn't know — or care — which transport will deliver.
+
+## Spring transport (default)
+
+When the `activeMqEnabled` profile is **not** active, `SpringNotificationEventPublisher` is selected. It wraps the `NotificationData` in a `NotificationEvent` (a `FineractEvent`, which extends `ApplicationEvent`) and publishes through Spring's `ApplicationEventPublisher`.
+
+```java
+// SpringNotificationEventPublisher.java
+@Service
+@Profile("!activeMqEnabled")
+@RequiredArgsConstructor
+@Slf4j
+public class SpringNotificationEventPublisher implements NotificationEventPublisher {
+
+    private final ApplicationEventPublisher applicationEventPublisher;
+
+    @Override
+    public void broadcastNotification(final NotificationData notificationData) {
+        log.debug("Sending Spring notification event: {}", notificationData);
+        NotificationEvent event = new NotificationEvent(SpringNotificationEventPublisher.class, notificationData,
+                ThreadLocalContextUtil.getContext());
+        applicationEventPublisher.publishEvent(event);
+    }
+}
+```
+
+Note the `ThreadLocalContextUtil.getContext()` capture — the publisher runs inside the business transaction's thread where tenant identifier and authenticated user are already set up. The captured context travels with the event.
+
+### The event class
+
+```java
+// NotificationEvent.java
+@SuppressWarnings("serial")
+public class NotificationEvent extends FineractEvent {
+
+    private NotificationData notificationData;
+
+    public NotificationEvent(Object source, NotificationData notificationData, FineractContext context) {
+        super(source, context);
+        this.notificationData = notificationData;
+    }
+
+    public NotificationData getNotificationData() { return notificationData; }
+}
+```
+
+`FineractEvent` is the project-wide convention for carrying a `FineractContext` (tenant, auth user, request) alongside any Spring event. See [Messaging & events](/core/messaging-and-events) for the base.
+
+### The Spring listener restores context
+
+```java
+// SpringNotificationEventListener.java
+@Component
+@Profile("!activeMqEnabled")
+@RequiredArgsConstructor
+@Slf4j
+public class SpringNotificationEventListener implements ApplicationListener<NotificationEvent> {
+
+    private final NotificationEventListener notificationEventListener;
+
+    @Override
+    public void onApplicationEvent(@NonNull final NotificationEvent event) {
+        log.debug("Processing Spring notification event {}", event);
+        try {
+            ThreadLocalContextUtil.init(event.getContext());
+            final NotificationData notificationData = event.getNotificationData();
+            notificationEventListener.receive(notificationData);
+        } finally {
+            ThreadLocalContextUtil.reset();
+        }
+    }
+}
+```
+
+The crucial pair is `init(event.getContext())` / `reset()`. Even when this listener runs on the same thread as the publisher (Spring delivers events synchronously by default), the `try/finally` ensures the thread-local is cleaned up — important if downstream listeners or async executors share threads.
+
+<Warning>
+The default Spring `ApplicationEventMulticaster` is **synchronous**. Without an explicit `TaskExecutor`, `applicationEventPublisher.publishEvent(event)` blocks until the listener returns, which means the write to `notification_generator` and N writes to `notification_mapper` happen on the business thread. The publisher swallows exceptions (see `UserNotificationServiceImpl.notifyUsers`) so this never bubbles up, but it does steal latency.
+</Warning>
+
+## ActiveMQ transport (`activeMqEnabled` profile)
+
+When the `activeMqEnabled` profile is active **and** the `EnableFineractEventsCondition` matches, the ActiveMQ publisher takes over:
+
+```java
+// ActiveMQNotificationEventPublisher.java
+@Service
+@Profile("activeMqEnabled")
+@Conditional(EnableFineractEventsCondition.class)
+@RequiredArgsConstructor
+public class ActiveMQNotificationEventPublisher implements NotificationEventPublisher {
+
+    private final JmsTemplate jmsTemplate;
+
+    @Override
+    public void broadcastNotification(NotificationData notificationData) {
+        Queue queue = new ActiveMQQueue("NotificationQueue");
+        this.jmsTemplate.send(queue, session -> session.createObjectMessage(notificationData));
+    }
+}
+```
+
+The queue name is hard-coded `"NotificationQueue"`. `NotificationData` is `Serializable`, so `ObjectMessage` is the format on the wire. The receiver lives in:
+
+```java
+// ActiveMQNotificationEventListener.java
+@Component
+@Profile("activeMqEnabled")
+@Conditional(EnableFineractEventListenerCondition.class)
+@RequiredArgsConstructor
+public class ActiveMQNotificationEventListener implements SessionAwareMessageListener {
+
+    private final NotificationEventListener notificationEventListener;
+
+    @Override
+    public void onMessage(Message message, Session session) throws JMSException {
+        if (message instanceof ObjectMessage) {
+            NotificationData notificationData = (NotificationData) ((ObjectMessage) message).getObject();
+            notificationEventListener.receive(notificationData);
+        }
+    }
+}
+```
+
+<Info>
+Note the two distinct conditions — `EnableFineractEventsCondition` gates the publisher (a node may *produce* events) and `EnableFineractEventListenerCondition` gates the listener (a node may *consume* events). This is how a fleet of API-handling nodes can be configured to only publish, with a separate pool of worker nodes consuming. The publisher does **not** restore tenant context from the JMS message — that comes from the embedded `tenantIdentifier` field inside `NotificationData` plus whatever the routing data source uses.
+</Info>
+
+### Broker wiring
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/notification/config/MessagingConfiguration.java
+@Configuration
+@Profile("activeMqEnabled")
+@Conditional(EnableFineractEventsCondition.class)
+public class MessagingConfiguration {
+
+    private static final String DEFAULT_BROKER_URL = "tcp://localhost:61616";
+
+    @Bean
+    public ActiveMQConnectionFactory amqConnectionFactory() {
+        ActiveMQConnectionFactory amqConnectionFactory = new ActiveMQConnectionFactory();
+        try {
+            amqConnectionFactory.setBrokerURL(DEFAULT_BROKER_URL);
+        } catch (Exception e) {
+            amqConnectionFactory.setBrokerURL(this.env.getProperty("brokerUrl"));
+        }
+        return amqConnectionFactory;
+    }
+
+    @Bean public CachingConnectionFactory connectionFactory() {
+        return new CachingConnectionFactory(amqConnectionFactory());
+    }
+
+    @Bean public JmsTemplate jmsTemplate() {
+        JmsTemplate jmsTemplate = new JmsTemplate(connectionFactory());
+        jmsTemplate.setConnectionFactory(connectionFactory());
+        return jmsTemplate;
+    }
+
+    @Bean
+    public DefaultMessageListenerContainer messageListenerContainer() {
+        DefaultMessageListenerContainer container = new DefaultMessageListenerContainer();
+        container.setConnectionFactory(connectionFactory());
+        container.setDestinationName("NotificationQueue");
+        container.setMessageListener(notificationEventListener);
+        container.setExceptionListener(jmse -> {
+            loggerBean().error("Network Error: ActiveMQ Broker Unavailable.");
+            container.shutdown();
+        });
+        return container;
+    }
+}
+```
+
+A few practical notes:
+
+- The default broker URL is the embedded ActiveMQ on `tcp://localhost:61616`. Override via the `brokerUrl` environment property.
+- The `DefaultMessageListenerContainer` runs in its own thread pool — listener processing does *not* share the publisher thread the way Spring events do.
+- On JMS connection failure the container shuts itself down. There is no built-in re-connect; rely on the JMS provider or container orchestration to restart the application.
+- The `messageListenerContainer.setMessageListener(notificationEventListener)` line shows the `MessagingConfiguration` itself fields a `NotificationEventListener notificationEventListener` (autowired field) — but **note** the actual JMS listener registered is the ActiveMQ-specific `ActiveMQNotificationEventListener`. Read [the configuration class source](https://github.com/apache/fineract/blob/develop/fineract-provider/src/main/java/org/apache/fineract/notification/config/MessagingConfiguration.java) carefully when adapting; it leans on Spring's component scan.
+
+## The shared post-receive listener
+
+Both transport-specific listeners delegate to:
+
+```java
+// NotificationEventListener.java
+@Service
+@RequiredArgsConstructor
+public class NotificationEventListener {
+
+    private final UserNotificationService userNotificationService;
+
+    public void receive(NotificationData notificationData) {
+        userNotificationService.notifyUsers(notificationData);
+    }
+}
+```
+
+And `UserNotificationService.notifyUsers(NotificationData)`:
+
+1. Filters `userIds` by office (re-check, in case the routing changed).
+2. Removes the actor's own id.
+3. Calls `notificationWritePlatformService.notify(userIds, objectType, objectId, action, actorId, content, systemGenerated)` which performs the writes to `notification_generator` and `notification_mapper`.
+
+```java
+// UserNotificationServiceImpl.notifyUsers(NotificationData) — excerpt
+if (notificationData.getOfficeId() != null) {
+    List<Long> tempUserIds = new ArrayList<>(userIds);
+    for (Long userId : tempUserIds) {
+        AppUser appUser = appUserRepository.findById(userId).orElseThrow();
+        if (!Objects.equals(appUser.getOffice().getId(), notificationData.getOfficeId())) {
+            userIds.remove(userId);
+        }
+    }
+}
+
+if (userIds.contains(appUserId)) {
+    userIds.remove(appUserId);
+}
+
+notificationWritePlatformService.notify(userIds, ...);
+```
+
+## Sequence — JMS path
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant SVC as UserNotificationService
+  participant AMP as ActiveMQNotificationEventPublisher
+  participant Q as ActiveMQ NotificationQueue
+  participant C as DefaultMessageListenerContainer
+  participant AML as ActiveMQNotificationEventListener
+  participant L as NotificationEventListener
+  participant WS as NotificationWritePlatformService
+
+  SVC->>AMP: broadcastNotification(NotificationData)
+  AMP->>Q: jmsTemplate.send(ObjectMessage)
+  Note over Q: Persistent or non-persistent<br/>per broker config
+  C->>AML: onMessage(ObjectMessage)
+  AML->>L: notificationEventListener.receive(data)
+  L->>WS: userNotificationService.notifyUsers(data)
+  WS->>WS: filter office, drop actor
+  WS->>WS: insert notification_generator + N mappers
+```
+
+## Sequence — Spring path
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant SVC as UserNotificationService
+  participant SPP as SpringNotificationEventPublisher
+  participant SPB as ApplicationEventPublisher
+  participant SPL as SpringNotificationEventListener
+  participant L as NotificationEventListener
+  participant WS as NotificationWritePlatformService
+
+  SVC->>SPP: broadcastNotification(data)
+  SPP->>SPP: capture ThreadLocalContextUtil.getContext()
+  SPP->>SPB: publishEvent(NotificationEvent)
+  SPB->>SPL: onApplicationEvent (sync)
+  SPL->>SPL: ThreadLocalContextUtil.init(context)
+  SPL->>L: receive(data)
+  L->>WS: notifyUsers(data)
+  SPL->>SPL: ThreadLocalContextUtil.reset()
+```
+
+## Choosing a transport
+
+<AccordionGroup>
+  <Accordion title="Single node / dev — default (Spring)">
+    No external dependencies. Notifications appear in the DB immediately. Slight latency cost on the business transaction. Adequate for unit / integration tests.
+  </Accordion>
+  <Accordion title="Clustered — activeMqEnabled">
+    Required if multiple nodes share a database and you want consistent fan-out. The publisher node never blocks waiting for DB writes; a worker pool drains the queue. Add `--profiles activeMqEnabled` and set `brokerUrl` to your ActiveMQ instance.
+  </Accordion>
+  <Accordion title="Disabled altogether">
+    Set `fineract.notification.user-notification-system.enabled=false`. `UserNotificationServiceImpl.userNotificationSystemIsEnabled()` short-circuits all paths; neither publisher nor listener runs.
+  </Accordion>
+</AccordionGroup>
+
+## Failure semantics
+
+- `broadcastNotification` is wrapped in a `try/catch (Exception)` inside `UserNotificationServiceImpl.notifyUsers(...)`. Broker outage logs at `ERROR` but does **not** roll back the business transaction.
+- The JMS listener container's exception listener calls `messageListenerContainer.shutdown()` on transport errors. There is no built-in retry — failed messages are lost (no DLQ wired here).
+- Spring path: any exception inside `SpringNotificationEventListener.onApplicationEvent` is caught by Spring's default multicaster only if an `ErrorHandler` is configured. By default it propagates to the publisher; the publisher catches it.
+
+## See also
+
+- [Notifications overview](/notifications/overview) — full architecture and listener catalogue
+- [Notification API](/notifications/notification-api) — `/v1/notifications` endpoints
+- [Messaging & events](/core/messaging-and-events) — `FineractEvent`, `BusinessEventNotifierService`
+- [External event producers](/events/overview) — *outbound* Kafka/JMS, separate concern
+- [Multi-tenancy](/core/multi-tenancy) — `ThreadLocalContextUtil` and how tenant id survives the JMS hop

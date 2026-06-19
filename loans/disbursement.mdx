@@ -1,0 +1,203 @@
+---
+title: "Disbursement"
+description: "Single and tranche disbursement: LoanDisbursementService, LoanDisbursementDetails, journal entries, API."
+---
+
+A loan moves from `APPROVED` to `ACTIVE` (or stays `ACTIVE` between tranches) by recording a disbursement.
+The orchestration class is `LoanDisbursementService` (`fineract-provider`), which builds the disbursement
+`LoanTransaction`, handles up-front charges, fires the journal-entry poster and calls the state machine.
+
+## `LoanDisbursementDetails`
+
+`fineract-loan/.../loanaccount/domain/LoanDisbursementDetails.java` is the per-tranche record:
+
+```java
+@Entity
+@Table(name = "m_loan_disbursement_detail")
+public class LoanDisbursementDetails extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+    @ManyToOne
+    @JoinColumn(name = "loan_id", nullable = false)
+    private Loan loan;
+
+    @Column(name = "expected_disburse_date") private LocalDate expectedDisbursementDate;
+    @Column(name = "disbursedon_date")       private LocalDate actualDisbursementDate;
+    @Column(name = "principal",        scale = 6, precision = 19, nullable = false) private BigDecimal principal;
+    @Column(name = "net_disbursal_amount", scale = 6, precision = 19) private BigDecimal netDisbursalAmount;
+    @Column(name = "is_reversed",         nullable = false) private boolean reversed;
+    ...
+}
+```
+
+| Column | Field |
+| --- | --- |
+| `loan_id` | `loan` |
+| `expected_disburse_date` | `expectedDisbursementDate` |
+| `disbursedon_date` | `actualDisbursementDate` (null until tranche actually disbursed) |
+| `principal` | `principal` (the tranche amount) |
+| `net_disbursal_amount` | `netDisbursalAmount` (principal − up-front charges for this tranche) |
+| `is_reversed` | `reversed` |
+
+For a single-disbursement product there is exactly one row; for a multi-tranche product the assembler
+creates one row per `disbursementData[]` entry in the application JSON.
+
+## `LoanDisbursementDetailsAssembler`
+
+`fineract-provider/.../service/LoanDisbursementDetailsAssembler.java` builds disbursement rows from the
+parsed JSON. It validates:
+
+- `multiDisburseLoan = true` on the product if multiple rows are supplied.
+- The number of rows is ≤ `LoanProductTrancheDetails.maxTrancheCount`.
+- The sum of tranche principals equals the loan's approved principal.
+- Expected disbursement dates are non-decreasing and inside the loan term.
+
+It also creates `LoanTrancheDisbursementCharge` rows when the product has tranche-disbursement charges
+(`ChargeTimeType.TRANCHE_DISBURSEMENT`) — each tranche gets its own copy.
+
+## Disbursement flow
+
+`LoanWritePlatformServiceJpaRepositoryImpl.disburseLoan(...)` is the orchestrator; it delegates the heavy
+lifting to `LoanDisbursementService` and `LoanScheduleService`.
+
+```mermaid
+sequenceDiagram
+    participant API as LoansApiResource
+    participant CMD as PortfolioCommandSourceWritePlatformService
+    participant LWPS as LoanWritePlatformServiceJpaRepositoryImpl
+    participant LDS as LoanDisbursementService
+    participant SCHED as LoanScheduleService
+    participant SM as LoanLifecycleStateMachine
+    participant JNL as LoanJournalEntryPoster
+    participant BUS as BusinessEventNotifierService
+
+    API->>CMD: POST /v1/loans/{id}?command=disburse
+    CMD->>LWPS: disburseLoan(loanId, command, isAccountTransfer)
+    LWPS->>LWPS: loanDisbursementValidator.validateDisbursement(...)
+    LWPS->>LDS: adjustDisburseAmount(loan, command, disbursedOnDate)
+    LWPS->>SCHED: regenerateRepaymentSchedule(loan, dto)
+    LWPS->>SM: transition(LOAN_DISBURSED, loan)
+    LWPS->>LDS: handleDisbursementTransaction(loan, disbursedOn, paymentDetail)
+    LDS->>JNL: postJournalEntriesForLoanTransaction(disbursementTx)
+    LDS->>BUS: notify LoanDisbursementTransactionBusinessEvent
+    LWPS->>BUS: notify LoanDisbursalBusinessEvent
+```
+
+### Single disbursement
+
+1. `loanDisbursementValidator.validateDisbursement(loan, command)` — checks status (must be `APPROVED` or
+   a tranche on `ACTIVE`), date order, expected vs actual dates.
+2. `LoanDisbursementService.adjustDisburseAmount(loan, command, disbursedOnDate)` resolves the actual
+   amount being disbursed and validates over-applied caps.
+3. The schedule is regenerated for the (new) disbursed-on date.
+4. The state machine fires `LOAN_DISBURSED`.
+5. A `LoanTransaction` of type `DISBURSEMENT` is added; for repayment-at-disbursement charges, an additional
+   `REPAYMENT_AT_DISBURSEMENT` transaction is created (see `handleDisbursementTransaction`).
+6. Up-front charges marked `payment_mode = REGULAR` are marked paid; charges marked
+   `payment_mode = ACCOUNT_TRANSFER` go through `AccountTransferWritePlatformService`.
+7. `LoanJournalEntryPoster.postJournalEntriesForLoanTransaction(...)` produces the accounting entries.
+8. `LoanDisbursalBusinessEvent` and (if charges paid up-front) `LoanChargePaymentPostBusinessEvent` are
+   emitted.
+
+### Multi-tranche disbursement
+
+Each tranche is disbursed as a separate POST. The service updates the matching `LoanDisbursementDetails`
+row (`actualDisbursementDate`, `netDisbursalAmount`) and re-generates the schedule. Between tranches, the
+loan stays `ACTIVE` and the state machine is a no-op (state already `ACTIVE`).
+
+`LoanDisbursementService` exposes static helpers used by validators:
+
+```java
+public static List<LoanDisbursementDetails> sortDisbursementDetailsByBusinessRules(...);
+public static boolean hasMultipleTranchesOnSameDate(Collection<LoanDisbursementDetails>);
+public static boolean hasMultipleTranchesOnSameDateWithSameExpectedDate(Collection<LoanDisbursementDetails>, ...);
+```
+
+These enforce the rule that two tranches sharing an expected disbursement date must be disbursed together
+or one must be removed first.
+
+## Handling up-front charges
+
+```java
+final LoanTransaction chargesPayment = LoanTransaction.repaymentAtDisbursement(loan.getOffice(), disbursentMoney, paymentDetail,
+        disbursedOn, null);
+for (final LoanCharge charge : loan.getActiveCharges()) {
+    boolean isDisbursementCharge = charge.getCharge().getChargeTimeType().equals(ChargeTimeType.DISBURSEMENT.getValue())
+            && disbursedOn.equals(actualDisbursementDate) && !charge.isWaived() && !charge.isFullyPaid();
+
+    boolean isTrancheDisbursementCharge = charge.getCharge().getChargeTimeType().equals(ChargeTimeType.TRANCHE_DISBURSEMENT.getValue())
+            && disbursedOn.equals(actualDisbursementDate) && !charge.isWaived() && !charge.isFullyPaid();
+
+    if (isDisbursementCharge || isTrancheDisbursementCharge) {
+        if (totalFeeChargesDueAtDisbursement.isGreaterThanZero() && !charge.getChargePaymentMode().isPaymentModeAccountTransfer()) {
+            charge.markAsFullyPaid();
+            final LoanChargePaidBy loanChargePaidBy = new LoanChargePaidBy(chargesPayment, charge, charge.amount(), installmentNumber);
+            chargesPayment.getLoanChargesPaid().add(loanChargePaidBy);
+            disbursentMoney = disbursentMoney.plus(charge.amount());
+        }
+    } else if (disbursedOn.equals(loan.getActualDisbursementDate()) && (... isUpfrontAccrualAccountingEnabledOnLoanProduct())) {
+        final LoanTransaction applyLoanChargeTransaction = loanChargeService.handleChargeAppliedTransaction(loan, charge, disbursedOn);
+        if (applyLoanChargeTransaction != null) {
+            loanTransactionRepository.saveAndFlush(applyLoanChargeTransaction);
+            loanJournalEntryPoster.postJournalEntriesForLoanTransaction(applyLoanChargeTransaction, false, false);
+        }
+    }
+}
+```
+
+Up-front charges of type `DISBURSEMENT` or `TRANCHE_DISBURSEMENT` either become part of a single
+`REPAYMENT_AT_DISBURSEMENT` transaction or — when the product uses up-front accrual accounting — produce
+an `ACCRUAL` transaction at the same date.
+
+## Down-payment
+
+When the product has `enableDownPayment = true`, a `DOWN_PAYMENT` (`LoanTransactionType` 28) transaction is
+emitted by `LoanDownPaymentHandlerServiceImpl` immediately after the disbursement. If
+`enableAutoRepaymentForDownPayment` is set, the matching repayment is also booked automatically. See
+[Progressive loan overview](/progressive-loan/overview).
+
+## Undo / undo-last
+
+`LoanWritePlatformService.undoLoanDisbursal(...)` fires `LoanEvent.LOAN_DISBURSAL_UNDO` and removes the
+disbursement transaction. For multi-tranche loans, `undoLastDisbursal(...)` removes only the most recent
+tranche and fires `LOAN_DISBURSAL_UNDO_LAST` (which is a soft event — the state machine returns no new
+state, the operation is purely transactional). The schedule is then regenerated.
+
+## Edit multi-disburse date
+
+`editMultiDisburse(...)` covers post-approval changes to the expected dates of pending tranches. It is
+guarded by `LoanEvent.LOAN_EDIT_MULTI_DISBURSE_DATE` so listeners can react.
+
+## Journal entries posted
+
+For each disbursement transaction (`LoanTransactionType.DISBURSEMENT`), `LoanJournalEntryPoster` posts:
+
+- **Cash-based accounting (`LoanAccountingRule.CASH`)** — Debit `Loan Portfolio`, Credit `Fund Source`.
+- **Accrual-based (`PERIODIC_ACCRUAL` or `UPFRONT_ACCRUAL`)** — same primary entry; pending charge accruals
+  added in the up-front case.
+
+Charges paid up-front add Debit `Cash` / Credit `Income from Fees` (or charge-specific income account)
+entries. See [Accounting overview](/accounting/overview) for the complete mapping.
+
+## REST API — `LoanDisbursementDetailApiResource`
+
+```
+@Path("/v1/loans/{loanId}/disbursements")
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| PUT | `/{disbursementId}` | Update the expected date of a planned tranche |
+| PUT | `/editDisbursements` | Add or delete planned tranches in bulk |
+| GET | `/{disbursementId}` | Retrieve one planned tranche |
+
+Actual disbursement is performed via `LoansApiResource.stateTransitions(...)` with
+`?command=disburse` or `?command=disburseToSavings` and the JSON body containing
+`actualDisbursementDate`, `transactionAmount`, `paymentTypeId`, etc.
+
+## Cross references
+
+- [Loan disbursal flow](/flows/loan-disbursal-flow) — end-to-end sequence with savings account.
+- [Lifecycle](/loans/loan-lifecycle-and-state-machine) — `LOAN_DISBURSED` / `LOAN_DISBURSAL_UNDO`.
+- [Transactions & processors](/loans/transactions-and-processors) — `DISBURSEMENT`, `REPAYMENT_AT_DISBURSEMENT`, `DOWN_PAYMENT`.
+- [Charges & fees](/loans/charges-and-fees) — `DISBURSEMENT` and `TRANCHE_DISBURSEMENT` charge times.
+- [Accounting overview](/accounting/overview) — journal entry mapping.
+- [Progressive loan](/progressive-loan/overview) — down-payment and progressive schedule wiring.

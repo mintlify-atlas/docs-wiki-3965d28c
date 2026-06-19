@@ -1,0 +1,452 @@
+---
+title: "Search & Internal API"
+description: "The `POST /v1/external-asset-owners/search` endpoint, the `SearchingExternalAssetOwnerRepositoryImpl` Criteria query, the MapStruct projection from `SearchedExternalAssetOwner` to `ExternalTransferData`, and the `InternalAPIForTesting` placeholder."
+---
+
+The investor module exposes a single rich search endpoint and ships with a placeholder internal-testing class. This page covers both, plus the small but well-isolated stack that makes the search work.
+
+## The endpoint
+
+The search endpoint is mounted on the main investor resource and forwards to a thin delegate so the implementation can be swapped without touching the JAX-RS surface:
+
+```java
+// fineract-investor/.../api/ExternalAssetOwnersApiResource.java
+@POST
+@Path("/search")
+@Consumes({ MediaType.APPLICATION_JSON })
+@Produces({ MediaType.APPLICATION_JSON })
+@Operation(summary = "Search External Asset Owner Transfers by text or date ranges to settlement or effective dates")
+public Page<ExternalTransferData> searchInvestorData(
+        @Parameter PagedRequest<ExternalAssetOwnerSearchRequest> request) {
+    platformUserRightsContext.isAuthenticated();
+    return delegate.searchInvestorData(request);
+}
+```
+
+The endpoint takes Fineract's standard `PagedRequest<T>` envelope (page number, page size, sort, plus the typed inner request) and returns a Spring `Page<ExternalTransferData>` — the same payload shape as the `GET /transfers` list endpoint, so the two read paths are interchangeable for clients.
+
+## The request body
+
+`ExternalAssetOwnerSearchRequest` is the inner payload:
+
+```java
+// fineract-investor/.../service/search/domain/ExternalAssetOwnerSearchRequest.java
+@Data
+public class ExternalAssetOwnerSearchRequest {
+
+    private String text;
+    private LocalDate submittedFromDate;
+    private LocalDate submittedToDate;
+    private LocalDate effectiveFromDate;
+    private LocalDate effectiveToDate;
+}
+```
+
+Five filters, all optional:
+
+| Field | Semantics |
+| --- | --- |
+| `text` | Substring LIKE-match against `transfer.externalId`, `owner.externalId` and `transfer.externalLoanId`. Wrapped with `%…%` server-side. |
+| `submittedFromDate` / `submittedToDate` | Inclusive range against `settlement_date`. The naming is historical — these gate the *settlement* date, which is what clients call "submission" of an investor transfer. |
+| `effectiveFromDate` / `effectiveToDate` | Inclusive range against `effective_date_from` (lower bound) and `effective_date_to` (upper bound). |
+
+A request with all five fields null is a valid "give me everything, paged and sorted" request.
+
+## Two-layer interface seam
+
+The API resource depends only on `ExternalAssetOwnersSearchApi`, which has exactly one method:
+
+```java
+// fineract-investor/.../api/search/ExternalAssetOwnersSearchApi.java
+public interface ExternalAssetOwnersSearchApi {
+
+    Page<ExternalTransferData> searchInvestorData(PagedRequest<ExternalAssetOwnerSearchRequest> request);
+}
+```
+
+The shipped implementation is a one-line forwarder to the service layer:
+
+```java
+// fineract-investor/.../api/search/ExternalAssetOwnersSearchApiDelegate.java
+@Component
+@RequiredArgsConstructor
+public class ExternalAssetOwnersSearchApiDelegate implements ExternalAssetOwnersSearchApi {
+
+    private final ExternalAssetOwnerSearchService externalAssetOwnerSearchService;
+
+    @Override
+    public Page<ExternalTransferData> searchInvestorData(PagedRequest<ExternalAssetOwnerSearchRequest> request) {
+        return externalAssetOwnerSearchService.searchInvestorData(request);
+    }
+}
+```
+
+The seam exists so a downstream distribution can substitute its own `ExternalAssetOwnersSearchApi` bean (for example to route the query through Elasticsearch) without rewriting the resource class. The investor module's default implementation goes straight to JPA.
+
+## Service layer
+
+```java
+// fineract-investor/.../service/search/ExternalAssetOwnerSearchService.java
+@Component
+@Transactional(readOnly = true)
+@RequiredArgsConstructor
+public class ExternalAssetOwnerSearchService {
+
+    private final SearchingExternalAssetOwnerRepository externalAssetOwnerRepository;
+    private final ExternalAssetOwnerSearchDataMapper externalAssetOwnerSearchDataMapper;
+
+    public Page<ExternalTransferData> searchInvestorData(
+            PagedRequest<ExternalAssetOwnerSearchRequest> searchRequest) {
+        validateTextSearchRequest(searchRequest);
+        return executeSearch(searchRequest);
+    }
+
+    private void validateTextSearchRequest(PagedRequest<ExternalAssetOwnerSearchRequest> searchRequest) {
+        Objects.requireNonNull(searchRequest, "searchRequest must not be null");
+    }
+
+    private Page<ExternalTransferData> executeSearch(PagedRequest<ExternalAssetOwnerSearchRequest> searchRequest) {
+        return externalAssetOwnerRepository.searchInvestorData(searchRequest)
+            .map(externalAssetOwnerSearchDataMapper::map);
+    }
+}
+```
+
+The service does three jobs:
+
+1. Open a read-only transaction (`@Transactional(readOnly = true)`).
+2. Defend against `null` envelopes.
+3. Call the repository and map every `SearchedExternalAssetOwner` projection to the API DTO `ExternalTransferData` via the MapStruct mapper.
+
+That last point matters: the database returns lean rows with no eager-loaded JPA proxies, and the mapper turns them into the rich nested DTO. There is no N+1 risk because the projection is filled in via a `cb.construct(…)` call inside the Criteria query.
+
+## Repository: Criteria query with bag-of-predicates
+
+The repository interface is intentionally tiny:
+
+```java
+// fineract-investor/.../domain/search/SearchingExternalAssetOwnerRepository.java
+public interface SearchingExternalAssetOwnerRepository {
+
+    Page<SearchedExternalAssetOwner> searchInvestorData(PagedRequest<ExternalAssetOwnerSearchRequest> searchRequest);
+}
+```
+
+The implementation is a hand-written Criteria query — it has to be, because the SELECT clause uses JPA's `cb.construct(...)` to project directly into a non-managed DTO with a long `@RequiredArgsConstructor`:
+
+```java
+// fineract-investor/.../domain/search/SearchingExternalAssetOwnerRepositoryImpl.java
+@Repository
+@RequiredArgsConstructor
+public class SearchingExternalAssetOwnerRepositoryImpl implements SearchingExternalAssetOwnerRepository {
+
+    @PersistenceContext private EntityManager entityManager;
+
+    private final CriteriaQueryFactory criteriaQueryFactory;
+
+    @Override
+    public Page<SearchedExternalAssetOwner> searchInvestorData(
+            PagedRequest<ExternalAssetOwnerSearchRequest> searchRequest) {
+        final ExternalAssetOwnerSearchRequest request = searchRequest.getRequest().get();
+        final Pageable pageable = searchRequest.toPageable();
+
+        CriteriaBuilder cb = entityManager.getCriteriaBuilder();
+        CriteriaQuery<SearchedExternalAssetOwner> query = cb.createQuery(SearchedExternalAssetOwner.class);
+
+        Root<ExternalAssetOwnerTransfer> root = query.from(ExternalAssetOwnerTransfer.class);
+        Path<ExternalAssetOwnerTransferDetails> details =
+            root.join("externalAssetOwnerTransferDetails", JoinType.LEFT);
+        Path<ExternalAssetOwner> owner = root.get("owner");
+        // …spec + orders + projection…
+    }
+}
+```
+
+A few things to notice:
+
+- The query is rooted on `ExternalAssetOwnerTransfer`, the central row of the model. The owner is reached by following the `owner` reference; the details snapshot is reached with a `LEFT JOIN` because a `PENDING`, `DECLINED` or `CANCELLED` row may not have a corresponding details record.
+- A `Specification<ExternalAssetOwnerTransfer>` is assembled with one predicate per non-null filter, and applied via `criteriaQueryFactory.applySpecificationToCriteria` — which keeps this query consistent with the rest of Fineract's pageable-spec wiring.
+- Sort defaults to `settlementDate DESC` if no sort is provided.
+
+### The predicate bag
+
+```java
+Specification<ExternalAssetOwnerTransfer> spec = (r, q, builder) -> {
+    Path<ExternalAssetOwner> o = r.get("owner");
+    List<Predicate> predicates = new ArrayList<>();
+
+    if (StringUtils.isNotBlank(request.getText())) {
+        String searchLikeValue = "%" + request.getText() + "%";
+        predicates.add(cb.or(
+            cb.like(r.get("externalId"), searchLikeValue),
+            cb.like(o.get("externalId"), searchLikeValue),
+            cb.like(r.get("externalLoanId"), searchLikeValue)));
+    }
+
+    if (request.getSubmittedFromDate() != null) {
+        predicates.add(cb.greaterThanOrEqualTo(r.get("settlementDate"), request.getSubmittedFromDate()));
+    }
+    if (request.getSubmittedToDate() != null) {
+        predicates.add(cb.lessThanOrEqualTo(r.get("settlementDate"), request.getSubmittedToDate()));
+    }
+
+    if (request.getEffectiveFromDate() != null) {
+        predicates.add(cb.greaterThanOrEqualTo(r.get("effectiveDateFrom"), request.getEffectiveFromDate()));
+    }
+    if (request.getEffectiveToDate() != null) {
+        predicates.add(cb.lessThanOrEqualTo(r.get("effectiveDateTo"), request.getEffectiveToDate()));
+    }
+
+    return cb.and(predicates.toArray(new Predicate[0]));
+};
+```
+
+Two things worth pointing out:
+
+- The text filter does a single `OR` across three ExternalId-typed columns. The like is applied to the converted column (`ExternalId` is persisted as a string), not to its `value` accessor.
+- `effectiveFromDate` filters by `effectiveDateFrom` and `effectiveToDate` filters by `effectiveDateTo`. They do **not** model "transfers effective at date X"; they model the bitemporal columns themselves. To get the actual point-in-time set you would normally call `effectiveFromDate ≤ X ≤ effectiveToDate`, but the API surfaces the raw column bounds so that clients can write "find transfers that became active in May" or "find transfers that expired between two dates" without server-side semantics getting in the way.
+
+### Projection
+
+The DTO is intentionally flat:
+
+```java
+// fineract-investor/.../domain/search/SearchedExternalAssetOwner.java
+@Getter
+@RequiredArgsConstructor
+public class SearchedExternalAssetOwner {
+
+    private final Long transferId;
+    private final Long loanId;
+    private final ExternalId externalLoanId;
+
+    private final ExternalId owner;
+    private final ExternalId transferExternalId;
+    private final ExternalId transferExternalGroupId;
+
+    private final ExternalTransferStatus status;
+    private final ExternalTransferSubStatus subStatus;
+
+    private final String purchasePriceRatio;
+    private final LocalDate settlementDate;
+    private final LocalDate effectiveFrom;
+    private final LocalDate effectiveTo;
+
+    private final Long detailsId;
+    private final BigDecimal totalOutstanding;
+    private final BigDecimal principalOutstanding;
+    private final BigDecimal interestOutstanding;
+    private final BigDecimal feeOutstanding;
+    private final BigDecimal penaltyOutstanding;
+    private final BigDecimal totalOverpaid;
+}
+```
+
+The Criteria query selects each column in the same order as the constructor:
+
+```java
+query.select(cb.construct(SearchedExternalAssetOwner.class,
+    root.get("id"), root.get("loanId"), root.get("externalLoanId"),
+    owner.get("externalId"), root.get("externalId"), root.get("externalGroupId"),
+    root.get("status"), root.get("subStatus"),
+    root.get("purchasePriceRatio"), root.get("settlementDate"),
+    root.get("effectiveDateFrom"), root.get("effectiveDateTo"),
+    details.get("id"),
+    details.get("totalOutstanding"),
+    details.get("totalPrincipalOutstanding"),
+    details.get("totalInterestOutstanding"),
+    details.get("totalFeeChargesOutstanding"),
+    details.get("totalPenaltyChargesOutstanding"),
+    details.get("totalOverpaid")));
+```
+
+For pending or cancelled transfers (no details row), every detail column comes back `null`. The mapper exploits that to skip the nested `details` DTO entirely.
+
+### Page assembly
+
+The whole thing finishes through Fineract's shared `CriteriaQueryFactory`:
+
+```java
+List<Order> orders = criteriaQueryFactory.ordersFromPageable(pageable, cb, root,
+    () -> cb.desc(root.get("settlementDate")));
+query.orderBy(orders);
+
+// …projection…
+
+TypedQuery<SearchedExternalAssetOwner> queryToExecute = entityManager.createQuery(query);
+return criteriaQueryFactory.readPage(queryToExecute, ExternalAssetOwnerTransfer.class, pageable, spec);
+```
+
+`readPage` runs a separate `count(*)` query (using the same `spec`, with a fresh root) so the returned `Page` carries a correct `totalElements`. Sort columns sent via `pageable` win over the default `settlementDate DESC` fallback.
+
+## Mapping `SearchedExternalAssetOwner` → `ExternalTransferData`
+
+The mapper is a MapStruct interface — the implementation is generated at build time and lives next to the source as `…Impl.java`:
+
+```java
+// fineract-investor/.../service/search/mapper/ExternalAssetOwnerSearchDataMapper.java
+@Mapper(config = MapstructMapperConfig.class)
+public interface ExternalAssetOwnerSearchDataMapper {
+
+    @Mapping(target = "owner",              source = "source", qualifiedByName = "toOwner")
+    @Mapping(target = "loan",               source = "source", qualifiedByName = "toLoanExternalId")
+    @Mapping(target = "transferExternalId", source = "source", qualifiedByName = "toTransferExternalId")
+    @Mapping(target = "status",             source = "source", qualifiedByName = "toStatus")
+    @Mapping(target = "subStatus",          source = "source", qualifiedByName = "toSubStatus")
+    @Mapping(target = "details",            source = "source", qualifiedByName = "toDetails")
+    @Mapping(target = "previousOwner",      ignore = true)
+    ExternalTransferData map(SearchedExternalAssetOwner source);
+
+    @Named("toTransferExternalId")
+    default String toTransferExternalId(SearchedExternalAssetOwner source) {
+        return source.getTransferExternalId().getValue();
+    }
+
+    @Named("toLoanExternalId")
+    default ExternalTransferLoanData toLoanExternalId(SearchedExternalAssetOwner source) {
+        return new ExternalTransferLoanData(source.getLoanId(), source.getExternalLoanId().getValue());
+    }
+
+    @Named("toOwner")
+    default ExternalTransferOwnerData toOwner(SearchedExternalAssetOwner source) {
+        return new ExternalTransferOwnerData(source.getOwner().getValue());
+    }
+
+    @Named("toStatus") default ExternalTransferStatus toStatus(SearchedExternalAssetOwner s) { return s.getStatus(); }
+    @Named("toSubStatus") default ExternalTransferSubStatus toSubStatus(SearchedExternalAssetOwner s) { return s.getSubStatus(); }
+
+    @Named("toDetails")
+    default ExternalTransferDataDetails toDetails(SearchedExternalAssetOwner source) {
+        if (source.getDetailsId() == null) {
+            return null;
+        }
+        return new ExternalTransferDataDetails(
+            source.getDetailsId(),
+            source.getTotalOutstanding(),
+            source.getPrincipalOutstanding(),
+            source.getInterestOutstanding(),
+            source.getFeeOutstanding(),
+            source.getPenaltyOutstanding(),
+            source.getTotalOverpaid());
+    }
+}
+```
+
+Three details to note:
+
+- **`previousOwner` is ignored**. The search query does not project the previous owner because the column is needed mostly during settlement, not for browsing. If a client needs it they fetch the single transfer via `GET /transfers?transferExternalId=…`, which uses a different read path that exposes `previousOwner`.
+- **`details` returns `null` when there is no snapshot**. The mapper checks `detailsId` first (the not-null PK of the joined row) and only then builds the nested record.
+- The output type is the same `ExternalTransferData` that the list endpoint returns:
+
+```java
+// fineract-investor/.../data/ExternalTransferData.java
+@Data
+public class ExternalTransferData {
+    private Long transferId;
+    private ExternalTransferOwnerData owner;
+    private ExternalTransferOwnerData previousOwner;
+    private ExternalTransferLoanData  loan;
+    private ExternalTransferDataDetails details;
+    private String transferExternalId;
+    private String transferExternalGroupId;
+    private String purchasePriceRatio;
+    private LocalDate settlementDate;
+    private ExternalTransferStatus status;
+    private ExternalTransferSubStatus subStatus;
+    private LocalDate effectiveFrom;
+    private LocalDate effectiveTo;
+}
+```
+
+## Flow summary
+
+```mermaid
+flowchart TB
+    C[Client] -->|POST /v1/external-asset-owners/search<br/>PagedRequest&lt;ExternalAssetOwnerSearchRequest&gt;| R[ExternalAssetOwnersApiResource]
+    R --> D[ExternalAssetOwnersSearchApiDelegate]
+    D --> S[ExternalAssetOwnerSearchService]
+    S --> Repo[SearchingExternalAssetOwnerRepositoryImpl]
+    Repo -->|cb.construct| Proj[SearchedExternalAssetOwner DTO]
+    Proj --> M[ExternalAssetOwnerSearchDataMapper]
+    M -->|ExternalTransferData per row| S
+    S -->|Page&lt;ExternalTransferData&gt;| R
+    R --> C
+```
+
+## Reusing the same `ExternalTransferData` for list endpoints
+
+The same DTO surface also serves the more direct list endpoints on the same resource:
+
+```java
+// fineract-investor/.../api/ExternalAssetOwnersApiResource.java
+@GET
+@Path("/transfers")
+public Page<ExternalTransferData> getTransfers(
+        @QueryParam("transferExternalId") final String transferExternalId,
+        @QueryParam("loanId") final Long loanId,
+        @QueryParam("loanExternalId") final String loanExternalId,
+        @QueryParam("offset") final Integer offset,
+        @QueryParam("limit") final Integer limit) {
+    platformUserRightsContext.isAuthenticated();
+    return externalAssetOwnersReadService.retrieveTransferData(loanId, loanExternalId, transferExternalId, offset, limit);
+}
+
+@GET
+@Path("/transfers/active-transfer")
+public ExternalTransferData getActiveTransfer(
+        @QueryParam("transferExternalId") final String transferExternalId,
+        @QueryParam("loanId") final Long loanId,
+        @QueryParam("loanExternalId") final String loanExternalId) {
+    platformUserRightsContext.isAuthenticated();
+    return externalAssetOwnersReadService.retrieveActiveTransferData(loanId, loanExternalId, transferExternalId);
+}
+```
+
+So a client building a UI can hit `/search` for free-form filtering with paging and the simpler `/transfers` for "give me the transfer with this external id" — the same `ExternalTransferData` lands in both.
+
+The journal-entry read APIs are siblings of the search:
+
+```java
+@GET @Path("/transfers/{transferId}/journal-entries")
+public ExternalOwnerTransferJournalEntryData getJournalEntriesOfTransfer(...);
+
+@GET @Path("/owners/external-id/{ownerExternalId}/journal-entries")
+public ExternalOwnerJournalEntryData getJournalEntriesOfOwner(...);
+```
+
+Both are powered by the `m_external_asset_owner_journal_entry_mapping` and `m_external_asset_owner_transfer_journal_entry_mapping` bridge tables described in [Investor COB & accounting](/investor/investor-cob-and-accounting).
+
+## The `internal/` package
+
+The investor module includes a marker class for an as-yet-unused internal API surface:
+
+```java
+// fineract-investor/.../internal/InternalAPIForTesting.java
+package org.apache.fineract.investor.internal;
+
+public class InternalAPIForTesting {}
+```
+
+There is no annotation, no JAX-RS path, no Spring stereotype — the class is **intentionally empty**. It exists so that:
+
+- Other internal-only test fixtures in `fineract-investor` can be added under a stable package name (`org.apache.fineract.investor.internal`) without later having to refactor consumers.
+- The package is materially present at build time, which keeps Gradle module-detection happy when no concrete internal endpoint has been written yet.
+
+Other Fineract modules expose richer internal APIs (see [Internal Loan Information API](/api/internal-loan-information), for example), but the investor module has not needed one yet. When tenant-specific internal endpoints are added (for example to force-resolve an ownership state in tests) this is where they will land.
+
+## Cross-references
+
+<CardGroup cols={2}>
+<Card title="External asset owners & transfers" icon="user-tie" href="/investor/external-asset-owners">
+    The entity model that `SearchedExternalAssetOwner` projects from, including the `effective_date_from` / `effective_date_to` bitemporal columns.
+</Card>
+<Card title="Investor COB & accounting" icon="calculator" href="/investor/investor-cob-and-accounting">
+    Where the `details` snapshot is populated; the search endpoint surfaces those exact same columns.
+</Card>
+<Card title="External Asset Owners API" icon="plug" href="/api/external-asset-owners">
+    REST reference for `POST /search`, `GET /transfers`, `GET /transfers/active-transfer` and the two journal-entry read endpoints.
+</Card>
+<Card title="API conventions & pagination" icon="bars-staggered" href="/api/conventions-and-pagination">
+    How `PagedRequest<T>` envelopes are deserialised and the standard `Page<T>` response shape.
+</Card>
+</CardGroup>

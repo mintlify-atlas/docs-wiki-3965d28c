@@ -1,0 +1,239 @@
+---
+title: "Amazon S3 client wiring & ClientCustomizer SPI"
+sidebarTitle: "S3 client"
+description: "AmazonS3Config builds a single AWS SDK v2 S3Client behind AmazonS3ConfigCondition, with LocalstackS3ClientCustomizer overriding the endpoint in the test profile."
+---
+
+`infrastructure/s3/` is a small Spring configuration package that produces a **single application-wide `software.amazon.awssdk.services.s3.S3Client` bean**. It is the foundation for two distinct features:
+
+- **Datatable report export to S3** — `S3DatatableReportExportServiceImpl` (in `infrastructure/dataqueries/service/export/`) consumes the bean to upload CSV exports.
+- **Content store on S3** — `S3ContentStoreService` (in `fineract-document`) consumes the same bean to store document attachments under `fineract.content.s3.bucket-name`. See [Content store & S3](/documents/content-store-and-s3) for the document-side detail.
+
+The wiring uses AWS SDK v2 (`software.amazon.awssdk:s3`), follows the **default credential provider chain** (`DefaultCredentialsProvider.create()`), and applies the **default region provider chain** — so on EC2/EKS the bean reads from IMDS automatically, while in local dev the standard `AWS_*` environment variables suffice.
+
+## File inventory
+
+```
+infrastructure/s3/
+├── AmazonS3Config.java                    @Configuration — produces the S3Client bean
+├── AmazonS3ConfigCondition.java           PropertiesCondition — gates the @Configuration
+├── S3ClientCustomizer.java                SPI: customize(S3ClientBuilder)
+└── LocalstackS3ClientCustomizer.java      Spring profile "test" — overrides endpoint
+```
+
+There are exactly four classes; the package has no entities, repositories, services, or API resources.
+
+## `AmazonS3Config`
+
+```java
+// infrastructure/s3/AmazonS3Config.java
+@Configuration
+@Conditional(AmazonS3ConfigCondition.class)
+public class AmazonS3Config {
+
+    @Bean
+    public DefaultCredentialsProvider awsCredentialsProvider() {
+        return DefaultCredentialsProvider.create();
+    }
+
+    @Bean
+    public AwsRegionProvider awsRegionProvider() {
+        return DefaultAwsRegionProviderChain.builder().build();
+    }
+
+    @Bean("s3Client")
+    public S3Client s3Client(DefaultCredentialsProvider awsCredentialsProvider,
+            AwsRegionProvider awsRegionProvider,
+            List<S3ClientCustomizer> customizers) {
+        S3ClientBuilder builder = S3Client.builder()
+                .credentialsProvider(awsCredentialsProvider)
+                .region(awsRegionProvider.getRegion());
+        customizers.forEach(customizer -> customizer.customize(builder));
+        return builder.build();
+    }
+
+    @Bean
+    @ConditionalOnBean(S3Client.class)
+    public S3DatatableReportExportServiceImpl s3DatatableReportExportServiceImpl(
+            ReadReportingService reportServiceImpl,
+            ConfigurationDomainService configurationDomainService,
+            S3Client s3Client,
+            FineractProperties fineractProperties) {
+        return new S3DatatableReportExportServiceImpl(
+                reportServiceImpl, configurationDomainService, s3Client, fineractProperties);
+    }
+}
+```
+
+Key points:
+
+- **Single `S3Client`**. Both export and content-store services receive the same bean. AWS recommends one client per JVM because clients hold connection pools.
+- **Default chains**. `DefaultCredentialsProvider.create()` walks the standard fall-through (environment, system properties, web identity token, profile, container, IMDS). `DefaultAwsRegionProviderChain` walks `AWS_REGION` → profile → IMDS.
+- **`List<S3ClientCustomizer>` injection**. Every Spring bean implementing the SPI gets a chance to mutate the builder. This is how `LocalstackS3ClientCustomizer` switches the endpoint for tests without conditional builder logic in this class.
+- **`s3DatatableReportExportServiceImpl`** is co-located here rather than in `dataqueries/` because the export service is **optional** — it only exists when an `S3Client` has been built.
+
+## `AmazonS3ConfigCondition`
+
+```java
+// infrastructure/s3/AmazonS3ConfigCondition.java
+public class AmazonS3ConfigCondition extends PropertiesCondition {
+
+    @Override
+    protected boolean matches(FineractProperties properties) {
+        FineractProperties.FineractExportS3Properties s3 =
+                properties.getReport().getExport().getS3();
+        return s3.getEnabled()
+                && StringUtils.isNotBlank(s3.getBucketName())
+                && isAwsCredentialValid();
+    }
+
+    private boolean isAwsCredentialValid() {
+        try {
+            // The credentials provider is intentionally not closed here since Spring will close it at the
+            // context closure event
+            DefaultCredentialsProvider.create().resolveCredentials();
+            DefaultAwsRegionProviderChain.builder().build().getRegion();
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+}
+```
+
+Three predicates must all be true:
+
+1. `fineract.report.export.s3.enabled = true` — explicit opt-in.
+2. `fineract.report.export.s3.bucket-name` is set.
+3. AWS credentials *and* a region can be resolved from the default chains. If either throws, the condition silently returns `false` and `AmazonS3Config` is not instantiated — meaning the document-side `S3ContentStoreService` will also fail to start (no `S3Client` bean to inject).
+
+This last predicate is why **standing up Fineract with content-store-on-S3 also requires the report-export property to be flipped on** — otherwise the bean never gets built. Operators running content-store-only deployments still need to set `fineract.report.export.s3.enabled=true` and supply a `bucket-name` even if no report exports run.
+
+The `FineractExportS3Properties` POJO is dead simple:
+
+```java
+// fineract-core/.../infrastructure/core/config/FineractProperties.java
+@Getter @Setter
+public static class FineractExportS3Properties {
+    private String bucketName;
+    private Boolean enabled;
+}
+```
+
+mapped from:
+
+```properties
+fineract.report.export.s3.enabled=true
+fineract.report.export.s3.bucket-name=fineract-reports-prod
+```
+
+## `S3ClientCustomizer` SPI
+
+```java
+// infrastructure/s3/S3ClientCustomizer.java
+public interface S3ClientCustomizer {
+    void customize(S3ClientBuilder builder);
+}
+```
+
+A trivial Spring SPI. Implementations are picked up automatically because `AmazonS3Config` injects `List<S3ClientCustomizer>`. Possible customizations include endpoint overrides, path-style addressing, HTTP-client tuning, or custom signers.
+
+## `LocalstackS3ClientCustomizer`
+
+```java
+// infrastructure/s3/LocalstackS3ClientCustomizer.java
+@Component
+@RequiredArgsConstructor
+@Profile(FineractProfiles.TEST)
+public class LocalstackS3ClientCustomizer implements S3ClientCustomizer {
+
+    private final Environment environment;
+
+    @Override
+    public void customize(S3ClientBuilder builder) {
+        String env = environment.getProperty("AWS_ENDPOINT_URL", "");
+        if (StringUtil.isNotBlank(env)) {
+            builder.endpointOverride(URI.create(env)).forcePathStyle(true);
+        }
+    }
+}
+```
+
+Only active in the `test` Spring profile (`FineractProfiles.TEST`). When `AWS_ENDPOINT_URL` is set (the standard env-var [LocalStack](https://docs.localstack.cloud/) emits in compose/docker setups), the customizer:
+
+- Overrides the endpoint to point at LocalStack.
+- Forces **path-style addressing** (`https://localhost:4566/bucket/key`) which is required by LocalStack because virtual-host-style buckets would resolve to `bucket.localhost`.
+
+Production profiles do not pick this bean up — there is no risk of an env var accidentally redirecting prod traffic.
+
+## How it all fits together
+
+```mermaid
+flowchart TB
+    Props["fineract.report.export.s3.enabled=true<br/>+ bucket-name set<br/>+ creds + region resolvable"]
+    Cond["AmazonS3ConfigCondition"]
+    Cfg["@Configuration AmazonS3Config"]
+    Creds["DefaultCredentialsProvider"]
+    Region["DefaultAwsRegionProviderChain"]
+    Customs["List of S3ClientCustomizer beans"]
+    Client["S3Client bean (singleton)"]
+    Export["S3DatatableReportExportServiceImpl"]
+    Content["S3ContentStoreService<br/>(fineract-document)"]
+    Localstack["LocalstackS3ClientCustomizer<br/>(profile=test)"]
+
+    Props --> Cond
+    Cond -- matches --> Cfg
+    Cfg --> Creds
+    Cfg --> Region
+    Cfg --> Customs
+    Localstack -.implements.-> Customs
+    Creds --> Client
+    Region --> Client
+    Customs --> Client
+    Client --> Export
+    Client --> Content
+```
+
+## When the bean is absent
+
+If `AmazonS3ConfigCondition` returns `false`, neither `S3Client` nor `S3DatatableReportExportServiceImpl` is registered. Consequences:
+
+- `DatatableExportFactoryImpl` falls back to local-filesystem export.
+- `S3ContentStoreService` (which is `@ConditionalOnProperty(name = "fineract.content.s3.enabled", havingValue = "true")`) will fail to start because its `S3Client` dependency is missing — *unless* `fineract.content.s3.enabled=false`, in which case the local filesystem content store is used.
+- No log warning is emitted; the absence of S3 is silent.
+
+To verify at runtime, check actuator `/actuator/beans` for `s3Client`.
+
+## Operator checklist
+
+<Steps>
+<Step title="Enable export and set bucket">
+Set `fineract.report.export.s3.enabled=true` and `fineract.report.export.s3.bucket-name=<bucket>`. Required even if you only want S3 *content store* — see the condition logic above.
+</Step>
+<Step title="Grant the IAM role">
+The pod/instance role must have `s3:PutObject` and `s3:DeleteObject` on the bucket. For content store also grant `s3:GetObject`. Use a bucket policy or a role policy.
+</Step>
+<Step title="Configure region & creds">
+The default chains expect `AWS_REGION`, `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (or web identity token / IMDS). If `isAwsCredentialValid()` returns `false`, the bean silently does not load.
+</Step>
+<Step title="For tests, point at LocalStack">
+Run with `-Dspring.profiles.active=test` and `AWS_ENDPOINT_URL=http://localstack:4566`. `LocalstackS3ClientCustomizer` will redirect the client and force path-style addressing.
+</Step>
+<Step title="Verify with a sample export">
+Call `POST /v1/runreports/{name}?exportS3=true&...` (handled by `DatatableExportFactoryImpl`) and confirm the object lands in the bucket under the prefix from `ConfigurationDomainService.retrieveReportExportS3FolderName()`.
+</Step>
+</Steps>
+
+## Consumers
+
+- `infrastructure/dataqueries/service/export/S3DatatableReportExportServiceImpl` — uploads CSV report exports via `s3Client.putObject(...)`. Folder prefix from `c_configuration.report-export-s3-folder-name`.
+- `fineract-document/.../infrastructure/contentstore/service/S3ContentStoreService` — `@ConditionalOnProperty("fineract.content.s3.enabled")`, uses the same bean for document upload/download/delete. Bucket comes from `fineract.content.s3.bucket-name`.
+
+The two consumers share the *client* but read **different** bucket properties. Nothing in `infrastructure/s3/` enforces that they are the same bucket — operators usually use one bucket for both.
+
+## See also
+
+- [Content store & S3](/documents/content-store-and-s3) — the document-side consumer.
+- [Data queries & datatables](/infrastructure/data-queries-and-datatables) — datatable export pipeline.
+- [Global configuration](/infrastructure/global-configuration) — `c_configuration` rows like `report-export-s3-folder-name`.
+- [Boot & Spring config](/core/boot-and-spring-config) — `FineractProperties` binding mechanism.

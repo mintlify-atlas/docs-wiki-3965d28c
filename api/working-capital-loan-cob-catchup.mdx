@@ -1,0 +1,95 @@
+---
+title: "Working Capital Loan COB catch‑up API"
+sidebarTitle: "WCL COB catch‑up"
+description: "Trigger and inspect the Apache Fineract Working Capital Loan Close‑of‑Business catch‑up job that replays COB from the oldest unprocessed loan."
+---
+
+The Working Capital Loan **COB catch‑up** API is the operator escape hatch when overnight processing has fallen behind: it iterates the working‑capital‑loan COB job from the oldest unprocessed loan up to the current COB business date. It lives on `/v1/working-capital-loans` (yes — the same root path as the WCL account resource, just with different sub‑paths) and is served by `WorkingCapitalLoanCOBCatchUpApiResource` in `fineract-provider`'s `cob/api` package. The implementation delegates to `WorkingCapitalLoanCOBCatchUpServiceImpl` and the shared `COBCatchUpExecutorHelper`.
+
+For the underlying COB pipeline see [WCL COB business steps](/wcl/cob-business-steps) and the cross‑module [COB overview](/cob/overview).
+
+## Catch‑up sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Ops
+    participant API as WorkingCapitalLoanCOBCatchUpApiResource
+    participant Svc as WorkingCapitalLoanCOBCatchUpServiceImpl
+    participant H as COBCatchUpExecutorHelper
+    participant Job as WC_LOAN_COB job
+    Ops->>API: GET /v1/working-capital-loans/oldest-cob-closed
+    API->>Svc: getOldestCOBProcessedLoan
+    Svc-->>Ops: { cobBusinessDate, cobOldestProcessedLoanId }
+    Ops->>API: POST /v1/working-capital-loans/catch-up
+    API->>H: executeLoanCOBCatchUp(svc)
+    H->>Job: replay day‑by‑day to today
+    Job-->>Ops: 202 Accepted
+    Ops->>API: GET /v1/working-capital-loans/is-catch-up-running
+    API-->>Ops: { isRunning: true, currentExecutionDate: ... }
+```
+
+## Source
+
+| File | Lines | Notes |
+| :--- | :---: | :--- |
+| `fineract-provider/src/main/java/org/apache/fineract/cob/api/WorkingCapitalLoanCOBCatchUpApiResource.java` | 78 | JAX‑RS resource. |
+| `COBCatchUpService` (interface), `WorkingCapitalLoanCOBCatchUpServiceImpl` | n/a | Catch‑up state + execute. |
+| `COBCatchUpExecutorHelper` | n/a | Common helper for both standard loan + WCL catch‑ups. |
+| `JobName.LOAN_COB` | n/a | The catch‑up driver uses the loan‑COB job semantics. |
+
+Tag: `Working Capital Loan COB Catch Up`. No `@Operation` permission name is set — production deployments wire authentication via the standard filter chain. The service bean is `Optional<>`: if the catch‑up service is disabled it throws `JobIsNotFoundOrNotEnabledException`.
+
+## Endpoints
+
+| Method | Path | Operation summary | Notes |
+| :--- | :--- | :--- | :--- |
+| GET | `/v1/working-capital-loans/oldest-cob-closed` | Retrieves the oldest COB processed Working Capital Loan | Returns `OldestCOBProcessedLoanDTO` with `cobBusinessDate` and `cobOldestProcessedLoanId`. |
+| POST | `/v1/working-capital-loans/catch-up` | Executes Working Capital Loan COB Catch Up | Replays the WC loan COB job day‑by‑day from oldest loan to current COB business date. |
+| GET | `/v1/working-capital-loans/is-catch-up-running` | Retrieves whether Working Capital Loan COB catch up is running | Returns `IsCatchUpRunningDTO { isRunning, currentExecutionDate }`. |
+
+### Status codes for POST `/catch-up`
+
+The catch‑up `POST` returns a JAX‑RS `Response` constructed by `COBCatchUpExecutorHelper#executeLoanCOBCatchUp`:
+
+| Code | Meaning |
+| :--- | :--- |
+| 200 | All loans are already up to date — nothing to do. |
+| 202 | Catch‑up has been started in the background. |
+| 400 | Catch‑up is already running. |
+| 404 / 500 | `JobIsNotFoundOrNotEnabledException` if the WCL catch‑up service bean is absent. |
+
+### GET `/oldest-cob-closed` response
+
+```json
+{
+  "cobBusinessDate": "2024-12-01",
+  "cobOldestProcessedLoanId": 87
+}
+```
+
+### GET `/is-catch-up-running` response
+
+```json
+{
+  "isRunning": true,
+  "currentExecutionDate": "2024-12-03"
+}
+```
+
+When the catch‑up service is not enabled the resource returns the safe default `{ "isRunning": false, "currentExecutionDate": null }` instead of throwing.
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | Catch‑up already running (`POST /catch-up`). |
+| 401 / 403 | Authentication / authorisation failure from the filter chain. |
+| 404 | `JobIsNotFoundOrNotEnabledException` — the WCL catch‑up service is not enabled in this deployment. |
+
+## Related
+
+- [WCL accounts](/api/working-capital-loan)
+- [WCL COB business steps](/wcl/cob-business-steps)
+- [Loan COB catch‑up sibling resource](/api/loan-cob-catchup) (basic loan equivalent)
+- [COB overview](/cob/overview)

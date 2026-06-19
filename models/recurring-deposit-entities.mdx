@@ -1,0 +1,263 @@
+---
+title: "RecurringDepositProduct, account and mandatory schedule"
+sidebarTitle: "Recurring Deposits"
+description: "Persistent model for recurring-deposit products and accounts: embedded recurring detail, per-account row and mandatory savings schedule installments."
+---
+
+Recurring deposit (RD) products extend fixed-deposit products with an extra "recurring" row that
+holds the mandatory-deposit flag and withdrawal policy, while RD accounts add an installment schedule
+in `m_mandatory_savings_schedule`. Like savings and fixed deposits, RD reuses the savings tables via
+JPA single-table inheritance: `RecurringDepositProduct` is stored in `m_savings_product` keyed on
+`deposit_type_enum = 300` and `RecurringDepositAccount` is stored in `m_savings_account` keyed on
+the same discriminator. This page covers the RD-specific satellite tables.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_savings_product ||--o| m_deposit_product_recurring_detail : "savings_product_id"
+    m_savings_product ||--o| m_deposit_product_term_and_preclosure : "savings_product_id"
+    m_savings_account ||--o| m_deposit_account_recurring_detail : "savings_account_id"
+    m_savings_account ||--o| m_deposit_account_term_and_preclosure : "savings_account_id"
+    m_savings_account ||--o{ m_mandatory_savings_schedule : "savings_account_id"
+    m_savings_account ||--o| m_savings_account_interest_rate_chart : "savings_account_id"
+```
+
+## `RecurringDepositProduct` — `m_savings_product` (`deposit_type_enum = 300`)
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/RecurringDepositProduct.java`
+- Class hierarchy: `RecurringDepositProduct → FixedDepositProduct → SavingsProduct`
+- `@DiscriminatorValue("300")` — adds no columns of its own to `m_savings_product`.
+- Inherits the term/pre-closure satellite (`m_deposit_product_term_and_preclosure`) and the interest
+  chart link table (`m_deposit_product_interest_rate_chart`) from `FixedDepositProduct`. See
+  [fixed deposit entities](/models/fixed-deposit-entities) for those tables.
+
+### Subclass-specific relations
+
+| Mapping | Target | Join | Notes |
+| --- | --- | --- | --- |
+| `@OneToOne(mappedBy = "product", cascade = ALL)` `recurringDetail` | `DepositProductRecurringDetail` | `m_deposit_product_recurring_detail.savings_product_id` | The RD-only satellite |
+
+## `DepositProductRecurringDetail` — `m_deposit_product_recurring_detail`
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositProductRecurringDetail.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Embeds `DepositRecurringDetail` for the three behaviour flags.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | PK | `BIGINT` | NO | Auto-increment |
+| `savings_product_id` | `product` → `RecurringDepositProduct` | `BIGINT` | NO | FK |
+| `is_mandatory` | `recurringDetail.isMandatoryDeposit` | `BOOLEAN` | NO | Default `true` in DDL |
+| `allow_withdrawal` | `recurringDetail.allowWithdrawal` | `BOOLEAN` | NO | Default `false` |
+| `adjust_advance_towards_future_payments` | `recurringDetail.adjustAdvanceTowardsFuturePayments` | `BOOLEAN` | NO | Default `true` |
+
+## `DepositRecurringDetail` — embeddable
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositRecurringDetail.java`
+- `@Embeddable` — embedded in both `DepositProductRecurringDetail` (product side) and
+  `DepositAccountRecurringDetail` (account side), so the same three columns appear in both tables.
+
+| Column | Field |
+| --- | --- |
+| `is_mandatory` | `isMandatoryDeposit` |
+| `allow_withdrawal` | `allowWithdrawal` |
+| `adjust_advance_towards_future_payments` | `adjustAdvanceTowardsFuturePayments` |
+
+When an RD account is submitted the embeddable's `copy()` propagates the product flags onto the
+account-side `m_deposit_account_recurring_detail` row.
+
+## `RecurringDepositAccount` — `m_savings_account` (`deposit_type_enum = 300`)
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/domain/RecurringDepositAccount.java`
+- `@DiscriminatorValue("300")` — adds no columns of its own to `m_savings_account`.
+- Extends `SavingsAccount` **directly** (not `FixedDepositAccount`) despite the product hierarchy.
+
+### Subclass-specific relations
+
+| Mapping | Target | Join | Notes |
+| --- | --- | --- | --- |
+| `@OneToOne(mappedBy = "account", cascade = ALL)` `accountTermAndPreClosure` | `DepositAccountTermAndPreClosure` | `m_deposit_account_term_and_preclosure.savings_account_id` | Same satellite used by Fixed Deposits |
+| `@OneToOne(mappedBy = "account", cascade = ALL)` `recurringDetail` | `DepositAccountRecurringDetail` | `m_deposit_account_recurring_detail.savings_account_id` | RD-only |
+| `@OneToOne(fetch = LAZY, cascade = ALL, mappedBy = "account")` `chart` | `DepositAccountInterestRateChart` | `m_savings_account_interest_rate_chart.savings_account_id` | Same satellite as FD |
+| `@OrderBy("installmentNumber, id")` `@OneToMany(cascade = ALL, mappedBy = "account", orphanRemoval = true, fetch = LAZY)` `depositScheduleInstallments` | `List<RecurringDepositScheduleInstallment>` | `m_mandatory_savings_schedule.savings_account_id` | Sorted installment list |
+
+## `DepositAccountRecurringDetail` — `m_deposit_account_recurring_detail`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositAccountRecurringDetail.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Owning side of the `@OneToOne` with `SavingsAccount` (column `savings_account_id`).
+- Embeds `DepositRecurringDetail` for the three behaviour flags.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | PK | `BIGINT` | NO | Auto-increment |
+| `savings_account_id` | `account` → `SavingsAccount` | `BIGINT` | NO | FK |
+| `mandatory_recommended_deposit_amount` | `mandatoryRecommendedDepositAmount` | `DECIMAL(19,6)` | YES | Amount per installment |
+| `total_overdue_amount` | `totalOverdueAmount` | `DECIMAL(19,6)` | YES | Recomputed by overdue job |
+| `is_calendar_inherited` | `isCalendarInherited` | `BOOLEAN` | NO | Default `false`; true when group calendar drives the schedule |
+| `no_of_overdue_installments` | `noOfOverdueInstallments` | `INT` | YES | Recomputed by overdue job; default `0` in entity |
+| `is_mandatory` | `recurringDetail.isMandatoryDeposit` | `BOOLEAN` | NO | Embedded |
+| `allow_withdrawal` | `recurringDetail.allowWithdrawal` | `BOOLEAN` | NO | Embedded |
+| `adjust_advance_towards_future_payments` | `recurringDetail.adjustAdvanceTowardsFuturePayments` | `BOOLEAN` | NO | Embedded |
+
+The `total_overdue_amount` and `no_of_overdue_installments` columns are denormalized aggregates kept
+in sync by `UpdateOverdueDepositsBusinessStep` and the overdue-deposit COB job.
+
+## `RecurringDepositScheduleInstallment` — `m_mandatory_savings_schedule`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/domain/RecurringDepositScheduleInstallment.java`
+- Extends `AbstractAuditableWithUTCDateTimeCustom<Long>` — inherits `createdby_id`, `created_on_utc`,
+  `lastmodifiedby_id`, `lastmodified_on_utc`.
+- `@ManyToOne(optional = false)` to `RecurringDepositAccount` via `savings_account_id` — note the FK
+  type is `RecurringDepositAccount` even though the column points at `m_savings_account.id`.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | PK | `BIGINT` | NO | Auto-increment |
+| `savings_account_id` | `account` | `BIGINT` | NO | FK; index `FKMSS0000000001` |
+| `installment` | `installmentNumber` | `SMALLINT` | NO | Sequential per account |
+| `fromdate` | `fromDate` | `DATE` | YES | Start of installment window |
+| `duedate` | `dueDate` | `DATE` | NO | |
+| `deposit_amount` | `depositAmount` | `DECIMAL(19,6)` | YES | Expected amount |
+| `deposit_amount_completed_derived` | `depositAmountCompleted` | `DECIMAL(19,6)` | YES | Cumulative paid |
+| `total_paid_in_advance_derived` | `totalPaidInAdvance` | `DECIMAL(19,6)` | YES | Recomputed by overdue job |
+| `total_paid_late_derived` | `totalPaidLate` | `DECIMAL(19,6)` | YES | Recomputed by overdue job |
+| `completed_derived` | `obligationsMet` | `BOOLEAN` | NO | Set true when the installment is fully paid |
+| `obligations_met_on_date` | `obligationsMetOnDate` | `DATE` | YES | Date `completed_derived` flipped to true |
+| `created_date` | `createdDateToRemove` | `DATETIME` | YES | **Deprecated** — kept for migration; superseded by audit `created_on_utc` |
+| `lastmodified_date` | `lastModifiedDateToRemove` | `DATETIME` | YES | **Deprecated** — kept for migration; superseded by `lastmodified_on_utc` |
+
+The `*_derived` columns are written by the schedule-update path on transaction posting; reading
+them is cheaper than re-summing the transaction history per installment.
+
+## Inheritance map
+
+Unlike the product hierarchy, the account hierarchy is **not** parallel — it is intentionally
+"shallow" for recurring deposits:
+
+| Side | Hierarchy |
+| --- | --- |
+| Product | `RecurringDepositProduct → FixedDepositProduct → SavingsProduct` |
+| Account | `RecurringDepositAccount → SavingsAccount` (skips `FixedDepositAccount`) |
+
+This is why `RecurringDepositAccount` re-declares its own `accountTermAndPreClosure` and `chart`
+relations even though `FixedDepositAccount` already declared them on the FD subtype — the RD account
+class does not inherit those JPA mappings. The underlying tables
+(`m_deposit_account_term_and_preclosure`, `m_savings_account_interest_rate_chart`) are however the
+same, with rows distinguished only by the `deposit_type_enum` discriminator of the parent
+`m_savings_account` row.
+
+## Reused tables from Fixed Deposits
+
+RD accounts share these satellites with Fixed Deposits — see
+[fixed deposit entities](/models/fixed-deposit-entities) for full column lists:
+
+- **`m_deposit_account_term_and_preclosure`** — stores the per-account term, pre-closure and maturity
+  metadata, including `transfer_to_savings_account_id` for `TRANSFER_TO_SAVINGS` closure.
+- **`m_savings_account_interest_rate_chart`** + **`m_savings_account_interest_rate_slab`** +
+  **`m_savings_interest_incentives`** — per-account copy of the product chart.
+
+## Enums
+
+RD-specific tables only carry boolean flags and numeric columns; the term and closure columns reuse
+the FD enums:
+
+- `SavingsPeriodFrequencyType` — `min/max/in_multiples_of_deposit_term_type_enum`,
+  `deposit_period_frequency_enum`, `lockin_period_frequency_enum`. See
+  [savings products](/models/savings-product-entities#enums).
+- `PreClosurePenalInterestOnType` — `pre_closure_penal_interest_on_enum`. See
+  [fixed deposits](/models/fixed-deposit-entities#enums-specific-to-fixed-deposits).
+- `DepositAccountOnClosureType` — `on_account_closure_enum`. See
+  [fixed deposits](/models/fixed-deposit-entities#enums-specific-to-fixed-deposits).
+
+## Lifecycle and derived columns
+
+### Schedule generation
+
+`RecurringDepositAccount.generateSchedule(PeriodFrequencyType, recurringEvery, Calendar)` is the
+entry point for filling `m_mandatory_savings_schedule`. It walks the calendar from
+`expected_firstdepositon_date` (held in `m_deposit_account_term_and_preclosure`) through the deposit
+period and produces one `RecurringDepositScheduleInstallment` per period. Each row's `deposit_amount`
+column starts as a copy of `m_deposit_account_recurring_detail.mandatory_recommended_deposit_amount`.
+
+When `is_calendar_inherited = true`, the underlying `Calendar` row (see
+[Calendar / Meeting entities](/models/calendar-and-meeting-entities)) is owned by the parent group
+and the RD account follows the same meeting frequency — so a change to the group calendar can be
+propagated into a fresh schedule.
+
+### Posting and the `*_derived` columns
+
+The four `_derived` columns are written from the savings transaction path, not by direct API calls:
+
+| Column | Source of truth |
+| --- | --- |
+| `deposit_amount_completed_derived` | Cumulative `m_savings_account_transaction` deposits allocated to the installment |
+| `total_paid_in_advance_derived` | Recomputed by the overdue-deposit COB job and on each deposit |
+| `total_paid_late_derived` | Recomputed by the overdue-deposit COB job and on each deposit |
+| `completed_derived` | Flipped to `true` and `obligations_met_on_date` set on the posting date when the cumulative paid amount reaches `deposit_amount` |
+
+`DepositAccountRecurringDetail.total_overdue_amount` and `no_of_overdue_installments` are the
+aggregate counterparts maintained on the parent row by the same job — they let UI / reports avoid
+scanning the schedule table.
+
+### Pre-closure and maturity
+
+RD accounts reuse the FD pre-closure path: `pre_closure_penal_*` columns on
+`m_deposit_account_term_and_preclosure` decide whether the early-closure penalty applies and on
+which interest interval (see `PreClosurePenalInterestOnType`). The `on_account_closure_enum` column
+also governs RD closure, with `TRANSFER_TO_SAVINGS` requiring `transfer_to_savings_account_id` and
+`REINVEST_PRINCIPAL_AND_INTEREST` / `REINVEST_PRINCIPAL_ONLY` driving the auto-rollover behaviour.
+
+## Indexes and constraints (DDL)
+
+From `fineract-provider/src/main/resources/db/changelog/tenant/parts/0001_initial_schema.xml`:
+
+- `m_mandatory_savings_schedule.savings_account_id` — FK index `FKMSS0000000001`,
+  FK constraint `FKMSS0000000001 → m_savings_account(id)`
+- `m_deposit_account_recurring_detail.savings_account_id` — `NOT NULL` (defined on entity);
+  default `0` in DDL
+- `m_deposit_product_recurring_detail.savings_product_id` — `NOT NULL`; default `0` in DDL
+
+## Common queries
+
+The native query patterns used by the repository layer are useful when reading the schema directly:
+
+- All RD products: `SELECT * FROM m_savings_product WHERE deposit_type_enum = 300`
+- All RD accounts of a client: `SELECT * FROM m_savings_account WHERE client_id = ? AND deposit_type_enum = 300`
+- All un-met installments of an RD account, ordered as the entity sees them:
+  `SELECT * FROM m_mandatory_savings_schedule WHERE savings_account_id = ? AND completed_derived = false ORDER BY installment, id`
+- Overdue installments due as of a business date `?`:
+  `SELECT * FROM m_mandatory_savings_schedule WHERE savings_account_id = ? AND completed_derived = false AND duedate <= ?`
+
+The COB job `UpdateOverdueDepositsBusinessStep` is the writer that keeps
+`m_deposit_account_recurring_detail.total_overdue_amount` /
+`m_deposit_account_recurring_detail.no_of_overdue_installments` in sync with the last query above.
+
+## RD-specific behavioural notes
+
+- **Calendar linkage** — `is_calendar_inherited = true` couples the RD schedule to a group calendar
+  row. The schedule is regenerated when the calendar is updated through `CalendarWritePlatformService`.
+- **Advance payments** — when `adjust_advance_towards_future_payments = true`, an over-payment of
+  one installment is applied forward to subsequent rows by decrementing their effective due amount;
+  when `false`, advance amounts accumulate on `total_paid_in_advance_derived` without being applied
+  forward.
+- **Optional vs mandatory** — `is_mandatory = false` disables overdue tracking but still produces a
+  schedule for reporting.
+- **Maturity** — at maturity, the same `DepositAccountOnClosureType` enum as fixed deposits decides
+  whether to withdraw, transfer to a linked savings account, reinvest principal only or reinvest
+  principal plus interest.
+
+## Cross-references
+
+- **Behavior**: [Recurring Deposits](/savings/recurring-deposit),
+  [Fixed Deposits](/savings/fixed-deposit), [Savings Products](/savings/savings-products),
+  [Interest Rate Charts](/savings/interest-rate-charts)
+- **APIs**: [Recurring Deposit Products API](/api/recurring-deposit-products),
+  [Fixed Deposit Products API](/api/fixed-deposit-products),
+  [Savings Products API](/api/savings-products),
+  [Interest Rate Charts API](/api/interest-rate-charts)
+- **Related models**: [SavingsProduct](/models/savings-product-entities),
+  [SavingsAccount](/models/savings-account-entities),
+  [FixedDeposit entities](/models/fixed-deposit-entities),
+  [InterestRateChart entities](/models/interest-rate-chart-entities)

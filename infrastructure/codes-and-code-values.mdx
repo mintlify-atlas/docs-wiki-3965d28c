@@ -1,0 +1,116 @@
+---
+title: "Codes and code values"
+sidebarTitle: "Codes & code values"
+description: "m_code / m_code_value — the runtime-editable dropdown / lookup mechanism that powers gender, marital status, payment-type, asset-owner-type, and dozens of other tenant-specific enumerations."
+---
+
+`infrastructure/codes/` (provider) plus `org.apache.fineract.infrastructure.codes.domain` (core) implement Fineract's *code* mechanism. A **Code** is a named bag of **CodeValue**s; tenants edit the values through the API and the UI presents them as a dropdown anywhere a `codeValueId` is required (e.g. `client.genderCvId`, `paymentDetail.paymentTypeId`, `loanCharge.chargePaymentMode`).
+
+Some codes are *system-defined* (`Code.systemDefined = true`) and cannot be renamed or deleted, only their values can be edited.
+
+## File inventory
+
+```
+codes/                                                  (provider)
+├── api/CodesApiResource.java                           (/v1/codes)
+├── api/CodeValuesApiResource.java                      (/v1/codes/{id}/codevalues, /v1/codes/name/{n}/codevalues)
+├── handler/{Create|Update|Delete}CodeCommandHandler.java
+├── handler/{Create|Update|Delete}CodeValueCommandHandler.java
+├── serialization/CodeCommandFromApiJsonDeserializer.java
+├── serialization/CodeValueCommandFromApiJsonDeserializer.java
+└── service/
+    ├── CodeReadPlatformServiceImpl.java
+    ├── CodeValueReadPlatformServiceImpl.java
+    ├── CodeWritePlatformService(.java|JpaRepositoryImpl.java)
+    └── CodeValueWritePlatformService(.java|JpaRepositoryImpl.java)
+
+infrastructure/codes/domain/  (fineract-core)
+├── Code.java                  (@Entity m_code)
+├── CodeRepository.java
+├── CodeRepositoryWrapper.java
+├── CodeValue.java             (@Entity m_code_value)
+├── CodeValueRepository.java
+└── CodeValueRepositoryWrapper.java
+```
+
+## Domain model
+
+### `Code` (`m_code`)
+
+```java
+@Entity
+@Table(name = "m_code", uniqueConstraints = { @UniqueConstraint(columnNames = { "code_name" }, name = "code_name") })
+public class Code extends AbstractPersistableCustom<Long> {
+    @Column(name = "code_name", length = 100)        private String name;
+    @Column(name = "is_system_defined")              private boolean systemDefined;
+    @OneToMany(mappedBy = "code", cascade = ALL, fetch = LAZY)
+                                                     private Set<CodeValue> values;
+}
+```
+
+### `CodeValue` (`m_code_value`)
+
+`code_id` (FK), `code_value` (display), `code_description`, `order_position`, `is_active`, `is_mandatory`.
+
+## REST endpoints
+
+### `CodesApiResource` — `/v1/codes`
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `GET` | `/v1/codes` | List all codes. |
+| `POST` | `/v1/codes` | Create a custom (non-system) code. |
+| `GET` | `/v1/codes/{codeId}` | One code. |
+| `GET` | `/v1/codes/name/{codeName}` | Lookup by name. |
+| `PUT` | `/v1/codes/{codeId}` | Rename — throws `SystemDefinedCodeCannotBeChangedException` for system codes. |
+| `DELETE` | `/v1/codes/{codeId}` | Delete (system codes refuse). |
+
+### `CodeValuesApiResource` — `/v1/codes/{codeId}/codevalues` (and `name/{codeName}/codevalues`)
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `GET` | `/v1/codes/{codeId}/codevalues` | List values for a code. |
+| `GET` | `/v1/codes/{codeId}/codevalues/{codeValueId}` | One value. |
+| `POST` | `/v1/codes/{codeId}/codevalues` | Create. |
+| `PUT` | `/v1/codes/{codeId}/codevalues/{codeValueId}` | Update label / description / position / active. |
+| `DELETE` | `/v1/codes/{codeId}/codevalues/{codeValueId}` | Delete. |
+| `GET` | `/v1/codes/name/{codeName}/codevalues` | Same, addressed by code-name. |
+| `GET` | `/v1/codes/name/{codeName}/codevalues/{codeValueId}` | One by name. |
+| `POST` | `/v1/codes/name/{codeName}/codevalues` | Create by name. |
+| `PUT` | `/v1/codes/name/{codeName}/codevalues/{codeValueId}` | Update by name. |
+| `DELETE` | `/v1/codes/name/{codeName}/codevalues/{codeValueId}` | Delete by name. |
+
+Every mutating call routes through the [command bus](/command/overview) — `createCode`, `updateCode`, `deleteCode`, `createCodeValue`, `updateCodeValue`, `deleteCodeValue`.
+
+## System-defined codes
+
+Codes seeded by SQL during tenant bootstrap and marked `is_system_defined = 1` cannot have their name changed; the API endpoint throws `error.msg.code.systemdefined`. Examples (non-exhaustive):
+
+- `Gender`
+- `YesNo`
+- `LoanCollateral`
+- `LoanCycle`
+- `ClientClassification`
+- `ClientType`
+- `AssetOwnerType`
+- `WorkingCapitalLoanCycle`
+- `Entity to Entity Access Types` (used by [entity access](/infrastructure/entity-access-and-checks))
+
+## Repository wrappers
+
+`CodeRepositoryWrapper.findOneWithNotFoundDetection(id)` and `CodeValueRepositoryWrapper.findOneByCodeNameAndValueWithNotFoundDetection(codeName, value)` are the standard not-found-detection helpers used across the domain code. Anywhere a `codeValueId` is required (`Client`, `LoanCharge`, `PaymentDetail`, …) the entity stores a `@ManyToOne CodeValue` and the validator uses these wrappers to resolve the id.
+
+```mermaid
+flowchart LR
+  C[Client.genderCvId] --> CV[(m_code_value)]
+  L[LoanCharge.chargePaymentMode] --> CV
+  PD[PaymentDetail.paymentTypeId] --> CV
+  CV --> CODE[(m_code)]
+  CODE -.->|"name = 'Gender' | 'PaymentType' | …"| API[CodeValuesApiResource]
+```
+
+## Cross-references
+
+- [Entity access & checks](/infrastructure/entity-access-and-checks) — uses the `Entity to Entity Access Types` code values to model relations between offices/products.
+- [Configuration & code values guide](/codes/overview) (high-level overview).
+- [Global configuration](/infrastructure/global-configuration) — separate flag system, distinct from codes.

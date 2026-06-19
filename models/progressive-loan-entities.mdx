@@ -1,0 +1,170 @@
+---
+title: "Progressive loan in-memory model types"
+sidebarTitle: "Progressive Loan"
+description: "In-memory data classes used by the progressive loan schedule generator — not JPA entities, but the canonical inputs and outputs of the calc engine."
+---
+
+The Progressive Loan module ships an alternative schedule generator that supports
+day-by-day interest accrual, multiple disbursements, retroactive interest-rate changes and a richer
+EMI-recalculation algorithm than the classic generator. Its core types are **not JPA entities** — they
+are immutable Java records and `@Data` classes that the calc engine consumes and emits. The persistent
+side of a progressive loan still uses the standard `Loan`, `LoanRepaymentScheduleInstallment` and
+`LoanTransaction` tables documented elsewhere. This page describes those in-memory model types because
+they form the contract between the embeddable schedule generator and the rest of Fineract.
+
+<Note>
+None of the classes on this page is annotated with `@Entity` or `@Table`. They are POJOs / records
+serialized to JSON for the embeddable generator and held in memory during schedule recalculation.
+</Note>
+
+## Cluster diagram
+
+```mermaid
+classDiagram
+    class LoanRepaymentScheduleModelData {
+        +LocalDate scheduleGenerationStartDate
+        +CurrencyData currency
+        +BigDecimal disbursementAmount
+        +LocalDate disbursementDate
+        +int numberOfRepayments
+        +int repaymentFrequency
+        +String repaymentFrequencyType
+        +BigDecimal annualNominalInterestRate
+        +boolean downPaymentEnabled
+        +DaysInMonthType daysInMonth
+        +DaysInYearType daysInYear
+        +BigDecimal downPaymentPercentage
+        +Integer installmentAmountInMultiplesOf
+        +Integer fixedLength
+        +Boolean interestRecognitionOnDisbursementDate
+        +DaysInYearCustomStrategyType daysInYearCustomStrategy
+        +InterestMethod interestMethod
+        +boolean allowPartialPeriodInterestCalculation
+        +boolean allowFullTermForTranche
+    }
+    class ProgressiveLoanInterestScheduleModel {
+        +List~RepaymentPeriod~ repaymentPeriods
+        +TreeSet~InterestRate~ interestRates
+        +ILoanConfigurationDetails loanProductRelatedDetail
+        +MathContext mc
+    }
+    class RepaymentPeriod
+    class InterestPeriod
+    class InterestRate
+    class EmiAdjustment
+    ProgressiveLoanInterestScheduleModel "1" o-- "*" RepaymentPeriod
+    RepaymentPeriod "1" o-- "*" InterestPeriod
+    ProgressiveLoanInterestScheduleModel "1" o-- "*" InterestRate
+```
+
+## `LoanRepaymentScheduleModelData` (record)
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/loanschedule/domain/LoanRepaymentScheduleModelData.java`
+- Type: Java `record`
+- Purpose: the JSON-serialisable input passed to the *embeddable* progressive schedule generator
+  (`fineract-progressive-loan-embeddable-schedule-generator`). The same input is constructed by
+  Fineract internally before delegating to the embedded generator.
+
+| Component | Type | Notes |
+| --- | --- | --- |
+| `scheduleGenerationStartDate` | `LocalDate` | First disbursement / generation anchor |
+| `currency` | `CurrencyData` | Code, decimals, multiples-of |
+| `disbursementAmount` | `BigDecimal` | Principal to amortise |
+| `disbursementDate` | `LocalDate` | |
+| `numberOfRepayments` | `int` | Total installments |
+| `repaymentFrequency` | `int` | Period multiplier |
+| `repaymentFrequencyType` | `String` | `DAYS`/`WEEKS`/`MONTHS`/`YEARS` |
+| `annualNominalInterestRate` | `BigDecimal` | |
+| `downPaymentEnabled` | `boolean` | |
+| `daysInMonth` | `DaysInMonthType` | 30 / actual |
+| `daysInYear` | `DaysInYearType` | 360 / 364 / 365 / actual |
+| `downPaymentPercentage` | `BigDecimal` | Nullable |
+| `installmentAmountInMultiplesOf` | `Integer` | Rounding |
+| `fixedLength` | `Integer` | Fixed-length amortisation |
+| `interestRecognitionOnDisbursementDate` | `Boolean` | Whether to accrue interest on the disbursement day |
+| `daysInYearCustomStrategy` | `DaysInYearCustomStrategyType` | Optional |
+| `interestMethod` | `InterestMethod` | `DECLINING_BALANCE`/`FLAT` |
+| `allowPartialPeriodInterestCalculation` | `boolean` | |
+| `allowFullTermForTranche` | `boolean` | Multi-tranche behaviour |
+
+`record` semantics give the class a public canonical constructor matching the component order above
+and value-based `equals`/`hashCode`.
+
+## `ProgressiveLoanInterestScheduleModel`
+
+- Source: `fineract-progressive-loan/src/main/java/org/apache/fineract/portfolio/loanproduct/calc/data/ProgressiveLoanInterestScheduleModel.java`
+- Annotated `@Data @Accessors(fluent = true) @AllArgsConstructor` (Lombok)
+- The internal model carried by the progressive engine. Mutated as transactions are replayed.
+
+### Fields
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `modelVersion` | `static String` | Currently `"2"` |
+| `repaymentPeriods` | `List<RepaymentPeriod>` | Time-ordered list of repayment periods |
+| `interestRates` | `TreeSet<InterestRate>` | Sorted set of effective rates over time |
+| `loanProductRelatedDetail` | `ILoanConfigurationDetails` | Product configuration interface |
+| `installmentAmountInMultiplesOf` | `Integer` | |
+| `mc` | `MathContext` | BigDecimal precision and rounding |
+| (computed) `totalDuePrincipal`, `totalDueInterest`, `totalAmount` | `Money` | Derived sums |
+
+### Behaviour highlights
+
+- `recalculateInterestForPeriods(LocalDate fromDate, boolean force)` — recalculates interest in
+  in-memory `InterestPeriod` rows for every `RepaymentPeriod` after `fromDate`.
+- `addInterestRate(InterestRate)` — inserts a new effective-from rate and triggers downstream
+  recalculation flagged with `INTEREST_RECALCULATION_ENABLED`.
+- `applyInterestPause(LocalDate from, LocalDate to)` — flags the affected periods with
+  `INTEREST_PAUSE_FOR_EMI_CALCULATION`.
+- `copy()` — produces a deep clone tagged with the `COPY` modifier.
+
+Modifier flags live in
+`fineract-progressive-loan/src/main/java/org/apache/fineract/portfolio/loanproduct/calc/data/LoanInterestScheduleModelModifiers.java`:
+
+```java
+public enum LoanInterestScheduleModelModifiers {
+    COPY,
+    EMI_RECALCULATION,
+    INTEREST_PAUSE_FOR_EMI_CALCULATION,
+    INTEREST_RECALCULATION_ENABLED
+}
+```
+
+## Supporting data classes
+
+All under `fineract-progressive-loan/src/main/java/org/apache/fineract/portfolio/loanproduct/calc/data/`:
+
+| Class | Role |
+| --- | --- |
+| `RepaymentPeriod` | One installment in the model — holds its start/due dates, EMI, principal, interest and a list of `InterestPeriod` slices |
+| `InterestPeriod` | A sub-slice within a repayment period whose interest rate is constant |
+| `InterestRate` | An effective-from rate value, sorted by date in the `TreeSet` |
+| `EmiAdjustment` | Adjustments applied to the calculated EMI (rounding leftovers) |
+| `EmiChangeOperation` | Records why and when the EMI changed |
+| `EqualAmortizationValues` | Pre-computed values for equal-amortisation amortisation |
+| `OutstandingDetails` | Snapshot of outstanding principal / interest / fee / penalty |
+| `OverdueBalanceCorrection` | Adjustment applied for retroactive corrections |
+| `PeriodDueDetails` | Per-period due breakdown |
+| `ProcessedTransactionData` | Replayed-transaction view used by the engine |
+| `LoanReAgeParameterData` | Re-age parameters mirrored from the persistent `LoanReAgeParameter` |
+| `RepaymentScheduleInstallmentData` | Materialised installment used when emitting the schedule back to JPA |
+
+These data classes are exchanged with the embedded calc engine (a small no-Fineract module so the same
+algorithm can run in unit tests, batch jobs, or external sandboxes).
+
+## Persistence boundary
+
+When the progressive engine finishes a recalculation it materialises `RepaymentPeriod` rows into
+`LoanRepaymentScheduleInstallment` entities — see [Loan schedule entities](/models/loan-schedule-entities)
+— and emits a sequence of `LoanTransaction` rows for any new disbursements, accruals or contractual
+events. Conversely, the inputs are reconstructed from the persistent `Loan`, its
+`LoanProductRelatedDetail` snapshot, `LoanTransaction` history, and any active `LoanTermVariations`
+(see [Reschedule entities](/models/reschedule-entities)).
+
+## Cross-references
+
+- Classic JPA schedule rows: [Loan schedule entities](/models/loan-schedule-entities)
+- Loan aggregate: [Loan entities](/models/loan-entities)
+- Domain narrative: [Progressive loan engine](/progressive-loan/overview),
+  [Progressive schedule generator](/progressive-loan/schedule-generator)
+- REST API: [Loans](/api/loans), [Loan schedule](/api/loan-schedule)

@@ -1,0 +1,190 @@
+---
+title: "Credit Bureau Configuration API"
+sidebarTitle: "Credit Bureau Configuration"
+description: "CreditBureauConfigurationApiResource — catalog of supported bureaus, the tenant's selections (organisation credit bureaus), per-bureau key/value config, and loan-product mapping at /v1/CreditBureauConfiguration."
+---
+
+`CreditBureauConfigurationApiResource` (`fineract-provider/.../infrastructure/creditbureau/api/CreditBureauConfigurationApiResource.java`) administers the **wiring** between the tenant, the loan products and the credit bureau adapters. It owns four catalogue/lookup surfaces:
+
+1. **Credit bureaus** (`m_creditbureau`) — the catalogue of supported bureaus (each implementation has a Java key in `implementationKey`).
+2. **Organisation Credit Bureaus** (`m_organisation_creditbureau`) — the bureaus this tenant has subscribed to, with an `alias` and an `active` flag.
+3. **Credit Bureau Configuration** (`m_creditbureau_configuration`) — `(key, value)` settings per organisation credit bureau (URLs, API keys, timeouts, …).
+4. **Loan Product mapping** (`m_creditbureau_loanproduct_mapping`) — which organisation credit bureau a loan product uses, whether the check is mandatory, whether to fall through on failure, and the `stalePeriod` after which a cached report must be refreshed.
+
+```java
+@Path("/v1/CreditBureauConfiguration")
+@Component
+@Tag(name = "CreditBureauConfiguration", description = "")
+@RequiredArgsConstructor
+public class CreditBureauConfigurationApiResource {
+```
+
+```mermaid
+flowchart TB
+    Cat["m_creditbureau (catalogue)"] --> Sub["m_organisation_creditbureau (tenant selections)"]
+    Sub --> Cfg["m_creditbureau_configuration (k/v)"]
+    Sub --> Map["m_creditbureau_loanproduct_mapping"]
+    Map --> LP["m_product_loan"]
+
+    Loan["Loan disbursal"] -->|reads| Map
+    Map -->|isCreditCheckMandatory| Check["CreditBureauIntegration"]
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../creditbureau/api/CreditBureauConfigurationApiResource.java` | JAX-RS resource at `/v1/CreditBureauConfiguration`. |
+| `.../creditbureau/data/CreditBureauData.java` | `{ creditBureauId, creditBureauName, country, productName, creditBureauSummary, implementationKey }`. |
+| `.../creditbureau/data/OrganisationCreditBureauData.java` | `{ organisationCreditBureauId, alias, creditBureauId, creditBureauName, …, active }`. |
+| `.../creditbureau/data/CreditBureauConfigurationData.java` | `{ creditBureauConfigurationId, configurationKey, value, organizationCreditBureauId, description }`. |
+| `.../creditbureau/data/CreditBureauLoanProductMappingData.java` | `{ id, organisationCreditBureauId, alias, loanProductName, loanProductId, isCreditCheckMandatory, skipCrediCheckInFailure, stalePeriod, active }`. |
+| `.../creditbureau/serialization/CreditBureauCommandFromApiJsonDeserializer.java` | Validation for organisation credit-bureau writes. |
+| `.../creditbureau/serialization/CreditBureauConfigurationCommandFromApiJsonDeserializer.java` | Validation for k/v config writes. |
+| `.../creditbureau/serialization/CreditBureauLoanProductCommandFromApiJsonDeserializer.java` | Validation for loan-product mapping writes. |
+
+## Endpoint summary
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/v1/CreditBureauConfiguration` | List bureaus from the catalogue. |
+| `GET` | `/v1/CreditBureauConfiguration/organisationCreditBureau` | Tenant subscriptions. |
+| `GET` | `/v1/CreditBureauConfiguration/config/{organisationCreditBureauId}` | k/v config for one subscription. |
+| `GET` | `/v1/CreditBureauConfiguration/mappings` | Loan-product → bureau mappings. |
+| `GET` | `/v1/CreditBureauConfiguration/loanProduct` | All loan products available to be mapped. |
+| `GET` | `/v1/CreditBureauConfiguration/loanProduct/{loanProductId}` | Existing mapping for a single loan product. |
+| `POST` | `/v1/CreditBureauConfiguration/organisationCreditBureau/{organisationCreditBureauId}` | Subscribe to a bureau. |
+| `PUT` | `/v1/CreditBureauConfiguration/organisationCreditBureau` | Update alias / active. |
+| `POST` | `/v1/CreditBureauConfiguration/mappings/{organisationCreditBureauId}` | Map a loan product. |
+| `PUT` | `/v1/CreditBureauConfiguration/mappings` | Update a mapping. |
+| `POST` | `/v1/CreditBureauConfiguration/configuration/{creditBureauId}` | Add a configuration key. |
+| `PUT` | `/v1/CreditBureauConfiguration/configuration/{configurationId}` | Update a configuration key. |
+
+## `GET /v1/CreditBureauConfiguration`
+
+```json
+[
+  {
+    "creditBureauId": 1,
+    "creditBureauName": "ThitsaWorks",
+    "country": "Myanmar",
+    "productName": "CreditCheck",
+    "creditBureauSummary": "ThitsaWorks credit bureau",
+    "implementationKey": 1
+  }
+]
+```
+
+## `GET /v1/CreditBureauConfiguration/organisationCreditBureau`
+
+```json
+[
+  {
+    "organisationCreditBureauId": 1,
+    "alias": "Primary Bureau",
+    "creditBureauId": 1,
+    "creditBureauName": "ThitsaWorks",
+    "creditBureauProduct": "CreditCheck",
+    "creditBureauCountry": "Myanmar",
+    "creditBureauSummary": "ThitsaWorks credit bureau",
+    "active": true
+  }
+]
+```
+
+## `GET /v1/CreditBureauConfiguration/config/{organisationCreditBureauId}`
+
+```json
+[
+  { "creditBureauConfigurationId": 1, "configurationKey": "userName",      "value": "fineract",                        "organizationCreditBureauId": 1, "description": "API user" },
+  { "creditBureauConfigurationId": 2, "configurationKey": "password",      "value": "************",                    "organizationCreditBureauId": 1, "description": "API password" },
+  { "creditBureauConfigurationId": 3, "configurationKey": "token",         "value": "eyJhbGciOi...",                   "organizationCreditBureauId": 1, "description": "OAuth token" },
+  { "creditBureauConfigurationId": 4, "configurationKey": "subscriptionId","value": "ACME-001",                        "organizationCreditBureauId": 1, "description": "Subscription id" },
+  { "creditBureauConfigurationId": 5, "configurationKey": "creditReportUrl","value": "https://bureau.example/report", "organizationCreditBureauId": 1, "description": "" }
+]
+```
+
+## `GET /v1/CreditBureauConfiguration/mappings`
+
+```json
+[
+  {
+    "creditbureauLoanProductMappingId": 1,
+    "organisationCreditBureauId": 1,
+    "alias": "Primary Bureau",
+    "creditbureauSummary": "ThitsaWorks credit bureau",
+    "loanProductName": "Microloan",
+    "loanProductId": 7,
+    "isCreditCheckMandatory": true,
+    "skipCrediCheckInFailure": false,
+    "stalePeriod": 30,
+    "active": true
+  }
+]
+```
+
+`stalePeriod` is days — after this many days the cached report is no longer valid and a fresh fetch is required.
+
+## `POST /v1/CreditBureauConfiguration/organisationCreditBureau/{organisationCreditBureauId}`
+
+Subscribe the tenant to a catalogue bureau. The `{organisationCreditBureauId}` path segment is the **catalogue bureau id** despite the misleading name (the row is created on the tenant side).
+
+```json
+{ "alias": "Primary Bureau", "active": true }
+```
+
+```json
+{ "resourceId": 1 }
+```
+
+## `PUT /v1/CreditBureauConfiguration/organisationCreditBureau`
+
+```json
+{ "organisationCreditBureauId": 1, "alias": "Primary CB", "isActive": false }
+```
+
+```json
+{ "resourceId": 1, "changes": { "alias": "Primary CB", "isActive": false } }
+```
+
+## `POST /v1/CreditBureauConfiguration/mappings/{organisationCreditBureauId}`
+
+```json
+{
+  "loanProductId": 7,
+  "isCreditCheckMandatory": true,
+  "skipCrediCheckInFailure": false,
+  "stalePeriod": 30,
+  "isActive": true
+}
+```
+
+```json
+{ "resourceId": 1 }
+```
+
+## `POST /v1/CreditBureauConfiguration/configuration/{creditBureauId}`
+
+```json
+{ "configurationKey": "creditReportUrl", "value": "https://bureau.example/report", "description": "" }
+```
+
+```json
+{ "resourceId": 5 }
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.creditbureau.alias.cannot.be.blank` | Missing `alias`. |
+| 400 | `validation.msg.creditbureau.loanproduct.duplicate` | Loan product already mapped. |
+| 400 | `validation.msg.creditbureau.config.key.duplicate` | `(orgBureauId, configurationKey)` collision. |
+| 404 | `error.msg.creditbureau.not.found` | Unknown `creditBureauId`. |
+| 404 | `error.msg.organisation.creditbureau.not.found` | Unknown `organisationCreditBureauId`. |
+
+## See also
+
+- [Credit Bureau Integration API](/api/credit-bureau-integration) — actually fetch / save / delete a report.
+- [Loan Products API](/api/loan-products) — the products being mapped.
+- [Loans API](/api/loans) — disbursal consults `mappings` to decide whether to call the bureau.

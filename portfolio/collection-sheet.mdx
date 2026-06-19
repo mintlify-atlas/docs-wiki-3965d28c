@@ -1,0 +1,207 @@
+---
+title: "Collection sheet"
+description: "The end-of-meeting bulk repayment / disbursement / savings-deposit sheet. CollectionSheetApiResource, the JLG generation queries, the individual sheet variant, and the save path that turns one POST into many loan/savings transactions."
+---
+
+The **collection sheet** is the artefact a field loan officer carries to a group meeting: it lists
+every active loan installment and savings due for every client in the group/center on the
+meeting date. After the meeting, the officer posts back the same shape annotated with what was
+actually collected — and the platform turns that into a fan-out of loan repayments, savings
+deposits and (optionally) disbursements.
+
+Three variants exist:
+
+| Variant | Trigger | Read SQL |
+| ------- | ------- | -------- |
+| **JLG group** | `POST /v1/groups/{id}` with `command=generateCollectionSheet` | `JLGCollectionSheetFlatData` row mapper |
+| **JLG center** | `POST /v1/centers/{id}` with `command=generateCollectionSheet` | the same row mapper, joined to all child groups |
+| **Individual** | `POST /v1/collectionsheet` with `command=generateCollectionSheet` | `IndividualCollectionSheetLoanFlatData` |
+
+`portfolio.collectionsheet` houses the *individual* variant directly; the group/center variants
+live on `GroupsApiResource`/`CentersApiResource` but reuse the same read service.
+
+## Data carriers
+
+```mermaid
+graph TB
+    REQ[CollectionSheetRequest<br/>POST body]
+    REQ --> DT[DisbursementTransactionsRequest]
+    REQ --> RT[RepaymentTransactionRequest]
+    REQ --> SDT[SavingDueTransactionRequest]
+
+    READ[CollectionSheetReadPlatformService]
+    READ --> JLG[JLGCollectionSheetData]
+    READ --> ICS[IndividualCollectionSheetData]
+    JLG --> GD[JLGGroupData]
+    GD --> CD[JLGClientData]
+    CD --> LD[LoanDueData]
+    CD --> SD[SavingsDueData]
+    ICS --> ICD[IndividualClientData]
+    ICD --> LD
+```
+
+`JLGCollectionSheetFlatData` is a wide row from the SQL: it joins `m_group`, `m_client`,
+`m_loan`, `m_loan_repayment_schedule`, `m_savings_account`, `m_savings_account_charge` filtered
+to the meeting date and the `?staffId=` loan officer.
+
+## REST resource
+
+### `CollectionSheetApiResource` — `/v1/collectionsheet`
+
+Just one endpoint — both **read** ("generate") and **write** ("save") are funnelled through
+a single `POST` with a `?command=` discriminator:
+
+| Verb | Path | `?command=` | Action |
+| ---- | ---- | ----------- | ------ |
+| `POST` | `` | `generateCollectionSheet` | Returns `IndividualCollectionSheetData` for the requested office/staff/meeting date |
+| `POST` | `` | `saveCollectionSheet` | Posts back the filled sheet → fan-out into transactions |
+
+```java
+// fineract-provider/.../portfolio/collectionsheet/api/CollectionSheetApiResource.java
+@Path("/v1/collectionsheet")
+public class CollectionSheetApiResource {
+
+    @POST
+    public Response generateCollectionSheet(@QueryParam("command") final String commandParam,
+            CollectionSheetRequest collectionSheetRequest) {
+
+        if (CommandParameterUtil.is(commandParam, GENERATE_COLLECTION_SHEET_COMMAND_VALUE)) {
+            // → read service generates the sheet
+            return Response.ok(collectionSheetReadPlatformService.generateIndividualCollectionSheet(query)).build();
+        } else if (CommandParameterUtil.is(commandParam, SAVE_COLLECTION_SHEET_COMMAND_VALUE)) {
+            // → command bus → SaveIndividualCollectionSheetCommandHandler
+            final CommandWrapper commandRequest = builder.saveIndividualCollectionSheet().build();
+            return Response.ok(commandsSourceWritePlatformService.logCommandSource(commandRequest)).build();
+        }
+        return Response.ok().build();
+    }
+}
+```
+
+### Group / center variants
+
+The same `?command=generateCollectionSheet` query parameter is recognised by
+`GroupsApiResource` (POST `/v1/groups/{groupId}`) and `CentersApiResource`
+(POST `/v1/centers/{centerId}`). When seen, the resources call
+`collectionSheetReadPlatformService.generateGroupCollectionSheet(groupId, query)` or
+`generateCenterCollectionSheet(centerId, query)` and return the JLG data instead of dispatching
+through the command bus.
+
+The matching `command=saveCollectionSheet` on those routes goes through
+`SaveGroupCollectionSheetCommandHandler` / `SaveCenterCollectionSheetCommandHandler`.
+
+## Request shape — `CollectionSheetRequest`
+
+```jsonc
+{
+  "officeId": 1, "staffId": 4,
+  "transactionDate": "12 December 2024",
+  "actualDisbursementDate": "12 December 2024",
+  "calendarId": 12,
+  "isTransactionDateOnNonMeetingDate": false,
+  "clientsAttendance": [
+    { "clientId": 7, "attendanceType": 1 }
+  ],
+  "bulkRepaymentTransactions": [
+    { "loanId": 41, "transactionAmount": 250.00, "paymentTypeId": 1 }
+  ],
+  "bulkDisbursementTransactions": [
+    { "loanId": 55, "transactionAmount": 1000.00, "paymentTypeId": 1 }
+  ],
+  "bulkSavingsDueTransactions": [
+    { "savingsId": 8, "transactionAmount": 50.00, "depositAccountType": "savings" }
+  ]
+}
+```
+
+The parameter names are constants on `CollectionSheetConstants`
+(`fineract-core/.../portfolio/collectionsheet/CollectionSheetConstants.java`).
+
+## Save fan-out
+
+```mermaid
+sequenceDiagram
+    participant API as /v1/collectionsheet
+    participant CMD as CommandSource
+    participant H as SaveIndividualCollectionSheetCommandHandler
+    participant W as CollectionSheetWritePlatformService
+    participant LW as LoanWritePlatformService
+    participant SW as SavingsAccountWritePlatformService
+    participant LDD as LoanDisbursementWritePlatformService
+
+    API->>CMD: POST ?command=saveCollectionSheet
+    CMD->>H: handle(JsonCommand)
+    H->>W: updateCollectionSheet(command)
+    loop bulkDisbursementTransactions
+        W->>LDD: disburseLoan(loanId, disbursementDto)
+    end
+    loop bulkRepaymentTransactions
+        W->>LW: makeLoanRepayment(loanId, repaymentDto)
+    end
+    loop bulkSavingsDueTransactions
+        W->>SW: deposit(savingsId, depositDto)
+    end
+    W-->>H: CommandProcessingResult
+    H-->>CMD: result + audit row
+    CMD-->>API: 200
+```
+
+`CollectionSheetTransactionDataValidator` (in `data/`) validates the whole payload up-front so that
+**partial fan-outs do not commit** — every loan/savings write is wrapped in the same transaction.
+
+## Read SQL — collection sheet schema
+
+`CollectionSheetReadPlatformServiceImpl.collectionSheetSchema(boolean isCenterCollection)` builds
+a wide SQL select joining (excerpt):
+
+```sql
+SELECT  mg.id AS groupId, mg.display_name AS groupName,
+        mc.id AS clientId, mc.display_name AS clientName,
+        ml.id AS loanId, ml.account_no AS loanAccountId,
+        ls.installment, ls.duedate,
+        ls.principal_amount - ifnull(ls.principal_completed_derived, 0) AS principalDue,
+        ls.interest_amount  - ifnull(ls.interest_completed_derived,  0) AS interestDue,
+        ls.fee_charges_amount   - ifnull(ls.fee_charges_completed_derived,   0) AS feeDue,
+        ls.penalty_charges_amount - ifnull(ls.penalty_charges_completed_derived, 0) AS penaltyDue,
+        msa.id AS savingsId, msa.account_no AS savingsAccountId, …
+FROM    m_group mg
+        JOIN m_group_client mgc       ON mgc.group_id = mg.id
+        JOIN m_client      mc         ON mc.id        = mgc.client_id
+        LEFT JOIN m_loan   ml         ON ml.client_id = mc.id AND ml.loan_status_id = 300
+        LEFT JOIN m_loan_repayment_schedule ls
+                                       ON ls.loan_id  = ml.id AND ls.duedate = :dueDate
+        LEFT JOIN m_savings_account msa ON msa.client_id = mc.id …
+WHERE   mg.office_id IN (…hierarchy…) AND ml.loan_officer_id = :staffId
+```
+
+(The actual SQL is longer — it picks up savings due, GLIM child mapping, charge dues and
+attendance. See `collectionSheetSchema()` in the impl.)
+
+## Handlers
+
+| Handler | Trigger |
+| ------- | ------- |
+| `SaveIndividualCollectionSheetCommandHandler` | `/v1/collectionsheet ?command=saveCollectionSheet` |
+| `SaveGroupCollectionSheetCommandHandler` | `/v1/groups/{id} ?command=saveCollectionSheet` |
+| `SaveCenterCollectionSheetCommandHandler` | `/v1/centers/{id} ?command=saveCollectionSheet` |
+| `UpdateCollectionSheetCommandHandler` | edit a previously-saved sheet |
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Group & Center" icon="users" href="/portfolio/group-and-center">
+    Where the group/center variants of generate/save are exposed.
+  </Card>
+  <Card title="Calendar & meetings" icon="calendar-days" href="/portfolio/calendar-and-meetings">
+    Meeting date selection drives the `dueDate` of the SQL.
+  </Card>
+  <Card title="Loan transactions" icon="hand-holding-dollar" href="/loans/transactions-and-processors">
+    Fan-out target for `bulkRepaymentTransactions`.
+  </Card>
+  <Card title="Savings transactions" icon="piggy-bank" href="/savings/savings-transactions">
+    Fan-out target for `bulkSavingsDueTransactions`.
+  </Card>
+  <Card title="GLIM loans" icon="people-group" href="/loans/glim-group-loans">
+    Per-member splits surface here too.
+  </Card>
+</CardGroup>

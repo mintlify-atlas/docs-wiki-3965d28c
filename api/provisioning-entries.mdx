@@ -1,0 +1,246 @@
+---
+title: "Provisioning Entries API"
+sidebarTitle: "Provisioning entries"
+description: "ProvisioningEntriesApiResource — generate, list, recreate and post journal entries for loan-loss provisioning runs at /v1/provisioningentries."
+---
+
+`ProvisioningEntriesApiResource` (`fineract-accounting/.../accounting/provisioning/api/ProvisioningEntriesApiResource.java`) runs the **provisioning job**: walk every active loan, classify it into a provisioning category by days-past-due, look up the percentage and accounts via [provisioning criteria](/api/provisioning-criteria), and record the result in `m_provisioning_history` / `m_loanproduct_provisioning_entry`.
+
+```java
+@Path("/v1/provisioningentries")
+@Component
+@Tag(name = "Provisioning Entries", description = """
+        This defines the Provisioning Entries for all active loan products
+
+        Field Descriptions
+        date                Date on which day provisioning entries should be created
+        createjournalentries Boolean variable whether to add journal entries for generated provisioning entries
+        """)
+@RequiredArgsConstructor
+public class ProvisioningEntriesApiResource {
+```
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as ProvisioningEntriesApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateProvisioningEntriesHandler
+    participant JE as JournalEntryWritePlatformService
+
+    Client->>API: POST /v1/provisioningentries { date, createjournalentries:true }
+    API->>API: authenticatedUser()
+    API->>CB: createProvisioningEntries().withJson(...)
+    CB-->>API: CommandWrapper(CREATE_PROVISIONINGENTRY)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>H: classify loans, compute per-product/category amounts
+    H->>JE: post journal entries (Dr expense / Cr liability)
+    H-->>Bus: CommandProcessingResult(resourceId=1)
+    API-->>Client: 200 OK { "resourceId": 1 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-accounting/.../accounting/provisioning/api/ProvisioningEntriesApiResource.java` | JAX-RS resource. |
+| `fineract-accounting/.../accounting/provisioning/api/ProvisioningEntriesApiResourceSwagger.java` | Schemas. |
+| `fineract-accounting/.../accounting/provisioning/constant/ProvisioningEntriesApiConstants.java` | Allowed JSON parameters. |
+| `fineract-accounting/.../accounting/provisioning/data/ProvisioningEntryData.java` | Entry header DTO. |
+| `fineract-accounting/.../accounting/provisioning/data/LoanProductProvisioningEntryData.java` | Per-row DTO. |
+| `fineract-accounting/.../accounting/provisioning/service/ProvisioningEntriesReadPlatformService.java` | Reader. |
+
+## Allowed JSON parameters
+
+```java
+public interface ProvisioningEntriesApiConstants {
+    String JSON_DATE_PARAM = "date";
+    String JSON_DATEFORMAT_PARAM = "dateFormat";
+    String JSON_LOCALE_PARAM = "locale";
+    String JSON_CREATEJOURNALENTRIES_PARAM = "createjournalentries";
+
+    String CREATE_JOURNAL_ENTRY = "createjournalentry";
+    String RECREATE_PROVISION_IN_ENTRY = "recreateprovisioningentry";
+}
+```
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `POST` | `/v1/provisioningentries` | `createProvisioningEntries` | `CREATE_PROVISIONINGENTRY` | Schedules a new run. |
+| `POST` | `/v1/provisioningentries/{entryId}?command=createjournalentry` | `modifyProvisioningEntry` | `CREATEJOURNALENTRY_PROVISIONINGENTRY` | Posts journal entries for a previously created entry. |
+| `POST` | `/v1/provisioningentries/{entryId}?command=recreateprovisioningentry` | `modifyProvisioningEntry` | `RECREATEPROVISIONINGENTRY_PROVISIONINGENTRY` | Reclassifies and recomputes (replaces the previous result). |
+| `GET` | `/v1/provisioningentries/{entryId}` | `retrieveOneProvisioningEntry` | authenticated | Header / metadata. |
+| `GET` | `/v1/provisioningentries` | `retrieveAllProvisioningEntries` | authenticated | Paged. |
+| `GET` | `/v1/provisioningentries/entries` | `retrieveProvisioningEntriesLoanProducts` | authenticated | Paged, per loan-product / category. |
+
+## `POST /v1/provisioningentries`
+
+```java
+@Operation(summary = "Create new Provisioning Entries", operationId = "createProvisioningEntries",
+    description = "Creates a new Provisioning Entries\n\nMandatory Fields\ndate\ndateFormat\nlocale\n"
+        + "Optional Fields\ncreatejournalentries")
+@RequestBody(content = @Content(schema = @Schema(implementation = ProvisionEntryRequest.class)))
+@ApiResponse(responseCode = "200",
+    content = @Content(schema = @Schema(implementation = ProvisioningEntriesApiResourceSwagger.PostProvisioningEntriesResponse.class)))
+public CommandProcessingResult createProvisioningEntries(@Parameter(hidden = true) ProvisionEntryRequest provisionEntryRequest) { … }
+```
+
+### Request body
+
+```json
+{
+  "date": "16 October 2015",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "createjournalentries": true
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `date` | string | yes | Classification snapshot date. |
+| `dateFormat` | string | yes | e.g. `dd MMMM yyyy`. |
+| `locale` | string | yes | e.g. `en`. |
+| `createjournalentries` | bool | no | When `true`, the handler also posts journal entries inline. |
+
+### Response
+
+```json
+{ "resourceId": 1 }
+```
+
+## `POST /v1/provisioningentries/{entryId}?command=...`
+
+```java
+private CommandProcessingResult getResultByCommandParam(String commandParam, Long entryId, String apiRequestBodyAsJson) {
+    final CommandWrapperBuilder commandWrapperBuilder = new CommandWrapperBuilder().withJson(apiRequestBodyAsJson);
+    switch (commandParam) {
+        case CREATE_JOURNAL_ENTRY -> {
+            return commandsSourceWritePlatformService
+                .logCommandSource(commandWrapperBuilder.createProvisioningJournalEntries(entryId).build());
+        }
+        case RECREATE_PROVISION_IN_ENTRY -> {
+            return commandsSourceWritePlatformService
+                .logCommandSource(commandWrapperBuilder.reCreateProvisioningEntries(entryId).build());
+        }
+        default -> throw new UnrecognizedQueryParamException("command", commandParam);
+    }
+}
+```
+
+| `?command=` | Builder | Purpose |
+| --- | --- | --- |
+| `createjournalentry` | `createProvisioningJournalEntries(entryId)` | Post journal entries for the existing entry — used when the initial call set `createjournalentries=false`. |
+| `recreateprovisioningentry` | `reCreateProvisioningEntries(entryId)` | Re-run classification and replace the underlying rows. |
+
+### Request body
+
+```json
+{}
+```
+
+Both commands ignore the body — the `entryId` and the existing rows are sufficient. The handler refuses to re-create an entry that has already been **journalised**, since the `m_loanproduct_provisioning_entry` rows are pinned to the journal transaction id.
+
+### Response
+
+```json
+{ "resourceId": 1 }
+```
+
+## `GET /v1/provisioningentries/{entryId}`
+
+Returns the header row from `m_provisioning_history`:
+
+```json
+{
+  "id": 1,
+  "journalEntryCreated": true,
+  "createdById": 1,
+  "createdUser": "mifos",
+  "createdDate": "2015-10-16T00:00:00",
+  "modifiedById": 1,
+  "modifiedUser": "mifos",
+  "modifiedDate": "2015-10-16T00:00:00"
+}
+```
+
+## `GET /v1/provisioningentries`
+
+Paged response of header rows:
+
+```json
+{
+  "totalFilteredRecords": 2,
+  "pageItems": [
+    { "id": 1, "journalEntryCreated": true,  "createdUser": "mifos" },
+    { "id": 2, "journalEntryCreated": false, "createdUser": "mifos" }
+  ]
+}
+```
+
+## `GET /v1/provisioningentries/entries`
+
+Returns per-product / per-category amounts for an entry.
+
+### Query parameters
+
+| Name | Type | Notes |
+| --- | --- | --- |
+| `entryId` | long | Provisioning entry to drill into. |
+| `officeId` | long | Filter by branch. |
+| `productId` | long | Filter by loan product. |
+| `categoryId` | long | Filter by provisioning category. |
+| `offset` / `limit` | int | Page. |
+
+### Response
+
+```json
+{
+  "totalFilteredRecords": 1,
+  "pageItems": [
+    {
+      "historyId": 1,
+      "officeId": 1, "officeName": "Head Office",
+      "currencyCode": "USD",
+      "productId": 1, "productName": "Personal Loan",
+      "categoryId": 3, "categoryName": "Doubtful",
+      "amountreserved": 1500.00,
+      "amountoutstanding": 3000.00,
+      "liabilityAccount": 23, "liabilityCode": "201001", "liabilityAccountName": "Provision for Loan Loss",
+      "expenseAccount": 45,   "expenseCode": "500010",   "expenseAccountName": "Loan Loss Expense"
+    }
+  ]
+}
+```
+
+## Discovering the posted journal entries
+
+When `createjournalentries=true`, the handler stamps every line with a synthetic transaction id of the form `P{entryId}`. Surface those rows via:
+
+```
+GET /v1/journalentries/provisioning?entryId={entryId}
+```
+
+(See [Journal entries API](/api/journal-entries#get-v1journalentriesprovisioning).)
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.provisioningentry.date.cannot.be.blank` | Missing `date`. |
+| 400 | `error.msg.provisioningentry.criteria.missing` | No criteria match the loan product / category. |
+| 400 | `error.msg.provisioningentry.cannot.recreate.journalised.entry` | `recreateprovisioningentry` on a journalised entry. |
+| 400 | `error.msg.invalid.queryParam` | Unknown `?command=`. |
+| 403 | `error.msg.accounting.closure.transaction.date.cannot.be.before.last.closure.date` | `date` falls in a closed period (only relevant when journal entries are posted). |
+| 404 | `error.msg.provisioningentry.id.invalid` | Unknown `entryId`. |
+
+## See also
+
+- [Organisation → Provisioning](/organisation/provisioning) for the long-form domain reference.
+- [Provisioning category API](/api/provisioning-category) and [provisioning criteria API](/api/provisioning-criteria) for the inputs.
+- [Journal entries API](/api/journal-entries) for the posted side effects.
+- [GL closures API](/api/gl-closures) — closures block journal posting into the past.

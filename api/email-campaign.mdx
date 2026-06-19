@@ -1,0 +1,148 @@
+---
+title: "Email Campaign API"
+sidebarTitle: "Email Campaign"
+description: "EmailCampaignApiResource — define DIRECT / SCHEDULED / TRIGGERED email campaigns from mustache templates joined with an ad-hoc report, at /v1/email/campaign."
+---
+
+`EmailCampaignApiResource` (`fineract-provider/.../infrastructure/campaigns/email/api/EmailCampaignApiResource.java`) is the campaign engine on top of [Email API](/api/email). Same conceptual model as its SMS sibling: cohort report × mustache template × trigger.
+
+```java
+@Path("/v1/email/campaign")
+@Component
+@Tag(name = "Email Campaign", description = "")
+@RequiredArgsConstructor
+public class EmailCampaignApiResource { ... }
+```
+
+```mermaid
+flowchart LR
+    R[Ad-hoc report] --> C[Campaign]
+    Tpl[Mustache template] --> C
+    Cfg[Email Configuration] --> C
+    C -->|ACTIVATE| Trg{triggerType}
+    Trg -->|DIRECT| Render[render & enqueue]
+    Trg -->|SCHEDULE| Sched[Send Email job]
+    Trg -->|TRIGGERED| Evt[Business event listener]
+    Render & Sched & Evt --> Out[(scheduled_email_messages_outbound)]
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../campaigns/email/api/EmailCampaignApiResource.java` | JAX-RS resource. |
+| `.../campaigns/email/data/EmailCampaignData.java` | Read DTO. |
+| `.../campaigns/email/domain/EmailCampaignStatus.java` | `PENDING=100`, `ACTIVE=300`, `CLOSED=600`. |
+| `.../campaigns/email/domain/EmailCampaignType.java` | `DIRECT=1`, `SCHEDULE=2`, `TRIGGERED=3`. |
+| `.../campaigns/email/domain/EmailCampaign.java` | JPA entity. |
+| `.../campaigns/email/service/EmailCampaignWritePlatformServiceImpl.java` | Activate / close / reactivate. |
+
+## Endpoint summary
+
+| Method | Path | Operation |
+| --- | --- | --- |
+| `GET` | `/v1/email/campaign` | `retrieveAllEmailCampaigns` |
+| `GET` | `/v1/email/campaign/{id}` | `retrieveOneEmailCampaign` |
+| `GET` | `/v1/email/campaign/template` | `retrieveAllTemplatesEmailCampaign` |
+| `GET` | `/v1/email/campaign/template/{id}` | `retrieveOneTemplateEmailCampaign` |
+| `POST` | `/v1/email/campaign` | `createEmailCampaign` |
+| `PUT` | `/v1/email/campaign/{id}` | `updateEmailCampaign` |
+| `POST` | `/v1/email/campaign/{id}?command=…` | `handleCommandsEmailCampaign` — `activate`, `close`, `reactivate` |
+| `POST` | `/v1/email/campaign/preview` | `previewEmailCampaign` |
+| `DELETE` | `/v1/email/campaign/{id}` | `deleteEmailCampaign` (closed only) |
+
+## `POST /v1/email/campaign`
+
+```json
+{
+  "campaignName":         "Monthly statements",
+  "campaignType":          2,
+  "triggerType":           2,
+  "businessRuleId":        9,
+  "stretchyReportId":      12,
+  "emailSubject":          "Your monthly statement",
+  "emailMessage":          "Dear {{clientDisplayName}}, please find your statement attached.",
+  "emailAttachmentFileFormat": "PDF",
+  "stretchyReportParamMap": "{\"officeId\":1}",
+  "recurrenceStartDate":   "01 January 2024 09:00",
+  "frequency":             "MONTH",
+  "interval":              "1",
+  "isVisible":             true,
+  "paramValue":            { "officeId": 1 },
+  "locale":                "en",
+  "dateFormat":            "dd MMMM yyyy HH:mm"
+}
+```
+
+`campaignType` values: `1=DIRECT`, `2=SCHEDULE`, `3=TRIGGERED`.
+
+### Response
+
+```json
+{ "resourceId": 9 }
+```
+
+## `POST /v1/email/campaign/{id}?command=activate`
+
+```
+POST /v1/email/campaign/9?command=activate
+```
+
+```json
+{ "officeId": null, "resourceId": 9, "changes": { "status": 300, "activationDate": "01 January 2024" } }
+```
+
+## `POST /v1/email/campaign/preview`
+
+```json
+{
+  "paramValue": { "officeId": 1 },
+  "emailSubject": "Your monthly statement",
+  "emailMessage": "Dear {{clientDisplayName}}, …"
+}
+```
+
+```json
+{
+  "emailMessage": "Dear Jane Doe, please find your statement attached.",
+  "totalNumberOfMessages": 124
+}
+```
+
+## `GET /v1/email/campaign/{id}`
+
+```json
+{
+  "id": 9,
+  "campaignName": "Monthly statements",
+  "campaignType":   { "id": 2, "code": "campaignType.schedule",       "value": "Schedule" },
+  "campaignStatus": { "id": 300, "code": "emailCampaignStatus.active", "value": "Active" },
+  "triggerType":    { "id": 2, "code": "triggerType.schedule",        "value": "Schedule" },
+  "businessRuleId": 9,
+  "stretchyReportId": 12,
+  "reportName": "Client Loan Statement",
+  "emailSubject": "Your monthly statement",
+  "emailMessage": "Dear {{clientDisplayName}}, …",
+  "emailAttachmentFileFormat": "PDF",
+  "recurrenceStartDate": "2024-01-01T09:00:00Z",
+  "nextTriggerDate":     "2024-02-01T09:00:00Z",
+  "recurrence": "FREQ=MONTHLY;INTERVAL=1"
+}
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.email.campaign.must.be.pending.to.update` | PUT on ACTIVE / CLOSED. |
+| 400 | `error.msg.email.campaign.must.be.closed.to.delete` | DELETE on PENDING / ACTIVE. |
+| 400 | `error.msg.email.report.not.found` | Unknown `stretchyReportId`. |
+| 404 | `error.msg.email.campaign.id.invalid` | Unknown id. |
+
+## See also
+
+- [Email API](/api/email) — per-message surface.
+- [Email Configuration API](/api/email-configuration) — SMTP settings.
+- [SMS Campaign API](/api/sms-campaign) — sibling.
+- [Scheduler Jobs API](/api/scheduler-jobs) — "Update Email Outbound with Campaign Message" and "Send Email" jobs.
+- [Maker-Checker](/command/maker-checker).

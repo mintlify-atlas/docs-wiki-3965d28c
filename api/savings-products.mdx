@@ -1,0 +1,120 @@
+---
+title: "Savings products API"
+sidebarTitle: "Savings products"
+description: "Create, update and list Apache Fineract savings product templates that drive savings account onboarding and accounting rules."
+---
+
+A **savings product** is the template Apache Fineract uses to spawn savings account applications. It pins the currency, interest configuration (rate, compounding period, posting period, calculation type, days‑in‑year), opening balance, lock‑in period, overdraft allowance, withdrawal fee for transfers, charges, accounting rule and the GL mapping. The API lives at `/v1/savingsproducts` and is served by `SavingsProductsApiResource`. Permission resource name: `SAVINGSPRODUCT` (`SavingsApiConstants.SAVINGS_PRODUCT_RESOURCE_NAME`).
+
+See [Savings overview](/savings/overview), [Savings products narrative](/savings/savings-products) and the entity model in [models/savings‑account‑entities](/models/savings-account-entities).
+
+## Create product
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as SavingsProductsApiResource
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant H as CreateSavingsProductCommandHandler
+    Client->>API: POST /v1/savingsproducts { name, currencyCode, nominalAnnualInterestRate, … }
+    API->>Cmd: createSavingsProduct
+    Cmd->>H: dispatch
+    H-->>Client: { resourceId }
+```
+
+## Source
+
+| File | Notes |
+| :--- | :--- |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/SavingsProductsApiResource.java` | JAX‑RS resource. |
+| `SavingsProductsApiResourceSwagger.java` | DTOs. |
+| `SavingsProductWritePlatformServiceJpaRepositoryImpl` | Write side. |
+| `SavingsProductReadPlatformServiceImpl` | Read side. |
+
+Tag: `Savings Product`.
+
+## Endpoints
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/savingsproducts/template` | `retrieveTemplateSavingsProduct` | `READ_SAVINGSPRODUCT` | Returns field defaults + allowed lists (currency, interest compounding/posting periods, calculation types, days‑in‑year, accounting rule, charges, taxes). |
+| GET | `/v1/savingsproducts` | `retrieveAllSavingsProducts` | `READ_SAVINGSPRODUCT` | List all. |
+| GET | `/v1/savingsproducts/{productId}` | `retrieveOneSavingsProduct` | `READ_SAVINGSPRODUCT` | Single. `?template=true` merges defaults. `?fields=…` field selector. |
+| POST | `/v1/savingsproducts` | `createSavingsProduct` | `CREATE_SAVINGSPRODUCT` | Create. |
+| PUT | `/v1/savingsproducts/{productId}` | `updateSavingsProduct` | `UPDATE_SAVINGSPRODUCT` | Update. |
+| DELETE | `/v1/savingsproducts/{productId}` | `deleteSavingsProduct` | `DELETE_SAVINGSPRODUCT` | 400 if the product is in use. |
+
+## POST request
+
+Mandatory fields (from the Operation description): `name`, `currencyCode`, `digitsAfterDecimal`, `nominalAnnualInterestRate`, `interestCompoundingPeriodType`, `interestPostingPeriodType`, `interestCalculationType`, `interestCalculationDaysInYearType`, `accountingRule`.
+
+```json
+{
+  "name": "Passbook Savings",
+  "shortName": "PASS",
+  "description": "Standard passbook savings",
+  "currencyCode": "USD",
+  "digitsAfterDecimal": 2,
+  "inMultiplesOf": 0,
+  "nominalAnnualInterestRate": 5.0,
+  "interestCompoundingPeriodType": 1,
+  "interestPostingPeriodType": 4,
+  "interestCalculationType": 1,
+  "interestCalculationDaysInYearType": 365,
+  "minRequiredOpeningBalance": 100,
+  "lockinPeriodFrequency": 0,
+  "lockinPeriodFrequencyType": 0,
+  "withdrawalFeeForTransfers": false,
+  "allowOverdraft": false,
+  "overdraftLimit": 0,
+  "minBalanceForInterestCalculation": 0,
+  "withHoldTax": false,
+  "accountingRule": 2,
+  "fundSourceAccountId": 14,
+  "savingsControlAccountId": 26,
+  "savingsReferenceAccountId": 26,
+  "interestOnSavingsAccountId": 12,
+  "incomeFromFeeAccountId": 6,
+  "incomeFromPenaltyAccountId": 7,
+  "writeOffAccountId": 16,
+  "feesReceivableAccountId": 24,
+  "penaltiesReceivableAccountId": 25,
+  "charges": [],
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+| Enum field | Values |
+| :--- | :--- |
+| `interestCompoundingPeriodType` | 1 = Daily, 4 = Monthly, 5 = Quarterly, 6 = Semi‑annual, 7 = Annual. |
+| `interestPostingPeriodType` | 4 = Monthly, 5 = Quarterly, 6 = Bi‑annual, 7 = Annual. |
+| `interestCalculationType` | 1 = Daily Balance, 2 = Average Daily Balance. |
+| `interestCalculationDaysInYearType` | 360 or 365. |
+| `accountingRule` | 1 = None, 2 = Cash‑based, 3 = Accrual periodic, 4 = Accrual upfront. |
+
+Response: `{ "resourceId": 1 }`.
+
+## GET response
+
+`GetSavingsProductsResponse` carries: `id`, `name`, `shortName`, `description`, `currency` (with code / name / decimal / displaySymbol), `nominalAnnualInterestRate`, all interest enum codes, opening balance / lock‑in fields, `withdrawalFeeAmount`, `allowOverdraft`, `overdraftLimit`, `withHoldTax`, the `taxGroup`, `charges[]`, `accountingRule`, and the full set of GL account mappings.
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | Validation (missing mandatory fields, illegal enum), product update conflicts. |
+| 401 | Not authenticated. |
+| 403 | Permission missing. |
+| 404 | `SavingsProductNotFoundException`. |
+| 409 | Delete attempted with linked accounts. |
+
+## Related
+
+- [Savings accounts](/api/savings-accounts)
+- [Savings account charges](/api/savings-account-charges)
+- [Savings account transactions](/api/savings-account-transactions)
+- [Interest rate charts](/api/interest-rate-charts) — attached to FD/RD products only
+- [Savings overview](/savings/overview), [Savings products narrative](/savings/savings-products)
+- [Entity model](/models/savings-account-entities)

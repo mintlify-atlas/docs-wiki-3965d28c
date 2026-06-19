@@ -1,0 +1,154 @@
+---
+title: "Loans point-in-time — Historical loan snapshots at a given date"
+sidebarTitle: "Point-in-time"
+description: "Apache Fineract /v1/loans/at-date — retrieve the state of one or many loans at any past business date for reporting and audit, including external-id resolution."
+---
+
+The **Loans Point-in-Time** API answers the question *"what did this loan look like on
+date X?"* — outstanding balance, schedule progress, charges, status — without
+deleting or replaying transactions. It backs regulatory reporting (Basel, IFRS 9 ECL
+buckets), customer dispute investigations, and as-of-date snapshots for downstream
+warehouses. Every endpoint is read-only.
+
+The implementation lives in `LoansPointInTimeApiResource` and delegates everything to
+`LoansPointInTimeApiDelegate`; the resource itself is just a thin JAX-RS façade
+implementing `LoansPointInTimeApi`.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Analyst
+    participant API as LoansPointInTimeApiResource
+    participant Delegate as LoansPointInTimeApiDelegate
+    participant Reader as LoanPointInTimeReadPlatformService
+    Analyst->>API: GET /v1/loans/at-date/1?date=2024-04-01&dateFormat=yyyy-MM-dd&locale=en
+    API->>Delegate: retrieveLoanPointInTime(1, dateParam, ...)
+    Delegate->>Reader: snapshot(loanId, asOf)
+    Reader-->>Analyst: 200 OK { LoanPointInTimeData }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/loanaccount/api/pointintime/LoansPointInTimeApiResource.java` | fineract-provider |
+| `fineract-provider/.../portfolio/loanaccount/api/pointintime/data/RetrieveLoansPointInTimeRequest.java` | fineract-provider |
+| `fineract-provider/.../portfolio/loanaccount/api/pointintime/data/RetrieveLoansPointInTimeExternalIdsRequest.java` | fineract-provider |
+| `fineract-provider/.../portfolio/loanaccount/data/LoanPointInTimeData.java` | fineract-provider |
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.pointintime.LoansPointInTimeApiResource`,
+`@Path("/v1/loans/at-date")`, `@Tag(name = "LoansPointInTime")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/loans/at-date/{loanId}` | `retrieveLoanPointInTime` | `READ_LOAN` | `?date=&dateFormat=&locale=` |
+| GET | `/v1/loans/at-date/external-id/{loanExternalId}` | `retrieveLoanPointInTimeByExternalId` | `READ_LOAN` | |
+| POST | `/v1/loans/at-date/search` | `retrieveLoansPointInTime` | `READ_LOAN` | Bulk by loan ids |
+| POST | `/v1/loans/at-date/search/external-id` | `retrieveLoansPointInTimeByExternalIds` | `READ_LOAN` | Bulk by external ids |
+
+## Single loan snapshot
+
+```
+GET /v1/loans/at-date/{loanId}?date=2024-04-01&dateFormat=yyyy-MM-dd&locale=en
+```
+
+Query parameters:
+
+| Parameter | Required | Notes |
+| --- | --- | --- |
+| `date` | yes | The as-of business date |
+| `dateFormat` | yes | Java date-format string matching `date` |
+| `locale` | yes | Java locale for parsing |
+
+Response (`LoanPointInTimeData`):
+
+```json
+{
+  "loanId": 1,
+  "loanExternalId": "95174ff9-1a75-4d72-a413-6f9b1cb988b7",
+  "asOfDate": "2024-04-01",
+  "status": "Active",
+  "currency": { "code": "USD", "decimalPlaces": 2 },
+  "principalDisbursed": 10000.00,
+  "principalOutstanding": 7250.00,
+  "interestOutstanding": 145.20,
+  "feeChargesOutstanding": 0.00,
+  "penaltyChargesOutstanding": 0.00,
+  "totalOutstanding": 7395.20,
+  "daysInArrears": 12,
+  "delinquencyTag": "30-60 days"
+}
+```
+
+The exact field set follows `LoanPointInTimeData`; common projections include the
+running balance, accrued-but-unpaid interest, days in arrears, and the delinquency tag
+that would have applied on `asOfDate`.
+
+## External id variant
+
+```
+GET /v1/loans/at-date/external-id/{loanExternalId}?date=2024-04-01&dateFormat=yyyy-MM-dd&locale=en
+```
+
+Resolves the external id through the delegate and returns the same `LoanPointInTimeData`.
+
+## Bulk by id
+
+```
+POST /v1/loans/at-date/search
+{
+  "loanIds": [1, 2, 3],
+  "date": "2024-04-01",
+  "dateFormat": "yyyy-MM-dd",
+  "locale": "en"
+}
+```
+
+The DTO is `RetrieveLoansPointInTimeRequest`:
+
+```java
+public class RetrieveLoansPointInTimeRequest {
+    private List<Long> loanIds;
+    private DateParam date;
+    private String dateFormat;
+    private String locale;
+}
+```
+
+Response is `List<LoanPointInTimeData>` in the same order as the requested ids.
+
+## Bulk by external id
+
+```
+POST /v1/loans/at-date/search/external-id
+{
+  "loanExternalIds": [
+    "95174ff9-1a75-4d72-a413-6f9b1cb988b7",
+    "b4f8fefd-a14d-4487-8d80-6f2fb0e07836"
+  ],
+  "date": "2024-04-01",
+  "dateFormat": "yyyy-MM-dd",
+  "locale": "en"
+}
+```
+
+Same response shape as the numeric-id search.
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 400 | `error.msg.date.invalid` | `date` cannot be parsed with `dateFormat`/`locale` |
+| 400 | `error.msg.point.in.time.date.in.the.future` | `date` ahead of business date |
+| 403 | `error.msg.permission.denied` | Missing `READ_LOAN` |
+| 404 | `error.msg.loan.id.invalid` | Unknown loan |
+| 404 | `error.msg.loan.external.id.invalid` | Unknown loan external id |
+
+## See also
+
+- Subsystem reference: [/loans/loan-api](/loans/loan-api)
+- Live read endpoint: [/api/loans](/api/loans) (`GET /v1/loans/{loanId}`)
+- Audit / events: [/events](/events)
+- Data model: [/models/loan-entities](/models/loan-entities)

@@ -1,0 +1,376 @@
+---
+title: "Breach schedule & delinquency"
+description: "The workingcapitalloanbreach catalogue, per-loan breach periods, delinquency range schedules, and the pause/reschedule action API."
+---
+
+Working‑capital loans have **two parallel delinquency tracks**:
+
+1. **Breach schedule** — driven by a per‑product **breach configuration** (`WorkingCapitalBreach`). The schedule generates fixed‑length periods (days/weeks/months/years) where the borrower must pay at least the configured minimum amount. If not, the period is flagged `breach = true`. This is the *covenant* track.
+2. **Delinquency range schedule** — driven by the product's `DelinquencyMinimumPaymentPeriodAndRule` (reused from the classic delinquency engine). Periods carry an `expectedAmount` to be paid; missed periods accumulate `delinquentDays` that map to a `DelinquencyRange` tag from the product's `DelinquencyBucket`. This is the *days‑past‑due* track that drives reporting tags.
+
+Both schedules are generated and ticked forward each business day by the WC CoB pipeline. Each accepts repayments through its own `applyRepayment` path. Each persists its periods in a dedicated table. And both interact with **delinquency actions** — `PAUSE` and `RESCHEDULE` — which are stored in `m_wc_loan_delinquency_action` and validated by the WC‑specific parser.
+
+## Breach catalogue — `workingcapitalloanbreach`
+
+A small CRUD subdomain that lets operators define reusable breach configurations that products reference.
+
+### Entity — `WorkingCapitalBreach`
+
+```java
+@Entity
+@Table(name = "m_wc_breach", uniqueConstraints = { @UniqueConstraint(name = "uq_m_wc_breach_name", columnNames = { "name" }) })
+@Getter @Setter @NoArgsConstructor
+public class WorkingCapitalBreach extends AbstractPersistableCustom<Long> {
+    @Column(name = "name", length = 100)                                       private String name;
+    @Column(name = "breach_frequency")                                         private Integer breachFrequency;
+    @Enumerated(EnumType.STRING) @Column(name = "breach_frequency_type")       private WorkingCapitalLoanPeriodFrequencyType breachFrequencyType;
+    @Enumerated(EnumType.STRING) @Column(name = "breach_amount_calculation_type") private WorkingCapitalBreachAmountCalculationType breachAmountCalculationType;
+    @Column(name = "breach_amount")                                            private BigDecimal breachAmount;
+}
+```
+
+Four required parameters define a covenant:
+
+| Field | Meaning |
+| :--- | :--- |
+| `breachFrequency` + `breachFrequencyType` | The period length: e.g. `1 MONTHS`, `15 DAYS`. Driven by `WorkingCapitalLoanPeriodFrequencyType` (`DAYS`, `WEEKS`, `MONTHS`, `YEARS`). |
+| `breachAmountCalculationType` | `FLAT` — interpret `breachAmount` as an absolute money amount; `PERCENTAGE` — interpret `breachAmount` as a percentage of `approvedPrincipal + discount`. |
+| `breachAmount` | The flat or percentage value used for `minPaymentAmount`. |
+
+### Breach amount calculation
+
+From `WorkingCapitalLoanBreachScheduleServiceImpl#calculateMinPaymentAmount`:
+
+```java
+private BigDecimal calculateMinPaymentAmount(final WorkingCapitalLoan loan, final WorkingCapitalBreach breach) {
+    final BigDecimal breachAmount = breach.getBreachAmount();
+    if (breachAmount == null) return BigDecimal.ZERO;
+    if (WorkingCapitalBreachAmountCalculationType.FLAT.equals(breach.getBreachAmountCalculationType())) {
+        return breachAmount;
+    }
+    final BigDecimal principal = loan.getApprovedPrincipal();
+    if (principal == null) return BigDecimal.ZERO;
+    final BigDecimal discount = loan.getLoanProductRelatedDetails() != null
+            ? loan.getLoanProductRelatedDetails().getDiscount() : null;
+    final BigDecimal base = discount != null ? principal.add(discount) : principal;
+    final BigDecimal raw  = MathUtil.percentageOf(base, breachAmount, MoneyHelper.getMathContext());
+    return Money.of(loan.getLoanProductRelatedDetails().getCurrency(), raw).getAmount();
+}
+```
+
+So `FLAT 50 USD` produces a per‑period minimum of 50 USD regardless of loan size, while `PERCENTAGE 5` produces `0.05 × (approvedPrincipal + discount)`, rounded to the loan currency.
+
+### REST surface — `/v1/working-capital/breach`
+
+The catalogue is managed through `WorkingCapitalBreachApiResource`. Five operations:
+
+| Method | Path | Operation id |
+| :--- | :--- | :--- |
+| GET | `template` | `retrieveWorkingCapitalBreachTemplate` |
+| GET | `breaches` | `retrieveAllWorkingCapitalBreaches` |
+| GET | `breaches/{breachId}` | `retrieveWorkingCapitalBreach` |
+| POST | `breaches` | `createWorkingCapitalBreach` |
+| PUT | `breaches/{breachId}` | `updateWorkingCapitalBreach` |
+| DELETE | `breaches/{breachId}` | `deleteWorkingCapitalBreach` |
+
+`POST` and `PUT` take a `WorkingCapitalBreachRequest` (a record):
+
+```java
+public record WorkingCapitalBreachRequest(String name, Integer breachFrequency, String breachFrequencyType,
+        String breachAmountCalculationType, BigDecimal breachAmount) implements Serializable { ... }
+```
+
+The `template` endpoint returns `WorkingCapitalBreachTemplateResponse` with the two enums' `StringEnumOptionData` lists for UI dropdowns. The catalogue uses the `WORKINGCAPITALLOANPRODUCT` resource for permission checks.
+
+## Per‑loan breach schedule
+
+Once a loan with a breach‑configured product is **disbursed**, the CoB pipeline materialises its first breach period and rolls forward one per CoB day until the loan is closed.
+
+### Entity — `WorkingCapitalLoanBreachSchedule`
+
+```java
+@Entity
+@Table(name = "m_wc_loan_breach_schedule", uniqueConstraints = {
+        @UniqueConstraint(columnNames = { "wc_loan_id", "period_number" },
+                          name = "uc_wc_breach_schedule_loan_period") })
+public class WorkingCapitalLoanBreachSchedule extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+    @ManyToOne private WorkingCapitalLoan loan;
+    @Column(name = "period_number")        private Integer periodNumber;
+    @Column(name = "from_date")            private LocalDate fromDate;
+    @Column(name = "to_date")              private LocalDate toDate;
+    @Column(name = "number_of_days")       private Integer numberOfDays;
+    @Column(name = "min_payment_amount")   private BigDecimal minPaymentAmount;
+    @Column(name = "paid_amount")          private BigDecimal paidAmount;
+    @Column(name = "outstanding_amount")   private BigDecimal outstandingAmount;
+    @Column(name = "near_breach")          private Boolean nearBreach;
+    @Column(name = "breach")               private Boolean breach;
+}
+```
+
+| Column | Set by | Meaning |
+| :--- | :--- | :--- |
+| `fromDate` | Initial = `disbursementDate + delinquencyGraceDays`; subsequent = previous `toDate + 1` | Inclusive start of the breach window. |
+| `toDate` | `calculateToDate(fromDate, breachFrequency, breachFrequencyType)` | Inclusive end; for DAYS it is `fromDate + frequency − 1`, for WEEKS/MONTHS/YEARS it is `fromDate.plus(frequency).minusDays(1)`. |
+| `numberOfDays` | `ChronoUnit.DAYS.between(fromDate, toDate) + 1` | Cached span length. |
+| `minPaymentAmount` | `calculateMinPaymentAmount(loan, breach)` | The covenant amount the borrower must pay. |
+| `outstandingAmount` | Initial = `minPaymentAmount`; reduced by `applyRepayment` | What's left to satisfy. |
+| `paidAmount` | Running total of repayments inside the window. | |
+| `near_breach` | Currently unused; reserved for future early warnings. | |
+| `breach` | `null` while open, `true` if `toDate < businessDate && outstandingAmount > 0`, `false` if cleared or evaluated with zero outstanding. | Final verdict. |
+
+### Lifecycle
+
+```mermaid
+sequenceDiagram
+    participant COB as WC_LOAN_COB
+    participant BS as BreachScheduleBusinessStep
+    participant SVC as WorkingCapitalLoanBreachScheduleService
+    participant DB as m_wc_loan_breach_schedule
+
+    COB->>BS: execute(loan)
+    BS->>BS: isDisbursed? breachConfig?
+    alt no schedule yet
+        BS->>SVC: generateInitialPeriod(loan)
+        SVC->>DB: insert period 1
+    end
+    BS->>SVC: generateNextPeriodIfNeeded(loan, businessDate)
+    loop while latest.toDate <= businessDate
+        SVC->>DB: insert next period
+    end
+    BS->>SVC: evaluateExpiredPeriods(loan, businessDate + 1)
+    SVC->>DB: set breach = (outstanding > 0 && toDate < businessDate+1)
+```
+
+The corresponding step in `BreachScheduleBusinessStep#execute`:
+
+```java
+final LocalDate businessDate = DateUtils.getBusinessLocalDate();
+if (!breachScheduleService.hasSchedule(input.getId())) {
+    breachScheduleService.generateInitialPeriod(input);
+}
+breachScheduleService.generateNextPeriodIfNeeded(input, businessDate);
+breachScheduleService.evaluateExpiredPeriods(input, businessDate.plusDays(1L));
+```
+
+### Repayments and breach
+
+`WorkingCapitalLoanBreachScheduleServiceImpl#applyRepayment` is called by the write platform service whenever a repayment is recorded:
+
+```java
+private void applyRepayment(final WorkingCapitalLoanBreachSchedule period, BigDecimal payAmount, Long loanId) {
+    BigDecimal newPaidAmount = period.getPaidAmount().add(payAmount);
+    period.setPaidAmount(newPaidAmount);
+    period.setOutstandingAmount(period.getOutstandingAmount().subtract(payAmount).max(BigDecimal.ZERO));
+    if (period.getOutstandingAmount().compareTo(BigDecimal.ZERO) == 0 && period.getBreach() == null) {
+        period.setBreach(false);
+    }
+    repository.saveAndFlush(period);
+}
+```
+
+The repayment is applied to the *current* period (the one where `fromDate ≤ transactionDate ≤ toDate`). Once `outstandingAmount` hits zero, the period is marked `breach = false` immediately — there is no penalty for *over*paying the covenant.
+
+### Read endpoint
+
+`GET /v1/working-capital-loans/{loanId}/breach-schedule` returns `List<WorkingCapitalLoanBreachScheduleData>`:
+
+```java
+public record WorkingCapitalLoanBreachScheduleData(
+        Long id, Long loanId, Integer periodNumber, LocalDate fromDate, LocalDate toDate,
+        Integer numberOfDays, BigDecimal minPaymentAmount, BigDecimal outstandingAmount,
+        Boolean nearBreach, Boolean breach) { }
+```
+
+(see `WorkingCapitalLoanBreachScheduleApiResource.retrieveBreachSchedule`).
+
+## Delinquency range schedule
+
+The second track tracks **expected payment amount per range** and uses delinquency buckets to emit days‑past‑due tags.
+
+### Entity — `WorkingCapitalLoanDelinquencyRangeSchedule`
+
+```java
+@Entity
+@Table(name = "m_wc_loan_delinquency_range_schedule", uniqueConstraints = {
+        @UniqueConstraint(columnNames = { "wc_loan_id", "period_number" }) })
+public class WorkingCapitalLoanDelinquencyRangeSchedule extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+    @Version  @Column(name = "version")          private Integer version;
+    @ManyToOne private WorkingCapitalLoan loan;
+    @Column(name = "period_number")              private Integer periodNumber;
+    @Column(name = "from_date")                  private LocalDate fromDate;
+    @Column(name = "to_date")                    private LocalDate toDate;
+    @Column(name = "expected_amount")            private BigDecimal expectedAmount;
+    @Column(name = "paid_amount")                private BigDecimal paidAmount;
+    @Column(name = "outstanding_amount")         private BigDecimal outstandingAmount;
+    @Column(name = "min_payment_criteria_met")   private Boolean minPaymentCriteriaMet;
+    @Column(name = "delinquent_days")            private Long delinquentDays;
+    @Column(name = "delinquent_amount")          private BigDecimal delinquentAmount;
+}
+```
+
+`expectedAmount` is computed by `calculateExpectedAmount(loan, rule, latestReschedule)`. The rule comes from `DelinquencyMinimumPaymentPeriodAndRule` (the standard delinquency engine) selected by the bucket the product references. `RESCHEDULE` actions can override frequency, frequency type, and minimum payment for subsequent periods.
+
+The period generation in `WorkingCapitalLoanDelinquencyRangeScheduleServiceImpl#generateNextPeriodIfNeeded`:
+
+```java
+final Optional<WorkingCapitalLoanDelinquencyAction> latestReschedule = findLatestRescheduleAction(loan.getId());
+final Integer effectiveFrequency = latestReschedule.map(WorkingCapitalLoanDelinquencyAction::getFrequency)
+        .orElse(rule.getFrequency());
+final DelinquencyFrequencyType effectiveFreqType = latestReschedule.map(WorkingCapitalLoanDelinquencyAction::getFrequencyType)
+        .orElse(rule.getFrequencyType());
+```
+
+so a reschedule action transparently swaps the cadence on the next CoB tick.
+
+### Tag history — `m_wc_loan_range_delinquency_tag`
+
+```java
+@Entity
+@Table(name = "m_wc_loan_range_delinquency_tag")
+public class WorkingCapitalLoanDelinquencyRangeScheduleTagHistory extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+    @ManyToOne @JoinColumn(name = "delinquency_range_id")  private DelinquencyRange delinquencyRange;
+    @ManyToOne @JoinColumn(name = "loan_id")               private WorkingCapitalLoan loan;
+    @ManyToOne @JoinColumn(name = "range_id")              private WorkingCapitalLoanDelinquencyRangeSchedule rangeSchedule;
+    @Column(name = "addedon_date")                         private LocalDate addedOnDate;
+    @Column(name = "liftedon_date")                        private LocalDate liftedOnDate;
+}
+```
+
+Whenever the **classification** step runs (see [CoB business steps](/wcl/cob-business-steps)), it walks every range‑schedule period and:
+
+1. Sets `delinquentAmount` and `delinquentDays` from `outstandingAmount` and `toDate`.
+2. Looks up which `DelinquencyRange` of the loan's bucket contains those days.
+3. Inserts a new tag history row with `addedOnDate` (if the tag changed) and stamps `liftedOnDate` on the previous open tag if it no longer applies.
+
+`GET /v1/working-capital-loans/{loanId}/delinquencyrangetags` returns the historical tag list as `List<WorkingCapitalLoanDelinquencyTagHistoryData>` (mounted under the main `WorkingCapitalLoanApiResource`).
+
+`GET /v1/working-capital-loans/{loanId}/delinquency-range-schedule` returns the current period rows as `List<WorkingCapitalLoanDelinquencyRangeScheduleData>` (the `WorkingCapitalLoanDelinquencyRangeScheduleApiResource`).
+
+## Delinquency actions — `m_wc_loan_delinquency_action`
+
+```java
+@Entity @Table(name = "m_wc_loan_delinquency_action")
+public class WorkingCapitalLoanDelinquencyAction extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+    @ManyToOne private WorkingCapitalLoan workingCapitalLoan;
+    @Enumerated(EnumType.STRING) @Column(name = "action")                  private DelinquencyAction action;
+    @Column(name = "start_date")                                           private LocalDate startDate;
+    @Column(name = "end_date")                                             private LocalDate endDate;
+    @Column(name = "minimum_payment")                                      private BigDecimal minimumPayment;
+    @Enumerated(EnumType.STRING) @Column(name = "minimum_payment_type")    private DelinquencyMinimumPaymentType minimumPaymentType;
+    @Column(name = "frequency")                                            private Integer frequency;
+    @Enumerated(EnumType.STRING) @Column(name = "frequency_type")          private DelinquencyFrequencyType frequencyType;
+}
+```
+
+Two actions are supported (the standard `DelinquencyAction` enum):
+
+### `PAUSE`
+
+Stops delinquent‑days accrual for a closed date range. Validation requires both dates and forbids overlap with existing `PAUSE` rows:
+
+```java
+private void validatePause(final WorkingCapitalLoanDelinquencyAction action, final WorkingCapitalLoan workingCapitalLoan,
+        final List<WorkingCapitalLoanDelinquencyAction> existing) {
+    validateBothDatesProvided(action);
+    validateStartBeforeEnd(action);
+    validateNotBeforeDisbursement(action, workingCapitalLoan);
+    validateNotInEvaluatedPeriod(action, workingCapitalLoan);
+    validateNoOverlap(action, existing);
+}
+```
+
+The write service calls `rangeScheduleService.extendPeriodsForPause(loan, startDate, endDate)` to push the affected range periods' `toDate` outward by the pause length.
+
+### `RESCHEDULE`
+
+Changes the minimum payment **and/or** the cadence going forward. At least one group must be provided:
+
+```java
+private void validateReschedule(final WorkingCapitalLoanDelinquencyAction action, final WorkingCapitalLoan workingCapitalLoan) {
+    validateLoanIsDisbursed(workingCapitalLoan);
+    validateScheduleExists(workingCapitalLoan);
+
+    final boolean hasPaymentGroup    = action.getMinimumPayment() != null || action.getMinimumPaymentType() != null;
+    final boolean hasFrequencyGroup  = action.getFrequency() != null || action.getFrequencyType() != null;
+
+    if (!hasPaymentGroup && !hasFrequencyGroup) {
+        raiseValidationError("wc-loan-delinquency-action-reschedule-no-change",
+                "At least one of payment (minimumPayment + minimumPaymentType) or frequency (frequency + frequencyType) group must be provided");
+    }
+    if (hasPaymentGroup)   validateMinimumPaymentGroupProvided(action);
+    if (hasFrequencyGroup) validateFrequencyGroupProvided(action);
+}
+```
+
+When applied, `rangeScheduleService.rescheduleMinimumPayment(loan, action)` immediately rewrites `expectedAmount` on the currently open period, and subsequent periods inherit the new cadence through the `latestReschedule` lookup shown above.
+
+`startDate` for a `RESCHEDULE` is forced to today's business date — it is not user‑settable.
+
+### REST surface — `/v1/working-capital-loans/{id}/delinquency-actions`
+
+`WorkingCapitalLoanDelinquencyActionApiResource` exposes:
+
+| Method | Path | Notes |
+| :--- | :--- | :--- |
+| POST | `{loanId}/delinquency-actions` | Create PAUSE or RESCHEDULE. |
+| POST | `external-id/{loanExternalId}/delinquency-actions` | Same, by external id. |
+| GET | `{loanId}/delinquency-actions` | List all actions for the loan. |
+| GET | `external-id/{loanExternalId}/delinquency-actions` | Same, by external id. |
+
+The POST body (`WorkingCapitalLoanDelinquencyActionApiResourceSwagger.PostWorkingCapitalLoansDelinquencyActionRequest`):
+
+```java
+public static final class PostWorkingCapitalLoansDelinquencyActionRequest {
+    public String action;             // PAUSE or RESCHEDULE
+    public String startDate;          // PAUSE only — required
+    public String endDate;            // PAUSE only — required
+    public String minimumPaymentType; // RESCHEDULE — paired with minimumPayment
+    public String frequencyType;      // RESCHEDULE — paired with frequency
+    public String dateFormat;
+    public String locale;
+}
+```
+
+## End‑to‑end CoB flow for delinquency
+
+```mermaid
+flowchart TB
+  start([CoB business date])
+  start --> breach[BreachScheduleBusinessStep]
+  breach --> range[DelinquencyRangeScheduleBusinessStep]
+  range --> classify[WorkingCapitalLoanDelinquencyClassificationBusinessStep]
+
+  subgraph breachFlow [Breach track]
+    direction LR
+    bs1[generateInitialPeriod] --> bs2[generateNextPeriodIfNeeded]
+    bs2 --> bs3[evaluateExpiredPeriods]
+  end
+
+  subgraph rangeFlow [Range track]
+    direction LR
+    rs1[generateInitialPeriod] --> rs2[generateNextPeriodIfNeeded]
+    rs2 --> rs3[evaluateExpiredPeriods]
+  end
+
+  subgraph classifyFlow [Classification track]
+    direction LR
+    cl1[classifyDelinquency] --> cl2{outstanding > 0\nafter toDate?}
+    cl2 -->|yes| cl3[apply DelinquencyRange tag]
+    cl2 -->|no|  cl4[lift tag]
+  end
+
+  breach --- breachFlow
+  range  --- rangeFlow
+  classify --- classifyFlow
+```
+
+The three steps are wired into the WC CoB business step chain — see [CoB business steps](/wcl/cob-business-steps) for the registry order — and run **per loan** under the WC account lock.
+
+## See also
+
+- [WC loan overview](/wcl/overview) — context and the loan inventory.
+- [Domain & amortisation engine](/wcl/domain-and-amortization) — what `outstandingAmount` and `expectedAmount` are derived from.
+- [CoB business steps](/wcl/cob-business-steps) — the three steps that own these flows.
+- [Working‑capital loan CoB](/cob/working-capital-loan-cob) — Spring Batch pipeline driving CoB.
+- [Loan delinquency and arrears](/loans/delinquency-and-arrears) — for contrast with classic loan delinquency.
+- [`/v1/working-capital-loans/{id}/breach-schedule`](/api/working-capital-loan-breach-schedule) and [`/delinquency-actions`](/api/working-capital-loan-delinquency).

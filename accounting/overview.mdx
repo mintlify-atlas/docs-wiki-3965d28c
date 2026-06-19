@@ -1,0 +1,211 @@
+---
+title: "Accounting Overview"
+description: "How `fineract-accounting` models a double-entry general ledger and bridges loan, savings and share portfolios to GL postings."
+---
+
+The `fineract-accounting` module is Fineract's double-entry general ledger. Every monetary movement in the portfolio — a loan disbursal, a savings deposit, a fee waiver, a charge-off — eventually lands as a balanced set of `JournalEntry` rows against `GLAccount` rows, organised by office and currency, and rolled forward into a running balance. The module also owns the constructs you need to operate a real chart of accounts: closures, financial activity accounts, product-to-account mappings, accrual processing, provisioning and reusable accounting rules.
+
+This page gives the 30,000-ft view; the rest of the section walks through each concept in detail.
+
+## Module layout
+
+The accounting code is split across three Gradle modules:
+
+| Module | Path | Role |
+| --- | --- | --- |
+| `fineract-core` | `org.apache.fineract.accounting.*` | Pure domain enums + entity classes (`GLAccount`, `GLAccountType`, `GLAccountUsage`, `JournalEntryType`, `FinancialActivityData`, `PortfolioProductType`) — types shared with the portfolio modules. |
+| `fineract-accounting` | `org.apache.fineract.accounting.*` | Most entities, API resources, serializers, write services for GL accounts, closures, journal entries (entity only), accrual API, rules, financial activity accounts, product-to-account mapping helper, provisioning entity + API. |
+| `fineract-provider` | `org.apache.fineract.accounting.*` | Spring-Batch jobs (`AccountRunningBalanceUpdate`, accrual tasklets), journal-entry write service implementation, `AccrualBasedAccountingProcessorForLoan`, `CashBasedAccountingProcessorForLoan`, provisioning write service, mapping write service implementation. |
+
+`fineract-accounting` builds on top of `fineract-core` and is in turn consumed by `fineract-provider` and the portfolio modules (`fineract-loan`, `fineract-savings`). It does **not** depend on either portfolio module; loans and savings call into it through service interfaces.
+
+## Core relationships
+
+```mermaid
+graph LR
+  subgraph Chart of Accounts
+    GLA[GLAccount<br/>acc_gl_account]
+    GLA -- parent_id --> GLA
+    GLA --> TAG[CodeValue tag]
+  end
+
+  subgraph Ledger
+    JE[JournalEntry<br/>acc_gl_journal_entry]
+    JE -- account_id --> GLA
+    JE -- reversal_id --> JE
+    JE --> OFF[Office]
+    JE --> PD[PaymentDetail]
+  end
+
+  subgraph Period Control
+    CL[GLClosure<br/>acc_gl_closure]
+    CL --> OFF
+  end
+
+  subgraph Financial Activity
+    FAA[FinancialActivityAccount<br/>acc_gl_financial_activity_account]
+    FAA --> GLA
+  end
+
+  subgraph Product Bindings
+    PM[ProductToGLAccountMapping<br/>acc_product_mapping]
+    PM --> GLA
+    PM --> CH[Charge]
+    PM --> PT[PaymentType]
+  end
+
+  subgraph Accounting Rules
+    AR[AccountingRule<br/>acc_accounting_rule]
+    AR --> GLA
+    AR --> TR[AccountingTagRule]
+  end
+
+  LP[LoanProduct] -.uses.-> PM
+  SP[SavingsProduct] -.uses.-> PM
+  LT[LoanTransaction] -.triggers.-> JE
+  ST[SavingsTransaction] -.triggers.-> JE
+```
+
+The hub is `GLAccount`. Everything that posts to the ledger points at a GL account; everything that *governs* what gets posted (product mappings, rules, financial activity bindings) also points at one.
+
+## Cash vs accrual
+
+Fineract supports four accounting strategies per loan or savings product, declared in `AccountingRuleType` (in `fineract-core/.../accounting/common`):
+
+| Value | Enum | Code | Meaning |
+| --- | --- | --- | --- |
+| 1 | `NONE` | `accountingRuleType.none` | No accounting; the product runs without GL postings. |
+| 2 | `CASH_BASED` | `accountingRuleType.cash` | Postings occur only when cash moves (disbursal, repayment, fee paid). |
+| 3 | `ACCRUAL_PERIODIC` | `accountingRuleType.accrual.periodic` | Cash postings + an accrual job that books interest/fees/penalties as they accrue. |
+| 4 | `ACCRUAL_UPFRONT` | `accountingRuleType.accrual.upfront` | All charges/penalties recognised as income at disbursal; interest accrued on schedule. |
+
+```java
+// fineract-core/.../accounting/common/AccountingRuleType.java
+public enum AccountingRuleType {
+    NONE(1, "accountingRuleType.none", "No accounting"),
+    CASH_BASED(2, "accountingRuleType.cash", "Cash based accounting"),
+    ACCRUAL_PERIODIC(3, "accountingRuleType.accrual.periodic", "Periodic accrual accounting"),
+    ACCRUAL_UPFRONT(4, "accountingRuleType.accrual.upfront", "Upfront accrual accounting");
+}
+```
+
+The choice changes *which* accounts a product binds to. Cash-based loans need a handful of accounts (`FUND_SOURCE`, `LOAN_PORTFOLIO`, `INTEREST_ON_LOANS`, `INCOME_FROM_FEES`, …) while accrual loans add receivables: `INTEREST_RECEIVABLE`, `FEES_RECEIVABLE`, `PENALTIES_RECEIVABLE`. The placeholder enums for both flavours live in `AccountingConstants`:
+
+```java
+// fineract-core/.../accounting/common/AccountingConstants.java
+public enum CashAccountsForLoan {
+    FUND_SOURCE(1), LOAN_PORTFOLIO(2), INTEREST_ON_LOANS(3),
+    INCOME_FROM_FEES(4), INCOME_FROM_PENALTIES(5), LOSSES_WRITTEN_OFF(6),
+    TRANSFERS_SUSPENSE(10), OVERPAYMENT(11), INCOME_FROM_RECOVERY(12),
+    GOODWILL_CREDIT(13), INCOME_FROM_CHARGE_OFF_INTEREST(14),
+    INCOME_FROM_CHARGE_OFF_FEES(15), CHARGE_OFF_EXPENSE(16),
+    CHARGE_OFF_FRAUD_EXPENSE(17), INCOME_FROM_CHARGE_OFF_PENALTY(18),
+    /* … */
+}
+
+public enum AccrualAccountsForLoan {
+    FUND_SOURCE(1), LOAN_PORTFOLIO(2), INTEREST_ON_LOANS(3),
+    INCOME_FROM_FEES(4), INCOME_FROM_PENALTIES(5), LOSSES_WRITTEN_OFF(6),
+    INTEREST_RECEIVABLE(7), FEES_RECEIVABLE(8), PENALTIES_RECEIVABLE(9),
+    /* … */
+}
+```
+
+See [Accrual Accounting](/accounting/accrual-accounting) for how the receivable accounts are posted and reversed.
+
+## Where journal entries come from
+
+Almost all journal entries are produced *indirectly* — a portfolio transaction fires a business event, an `AccountingProcessor` consumes it, and the processor calls into `JournalEntryWritePlatformService` to write a balanced set of rows. The processors live in `fineract-provider`:
+
+| Processor | Triggered by | Strategy |
+| --- | --- | --- |
+| `CashBasedAccountingProcessorForLoan` | Loan transactions on a `CASH_BASED` product | Posts only on cash movement. |
+| `AccrualBasedAccountingProcessorForLoan` | Loan transactions on `ACCRUAL_PERIODIC` / `ACCRUAL_UPFRONT` products | Posts on cash + on accruals. |
+| `CashBasedAccountingProcessorForSavings` | Savings deposit/withdrawal/interest postings | Mirror of the loan version for `SavingsAccount`. |
+| `AccrualBasedAccountingProcessorForSavings` | Savings interest accrual | Books interest payable as it accrues. |
+| `CashBasedAccountingProcessorForShares` | Share product transactions | Equity/suspense postings. |
+
+The dispatcher inside `AccrualBasedAccountingProcessorForLoan` shows the breadth of what gets posted:
+
+```java
+// fineract-provider/.../journalentry/service/AccrualBasedAccountingProcessorForLoan.java
+public void createJournalEntriesForLoan(final LoanDTO loanDTO) {
+    final GLClosure latestGLClosure = ...;
+    final Office office = ...;
+    for (LoanTransactionDTO loanTransactionDTO : loanDTO.getNewLoanTransactions()) {
+        LoanTransactionEnumData transactionType = loanTransactionDTO.getTransactionType();
+        // route to one of …
+        createJournalEntriesForDisbursements(loanDTO, loanTransactionDTO, office);
+        createJournalEntriesForAccruals(loanDTO, loanTransactionDTO, office);
+        createJournalEntriesForRepayments(loanDTO, loanTransactionDTO, office, ...);
+        createJournalEntriesForRecoveryRepayments(...);
+        createJournalEntriesForRefund(...);
+        createJournalEntriesForCreditBalanceRefund(...);
+        createJournalEntriesForWriteOffs(...);
+        createJournalEntriesForChargeback(...);
+        createJournalEntriesForChargeAdjustment(...);
+        createJournalEntriesForChargeOff(...);
+        createJournalEntriesForCapitalizedIncome(...);
+        createJournalEntriesForBuyDownFee(...);
+        /* … */
+    }
+}
+```
+
+A small number of journal entries are *manual* — created directly through `POST /v1/journalentries` for opening balances, corrections, or operator-driven postings. See [Journal Entries](/accounting/journal-entries).
+
+## A worked example — cash-based loan disbursal
+
+For a `CASH_BASED` loan product with `FUND_SOURCE = 11001 (Cash)` and `LOAN_PORTFOLIO = 12001 (Loans Receivable)`, disbursing 1,000 USD produces:
+
+| Account | Debit | Credit |
+| --- | --- | --- |
+| `12001 Loans Receivable` | 1,000.00 |  |
+| `11001 Cash` |  | 1,000.00 |
+
+Internally that is two `JournalEntry` rows sharing the same `transaction_id` (Fineract generates the transaction id from the loan transaction id), tied back to the originating loan via `entity_type_enum = 1 (LOAN)`, `entity_id = <loan id>` and `loan_transaction_id`. The pair is balanced — `JournalEntryDataValidator` enforces `sum(debits) = sum(credits)` per currency.
+
+## Period control
+
+A `GLClosure` blocks back-dated postings against an office on or before its `closing_date`. Once you close June for branch HQ, no service in the platform can write a `JournalEntry` to HQ with `entry_date <= 2024-06-30`. See [Closures](/accounting/closures) for how the latest closure is enforced inside the write service.
+
+## Running balances
+
+Every `JournalEntry` carries `office_running_balance` and `organization_running_balance` columns (computed lazily). The `AccountRunningBalanceUpdate` scheduled job — and the `updateRunningBalance` command on `POST /v1/journalentries` — refresh them. The query support exposes the balances when callers pass `?runningBalance=true`. See [Journal Entries](/accounting/journal-entries#running-balances).
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="GL Accounts" icon="folder-tree" href="/accounting/gl-accounts">
+    Chart of accounts: hierarchy, types, header vs detail.
+  </Card>
+  <Card title="Journal Entries" icon="book" href="/accounting/journal-entries">
+    Posting flow, reversal, opening balances, running balances.
+  </Card>
+  <Card title="Accrual Accounting" icon="calendar" href="/accounting/accrual-accounting">
+    Periodic & upfront accrual, the `runaccruals` API and batch job.
+  </Card>
+  <Card title="Closures" icon="lock" href="/accounting/closures">
+    Period close per office and how it blocks back-dated postings.
+  </Card>
+  <Card title="Product → Account Mapping" icon="link" href="/accounting/product-to-account-mapping">
+    How loan / savings / share products bind to GL accounts.
+  </Card>
+  <Card title="Financial Activity Accounts" icon="building-columns" href="/accounting/financial-activity-accounts">
+    Org-wide bindings — asset transfer, vault, teller, opening contra.
+  </Card>
+  <Card title="Provisioning" icon="shield" href="/accounting/provisioning">
+    Loan loss provisioning categories, criteria, entries.
+  </Card>
+  <Card title="Accounting Rules" icon="gavel" href="/accounting/accounting-rules">
+    Reusable debit/credit templates and tag-based segmentation.
+  </Card>
+</CardGroup>
+
+Related sections:
+
+- [Loans Overview](/loans/overview) — where loan transactions fire accounting events.
+- [Savings Overview](/savings/overview) — savings deposit/withdrawal/interest postings.
+- [Journal Entries API](/api/journal-entries) — REST reference for `POST /v1/journalentries`.
+- [GL Accounts API](/api/gl-accounts) — REST reference for the chart of accounts.
+- [GL Account entity model](/models/gl-account-entities) — ER reference for the `acc_*` tables.

@@ -1,0 +1,181 @@
+---
+title: "Account Number Formats API"
+sidebarTitle: "Account Number Formats"
+description: "AccountNumberFormatsApiResource — register one format per entity type (client, loan, savings, group, center, shares, working-capital loan) controlling the prefix that gets prepended to auto-generated account numbers at /v1/accountnumberformats."
+---
+
+`AccountNumberFormatsApiResource` (`fineract-provider/.../infrastructure/accountnumberformat/api/AccountNumberFormatsApiResource.java`) maintains the lookup table `c_account_number_format`. Each row binds one **entity type** (`CLIENT`, `LOAN`, `SAVINGS`, `CENTER`, `GROUP`, `SHARES`, `WORKING_CAPITAL_LOAN`) to a **prefix type** (office name, client type, product short name, …) plus an optional fixed prefix character. The `AccountNumberGeneratorService` reads this table whenever a new account is opened to build the textual account number.
+
+```java
+@Path(AccountNumberFormatConstants.resourceRelativeURL)   // "/v1/accountnumberformats"
+@Component
+@Tag(name = "Account number format", description = "Account number preferences are used to describe custom formats for account numbers associated with Customer, Loan and Savings accounts.")
+@RequiredArgsConstructor
+public class AccountNumberFormatsApiResource {
+
+    private final PlatformSecurityContext context;
+    private final AccountNumberFormatReadPlatformService accountNumberFormatReadPlatformService;
+    private final ToApiJsonSerializer<AccountNumberFormatData> toApiJsonSerializer;
+    private final ApiRequestParameterHelper apiRequestParameterHelper;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+```
+
+Reads enforce `READ_ACCOUNTNUMBERFORMAT`. Writes are funnelled through `CommandWrapperBuilder.createAccountNumberFormat() / updateAccountNumberFormat(id) / deleteAccountNumberFormat(id)` and dispatched to the `*AccountNumberFormatCommandHandler` chain.
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as AccountNumberFormatsApiResource
+    participant CMD as PortfolioCommandSourceWritePlatformService
+    participant H as CreateAccountNumberFormatCommandHandler
+    participant Gen as AccountNumberGeneratorService
+    participant Acct as Loan opening
+
+    Admin->>API: POST /v1/accountnumberformats { accountType:2, prefixType:201 }
+    API->>CMD: logCommandSource(CREATE_ACCOUNTNUMBERFORMAT)
+    CMD->>H: processCommand()
+    H-->>CMD: { resourceId:7 }
+    CMD-->>API: CommandProcessingResult
+    API-->>Admin: { "resourceId": 7 }
+
+    Note over Gen,Acct: later, on loan creation
+    Acct->>Gen: generate(loan, format=row 7)
+    Gen-->>Acct: "BRANCH01-PROD123-000000045"
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../accountnumberformat/api/AccountNumberFormatsApiResource.java` | JAX-RS resource. |
+| `.../accountnumberformat/api/AccountNumberFormatsApiResourceSwagger.java` | Request/response schemas. |
+| `.../accountnumberformat/domain/AccountNumberFormat.java` | JPA entity for `c_account_number_format`. |
+| `.../accountnumberformat/domain/EntityAccountType.java` | `CLIENT=1, LOAN=2, SAVINGS=3, CENTER=4, GROUP=5, SHARES=6, WORKING_CAPITAL_LOAN=7`. |
+| `.../accountnumberformat/domain/AccountNumberFormatEnumerations.java` | `AccountNumberPrefixType` and per-entity allowed-prefix sets. |
+| `.../accountnumberformat/data/AccountNumberFormatDataValidator.java` | JSON validation. |
+| `.../accountnumberformat/handler/*CommandHandler.java` | Create / Update / Delete handlers. |
+| `.../accountnumberformat/service/AccountNumberGeneratorService.java` | Reads the format at account opening to assemble the number. |
+| `.../accountnumberformat/service/AccountNumberFormatConstants.java` | Param names + error codes. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| `GET` | `/v1/accountnumberformats/template` | `retrieveTemplate` | `READ_ACCOUNTNUMBERFORMAT` |
+| `GET` | `/v1/accountnumberformats` | `retrieveAll` | `READ_ACCOUNTNUMBERFORMAT` |
+| `GET` | `/v1/accountnumberformats/{id}` | `retrieveOne` | `READ_ACCOUNTNUMBERFORMAT` |
+| `POST` | `/v1/accountnumberformats` | `create` | `CREATE_ACCOUNTNUMBERFORMAT` |
+| `PUT` | `/v1/accountnumberformats/{id}` | `update` | `UPDATE_ACCOUNTNUMBERFORMAT` |
+| `DELETE` | `/v1/accountnumberformats/{id}` | `delete` | `DELETE_ACCOUNTNUMBERFORMAT` |
+
+## Entity-type / prefix-type catalogue
+
+`EntityAccountType` values:
+
+| Id | Name |
+| --- | --- |
+| 1 | `CLIENT` |
+| 2 | `LOAN` |
+| 3 | `SAVINGS` |
+| 4 | `CENTER` |
+| 5 | `GROUP` |
+| 6 | `SHARES` |
+| 7 | `WORKING_CAPITAL_LOAN` |
+
+`AccountNumberPrefixType` is **scoped by entity type** — the validator rejects mismatches:
+
+| Id | Name | Valid for |
+| --- | --- | --- |
+| 1 | `OFFICE_NAME` | CLIENT, LOAN, SAVINGS, CENTER, GROUP, WORKING_CAPITAL_LOAN |
+| 101 | `CLIENT_TYPE` | CLIENT |
+| 201 | `LOAN_PRODUCT_SHORT_NAME` | LOAN, WORKING_CAPITAL_LOAN |
+| 301 | `SAVINGS_PRODUCT_SHORT_NAME` | SAVINGS |
+| `PREFIX_SHORT_NAME` | — | CLIENT, LOAN, SAVINGS, WORKING_CAPITAL_LOAN — uses `prefixCharacter` literal. |
+
+## `GET /v1/accountnumberformats/template`
+
+```json
+{
+  "accountTypeOptions": [
+    { "id": 1, "code": "accountType.client",  "value": "Client" },
+    { "id": 2, "code": "accountType.loan",    "value": "Loan" },
+    { "id": 3, "code": "accountType.savings", "value": "Savings" }
+  ],
+  "prefixTypeOptions": {
+    "accountType.client":  [ { "id": 1, "code": "accountNumberPrefixType.officeName", "value": "Office Name" } ],
+    "accountType.loan":    [ { "id": 201, "code": "accountNumberPrefixType.loanProductShortName", "value": "Loan Product Short Name" } ],
+    "accountType.savings": [ { "id": 301, "code": "accountNumberPrefixType.savingsProductShortName", "value": "Savings Product Short Name" } ]
+  }
+}
+```
+
+## `GET /v1/accountnumberformats`
+
+```json
+[
+  {
+    "id": 1,
+    "accountType": { "id": 1, "code": "accountType.client",  "value": "Client" },
+    "prefixType":  { "id": 1, "code": "accountNumberPrefixType.officeName", "value": "Office Name" }
+  },
+  {
+    "id": 2,
+    "accountType":  { "id": 2, "code": "accountType.loan", "value": "Loan" },
+    "prefixType":   { "id": 201, "code": "accountNumberPrefixType.loanProductShortName", "value": "Loan Product Short Name" }
+  }
+]
+```
+
+`?fields=accountType,prefixType` strips `id`. `?template=true` (on the `/{id}` form) re-attaches the picker arrays.
+
+## `POST /v1/accountnumberformats`
+
+Mandatory: `accountType`. Optional: `prefixType`, `prefixCharacter`.
+
+```json
+{ "accountType": 2, "prefixType": 201 }
+```
+
+### Response
+
+```json
+{ "resourceId": 7 }
+```
+
+## `PUT /v1/accountnumberformats/{id}`
+
+```json
+{ "prefixType": 1 }
+```
+
+### Response
+
+```json
+{
+  "resourceId": 7,
+  "changes": { "prefixType": 1 }
+}
+```
+
+## `DELETE /v1/accountnumberformats/{id}`
+
+```json
+{ "resourceId": 7 }
+```
+
+Existing account numbers are **not rewritten** — only future openings are affected.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.account.number.format.duplicate.account.type` | Two rows for the same entity type. |
+| 400 | `validation.msg.accountNumberFormat.prefixType.not.allowed.for.account.type` | Prefix-type/entity-type mismatch. |
+| 403 | `error.msg.no.permission` | Missing `*_ACCOUNTNUMBERFORMAT` permission. |
+| 404 | `error.msg.account.number.format.id.invalid` | Unknown id. |
+
+## See also
+
+- [Infrastructure → Account number generation](/infrastructure/accountnumber) for the runtime that consumes these rows.
+- [Clients API](/api/clients), [Loans API](/api/loans), [Savings Accounts API](/api/savings-accounts) — account numbers appear in their responses.
+- [Maker-Checker](/command/maker-checker) — writes flow through the command source.

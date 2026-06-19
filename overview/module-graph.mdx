@@ -1,0 +1,388 @@
+---
+title: "Fineract Gradle Module Dependency Graph Reference"
+sidebarTitle: "Module Graph"
+description: "Visual and tabular dependency graph of every fineract-* Gradle sub-project, derived from settings.gradle and each module's dependencies.gradle."
+---
+
+This page reconstructs the inter‑module dependency graph from two sources: the flat `include` list in `settings.gradle` and the `implementation(project(...))` declarations in every `*/dependencies.gradle`. There is one bedrock module (`fineract-core`), a fan of helper modules around it, a strict layering for the command bus, and a star topology of business domains — all assembled by `fineract-provider`, which is the only module that depends on every business module.
+
+<Note>
+Every dependency arrow below comes from a literal `implementation(project(path: ':fineract-X'))` line in the dependent module's `dependencies.gradle`. There are no `api` dependencies in Fineract — by convention `fineract-provider/dependencies.gradle` documents: "we never use 'api', because Fineract at least currently is a simple monolithic application ('WAR'), not a library."
+</Note>
+
+## The 36 statically declared sub‑projects
+
+From `settings.gradle`:
+
+```groovy
+include ':fineract-core'
+include ':fineract-security'
+include ':fineract-cob'
+include ':fineract-validation'
+include ':fineract-command'
+include ':fineract-command-test'
+include ':fineract-command-jdbc'
+include ':fineract-command-audit'
+include ':fineract-command-async'
+include ':fineract-command-disruptor'
+include ':fineract-accounting'
+include ':fineract-provider'
+include ':fineract-branch'
+include ':fineract-document'
+include ':fineract-investor'
+include ':fineract-rates'
+include ':fineract-charge'
+include ':fineract-tax'
+include ':fineract-loan-origination'
+include ':fineract-loan'
+include ':fineract-savings'
+include ':fineract-report'
+include ':fineract-mix'
+include ':fineract-war'
+include ':integration-tests'
+include ':twofactor-tests'
+include ':oauth2-tests'
+include ':fineract-client'
+include ':fineract-client-feign'
+include ':fineract-doc'
+include ':fineract-avro-schemas'
+include ':fineract-e2e-tests-core'
+include ':fineract-e2e-tests-runner'
+include 'fineract-progressive-loan'
+include 'fineract-progressive-loan-embeddable-schedule-generator'
+include 'fineract-working-capital-loan'
+include ':custom:docker'
+// + dynamic custom/<company>/<category>/<module> via the loop below
+```
+
+That is 36 explicit + N custom modules. The bottom three lines (without leading `:`) attach the progressive‑loan and working‑capital‑loan modules in the same flat namespace.
+
+## The full graph
+
+```mermaid
+flowchart LR
+    subgraph base[Base layer]
+        AV[fineract-avro-schemas]
+        VAL[fineract-validation]
+        CMD[fineract-command]
+    end
+
+    subgraph core_l[Core layer]
+        CORE[fineract-core]
+    end
+
+    subgraph cob_l[CoB layer]
+        COB[fineract-cob]
+        SEC[fineract-security]
+    end
+
+    subgraph cmd_bus[Command bus]
+        CMDJ[fineract-command-jdbc]
+        CMDA[fineract-command-async]
+        CMDD[fineract-command-disruptor]
+        CMDAU[fineract-command-audit]
+        CMDT[fineract-command-test]
+    end
+
+    subgraph domain_l[Domain layer]
+        TAX[fineract-tax]
+        CHG[fineract-charge]
+        RAT[fineract-rates]
+        ACC[fineract-accounting]
+        BR[fineract-branch]
+        DOC[fineract-document]
+        REP[fineract-report]
+        MIX[fineract-mix]
+        LO[fineract-loan-origination]
+        LOAN[fineract-loan]
+        SAV[fineract-savings]
+        INV[fineract-investor]
+        PL[fineract-progressive-loan]
+        PLEM[fineract-progressive-loan-embeddable-schedule-generator]
+        WCL[fineract-working-capital-loan]
+    end
+
+    subgraph asm[Assembly]
+        PROV[fineract-provider]
+        WAR[fineract-war]
+    end
+
+    subgraph tests[Tests]
+        IT[integration-tests]
+        TF[twofactor-tests]
+        OA[oauth2-tests]
+        E2EC[fineract-e2e-tests-core]
+        E2ER[fineract-e2e-tests-runner]
+    end
+
+    subgraph clients[Generated clients]
+        FCL[fineract-client]
+        FCLF[fineract-client-feign]
+    end
+
+    AV --> CORE
+    CMD --> CORE
+    VAL --> CORE
+    VAL --> CMD
+
+    CORE --> SEC
+    CORE --> COB
+    CMD --> COB
+    AV --> COB
+    VAL --> COB
+
+    CMD --> CMDJ
+    CMD --> CMDA
+    CMD --> CMDD
+    CMD --> CMDAU
+    CMD --> CMDT
+
+    CORE --> TAX
+    CORE --> CHG
+    TAX --> CHG
+    CORE --> RAT
+    CORE --> ACC
+    CHG --> ACC
+    CORE --> BR
+    ACC --> BR
+    CORE --> DOC
+    CMD --> DOC
+    CORE --> REP
+    CORE --> MIX
+    CMD --> MIX
+
+    CORE --> LO
+    AV --> LO
+    LOAN --> LO
+
+    CORE --> LOAN
+    COB --> LOAN
+    ACC --> LOAN
+    CHG --> LOAN
+    RAT --> LOAN
+    TAX --> LOAN
+
+    CORE --> SAV
+    COB --> SAV
+    ACC --> SAV
+    CHG --> SAV
+    RAT --> SAV
+    TAX --> SAV
+
+    CORE --> INV
+    COB --> INV
+    ACC --> INV
+    CHG --> INV
+    LOAN --> INV
+
+    CORE --> PL
+    ACC --> PL
+    CHG --> PL
+    LOAN --> PL
+
+    CORE --> WCL
+    LOAN --> WCL
+    ACC --> WCL
+    COB --> WCL
+
+    CORE --> PROV
+    COB --> PROV
+    CMD --> PROV
+    CMDAU --> PROV
+    CMDJ --> PROV
+    VAL --> PROV
+    ACC --> PROV
+    INV --> PROV
+    RAT --> PROV
+    CHG --> PROV
+    LOAN --> PROV
+    SAV --> PROV
+    BR --> PROV
+    DOC --> PROV
+    PL --> PROV
+    REP --> PROV
+    TAX --> PROV
+    LO --> PROV
+    SEC --> PROV
+    WCL --> PROV
+    MIX --> PROV
+    AV --> PROV
+
+    PROV --> WAR
+    PROV --> IT
+    PROV --> TF
+    PROV --> OA
+    PROV --> E2EC
+    E2EC --> E2ER
+```
+
+## Dependency table
+
+Every row is verified against the corresponding `dependencies.gradle`. `→` reads "depends on".
+
+| Module | `implementation(project(...))` |
+| --- | --- |
+| `fineract-avro-schemas` | — (no project deps) |
+| `fineract-validation` | — |
+| `fineract-command` | `fineract-validation` (and `fineract-command-test` for tests) |
+| `fineract-core` | `fineract-avro-schemas`, `fineract-command`, `fineract-validation` |
+| `fineract-security` | `fineract-core` |
+| `fineract-cob` | `fineract-avro-schemas`, `fineract-command`, `fineract-validation`, `fineract-core` |
+| `fineract-command-jdbc` | `fineract-command` |
+| `fineract-command-async` | `fineract-command` |
+| `fineract-command-audit` | `fineract-command` |
+| `fineract-command-disruptor` | `fineract-command` |
+| `fineract-command-test` | — (test only) |
+| `fineract-tax` | `fineract-core` |
+| `fineract-rates` | `fineract-core` |
+| `fineract-charge` | `fineract-core`, `fineract-tax` |
+| `fineract-accounting` | `fineract-core`, `fineract-charge`, `fineract-avro-schemas` |
+| `fineract-branch` | `fineract-core`, `fineract-accounting` |
+| `fineract-document` | `fineract-core`, `fineract-command` |
+| `fineract-report` | `fineract-core` |
+| `fineract-mix` | `fineract-core`, `fineract-command` |
+| `fineract-loan` | `fineract-core`, `fineract-cob`, `fineract-accounting`, `fineract-charge`, `fineract-rates`, `fineract-tax` |
+| `fineract-savings` | `fineract-core`, `fineract-cob`, `fineract-accounting`, `fineract-charge`, `fineract-rates`, `fineract-tax` |
+| `fineract-loan-origination` | `fineract-core`, `fineract-loan`, `fineract-avro-schemas` |
+| `fineract-investor` | `fineract-core`, `fineract-cob`, `fineract-accounting`, `fineract-charge`, `fineract-loan`, `fineract-avro-schemas` |
+| `fineract-progressive-loan` | `fineract-core`, `fineract-accounting`, `fineract-charge`, `fineract-loan`, `fineract-avro-schemas` |
+| `fineract-progressive-loan-embeddable-schedule-generator` | — (intentionally standalone, no Spring) |
+| `fineract-working-capital-loan` | `fineract-core`, `fineract-loan`, `fineract-accounting`, `fineract-cob`, `fineract-avro-schemas` |
+| `fineract-provider` | `fineract-core`, `fineract-cob`, `fineract-command`, `fineract-command-audit`, `fineract-command-jdbc`, `fineract-validation`, `fineract-accounting`, `fineract-investor`, `fineract-rates`, `fineract-charge`, `fineract-loan`, `fineract-savings`, `fineract-branch`, `fineract-document`, `fineract-progressive-loan`, `fineract-report`, `fineract-tax`, `fineract-loan-origination`, `fineract-security`, `fineract-working-capital-loan`, `fineract-mix`, `fineract-avro-schemas` |
+| `fineract-war` | `fineract-provider` (re‑packaged as WAR) |
+| `integration-tests` | `fineract-provider`, `fineract-client` |
+| `twofactor-tests` | `fineract-provider`, `fineract-client` |
+| `oauth2-tests` | `fineract-provider`, `fineract-client` |
+| `fineract-e2e-tests-core` | `fineract-client`, `fineract-avro-schemas` |
+| `fineract-e2e-tests-runner` | `fineract-e2e-tests-core` |
+| `fineract-client` | (generated; no project deps) |
+| `fineract-client-feign` | (generated; no project deps) |
+| `fineract-doc` | (Antora docs only) |
+
+<Tip>
+The asymmetry is deliberate: `fineract-cob` depends on `fineract-core` but *not* on any business domain. The business domains (`fineract-loan`, `fineract-savings`, etc.) depend on `fineract-cob` to inject their CoB step beans into the central job. This keeps the CoB framework reusable without circular dependencies.
+</Tip>
+
+## Reading the graph in layers
+
+<Steps>
+  <Step title="Layer 0 — leaves">
+    `fineract-avro-schemas`, `fineract-validation`, `fineract-command`, `fineract-command-test` have **no** intra‑project compile dependencies. They are the build leaves and exist to be consumed by everything above.
+  </Step>
+  <Step title="Layer 1 — fineract-core">
+    `fineract-core` consumes only the three layer‑0 leaves. **Every** business and infra module above transitively pulls it in. It owns `org.apache.fineract.commands.domain.CommandWrapper`, `ThreadLocalContextUtil`, `AbstractPersistableCustom`, `JpaAuditableAbstractPersistable`, and the tenant routing data‑source plumbing.
+  </Step>
+  <Step title="Layer 2 — security, CoB, command bus implementations">
+    `fineract-security`, `fineract-cob`, and the four `fineract-command-*` implementations (`jdbc`, `async`, `audit`, `disruptor`) only depend on `fineract-core` and `fineract-command`. They are pluggable: `fineract-provider` selects which to wire.
+  </Step>
+  <Step title="Layer 3 — small domains">
+    `fineract-tax`, `fineract-rates` depend only on `fineract-core`. `fineract-charge` depends on `fineract-core` + `fineract-tax`. `fineract-accounting` depends on `fineract-core` + `fineract-charge`. `fineract-branch` depends on `fineract-core` + `fineract-accounting`.
+  </Step>
+  <Step title="Layer 4 — major products">
+    `fineract-loan` and `fineract-savings` share the exact same dependency set: `core`, `cob`, `accounting`, `charge`, `rates`, `tax`. `fineract-progressive-loan`, `fineract-working-capital-loan`, `fineract-loan-origination` and `fineract-investor` extend `fineract-loan` (`fineract-investor` also pulls `fineract-charge` and `fineract-accounting` directly).
+  </Step>
+  <Step title="Layer 5 — assembly">
+    `fineract-provider` pulls everything except the test sub‑projects and the generated clients. It is the only module that runs Spring Boot; every other module declares its beans for `fineract-provider` to scan.
+  </Step>
+  <Step title="Layer 6 — repackaging and tests">
+    `fineract-war` repackages `fineract-provider` as a WAR. `integration-tests`, `twofactor-tests`, `oauth2-tests` and the `fineract-e2e-tests-*` pair run black‑box against a live server using the generated `fineract-client`.
+  </Step>
+</Steps>
+
+## Modules that extend loan / savings
+
+These are the modules that take a hard `implementation(project(':fineract-loan'))` dependency and contribute either a new product engine, a new step in the CoB pipeline, or extra `@Path` resources:
+
+| Extension | Adds | Depends on `fineract-loan`? |
+| --- | --- | --- |
+| `fineract-loan-origination` | Pre‑disbursal application workflow. | Yes |
+| `fineract-progressive-loan` | New progressive amortisation engine. | Yes |
+| `fineract-working-capital-loan` | Working‑capital loan product. | Yes |
+| `fineract-investor` | External asset transfers (sell loans to investors). | Yes |
+| `custom/acme/loan/*` | Sample custom CoB step, processor, starter. | Yes (transitively via `fineract-provider`) |
+
+No module currently extends `fineract-savings` with a new domain — the savings module is consumed directly by `fineract-provider`.
+
+## Modules pulled by `fineract-provider`
+
+The literal `implementation(project(...))` block from `fineract-provider/dependencies.gradle`:
+
+```groovy
+implementation(project(path: ':fineract-core'))
+implementation(project(path: ':fineract-cob'))
+implementation(project(path: ':fineract-command'))
+implementation(project(path: ':fineract-command-audit'))
+implementation(project(path: ':fineract-command-jdbc'))
+implementation(project(path: ':fineract-validation'))
+implementation(project(path: ':fineract-accounting'))
+implementation(project(path: ':fineract-investor'))
+implementation(project(path: ':fineract-rates'))
+implementation(project(path: ':fineract-charge'))
+implementation(project(path: ':fineract-loan'))
+implementation(project(path: ':fineract-savings'))
+implementation(project(path: ':fineract-branch'))
+implementation(project(path: ':fineract-document'))
+implementation(project(path: ':fineract-progressive-loan'))
+implementation(project(path: ':fineract-report'))
+implementation(project(path: ':fineract-tax'))
+implementation(project(path: ':fineract-loan-origination'))
+implementation(project(path: ':fineract-security'))
+implementation(project(path: ':fineract-working-capital-loan'))
+implementation(project(path: ':fineract-mix'))
+implementation(project(path: ':fineract-avro-schemas'))
+```
+
+Note that **`fineract-command-async` and `fineract-command-disruptor` are not on this list** — they are opt‑in alternatives that you add when you need an async or LMAX‑based command dispatcher. The default sync JDBC path (`fineract-command-jdbc` + `fineract-command-audit`) is always present.
+
+## The `fineractPublishProjects` list
+
+`build.gradle` also defines which modules are published to Maven Central:
+
+```groovy
+fineractPublishProjects = subprojects.findAll{
+    [
+        'fineract-avro-schemas', 'fineract-client', 'fineract-client-feign',
+        'fineract-core', 'fineract-security', 'fineract-cob', 'fineract-validation',
+        'fineract-command', 'fineract-command-jdbc', 'fineract-command-audit',
+        'fineract-accounting', 'fineract-provider', 'fineract-investor',
+        'fineract-charge', 'fineract-rates', 'fineract-tax',
+        'fineract-loan-origination', 'fineract-loan', 'fineract-savings',
+        'fineract-report', 'fineract-mix', 'fineract-branch', 'fineract-document',
+        'fineract-progressive-loan',
+        'fineract-progressive-loan-embeddable-schedule-generator',
+        'fineract-working-capital-loan'
+    ].contains(it.name)
+}
+```
+
+The test, runner, `fineract-doc`, `fineract-war`, `custom`, and the experimental `fineract-command-async`/`fineract-command-disruptor` are **not** published — they are internal or downstream‑integration artifacts.
+
+## Dynamically loaded custom modules
+
+After the static includes, the same `settings.gradle` loops `custom/` and pulls in every `custom/<company>/<category>/<module>` that has a `build.gradle`. The sample ships as:
+
+| Project path | Folder |
+| --- | --- |
+| `:custom:acme:loan:cob` | `custom/acme/loan/cob` |
+| `:custom:acme:loan:job` | `custom/acme/loan/job` |
+| `:custom:acme:loan:processor` | `custom/acme/loan/processor` |
+| `:custom:acme:loan:starter` | `custom/acme/loan/starter` |
+| `:custom:acme:event:*` | `custom/acme/event` (and sub‑modules) |
+| `:custom:acme:note:*` | `custom/acme/note` (and sub‑modules) |
+| `:custom:docker` | `custom/docker` — Jib image including all custom jars |
+
+The starter pattern means a third party can drop `custom/acme/loan/starter` onto the classpath of `fineract-provider`, and the Spring Boot auto‑configuration discovery will wire everything else. See `/build/gradle-build` for the build details.
+
+## Cross‑references
+
+<CardGroup cols={3}>
+  <Card title="Architecture" href="/overview/architecture" icon="sitemap" />
+  <Card title="Repository layout" href="/overview/repository-layout" icon="folder-tree" />
+  <Card title="Tech stack" href="/overview/tech-stack" icon="layer-group" />
+  <Card title="Boot sequence" href="/overview/runtime-and-entry-points" icon="play" />
+  <Card title="Core" href="/core/overview" icon="cube" />
+  <Card title="Command bus" href="/command/overview" icon="diagram-project" />
+  <Card title="Loans" href="/loans/overview" icon="hand-holding-dollar" />
+  <Card title="CoB" href="/cob/overview" icon="clock-rotate-left" />
+  <Card title="Gradle build" href="/build/gradle-build" icon="gear" />
+</CardGroup>

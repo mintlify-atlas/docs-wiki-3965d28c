@@ -1,0 +1,392 @@
+---
+title: "Interoperation — Domain & Data"
+description: "Entities, enums and DTOs powering the Mojaloop-aligned interop API: InteropIdentifier, identifier types, transaction roles, and the InteropRequestData family."
+---
+
+This page catalogues the persistent entities, enumerations and DTOs that make up the interoperation domain. The companion pages cover the [API surface](/interop/handlers-and-api) and the [overall architecture](/interop/overview).
+
+## Domain entities
+
+There is exactly one JPA entity owned by the interop module — the identifier mapping table. Quotes, transfers and requests are *not* persisted as first-class entities in this module: they flow through the command bus and are reconstructed from `m_portfolio_command_source` audit rows. The block / settlement bookkeeping happens directly against `SavingsAccount`.
+
+### `InteropIdentifier` (`interop_identifier`)
+
+```java
+// fineract-savings/src/main/java/org/apache/fineract/interoperation/domain/InteropIdentifier.java
+@Entity
+@Table(name = "interop_identifier", uniqueConstraints = {
+        @UniqueConstraint(name = "uk_hathor_identifier_account",
+                          columnNames = { "account_id", "type" }),
+        @UniqueConstraint(name = "uk_hathor_identifier_value",
+                          columnNames = { "type", "a_value", "sub_value_or_type" }) })
+public class InteropIdentifier extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "account_id", nullable = false)
+    private SavingsAccount account;
+
+    @Column(name = "type", nullable = false, length = 32)
+    @Enumerated(EnumType.STRING)
+    private InteropIdentifierType type;
+
+    @Column(name = "a_value", nullable = false, length = 128)
+    private String value;
+
+    @Column(name = "sub_value_or_type", length = 128)
+    private String subType;
+
+    @Column(name = "created_by", nullable = false, length = 32) private String createdBy;
+    @Column(name = "created_on", nullable = false)              private LocalDateTime createdOn;
+    @Column(name = "modified_by", length = 32)                  private String modifiedBy;
+    @Column(name = "modified_on")                               private LocalDateTime modifiedOn;
+}
+```
+
+| Column | Type | Purpose |
+| --- | --- | --- |
+| `account_id` (FK) | bigint | The `m_savings_account` row this identifier points to |
+| `type` | varchar(32) (enum) | One of `InteropIdentifierType` — `MSISDN`, `EMAIL`, `PERSONAL_ID`, `BUSINESS`, `DEVICE`, `ACCOUNT_ID`, `IBAN`, `ALIAS`, `BBAN` |
+| `a_value` | varchar(128) | The actual phone number / email / IBAN |
+| `sub_value_or_type` | varchar(128) | Optional sub-type that lets you have two identifiers of the same type+value (e.g. an MSISDN with `WORK` and `MOBILE` sub-types) |
+| `created_by` / `created_on` / `modified_by` / `modified_on` | audit | populated by `InteropService` on register/update |
+
+### Unique constraints explained
+
+<CardGroup cols={2}>
+  <Card title="uk_hathor_identifier_account" icon="user">
+    `(account_id, type)` — an account has at most one identifier of each type. The same savings account cannot have two MSISDNs, but it can have one MSISDN + one EMAIL + one IBAN.
+  </Card>
+  <Card title="uk_hathor_identifier_value" icon="key">
+    `(type, a_value, sub_value_or_type)` — a given identifier value resolves to *one* account. `MSISDN +260970000001` cannot map to two accounts simultaneously. With sub-types, `MSISDN +260970000001 WORK` and `MSISDN +260970000001 MOBILE` are distinct.
+  </Card>
+</CardGroup>
+
+`InteropIdentifierRepository` is a thin Spring Data wrapper (`fineract-provider/.../interoperation/domain/InteropIdentifierRepository.java`) providing the usual `findBy...` lookups used inside `InteropServiceImpl`.
+
+## Enumerations
+
+All enums for the interop domain live in `fineract-savings/.../interoperation/domain/` (because the data is fundamentally tied to a savings account) plus one in `fineract-core` for `InteropIdentifierType` because it shows up on the URL.
+
+### `InteropIdentifierType`
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/interoperation/domain/InteropIdentifierType.java
+public enum InteropIdentifierType {
+    MSISDN("interopIdentifierType.msisdn"),
+    EMAIL("interopIdentifierType.email"),
+    PERSONAL_ID("interopIdentifierType.personalId", "PERSONALID", "PERSONALID"),
+    BUSINESS("interopIdentifierType.business"),
+    DEVICE("interopIdentifierType.device"),
+    ACCOUNT_ID("interopIdentifierType.accountId", "ACCOUNTID", "ACCOUNTID"),
+    IBAN("interopIdentifierType.iban"),
+    ALIAS("interopIdentifierType.alias"),
+    BBAN("interopIdentifierType.bban");
+
+    public static InteropIdentifierType resolveName(String name) {
+        if (name == null) return null;
+        InteropIdentifierType idType = BY_ALIAS.get(name);
+        return idType == null ? BY_NAME.get(name) : idType;
+    }
+}
+```
+
+Note the two enums with **aliases** — Mojaloop FSPIOP spells them without the underscore, so `PERSONALID` and `ACCOUNTID` are accepted in URLs and bodies; the canonical Java name is the underscored form.
+
+### `InteropTransferActionType`
+
+```java
+public enum InteropTransferActionType {
+    PREPARE,    // place hold on payer account
+    CREATE,     // commit — drain hold to actual settlement
+    RELEASE;    // cancel — drop hold
+}
+```
+
+The query parameter `?action=` on `POST /transfers` is validated against this enum. Constant strings on `InteropUtil` mirror them for `@CommandType` registration:
+
+```java
+public static final String ACTION_TRANSFER_PREPARE = "PREPARE";
+public static final String ACTION_TRANSFER_COMMIT  = "CREATE";
+public static final String ACTION_TRANSFER_RELEASE = "RELEASE";
+```
+
+### `InteropAmountType`
+
+```java
+public enum InteropAmountType {
+    SEND,       // amount fixed at payer; payee receives less by fees
+    RECEIVE;    // amount fixed at payee; payer pays more by fees
+}
+```
+
+Used by quote requests — Mojaloop allows both modes.
+
+### `InteropTransactionRole`
+
+```java
+public enum InteropTransactionRole {
+    PAYER,
+    PAYEE;
+
+    public boolean isWithdraw() { return this == PAYER; }
+
+    public SavingsAccountTransactionType getTransactionType() {
+        return this == PAYER ? SavingsAccountTransactionType.WITHDRAWAL
+                              : SavingsAccountTransactionType.DEPOSIT;
+    }
+}
+```
+
+The role determines whether the savings-account side of an operation is a withdrawal (payer) or a deposit (payee). The mapping into `SavingsAccountTransactionType` is what ties interop into the regular savings ledger.
+
+### `InteropActionState`
+
+```java
+public enum InteropActionState {
+    ACCEPTED,
+    REJECTED;
+}
+```
+
+Returned in `InteropResponseData.state` to tell the hub whether the request, quote or transfer phase succeeded.
+
+### `InteropTransactionScenario`
+
+```java
+public enum InteropTransactionScenario {
+    DEPOSIT,
+    WITHDRAWAL,
+    TRANSFER,
+    PAYMENT,
+    REFUND;
+}
+```
+
+Scenario tag carried on the FSPIOP transaction object. Plain metadata; no side-effects.
+
+### `InteropInitiatorType`
+
+```java
+public enum InteropInitiatorType {
+    CONSUMER,
+    AGENT,
+    BUSINESS,
+    DEVICE;
+}
+```
+
+Identifies what kind of party initiated the transaction. Again, metadata.
+
+## DTO families
+
+The `data/` package collects the DTOs. They split into three groups:
+
+```
+data/
+  ─ request shapes        : InteropRequestData (base), InteropIdentifierRequestData,
+                            InteropQuoteRequestData, InteropTransferRequestData,
+                            InteropTransactionRequestData
+  ─ response shapes       : InteropResponseData (base), InteropIdentifierAccountResponseData,
+                            InteropIdentifiersResponseData, InteropQuoteResponseData,
+                            InteropTransferResponseData, InteropTransactionRequestResponseData,
+                            InteropKycResponseData, InteropTransactionsData
+  ─ value objects         : MoneyData, ExtensionData, GeoCodeData, IdDocument,
+                            PostalAddress, SubjectName, InteropKycData, InteropTransactionData,
+                            InteropTransactionTypeData, InteropRefundData
+```
+
+### `MoneyData`
+
+The fundamental amount + currency wrapper used everywhere:
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/interoperation/data/MoneyData.java
+public class MoneyData {
+    public static final List<String> PARAMS = List.copyOf(Arrays.asList(PARAM_AMOUNT, PARAM_CURRENCY, PARAM_LOCALE));
+
+    @NotNull private final BigDecimal amount;
+    @NotNull private final String currency;
+
+    public static MoneyData build(BigDecimal amount, String currency) {
+        return new MoneyData(amount, currency);
+    }
+
+    public void normalizeAmount(@NotNull MonetaryCurrency currency) {
+        if (!currency.getCode().equals(this.currency)) {
+            throw new UnsupportedOperationException("Internal error: Invalid currency " + currency.getCode());
+        }
+        MathUtil.normalizeAmount(amount, currency);
+    }
+
+    public static MoneyData validateAndParse(DataValidatorBuilder dataValidator, JsonObject element,
+                                             FromJsonHelper jsonHelper) {
+        // parses amount + currency, validates amount is non-negative,
+        // checks currency code is at most 3 chars
+        ...
+    }
+}
+```
+
+Currencies are uppercase ISO-4217. `normalizeAmount` rounds to the currency's decimals (`MathUtil.normalizeAmount(...)`).
+
+### `InteropRequestData` — the base class
+
+Most request DTOs extend `InteropRequestData`, which holds the common Mojaloop fields:
+
+```java
+// InteropRequestData.java — fields, abbreviated
+public abstract class InteropRequestData {
+    @NotNull protected final String transactionCode;
+    @NotNull protected final String requestCode;
+    @NotNull protected final String accountId;
+    @NotNull protected final MoneyData amount;
+    @NotNull protected final InteropTransactionTypeData transactionType;  // scenario, role, initiator, refund?
+    @NotNull protected final InteropTransactionRole transactionRole;
+    protected final String note;
+    protected final GeoCodeData geoCode;
+    protected final LocalDateTime expiration;
+    protected final List<ExtensionData> extensionList;
+    // + JSON parser, validation helpers
+}
+```
+
+The `validateAndParse(JsonObject, FromJsonHelper)` static factory is the deserialiser; it uses `DataValidatorBuilder` to reject malformed bodies before any service code runs.
+
+### `InteropQuoteRequestData`
+
+Adds the quote-specific fields on top of `InteropRequestData`:
+
+```java
+// InteropQuoteRequestData.java — fields
+public class InteropQuoteRequestData extends InteropRequestData {
+    static final String[] PARAMS = { PARAM_TRANSACTION_CODE, PARAM_REQUEST_CODE, PARAM_ACCOUNT_ID,
+        PARAM_AMOUNT, PARAM_TRANSACTION_TYPE, PARAM_TRANSACTION_ROLE, PARAM_NOTE, PARAM_GEO_CODE,
+        PARAM_EXPIRATION, PARAM_EXTENSION_LIST, PARAM_QUOTE_CODE, PARAM_AMOUNT_TYPE, PARAM_FEES,
+        PARAM_LOCALE, PARAM_DATE_FORMAT };
+
+    @NotNull private final String quoteCode;
+    @NotNull private final InteropAmountType amountType;
+    private final MoneyData fees;     // only set on Payee side: disclosed Payer fees
+}
+```
+
+`amountType=SEND` ⇒ `amount` is what payer sends; payee receives `amount − fees − commission`.
+`amountType=RECEIVE` ⇒ `amount` is what payee gets; payer pays `amount + fees + commission`.
+
+### `InteropTransferRequestData`
+
+```java
+public class InteropTransferRequestData extends InteropRequestData {
+    static final String[] PARAMS = { PARAM_TRANSACTION_CODE, PARAM_ACCOUNT_ID, PARAM_AMOUNT,
+        PARAM_TRANSACTION_ROLE, PARAM_TRANSACTION_TYPE, PARAM_NOTE, PARAM_EXPIRATION,
+        PARAM_EXTENSION_LIST, PARAM_TRANSFER_CODE, PARAM_FSP_FEE, PARAM_FSP_COMMISSION,
+        PARAM_LOCALE, PARAM_DATE_FORMAT };
+    // transferCode, fspFee, fspCommission
+}
+```
+
+The same DTO body is reused for all three actions (`PREPARE`, `CREATE`, `RELEASE`) — the action lives on the URL.
+
+### `InteropIdentifierRequestData`
+
+A very small payload, used by `POST /parties/{idType}/{idValue}[/{sub}]`:
+
+```java
+public class InteropIdentifierRequestData {
+    static final String[] PARAMS = { PARAM_ACCOUNT_ID };
+
+    @NotEmpty private final InteropIdentifierType idType;
+    @NotEmpty private final String idValue;
+    private final String subIdOrType;
+    // accountId comes from the body
+}
+```
+
+The path parameters duplicate `idType` and `idValue`; the body is mostly the `accountId` the identifier should be attached to.
+
+### Response shapes
+
+The corresponding responses share a base `InteropResponseData`:
+
+```java
+public abstract class InteropResponseData {
+    private final Long resourceId;
+    private final Long officeId;
+    private final Long commandId;
+    private final Map<String, Object> changesOnly;
+    @NotNull protected final String transactionCode;
+    @NotNull protected final InteropActionState state;
+    protected final LocalDateTime expiration;
+    protected final List<ExtensionData> extensionList;
+}
+```
+
+And specific ones extend with the right code (`quoteCode`, `transferCode`) and any fee/commission data.
+
+### Value objects
+
+| Class | Purpose |
+| --- | --- |
+| `ExtensionData` | `(key, value)` pair carried in the FSPIOP `extensionList` |
+| `GeoCodeData` | `(latitude, longitude)` for transaction provenance |
+| `IdDocument` | KYC identity document (`idType`, `idNumber`, `issuerCountry`) |
+| `InteropKycData` | Full KYC bundle: name, gender, dateOfBirth, idDocuments, addresses, occupation |
+| `InteropKycResponseData` | KYC plus completeness flag |
+| `PostalAddress` | Mojaloop-shaped address (`addressLine1..3`, `city`, `postalCode`, `country`, …) |
+| `SubjectName` | Person name (`firstName`, `middleName`, `lastName`, `displayName`) |
+| `InteropTransactionData` | One side of a posted transaction (id, type, amount, timestamps) |
+| `InteropTransactionsData` | Page of transaction data |
+| `InteropTransactionTypeData` | `{scenario, role, initiator, initiatorType, refundInfo}` block describing a quote |
+| `InteropRefundData` | `{originalTransactionId, reason}` for refund scenarios |
+
+## How JSON ↔ DTOs is wired
+
+Inbound JSON is parsed by `InteropDataValidator` (`serialization/InteropDataValidator.java`) which delegates to the per-DTO `validateAndParse(...)` factories. The validator:
+
+1. Calls `jsonHelper.checkForUnsupportedParameters(element, PARAMS)` — rejects unknown keys.
+2. Pulls each field through `extractStringNamed` / `extractBigDecimalWithLocaleNamed` / etc.
+3. Pipes everything through `DataValidatorBuilder` so per-field errors aggregate.
+4. Returns the constructed DTO or `null` if any error was recorded.
+
+The pattern is consistent across the module — every request DTO has a static `validateAndParse` and a constant `PARAMS` array.
+
+## Persistence touch-points
+
+```mermaid
+flowchart TD
+  subgraph Persisted
+    II[(interop_identifier)]
+    SA[(m_savings_account)]
+    SAT[(m_savings_account_transaction)]
+    PCS[(m_portfolio_command_source)]
+  end
+
+  CRI[CreateInteropIdentifierHandler] --> II
+  DRI[DeleteInteropIdentifierHandler] --> II
+
+  CRQ[CreateInteropQuoteHandler] --> PCS
+  CRR[CreateInteropRequestHandler] --> PCS
+
+  PT[PrepareInteropTransferHandler] --> SA
+  PT --> PCS
+
+  CT[CommitInteropTransferHandler] --> SA
+  CT --> SAT
+  CT --> PCS
+
+  RT[ReleaseInteropTransferHandler] --> SA
+  RT --> PCS
+```
+
+- Identifier handlers write directly to `interop_identifier`.
+- Quote and transaction-request handlers only record command audit rows (no separate quote table) — Mojaloop quotes are short-lived calculations.
+- Transfer handlers modify `m_savings_account` block columns on `PREPARE` and `RELEASE`, and post a real `m_savings_account_transaction` on `CREATE`.
+- Every state-changing command writes to `m_portfolio_command_source` for replay / audit.
+
+## See also
+
+- [Interop overview](/interop/overview)
+- [Handlers & API](/interop/handlers-and-api) — endpoint-by-endpoint walkthrough
+- [Savings & deposits domain](/savings/domain) — `SavingsAccount`, block columns, transaction posting
+- [Interop API (REST)](/api/interop) — request / response schemas
+- [Command bus overview](/command/overview) — `m_portfolio_command_source` is where audit lands

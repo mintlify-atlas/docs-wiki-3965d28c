@@ -1,0 +1,121 @@
+---
+title: "LoanCollateral, CollateralManagement entities"
+sidebarTitle: "Collateral"
+description: "Persistent model for collateral templates, per-client collateral pools, per-loan pledged collateral and the legacy m_loan_collateral table."
+---
+
+Fineract has two generations of collateral support. The legacy `m_loan_collateral` table stores a free-
+form value + description per loan, keyed by a `CodeValue` type. The modern "collateral management" module
+splits the data into:
+
+1. a `CollateralManagementDomain` template (`m_collateral_management`) that defines a collateral kind,
+   its quality, base price, unit and a percentage of the base used for valuation,
+2. a `ClientCollateralManagement` pool (`m_client_collateral_management`, see
+   [Client entities](/models/client-entities)) recording how much of a kind a client holds, and
+3. `LoanCollateralManagement` rows (`m_loan_collateral_management`) recording how much of the pool a
+   specific loan has pledged.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_organisation_currency ||--o{ m_collateral_management : "currency"
+    m_collateral_management ||--o{ m_client_collateral_management : "collateral_id"
+    m_client ||--o{ m_client_collateral_management : "client_id"
+    m_client_collateral_management ||--o{ m_loan_collateral_management : "client_collateral_id"
+    m_loan ||--o{ m_loan_collateral_management : "loan_id"
+    m_loan_transaction ||--o{ m_loan_collateral_management : "transaction_id"
+    m_loan ||--o{ m_loan_collateral : "loan_id (legacy)"
+    m_code_value ||--o{ m_loan_collateral : "type_cv_id (legacy)"
+```
+
+## `CollateralManagementDomain` — `m_collateral_management`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/collateralmanagement/domain/CollateralManagementDomain.java`
+
+The collateral template (e.g. "Gold, 22ct, $5,000/g base, 70% valuation"). Owned at the tenant level
+and referenced by clients via `ClientCollateralManagement`.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR(20)` | YES | Collateral name |
+| `quality` | `quality` | `VARCHAR(40)` | NO | e.g. `22ct`, `Grade A` |
+| `base_price` | `basePrice` | `DECIMAL(20,5)` | NO | Per unit |
+| `unit_type` | `unitType` | `VARCHAR(10)` | NO | e.g. `gram`, `acre` |
+| `pct_to_base` | `pctToBase` | `DECIMAL(20,5)` | NO | Percentage of base price used for valuation |
+| `currency` | `currency` → `OrganisationCurrency` | `VARCHAR(3)` | YES | The currency used for `base_price` |
+
+### Collections
+
+| Mapping | Target | Cascade | Fetch |
+| --- | --- | --- | --- |
+| `@OneToMany(mappedBy="collateral", orphanRemoval=true)` | `Set<ClientCollateralManagement>` | ALL | EAGER |
+
+## `LoanCollateralManagement` — `m_loan_collateral_management`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanCollateralManagement.java`
+
+How much of a client's pooled collateral has been pledged against this loan, and whether it has been
+released (typically when the loan is closed or written off).
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `quantity` | `quantity` | `DECIMAL(20,5)` | NO | Units pledged |
+| `transaction_id` | `loanTransaction` → `LoanTransaction` | `BIGINT` | YES | Set when collateral is released by a loan transaction |
+| `loan_id` | `loan` → `Loan` | `BIGINT` | NO | |
+| `is_released` | `isReleased` | `BOOLEAN` | NO | Default `false` |
+| `client_collateral_id` | `clientCollateralManagement` → `ClientCollateralManagement` | `BIGINT` | NO | The pool the units come from |
+
+Sum of `quantity` across active (`is_released=false`) rows for a given `client_collateral_id` can never
+exceed `ClientCollateralManagement.quantity`. The constraint is enforced in
+`CollateralManagementWritePlatformServiceImpl`, not at the schema level.
+
+## `LoanCollateral` (legacy) — `m_loan_collateral`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/collateral/domain/LoanCollateral.java`
+
+The legacy collateral entity remains in use for tenants that have not migrated to the management module
+and is still mapped via `Loan.collateral`:
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `loan_id` | `loan` → `Loan` | `BIGINT` | NO | |
+| `type_cv_id` | `type` → `CodeValue` | `BIGINT` | NO | Code: `LoanCollateral` |
+| `value` | `value` | `DECIMAL(19,6)` | YES | Free-form valuation |
+| `description` | `description` | `VARCHAR(500)` | YES | |
+
+There is no quantity, base price, or pool; the legacy table records only a single line item per loan
+with a value and a code-value classification. New code paths should use `LoanCollateralManagement`.
+
+## Relationship summary
+
+```
+CollateralManagementDomain  (template, tenant-wide)
+        ↓ one-to-many
+ClientCollateralManagement  (per client, the pool of units held)
+        ↓ one-to-many
+LoanCollateralManagement    (per loan, units pledged from the pool)
+```
+
+Both `LoanCollateral` and `LoanCollateralManagement` are mapped as collections on the `Loan` aggregate
+(`Loan.collateral` and `Loan.loanCollateralManagements`), so a loan that has migrated will have both
+collections populated during the transition window.
+
+## Indexes and constraints
+
+None of these tables declares table-level `@UniqueConstraint`. The schema relies on:
+
+- FK `m_loan_collateral_management.loan_id → m_loan(id)`
+- FK `m_loan_collateral_management.client_collateral_id → m_client_collateral_management(id)`
+- FK `m_loan_collateral_management.transaction_id → m_loan_transaction(id)`
+- FK `m_loan_collateral.loan_id → m_loan(id)`
+- FK `m_collateral_management.currency → m_organisation_currency(code)`
+
+## Cross-references
+
+- The client's collateral pool: [Client entities](/models/client-entities)
+- The borrowing loan: [Loan entities](/models/loan-entities)
+- Releasing transactions: [Loan transaction entities](/models/loan-transaction-entities)
+- Domain narrative: [Collateral management](/loans/collateral-management)
+- REST API: [Loan collateral management](/api/loan-collateral-management),
+  [Client collateral management](/api/client-collateral-management)

@@ -1,0 +1,452 @@
+---
+title: "Journal Entries"
+description: "The atomic ledger record: `JournalEntry`, balanced posting flow, reversal, opening balances and running-balance maintenance."
+---
+
+A `JournalEntry` is one debit or one credit against one GL account, signed in a specific currency on a specific date, for a specific office. Fineract never writes a single entry — it writes a *balanced set* of entries that share a `transaction_id`. The set is balanced when `sum(debits) = sum(credits)` per currency.
+
+## Entity
+
+```java
+// fineract-accounting/.../journalentry/domain/JournalEntry.java
+@Entity
+@Table(name = "acc_gl_journal_entry")
+public class JournalEntry extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @ManyToOne @JoinColumn(name = "office_id", nullable = false)
+    private Office office;
+
+    @ManyToOne @JoinColumn(name = "payment_details_id")
+    private PaymentDetail paymentDetail;
+
+    @ManyToOne @JoinColumn(name = "account_id", nullable = false)
+    private GLAccount glAccount;
+
+    @Column(name = "currency_code", length = 3, nullable = false)
+    private String currencyCode;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "reversal_id")
+    private JournalEntry reversalJournalEntry;
+
+    @Column(name = "transaction_id", nullable = false, length = 50)
+    private String transactionId;
+
+    @Column(name = "loan_transaction_id")    private Long loanTransactionId;
+    @Column(name = "savings_transaction_id") private Long savingsTransactionId;
+    @Column(name = "client_transaction_id")  private Long clientTransactionId;
+    @Column(name = "share_transaction_id")   private Long shareTransactionId;
+
+    @Column(name = "reversed", nullable = false)
+    private boolean reversed = false;
+
+    @Column(name = "manual_entry", nullable = false)
+    private boolean manualEntry = false;
+
+    @Column(name = "entry_date")
+    private LocalDate transactionDate;
+
+    @Column(name = "type_enum", nullable = false)
+    private Integer type;  // JournalEntryType: 1 = CREDIT, 2 = DEBIT
+
+    @Column(name = "amount", scale = 6, precision = 19, nullable = false)
+    private BigDecimal amount;
+
+    @Column(name = "description", length = 500)
+    private String description;
+
+    @Column(name = "entity_type_enum", length = 50)
+    private Integer entityType;  // PortfolioProductType
+    @Column(name = "entity_id")
+    private Long entityId;
+
+    @Column(name = "ref_num")
+    private String referenceNumber;
+
+    @Column(name = "submitted_on_date", nullable = false)
+    private LocalDate submittedOnDate;
+}
+```
+
+### Field reference
+
+| Column | Field | Purpose |
+| --- | --- | --- |
+| `office_id` | `office` | Branch the posting belongs to. |
+| `payment_details_id` | `paymentDetail` | Optional payment metadata (cheque #, routing code, …) for manual entries. |
+| `account_id` | `glAccount` | The detail GL account being debited or credited. |
+| `currency_code` | `currencyCode` | 3-letter currency. Balance is enforced per currency. |
+| `reversal_id` | `reversalJournalEntry` | Link to the entry that reverses this one (set when reversed). |
+| `transaction_id` | `transactionId` | Shared key across all rows of one logical transaction. |
+| `loan_transaction_id` etc. | `loanTransactionId` … | Back-link to the originating portfolio transaction. |
+| `reversed` | `reversed` | `true` once a reversal has been written. |
+| `manual_entry` | `manualEntry` | `true` for postings created via `POST /v1/journalentries`. |
+| `entry_date` | `transactionDate` | Business date of the posting. Subject to closure checks. |
+| `type_enum` | `type` | `JournalEntryType` — 1 (credit) or 2 (debit). |
+| `amount` | `amount` | Positive `BigDecimal(19,6)`. Sign is carried by `type_enum`. |
+| `description` | `description` | Optional. |
+| `entity_type_enum` | `entityType` | `PortfolioProductType` value when sourced from a portfolio txn (1 loan, 2 savings, 3 provisioning, 4 shares, 5 client, 6 working-capital loan). |
+| `entity_id` | `entityId` | Id of the source loan / savings / share account. |
+| `ref_num` | `referenceNumber` | Operator-supplied free-form reference. |
+| `submitted_on_date` | `submittedOnDate` | Set to `DateUtils.getBusinessLocalDate()` on construction. |
+
+`extends AbstractAuditableWithUTCDateTimeCustom<Long>` adds `created_date`, `created_by`, `last_modified_*` (UTC).
+
+### `JournalEntryType`
+
+```java
+// fineract-core/.../accounting/journalentry/domain/JournalEntryType.java
+public enum JournalEntryType {
+    CREDIT(1, "journalEntryType.credit"),
+    DEBIT (2, "journalEntrytType.debit");
+}
+```
+
+| Value | Constant |
+| --- | --- |
+| 1 | `CREDIT` |
+| 2 | `DEBIT` |
+
+The entity exposes convenience predicates:
+
+```java
+public boolean isDebitEntry()  { return JournalEntryType.DEBIT.getValue().equals(this.type); }
+public boolean isCreditEntry() { return JournalEntryType.CREDIT.getValue().equals(this.type); }
+```
+
+## Building a balanced posting
+
+```java
+public static JournalEntry createNew(
+        final Office office, final PaymentDetail paymentDetail, final GLAccount glAccount,
+        final String currencyCode, final String transactionId, final boolean manualEntry,
+        final LocalDate transactionDate, final JournalEntryType journalEntryType,
+        final BigDecimal amount, final String description, final Integer entityType,
+        final Long entityId, final String referenceNumber,
+        final Long loanTransaction, final Long savingsTransaction,
+        final Long clientTransaction, Long shareTransactionId) { … }
+```
+
+The factory only builds *one* row. Balancing is the caller's responsibility — for portfolio postings it's the cash/accrual processor; for manual postings it's `JournalEntryWritePlatformService` walking the `JournalEntryCommand`.
+
+## REST API — `JournalEntriesApiResource`
+
+`@Path("/v1/journalentries")` — full file: `fineract-provider/.../journalentry/api/JournalEntriesApiResource.java`.
+
+| Verb | Path | Operation | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/v1/journalentries` | `retrieveAllJournalEntries` | Search & list. Supports rich filtering, sorting, paging and the `runningBalance` / `transactionDetails` toggles. |
+| `GET` | `/v1/journalentries/{journalEntryId}` | `retrieveOneJournalEntry` | Single entry by id. |
+| `POST` | `/v1/journalentries` | `createGLJournalEntry` | Create a balanced manual posting. Also handles `?command=updateRunningBalance` and `?command=defineOpeningBalance`. |
+| `POST` | `/v1/journalentries/{transactionId}?command=reverse` | `createReversalJournalEntry` | Reverse an entire transaction (matching `transaction_id`). |
+| `GET` | `/v1/journalentries/provisioning` | `retrieveJournalEntries` (provisioning) | Helper used by the provisioning UI to drill into provisioning postings. |
+| `GET` | `/v1/journalentries/openingbalance` | — | Read the configured opening balances. |
+| `GET` | `/v1/journalentries/downloadtemplate` | — | XLSX bulk-import template. |
+| `POST` | `/v1/journalentries/uploadtemplate` | — | XLSX bulk import. |
+
+### Search query parameters
+
+```java
+public String retrieveAll(@Context UriInfo uriInfo,
+        @QueryParam("officeId") Long officeId,
+        @QueryParam("glAccountId") Long glAccountId,
+        @QueryParam("manualEntriesOnly") Boolean onlyManualEntries,
+        @QueryParam("fromDate") DateParam fromDateParam,
+        @QueryParam("toDate") DateParam toDateParam,
+        @QueryParam("submittedOnDateFrom") DateParam submittedOnDateFromParam,
+        @QueryParam("submittedOnDateTo") DateParam submittedOnDateToParam,
+        @QueryParam("transactionId") String transactionId,
+        @QueryParam("entityType") Integer entityType,
+        @QueryParam("offset") Integer offset,
+        @QueryParam("limit") Integer limit,
+        @QueryParam("orderBy") String orderBy,
+        @QueryParam("sortOrder") String sortOrder,
+        @QueryParam("locale") String locale,
+        @QueryParam("dateFormat") String rawDateFormat,
+        @QueryParam("loanId") Long loanId,
+        @QueryParam("savingsId") Long savingsId,
+        @QueryParam("runningBalance") boolean runningBalance,
+        @QueryParam("transactionDetails") boolean transactionDetails) { … }
+```
+
+| Param | Notes |
+| --- | --- |
+| `officeId` | Limit to one branch. |
+| `glAccountId` | Limit to one account. |
+| `manualEntriesOnly` | `true` skips system-generated postings. |
+| `fromDate` / `toDate` | Range on `entry_date`. |
+| `submittedOnDateFrom` / `submittedOnDateTo` | Range on `submitted_on_date`. |
+| `transactionId` | Pull all rows of one logical transaction. |
+| `entityType` | `PortfolioProductType` id. |
+| `loanId` / `savingsId` | Limit to one source loan/savings account. |
+| `runningBalance` | When `true`, joins office + organization running balance columns. |
+| `transactionDetails` | When `true`, joins the originating transaction details. |
+| `offset` / `limit` / `orderBy` / `sortOrder` | Standard paging. |
+| `locale` / `dateFormat` | Standard parsing helpers. |
+
+### Create — `POST /v1/journalentries`
+
+```java
+@POST
+@Operation(summary = "Create \"Balanced\" Journal Entries",
+           description = "Note: A Balanced (simple) Journal entry would have atleast one \"Debit\" "
+                       + "and one \"Credit\" entry whose amounts are equal …")
+@RequestBody(content = @Content(schema = @Schema(implementation = JournalEntryCommand.class)))
+public String createGLJournalEntry(@Parameter(hidden = true) final String jsonRequestBody,
+        @QueryParam("command") final String commandParam) {
+
+    CommandProcessingResult result;
+    if (is(commandParam, "updateRunningBalance")) {
+        final CommandWrapper commandRequest = new CommandWrapperBuilder()
+                .updateRunningBalanceForJournalEntry().withJson(jsonRequestBody).build();
+        result = this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+    } else if (is(commandParam, "defineOpeningBalance")) {
+        final CommandWrapper commandRequest = new CommandWrapperBuilder()
+                .defineOpeningBalanceForJournalEntry().withJson(jsonRequestBody).build();
+        result = this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+    } else {
+        final CommandWrapper commandRequest = new CommandWrapperBuilder()
+                .createJournalEntry().withJson(jsonRequestBody).build();
+        result = this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+    }
+    return this.apiJsonSerializerService.serialize(result);
+}
+```
+
+Three sub-commands are gated on the same endpoint:
+
+| `?command=` value | Handler | Effect |
+| --- | --- | --- |
+| _none_ | `CreateJournalEntryCommandHandler` → `JournalEntryWritePlatformService#createJournalEntry` | Persist a new balanced posting. |
+| `updateRunningBalance` | `UpdateRunningBalanceForJournalEntryCommandHandler` | Recompute office/org running balances. Body: `{"officeId": …}`. |
+| `defineOpeningBalance` | `DefineOpeningBalanceForJournalEntryCommandHandler` | Bootstrap one office's opening balances against the contra equity account. |
+
+### Request body — `JournalEntryCommand`
+
+The shape mirrors a balanced posting:
+
+```json
+{
+  "officeId": 1,
+  "transactionDate": "1 July 2024",
+  "currencyCode": "USD",
+  "comments": "Petty cash advance",
+  "referenceNumber": "PC-2024-07-01",
+  "accountingRule": null,
+  "credits": [
+    { "glAccountId": 11001, "amount": 250.00, "comments": "Cash" }
+  ],
+  "debits": [
+    { "glAccountId": 15500, "amount": 250.00, "comments": "Petty cash receivable" }
+  ],
+  "paymentTypeId": null,
+  "accountNumber": null,
+  "checkNumber": null,
+  "routingCode": null,
+  "receiptNumber": null,
+  "bankNumber": null,
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+`JournalEntryDataValidator` rejects the request if:
+
+- `transactionDate` is missing or in the future for the office,
+- there is a `GLClosure` on or after `transactionDate` for that office,
+- `credits` or `debits` is empty,
+- any line targets a header or disabled account (`GLAccountInvalidUsageException`, `GLAccountDisableException`),
+- the credits/debits totals do not match per currency,
+- any referenced GL account does not exist.
+
+A simple (one-debit, one-credit) posting can also reference an `AccountingRule` instead of explicit GL accounts; the write service resolves the rule's accounts at posting time.
+
+### Reverse — `POST /v1/journalentries/{transactionId}?command=reverse`
+
+```java
+@POST @Path("{transactionId}")
+public String createReversalJournalEntry(final String jsonRequestBody,
+        @PathParam("transactionId") final String transactionId,
+        @QueryParam("command") final String commandParam) {
+    if (is(commandParam, "reverse")) {
+        final CommandWrapper commandRequest = new CommandWrapperBuilder()
+                .reverseJournalEntry(transactionId).withJson(jsonRequestBody).build();
+        return this.apiJsonSerializerService.serialize(
+                this.commandsSourceWritePlatformService.logCommandSource(commandRequest));
+    }
+    throw new UnrecognizedQueryParamException("command", commandParam);
+}
+```
+
+Reversal:
+
+1. Loads all rows with `transaction_id = :id` and `reversed = false`.
+2. For each row, writes a **mirror** row of the opposite `JournalEntryType` for the same amount, same account, dated `transactionDate` (with the same closure check).
+3. Sets `reversed = true` on the originals and points `reversal_id` at the mirror.
+4. Generates a fresh `transaction_id` for the mirror set.
+
+Reversal is itself blocked by `GLClosure` — you cannot reverse into a closed period.
+
+## Posting flow
+
+```mermaid
+sequenceDiagram
+  participant Caller as REST / Portfolio txn
+  participant Wrapper as CommandWrapper
+  participant Handler as CreateJournalEntryCommandHandler
+  participant Write as JournalEntryWritePlatformService
+  participant Validator as JournalEntryDataValidator
+  participant Closure as GLClosureRepository
+  participant Repo as JournalEntryRepository
+  participant Event as Business event bus
+
+  Caller->>Wrapper: JSON command
+  Wrapper->>Handler: dispatch
+  Handler->>Write: createJournalEntry(JsonCommand)
+  Write->>Validator: validate(JournalEntryCommand)
+  Write->>Closure: findLatestByOffice(officeId)
+  Closure-->>Write: latest GLClosure
+  Note over Write,Closure: refuse if transactionDate <= closingDate
+  loop for each debit / credit row
+    Write->>Repo: save(JournalEntry)
+  end
+  Write->>Event: JournalEntryBusinessEvent(transactionId)
+  Write-->>Handler: CommandProcessingResult
+```
+
+For portfolio-sourced postings the entry point is the cash/accrual processor (see [Overview](/accounting/overview#where-journal-entries-come-from)), but everything from the validator down is identical.
+
+## Opening balances
+
+`?command=defineOpeningBalance` accepts a body of the form:
+
+```json
+{
+  "officeId": 1,
+  "transactionDate": "1 Jan 2024",
+  "currencyCode": "USD",
+  "credits": [ { "glAccountId": 11001, "amount": 50000 } ],
+  "debits":  [ { "glAccountId": 15500, "amount": 50000 } ],
+  "locale": "en",
+  "dateFormat": "dd MMM yyyy"
+}
+```
+
+It walks the same balanced-posting code path, but the *contra* leg is forced to the office's `OPENING_BALANCES_TRANSFER_CONTRA` financial activity account (see [Financial Activity Accounts](/accounting/financial-activity-accounts)). That makes opening balances reversible and keeps the trial balance consistent across offices.
+
+## Running balances
+
+Every `acc_gl_journal_entry` row carries `office_running_balance` and `organization_running_balance`. They are *computed*, not authoritative — Fineract refreshes them with two mechanisms:
+
+### 1. `JournalEntryRunningBalanceUpdateService`
+
+```java
+// fineract-accounting/.../journalentry/service/JournalEntryRunningBalanceUpdateService.java
+public interface JournalEntryRunningBalanceUpdateService {
+    void updateRunningBalance(JsonCommand command);
+    CommandProcessingResult updateOfficeRunningBalance(JsonCommand command);
+}
+```
+
+The JDBC implementation (`fineract-provider/.../JournalEntryRunningBalanceUpdateServiceImpl`) walks the unprocessed rows per office, accumulates the signed sum (debits − credits for assets / expenses, credits − debits for liabilities / equity / income), and updates the columns in batch. It is invoked by:
+
+- `POST /v1/journalentries?command=updateRunningBalance` with `{"officeId": …}` (or omitted for all offices),
+- The `Account Running Balance Update` scheduled job (`AccountRunningBalanceUpdateConfig` / `AccountRunningBalanceUpdateTasklet` in `fineract-provider`).
+
+### 2. Inline updates on read
+
+When the API caller asks for `runningBalance=true`, the read service joins the columns straight from `acc_gl_journal_entry`. It does **not** recompute — it returns what the last refresh wrote. The accountant runs the job nightly (or on-demand) to keep it current.
+
+## Reading entries
+
+The read interface is `JournalEntryReadPlatformService` (in `fineract-accounting`), implemented as JDBC over `acc_gl_journal_entry` joined to `acc_gl_account`, `m_office`, and optionally the source transaction tables. The DTO is `JournalEntryData` populated by `JournalEntryMapper` (MapStruct):
+
+```java
+@Mapping(target = "glAccountCode",   source = "glAccount.glCode")
+@Mapping(target = "glAccountName",   source = "glAccount.name")
+@Mapping(target = "glAccountType",   source = "glAccount.type",   qualifiedByName = "glAccountType")
+@Mapping(target = "transactionDate", source = "transactionDate")
+@Mapping(target = "entryType",       source = "type",             qualifiedByName = "journalEntryType")
+@Mapping(target = "amount",          source = "amount")
+@Mapping(target = "entityType",      source = "entityType",       qualifiedByName = "entityType")
+@Mapping(target = "entityId",        source = "entityId")
+@Mapping(target = "transactionId",   source = "transactionId")
+@Mapping(target = "currency",        source = "currencyCode")
+@Mapping(target = "manualEntry",     source = "manualEntry")
+@Mapping(target = "reversed",        source = "reversed")
+@Mapping(target = "referenceNumber", source = "referenceNumber")
+@Mapping(target = "paymentTypeId",   source = "paymentDetail.paymentType.id")
+@Mapping(target = "accountNumber",   source = "paymentDetail.accountNumber")
+@Mapping(target = "checkNumber",     source = "paymentDetail.checkNumber")
+@Mapping(target = "routingCode",     source = "paymentDetail.routingCode")
+@Mapping(target = "receiptNumber",   source = "paymentDetail.receiptNumber")
+@Mapping(target = "bankNumber",      source = "paymentDetail.bankNumber")
+JournalEntryData map(JournalEntry journalEntry);
+```
+
+Notice `entityType` is mapped to a `PortfolioProductType`, not a raw int — the UI can switch on `LOAN` / `SAVING` / `SHARES` to deep-link to the source.
+
+## Business events
+
+Every successful write fires a `JournalEntryBusinessEvent`:
+
+```java
+// fineract-accounting/.../event/business/domain/journalentry/JournalEntryBusinessEvent.java
+public class JournalEntryBusinessEvent extends AbstractBusinessEvent<String> {
+    public JournalEntryBusinessEvent(String transactionId) { super(transactionId); }
+}
+```
+
+Hooks and Kafka producers in `fineract-investor` and downstream consumers subscribe to this event to mirror postings into other systems.
+
+## Exceptions
+
+| Exception | Cause |
+| --- | --- |
+| `JournalEntryInvalidException` | Validation failure (empty sides, mismatched totals, missing required field, future date, …). |
+| `JournalEntryNotFoundException` | Unknown id or transaction id. |
+| `JournalEntryRuntimeException` | Unexpected error from the write service (DB integrity etc.). |
+| `GLClosureInvalidException` | `entry_date` falls within a closed period (raised from the closure service). |
+| `GLAccountInvalidUsageException` | A line references a header GL account. |
+| `GLAccountDisableException` | A line references a disabled GL account. |
+
+## Worked example — reversal pair
+
+Original posting (`transaction_id = 'TX-1001'`):
+
+| Account | Type | Amount |
+| --- | --- | --- |
+| `12001 Loans Receivable` | DEBIT | 1,000.00 |
+| `11001 Cash` | CREDIT | 1,000.00 |
+
+After `POST /v1/journalentries/TX-1001?command=reverse`:
+
+| Tx id | Account | Type | Amount | `reversed` | `reversal_id` |
+| --- | --- | --- | --- | --- | --- |
+| `TX-1001` | `12001` | DEBIT | 1,000.00 | true | → row 3 |
+| `TX-1001` | `11001` | CREDIT | 1,000.00 | true | → row 4 |
+| `TX-2002` | `12001` | CREDIT | 1,000.00 | false | — |
+| `TX-2002` | `11001` | DEBIT | 1,000.00 | false | — |
+
+The reversal is itself a normal balanced posting (subject to closures, fires its own `JournalEntryBusinessEvent`).
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="GL Accounts" icon="folder-tree" href="/accounting/gl-accounts">
+    Chart of accounts referenced by every entry.
+  </Card>
+  <Card title="Closures" icon="lock" href="/accounting/closures">
+    What blocks back-dated postings.
+  </Card>
+  <Card title="Accounting Rules" icon="gavel" href="/accounting/accounting-rules">
+    How `accountingRule` resolves to specific debit/credit accounts.
+  </Card>
+  <Card title="Accrual Accounting" icon="calendar" href="/accounting/accrual-accounting">
+    Where most non-cash journal entries originate.
+  </Card>
+</CardGroup>
+
+- REST reference: [Journal Entries API](/api/journal-entries).
+- Portfolio sources: [Loans Overview](/loans/overview), [Savings Overview](/savings/overview).
+- ER reference: [GL account entity model](/models/gl-account-entities).

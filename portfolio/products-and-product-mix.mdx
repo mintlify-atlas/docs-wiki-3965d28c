@@ -1,0 +1,175 @@
+---
+title: "Products dispatcher, Product Mix & Entity Access mapping"
+description: "The polymorphic /v1/products/{type} dispatcher used today for share products, the loan-product mix that gates which products can be issued after which other, and the cross-cutting entity-to-entity mapping that scopes products to offices."
+---
+
+Three distinct but conceptually neighbouring resources land under this page:
+
+1. **`ProductsApiResource`** — cross-type product dispatcher under `/v1/products/{type}`.
+2. **`ProductMixApiResource`** — rules that say "after closing loan product A, the borrower may
+   only re-open loan product B or C" (`/v1/loanproducts/{productId}/productmix`).
+3. **`FineractEntityApiResource`** — generic entity-to-entity access mapping under
+   `/v1/entitytoentitymapping` (used most often to scope *loan products* to *offices*, hence its
+   placement next to the others).
+
+## `ProductsApiResource` — `/v1/products/{type}`
+
+The `ProductsApiResource` mirrors the [`AccountsApiResource`](/portfolio/account-details) pattern:
+the `{type}` path param is a string that becomes part of a Spring bean name lookup.
+
+```java
+// fineract-provider/.../portfolio/products/api/ProductsApiResource.java
+@Path("/v1/products/{type}")
+@Component
+@Tag(name = "Products")
+public class ProductsApiResource {
+
+    private final ApplicationContext applicationContext;
+
+    @GET
+    @Path("template")
+    public String retrieveTemplate(@PathParam("type") final String productType, …) {
+        String serviceName = productType + ProductsApiConstants.READPLATFORM_NAME;
+        ShareProductReadPlatformService service =
+                (ShareProductReadPlatformService) applicationContext.getBean(serviceName);
+        ProductData data = service.retrieveTemplate();
+        // …
+    }
+}
+```
+
+For `productType = "share"`, the bean it resolves is `shareProductReadPlatformService`. Today
+that is the **only** wired product type; the design lets a deployment ship a `MyCustomProduct` bean
+and have `/v1/products/myCustom` light up automatically.
+
+### Endpoints
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`  | `/template` | Field defaults + dropdown lists |
+| `GET`  | `/{productId}` | Retrieve one product |
+| `GET`  | `` | List products of that type |
+| `POST` | `` | Create a product |
+| `POST` | `/{productId}` | Apply a command (`activate`, `inactivate` for share products) |
+| `PUT`  | `/{productId}` | Update |
+
+All writes flow through the standard `CommandWrapperBuilder` (`createProduct(productType)`,
+`updateProduct(productType, productId)`).
+
+## `ProductMixApiResource` — `/v1/loanproducts/{productId}/productmix`
+
+A **product mix** is a rule "if this borrower had a loan of product X, they may only re-borrow
+product Y or Z". Stored as `m_product_mix(product_id, restricted_product_id)` rows.
+
+This is one of the few resources in the whole codebase that uses the new
+[Command Dispatcher](/command/command-core#command-dispatcher-vs-portfoliocommandsourcewriteplatformservice)
+instead of the legacy `PortfolioCommandSourceWritePlatformService`:
+
+```java
+// fineract-provider/.../portfolio/loanproduct/productmix/api/ProductMixApiResource.java
+@Path("/v1/loanproducts/{productId}/productmix")
+public class ProductMixApiResource {
+
+    private final CommandDispatcher commandDispatcher;
+    private final ProductMixReadPlatformService productMixReadPlatformService;
+    private final LoanProductReadPlatformService loanProductReadPlatformService;
+
+    @POST
+    public ProductMixCreateResponse createProductMix(@PathParam("productId") Long productId,
+            @Valid ProductMixCreateRequest request) {
+        request.setProductId(productId);
+        final var command = new ProductMixCreateCommand();
+        command.setPayload(request);
+        return commandDispatcher.dispatch(command).get();
+    }
+}
+```
+
+### Endpoints
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `` | Retrieve mix rule(s) for product (with `?template=true` for picker options) |
+| `POST`   | `` | Create mix rule |
+| `PUT`    | `` | Update mix rule |
+| `DELETE` | `` | Delete mix rule |
+
+### Commands (new dispatcher)
+
+| Command | Request | Response |
+| ------- | ------- | -------- |
+| `ProductMixCreateCommand` | `ProductMixCreateRequest{productId, restrictedProducts[]}` | `ProductMixCreateResponse{productId}` |
+| `ProductMixUpdateCommand` | `ProductMixUpdateRequest{productId, restrictedProducts[], removedProducts[]}` | `ProductMixUpdateResponse{productId}` |
+| `ProductMixDeleteCommand` | `ProductMixDeleteRequest{productId}` | `ProductMixDeleteResponse{productId}` |
+
+## `FineractEntityApiResource` — `/v1/entitytoentitymapping`
+
+Generic many-to-many mapping used to **scope** entities — most commonly to restrict which loan
+products can be sold in which office, or which charges apply to which office. The schema:
+
+```
+m_entity_relation(id, code_name, from_entity_type, to_entity_type)  -- catalog of allowed kinds
+m_entity_to_entity_mapping(id, rel_id, from_id, to_id, start_date, end_date)  -- the actual links
+```
+
+### Endpoints
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `` | List allowed relation types (`office_to_loanproduct`, `office_to_savingsproduct`, `office_to_charge`, `role_to_loanproduct`, …) |
+| `GET`    | `/{mapId}` | List every link for that relation type |
+| `GET`    | `/{mapId}/{fromId}/{toId}` | Inspect a specific from/to pair |
+| `POST`   | `/{relId}` | Add a link |
+| `PUT`    | `/{mapId}` | Update validity window |
+| `DELETE` | `/{mapId}` | Delete a link |
+
+### Where it lives
+
+This resource is technically under `org.apache.fineract.infrastructure.entityaccess`, not
+`portfolio.*`. It is included here because the only product-side mapping kinds
+(`office_to_loanproduct`, `office_to_savingsproduct`) make it the natural counterpart to the
+product resources above. The supporting types live alongside:
+
+```mermaid
+graph TB
+    FE[FineractEntity]
+    FER[FineractEntityRelation<br/>m_entity_relation]
+    FEM[FineractEntityToEntityMapping<br/>m_entity_to_entity_mapping]
+    FEA[FineractEntityAccess<br/>m_entity_to_entity_access]
+
+    FER -->|catalog defines kind| FEM
+    FEM -->|from_id| O[Office]
+    FEM -->|to_id|   LP[LoanProduct]
+    FEA -->|legacy office_to_loanproduct| LP
+```
+
+### Enums
+
+- `FineractEntityType` — `OFFICE`, `LOAN_PRODUCT`, `SAVINGS_PRODUCT`, `CHARGE`, `ROLE`.
+- `FineractEntityAccessType` — `OFFICE_ACCESS_TO_LOAN_PRODUCTS`,
+  `OFFICE_ACCESS_TO_SAVINGS_PRODUCTS`, `OFFICE_ACCESS_TO_FEES_OR_CHARGES`, `ROLE_ACCESS_TO_LOAN_PRODUCTS`.
+
+The matching write service is `FineractEntityAccessWriteService` which the resource uses through
+the standard command-source flow (`createMap`, `updateMap`, `deleteMap` verbs on
+`CommandWrapperBuilder`).
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Share products & accounts" icon="chart-pie" href="/portfolio/share-products-and-accounts">
+    The one concrete product type the dispatcher serves today.
+  </Card>
+  <Card title="Loan products" icon="hand-holding-dollar" href="/loans/loan-products">
+    Where the mix rules apply.
+  </Card>
+  <Card title="Savings products" icon="piggy-bank" href="/savings/savings-products">
+    The other big product family — savings/FD/RD — has its own
+    `SavingsProductsApiResource` rather than living under `/v1/products/{type}`.
+  </Card>
+  <Card title="Offices" icon="building" href="/organisation/offices">
+    `office_to_loanproduct` mappings scope product availability by office.
+  </Card>
+  <Card title="Command core" icon="bolt" href="/command/command-core">
+    The `CommandDispatcher` used by `ProductMixApiResource`.
+  </Card>
+</CardGroup>

@@ -1,0 +1,239 @@
+---
+title: "Portfolio subsystems overview"
+description: "Map of every org.apache.fineract.portfolio.* package in fineract-provider — clients, groups, calendars, transfers, notes, collateral, collection sheets, shares, post-dated checks, search, and the cross-cutting account/product dispatchers."
+---
+
+The `org.apache.fineract.portfolio` package inside `fineract-provider` is where Fineract keeps the
+non-financial *bookkeeping* domain that wraps the [loan](/loans/overview) and
+[savings](/savings/overview) engines: who is the customer, where do they live, what group do they
+belong to, when does the group meet, which funds and collaterals are pledged, which products are
+allowed together, what notes did the loan officer attach, and so on.
+
+It is intentionally **thinner** than the loan/savings modules — each sub-package owns one or two
+JPA aggregates plus an `…ApiResource`, an `…WritePlatformService`, an `…ReadPlatformService` and a
+fleet of `…CommandHandler` classes that dispatch through the
+[Command Bus](/command/overview).
+
+## Sub-package map
+
+```mermaid
+graph TB
+    subgraph "Party & hierarchy"
+      C[client]
+      G[group]
+      A[address]
+      F[meeting/calendar]
+      FAM[client.familymember]
+    end
+
+    subgraph "Cross-product dispatchers"
+      AC[accounts/{type}]
+      P[products/{type}]
+      AD[accountdetails]
+    end
+
+    subgraph "Money movement"
+      TR[account<br/>transfers + standing instructions]
+      CT[transfer<br/>inter-office client transfer]
+      CS[collectionsheet]
+    end
+
+    subgraph "Collateral & funds"
+      CM[collateralmanagement]
+      CL[collateral legacy]
+      FU[fund]
+    end
+
+    subgraph "Share capital"
+      SP[shareproducts]
+      SA[shareaccounts]
+      SD[shareproducts.ShareDividend]
+    end
+
+    subgraph "Misc"
+      N[note]
+      SR[search]
+      PDC[repaymentwithpostdatedchecks]
+      PM[loanproduct.productmix]
+      FE[infrastructure.entityaccess]
+      TX[tax]
+    end
+
+    C --> G
+    G --> F
+    C --> A
+    C --> FAM
+    C --> N
+    C --> CT
+    C --> CM
+    CM --> CL
+    C --> AC
+    AC --> SA
+    P --> SP
+    SP --> SD
+    G --> CS
+    AC --> TR
+```
+
+## Where every package lives
+
+<CardGroup cols={2}>
+  <Card title="client" icon="user">
+    `Client`, `ClientNonPerson`, `ClientIdentifier`, `ClientCharge`, `ClientTransaction`,
+    `ClientFamilyMembers`, `ClientAddress`, `ClientCollateralManagement`. Eight REST resources,
+    incl. legal-entity flow and external-id endpoints. → [client](/portfolio/client)
+  </Card>
+  <Card title="group" icon="users">
+    `Group` aggregate (single table, parent reference for centers), `GroupLevel`, `GroupRole`.
+    `GroupsApiResource`, `CentersApiResource`, `GroupsLevelApiResource`. →
+    [group-and-center](/portfolio/group-and-center)
+  </Card>
+  <Card title="account" icon="arrows-right-left">
+    `AccountTransferDetails`, `AccountTransferTransaction`, `AccountTransferStandingInstruction`,
+    `StandingInstructionRunHistory`. `AccountTransfersApiResource`,
+    `StandingInstructionApiResource`, `StandingInstructionHistoryApiResource`. →
+    [account-transfers-and-standing-instructions](/portfolio/account-transfers-and-standing-instructions)
+  </Card>
+  <Card title="accounts" icon="layer-group">
+    Cross-product `AccountsApiResource` mounted at `/v1/accounts/{type}` — currently dispatches
+    share-account commands. → [account-details](/portfolio/account-details)
+  </Card>
+  <Card title="accountdetails" icon="rectangle-list">
+    Read-only aggregator over loan + savings + share account summaries (`AccountSummaryCollectionData`).
+    No own REST — used by `ClientsApiResource`, `GroupsApiResource`, `CentersApiResource`. →
+    [account-details](/portfolio/account-details)
+  </Card>
+  <Card title="address" icon="map-pin">
+    `Address`, `FieldConfiguration`. `EntityFieldConfigurationApiResource` returns the per-entity
+    field config that drives dynamic forms. →
+    [address-and-family-members](/portfolio/address-and-family-members)
+  </Card>
+  <Card title="calendar + meeting" icon="calendar-days">
+    `Calendar` (recurrence) + `Meeting` + `MeetingAttendance`. `CalendarsApiResource`,
+    `MeetingsApiResource`. → [calendar-and-meetings](/portfolio/calendar-and-meetings)
+  </Card>
+  <Card title="collateral + collateralmanagement" icon="lock">
+    *Legacy* `CollateralsApiResource` (`/loans/{loanId}/collaterals`) **vs** modern
+    `CollateralManagementApiResource`, `ClientCollateralManagementApiResource`,
+    `LoanCollateralManagementApiResource`. →
+    [collateral-management](/portfolio/collateral-management)
+  </Card>
+  <Card title="collectionsheet" icon="table-cells">
+    Generates and persists the bulk-repayment sheet a loan officer collects in the field.
+    `CollectionSheetApiResource`. → [collection-sheet](/portfolio/collection-sheet)
+  </Card>
+  <Card title="fund" icon="building-columns">
+    `Fund` source of capital marker (linked to loans). `FundsApiResource`. → [fund](/portfolio/fund)
+  </Card>
+  <Card title="note" icon="note-sticky">
+    Polymorphic `Note` attached to any resource via `/v1/{resourceType}/{resourceId}/notes`.
+    `NotesApiResource`. → [note](/portfolio/note)
+  </Card>
+  <Card title="products" icon="boxes-stacked">
+    Cross-type `ProductsApiResource` (`/v1/products/{type}`). Today: share products only.
+    `ProductMixApiResource` for loan-product mix rules. Plus the cross-cutting
+    `FineractEntityApiResource` for entity-to-entity access maps.
+    → [products-and-product-mix](/portfolio/products-and-product-mix)
+  </Card>
+  <Card title="search" icon="magnifying-glass">
+    Legacy global `SearchApiResource` (`/v1/search`) + the new typed
+    `ClientSearchV2ApiResource` (`/v2/clients/search`). → [search](/portfolio/search)
+  </Card>
+  <Card title="shareproducts + shareaccounts" icon="chart-pie">
+    `ShareProduct`, `ShareAccount`, `ShareAccountDividendDetails`,
+    `ShareProductDividendPayOutDetails`. REST surface is *under*
+    `/v1/products/share` and `/v1/accounts/share`, plus `ShareDividendApiResource`. →
+    [share-products-and-accounts](/portfolio/share-products-and-accounts)
+  </Card>
+  <Card title="repaymentwithpostdatedchecks" icon="money-check">
+    `PostDatedChecks` collected against a loan disbursement schedule.
+    `RepaymentWithPostDatedChecksApiResource`. →
+    [repayment-with-postdated-checks](/portfolio/repayment-with-postdated-checks)
+  </Card>
+  <Card title="transfer" icon="people-arrows">
+    Inter-office *client* transfer workflow (propose / accept / withdraw / reject).
+    `TransferWritePlatformService` (no dedicated REST — invoked via
+    `/v1/clients/{id}` command param). → linked from [client](/portfolio/client)
+  </Card>
+  <Card title="common" icon="cube">
+    `BusinessEventListnersService`, enum helpers used by every other portfolio sub-package.
+  </Card>
+  <Card title="tax" icon="percent">
+    `TaxGroup`, `TaxComponent` wiring referenced by savings/loan/share charges (defined in
+    `fineract-core`, write services here).
+  </Card>
+</CardGroup>
+
+## REST endpoint inventory
+
+| Sub-package | Path root | ApiResource |
+| ----------- | --------- | ----------- |
+| `client.api` | `/v1/clients` | `ClientsApiResource` |
+| `client.api` | `/v1/clients/{clientId}/identifiers` | `ClientIdentifiersApiResource` |
+| `client.api` | `/v1/clients/{clientId}/familymembers` | `ClientFamilyMembersApiResource` |
+| `client.api` | `/v1/client/{clientid}/addresses` | `ClientAddressApiResource` |
+| `client.api` | `/v1/clients/{clientId}/charges` | `ClientChargesApiResource` |
+| `client.api` | `/v1/clients/{clientId}/transactions` | `ClientTransactionsApiResource` |
+| `client.api.v2.search` | `/v2/clients/search` | `ClientSearchV2ApiResource` |
+| `group.api` | `/v1/groups` | `GroupsApiResource` |
+| `group.api` | `/v1/centers` | `CentersApiResource` |
+| `group.api` | `/v1/grouplevels` | `GroupsLevelApiResource` |
+| `account.api` | `/v1/accounttransfers` | `AccountTransfersApiResource` |
+| `account.api` | `/v1/standinginstructions` | `StandingInstructionApiResource` |
+| `account.api` | `/v1/standinginstructionrunhistory` | `StandingInstructionHistoryApiResource` |
+| `accounts.api` | `/v1/accounts/{type}` | `AccountsApiResource` (share) |
+| `address.api` | `/v1/fieldconfiguration/{entity}` | `EntityFieldConfigurationApiResource` |
+| `calendar.api` | `/v1/{entityType}/{entityId}/calendars` | `CalendarsApiResource` |
+| `meeting.api` | `/v1/{entityType}/{entityId}/meetings` | `MeetingsApiResource` |
+| `collateral.api` | `/v1/loans/{loanId}/collaterals` | `CollateralsApiResource` (legacy) |
+| `collateralmanagement.api` | `/v1/collateral-management` | `CollateralManagementApiResource` |
+| `collateralmanagement.api` | `/v1/clients/{clientId}/collaterals` | `ClientCollateralManagementApiResource` |
+| `collateralmanagement.api` | `/v1/loan-collateral-management` | `LoanCollateralManagementApiResource` |
+| `collectionsheet.api` | `/v1/collectionsheet` | `CollectionSheetApiResource` |
+| `fund.api` | `/v1/funds` | `FundsApiResource` |
+| `note.api` | `/v1/{resourceType}/{resourceId}/notes` | `NotesApiResource` |
+| `products.api` | `/v1/products/{type}` | `ProductsApiResource` (share) |
+| `loanproduct.productmix.api` | `/v1/loanproducts/{productId}/productmix` | `ProductMixApiResource` |
+| `infrastructure.entityaccess.api` | `/v1/entitytoentitymapping` | `FineractEntityApiResource` |
+| `search.api` | `/v1/search` | `SearchApiResource` |
+| `shareproducts.api` | `/v1/shareproduct/{productId}/dividend` | `ShareDividendApiResource` |
+| `repaymentwithpostdatedchecks.api` | `/v1/loans/{loanId}/postdatedchecks` | `RepaymentWithPostDatedChecksApiResource` |
+| `client.api` | `/v1/clients/{clientId}/charges` | `ClientChargesApiResource` |
+
+## The "everything is a command" shape
+
+Every write in this package follows the same pattern:
+
+1. The REST resource builds a `CommandWrapper` via `CommandWrapperBuilder.<verb>().withJson(body).build()`.
+2. `PortfolioCommandSourceWritePlatformService.logCommandSource(cmd)` persists the audit row and
+   dispatches to the matching `@CommandType` handler (see
+   [handlers-and-annotations](/command/handlers-and-annotations)).
+3. The handler calls into its sub-package `…WritePlatformService` which loads aggregates, mutates,
+   and saves through `…RepositoryWrapper`s.
+4. The handler returns a `CommandProcessingResult` containing the new entity id(s) and any
+   `changes` map.
+
+This means **every** mutating endpoint on this page goes through the
+[maker-checker](/command/maker-checker) machinery and produces an audit row.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Loans subsystem" icon="hand-holding-dollar" href="/loans/overview">
+    Loan aggregate, schedule, transactions and disbursement — uses Client/Group/Fund/Collateral
+    here as foreign keys.
+  </Card>
+  <Card title="Savings subsystem" icon="piggy-bank" href="/savings/overview">
+    Savings & deposit accounts referenced from Group/Client and from
+    `AccountTransfersApiResource`.
+  </Card>
+  <Card title="Offices" icon="building" href="/organisation/offices">
+    Office hierarchy that scopes every Client/Group and gates the inter-office transfer flow.
+  </Card>
+  <Card title="Users & roles" icon="user-shield" href="/useradmin/users-and-roles">
+    Permission strings (`CREATE_CLIENT`, `READ_GROUP`, …) are enforced before each call here.
+  </Card>
+  <Card title="Clients API reference" icon="code" href="/api/clients">
+    Auto-generated Swagger view of `ClientsApiResource`.
+  </Card>
+</CardGroup>

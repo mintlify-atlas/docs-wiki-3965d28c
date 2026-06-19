@@ -1,0 +1,397 @@
+---
+title: "Loan Loss Provisioning"
+description: "Categories, criteria and entries: how Fineract estimates loan-loss reserves per loan product and posts them to the GL."
+---
+
+Provisioning models the **estimated** losses on the loan book — money you might not collect — and reserves an expense and a matching liability against it. Fineract's provisioning subsystem lets you define ageing buckets (`ProvisioningCategory`), bind a percentage and a pair of GL accounts to each bucket on each loan product (`ProvisioningCriteria`), and run a scheduled job that snapshots the book, calculates the reserve and posts the GL entries (`ProvisioningEntry`).
+
+## Conceptual model
+
+```mermaid
+graph LR
+  PC[ProvisioningCategory<br/>m_provision_category]
+  CR[ProvisioningCriteria<br/>m_provisioning_criteria]
+  CD[ProvisioningCriteriaDefinition<br/>m_provisioning_criteria_definition]
+  PE[ProvisioningEntry<br/>m_provisioning_history]
+  LPE[LoanProductProvisioningEntry<br/>m_loanproduct_provisioning_entry]
+  LP[LoanProduct]
+  GLAE[GLAccount<br/>expense]
+  GLAL[GLAccount<br/>liability]
+
+  CR --> CD
+  CD --> PC
+  CD --> GLAE
+  CD --> GLAL
+  CR -.via mapping.-> LP
+  PE --> LPE
+  LPE --> LP
+  LPE --> PC
+```
+
+The key flow is: each criterion attaches multiple *definitions* (one per ageing category), each definition pins a percentage and a (liability, expense) GL pair, and the criterion is linked to one or more loan products. The job walks every active loan, sums outstanding balances per (product, category) and writes a `LoanProductProvisioningEntry` plus a balanced journal entry per row.
+
+## Entities
+
+### `ProvisioningCategory`
+
+```java
+// fineract-provider/.../organisation/provisioning/domain/ProvisioningCategory.java
+@Entity
+@Table(name = "m_provision_category",
+       uniqueConstraints = { @UniqueConstraint(columnNames = { "category_name" }, name = "category_name") })
+public class ProvisioningCategory extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "category_name", nullable = false, unique = true)
+    private String categoryName;
+
+    @Column(name = "description", nullable = true)
+    private String categoryDescription;
+}
+```
+
+A category is just a name + description (e.g. `Standard`, `Sub-Standard`, `Doubtful`, `Loss`). The ageing thresholds and percentages live on the *criterion definitions*, not the category, so the same category can mean different things in different criteria.
+
+### `ProvisioningCriteria`
+
+```java
+// fineract-provider/.../organisation/provisioning/domain/ProvisioningCriteria.java
+@Entity
+@Table(name = "m_provisioning_criteria",
+       uniqueConstraints = { @UniqueConstraint(columnNames = { "criteria_name" }, name = "criteria_name") })
+public class ProvisioningCriteria extends AbstractAuditableCustom {
+
+    @Column(name = "criteria_name", nullable = false)
+    private String criteriaName;
+
+    @OneToMany(cascade = CascadeType.ALL, mappedBy = "criteria", orphanRemoval = true, fetch = FetchType.EAGER)
+    Set<ProvisioningCriteriaDefinition> provisioningCriteriaDefinition = new HashSet<>();
+
+    @OneToMany(cascade = CascadeType.ALL, mappedBy = "criteria", orphanRemoval = true, fetch = FetchType.EAGER)
+    Set<LoanProductProvisionCriteria> loanProductMapping = new HashSet<>();
+}
+```
+
+A criterion is the configuration unit you bind to loan products. It owns a set of `ProvisioningCriteriaDefinition` rows (one per category) and a set of `LoanProductProvisionCriteria` rows (the loan products it applies to). Multiple loan products can share one criterion.
+
+### `ProvisioningCriteriaDefinition`
+
+```java
+// fineract-provider/.../organisation/provisioning/domain/ProvisioningCriteriaDefinition.java
+@Entity
+@Table(name = "m_provisioning_criteria_definition")
+public class ProvisioningCriteriaDefinition extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne(optional = false) @JoinColumn(name = "criteria_id", nullable = false)
+    private ProvisioningCriteria criteria;
+
+    @ManyToOne @JoinColumn(name = "category_id", nullable = false)
+    private ProvisioningCategory provisioningCategory;
+
+    @Column(name = "min_age", nullable = false)
+    private Long minimumAge;
+
+    @Column(name = "max_age", nullable = false)
+    private Long maximumAge;
+
+    @Column(name = "provision_percentage", nullable = false)
+    private BigDecimal provisioningPercentage;
+
+    @ManyToOne @JoinColumn(name = "liability_account", nullable = false)
+    private GLAccount liabilityAccount;
+
+    @ManyToOne @JoinColumn(name = "expense_account", nullable = false)
+    private GLAccount expenseAccount;
+
+    public boolean isOverlapping(ProvisioningCriteriaDefinition def) {
+        return this.minimumAge <= def.maximumAge && def.minimumAge <= this.maximumAge;
+    }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `category_id` | Which ageing bucket (e.g. `Doubtful`). |
+| `min_age` / `max_age` | Days-overdue range that places a loan in this bucket. |
+| `provision_percentage` | What fraction of outstanding to reserve. |
+| `liability_account` | GL liability account credited by the provisioning entry. |
+| `expense_account` | GL expense account debited by the provisioning entry. |
+
+`isOverlapping` is enforced by the deserializer — two definitions on the same criterion cannot share an age range.
+
+### `ProvisioningEntry`
+
+```java
+// fineract-provider/.../accounting/provisioning/domain/ProvisioningEntry.java
+@Entity
+@Table(name = "m_provisioning_history")
+public class ProvisioningEntry extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "journal_entry_created")
+    private Boolean isJournalEntryCreated;
+
+    @OneToMany(cascade = CascadeType.ALL, mappedBy = "entry", orphanRemoval = true, fetch = FetchType.EAGER)
+    private Set<LoanProductProvisioningEntry> provisioningEntries = new HashSet<>();
+
+    @OneToOne @JoinColumn(name = "createdby_id")
+    private AppUser createdBy;
+    @Column(name = "created_date")
+    private LocalDate createdDate;
+
+    @OneToOne @JoinColumn(name = "lastmodifiedby_id")
+    private AppUser lastModifiedBy;
+    @Column(name = "lastmodified_date")
+    private LocalDate lastModifiedDate;
+}
+```
+
+A `ProvisioningEntry` is the parent record for *one run* (one date). It owns a collection of `LoanProductProvisioningEntry` rows — one per (office, loan product, currency, category) combination that had any outstanding balance — and a flag for whether the GL journal entries were also posted.
+
+## REST APIs
+
+The provisioning subsystem exposes three resources:
+
+### `ProvisioningCategoryApiResource` — categories
+
+`@Path("/v1/provisioningcategory")` — file: `fineract-provider/.../organisation/provisioning/api/ProvisioningCategoryApiResource.java`.
+
+| Verb | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/v1/provisioningcategory` | List all categories. |
+| `POST` | `/v1/provisioningcategory` | Create a category. Body: `{"categoryname": "Doubtful", "description": "60-180 days overdue"}`. |
+| `PUT` | `/v1/provisioningcategory/{categoryId}` | Update a category. |
+| `DELETE` | `/v1/provisioningcategory/{categoryId}` | Delete (refused if referenced by any criterion definition). |
+
+### `ProvisioningCriteriaApiResource` — criteria
+
+`@Path("/v1/provisioningcriteria")` — file: `fineract-provider/.../organisation/provisioning/api/ProvisioningCriteriaApiResource.java`.
+
+| Verb | Path | Operation | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/v1/provisioningcriteria/template` | — | Dropdowns: loan products, categories, eligible expense and liability GL accounts. |
+| `GET` | `/v1/provisioningcriteria` | — | List criteria. |
+| `GET` | `/v1/provisioningcriteria/{criteriaId}` | — | Single criterion, including its definitions and loan-product bindings. |
+| `POST` | `/v1/provisioningcriteria` | — | Create. |
+| `PUT` | `/v1/provisioningcriteria/{criteriaId}` | — | Update. |
+| `DELETE` | `/v1/provisioningcriteria/{criteriaId}` | — | Delete. |
+
+Create body:
+
+```json
+{
+  "criteriaName": "Default Microloan Criteria",
+  "loanProducts": [
+    { "id": 12, "name": "Group Loan" }
+  ],
+  "provisioningcriteria": [
+    { "categoryId": 1, "minAge": 0,   "maxAge": 30,  "provisioningPercentage": 1,
+      "liabilityAccount": 21001, "expenseAccount": 51001 },
+    { "categoryId": 2, "minAge": 31,  "maxAge": 60,  "provisioningPercentage": 10,
+      "liabilityAccount": 21001, "expenseAccount": 51001 },
+    { "categoryId": 3, "minAge": 61,  "maxAge": 180, "provisioningPercentage": 50,
+      "liabilityAccount": 21001, "expenseAccount": 51001 },
+    { "categoryId": 4, "minAge": 181, "maxAge": 9999,"provisioningPercentage": 100,
+      "liabilityAccount": 21001, "expenseAccount": 51001 }
+  ],
+  "locale": "en"
+}
+```
+
+The deserializer (`ProvisioningCriteriaDefinitionJsonDeserializer`) enforces no-overlap between definitions and that each percentage is in `[0,100]`.
+
+### `ProvisioningEntriesApiResource` — runs
+
+`@Path("/v1/provisioningentries")` — file: `fineract-accounting/.../provisioning/api/ProvisioningEntriesApiResource.java`.
+
+| Verb | Path | Operation | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `/v1/provisioningentries` | `createProvisioningEntries` | Run a fresh provisioning calc for a date. Body: `{"date": "...", "dateFormat": "...", "locale": "...", "createjournalentries": true}`. |
+| `POST` | `/v1/provisioningentries/{entryId}?command=createjournalentry` | `modifyProvisioningEntry` | Post the GL journal entries for an existing run that was created without them. |
+| `POST` | `/v1/provisioningentries/{entryId}?command=recreateprovisioningentry` | `modifyProvisioningEntry` | Reset and recompute the per-product rows of an existing run. |
+| `GET` | `/v1/provisioningentries/{entryId}` | `retrieveOneProvisioningEntry` | Metadata for a run. |
+| `GET` | `/v1/provisioningentries/entries` | `retrieveProvisioningEntriesLoanProducts` | Drill into the per-product rows. Supports `offset`, `limit`, `provisioningEntryId`, `officeId`, `productId`, `categoryId`. |
+| `GET` | `/v1/provisioningentries` | `retrieveAllProvisioningEntries` | List runs. |
+
+```java
+@POST
+@Operation(summary = "Create new Provisioning Entries", operationId = "createProvisioningEntries", description = """
+        Mandatory Fields
+        date
+        dateFormat
+        locale
+        Optional Fields
+        createjournalentries""")
+public CommandProcessingResult createProvisioningEntries(ProvisionEntryRequest provisionEntryRequest) {
+    platformSecurityContext.authenticatedUser();
+    CommandWrapper commandWrapper = new CommandWrapperBuilder().createProvisioningEntries()
+            .withJson(toApiJsonSerializer.serialize(provisionEntryRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandWrapper);
+}
+```
+
+## Write service — `ProvisioningEntriesWritePlatformService`
+
+The interface lives in `fineract-provider/.../accounting/provisioning/service/ProvisioningEntriesWritePlatformService.java`:
+
+```java
+public interface ProvisioningEntriesWritePlatformService {
+    CommandProcessingResult createProvisioningEntries(JsonCommand command);
+    ProvisioningEntry        createProvisioningEntry(LocalDate date, boolean addJournalEntries);
+    CommandProcessingResult  reCreateProvisioningEntries(Long provisioningEntryId, JsonCommand command);
+    CommandProcessingResult  createProvisioningJournalEntries(Long provisioningEntryId, JsonCommand command);
+}
+```
+
+### `createProvisioningEntry`
+
+```java
+@Override
+public ProvisioningEntry createProvisioningEntry(LocalDate date, boolean addJournalEntries) {
+    ProvisioningEntry existingEntry = this.provisioningEntryRepository.findByProvisioningEntryDate(date);
+    if (existingEntry != null) {
+        throw new ProvisioningEntryAlreadyCreatedException(existingEntry.getId(), existingEntry.getCreatedDate());
+    }
+    AppUser currentUser = this.platformSecurityContext.authenticatedUser();
+    ProvisioningEntry requestedEntry = new ProvisioningEntry().setCreatedBy(currentUser).setCreatedDate(date);
+    Collection<LoanProductProvisioningEntry> entries = generateLoanProvisioningEntry(requestedEntry, date);
+    requestedEntry.setProvisioningEntries(entries);
+    if (addJournalEntries) {
+        ProvisioningEntryData existingProvisioningEntryData = this.provisioningEntriesReadPlatformService
+                .retrieveExistingProvisioningIdDateWithJournals();
+        revertAndAddJournalEntries(existingProvisioningEntryData, requestedEntry);
+    } else {
+        this.provisioningEntryRepository.saveAndFlush(requestedEntry);
+    }
+    return requestedEntry;
+}
+```
+
+Highlights:
+
+1. There can be **at most one** `ProvisioningEntry` per date — re-running the same date raises `ProvisioningEntryAlreadyCreatedException`.
+2. `generateLoanProvisioningEntry` walks `LoanProductProvisioningEntryData` from the read service, groups loans by (office, product, currency, category) and emits one row per group with `outstanding * percentage`.
+3. When `addJournalEntries = true`, the helper *reverses the prior run* (`revertAndAddJournalEntries`) before posting the new one. That keeps the GL incremental — net new expense between runs.
+
+### `reCreateProvisioningEntries`
+
+Used by `POST /v1/provisioningentries/{entryId}?command=recreateprovisioningentry`. It empties the per-product rows of an existing entry and regenerates them from current data, without touching journal entries.
+
+### `createProvisioningJournalEntries`
+
+Used by `POST /v1/provisioningentries/{entryId}?command=createjournalentry`. Posts the GL journal entries for a run that was created with `createjournalentries=false`. Raises `ProvisioningJournalEntriesCannotbeCreatedException` if a later run has already posted journals.
+
+## Scheduled job — Generate Loanloss Provisioning
+
+```java
+// fineract-provider/.../portfolio/loanaccount/jobs/generateloanlossprovisioning/GenerateLoanlossProvisioningTasklet.java
+@Slf4j
+@RequiredArgsConstructor
+public class GenerateLoanlossProvisioningTasklet implements Tasklet {
+
+    private final ProvisioningCriteriaReadPlatformService provisioningCriteriaReadPlatformService;
+    private final ProvisioningEntriesWritePlatformService provisioningEntriesWritePlatformService;
+
+    @Override
+    public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) throws Exception {
+        LocalDate currentDate = DateUtils.getBusinessLocalDate();
+        boolean addJournalEntries = true;
+        try {
+            Collection<ProvisioningCriteriaData> criteriaCollection =
+                provisioningCriteriaReadPlatformService.retrieveAllProvisioningCriterias();
+            if (CollectionUtils.isNotEmpty(criteriaCollection)) {
+                provisioningEntriesWritePlatformService.createProvisioningEntry(currentDate, addJournalEntries);
+            }
+        } catch (ProvisioningEntryAlreadyCreatedException e) {
+            log.error("Provisioning entry already created", e);
+        } catch (Exception e) {
+            log.error("Problem occurred when generating provisioning entries", e);
+        }
+        return RepeatStatus.FINISHED;
+    }
+}
+```
+
+The job:
+
+- Runs on the business local date.
+- Aborts (with a warning log) if a `ProvisioningEntry` already exists for the date.
+- Skips entirely if there are no criteria configured.
+- Always posts GL journal entries (`addJournalEntries = true`).
+
+It's wired into Spring Batch through the scheduler infrastructure — see the `Manage Scheduler Jobs` documentation.
+
+## Posting shape
+
+For one `LoanProductProvisioningEntry` of $5,000 in the `Doubtful` (50%) bucket, the journal entry pair is:
+
+| Account | Type | Amount |
+| --- | --- | --- |
+| `51001 Loan Loss Provision Expense` (from definition's `expense_account`) | DEBIT | 2,500.00 |
+| `21001 Loan Loss Provision Liability` (from definition's `liability_account`) | CREDIT | 2,500.00 |
+
+The transaction is created via `JournalEntryWritePlatformService` and carries `entityType = PROVISIONING` (`PortfolioProductType` value 3) and `entityId = provisioningEntry.id`. Subsequent runs reverse the previous net and post the new — so the GL only ever reflects the latest reserve.
+
+## Exceptions
+
+| Exception | Cause |
+| --- | --- |
+| `ProvisioningCriteriaCannotBeCreatedException` | Two criteria with the same name, or overlapping definitions, or missing required JSON keys. |
+| `ProvisioningCriteriaNotFoundException` | Unknown criteria id. |
+| `NoProvisioningCriteriaDefinitionFound` | `createProvisioningEntries` with no criteria configured at all. |
+| `ProvisioningEntryAlreadyCreatedException` | A `ProvisioningEntry` already exists for the requested date. |
+| `ProvisioningEntryNotfoundException` | Unknown entry id. |
+| `ProvisioningJournalEntriesCannotbeCreatedException` | `createjournalentry` requested after a later entry already posted journals. |
+
+## Worked example end-to-end
+
+```http
+# 1. categories
+POST /v1/provisioningcategory  { "categoryname": "Standard",     "description": "0-30 days" }
+POST /v1/provisioningcategory  { "categoryname": "Sub-Standard", "description": "31-60 days" }
+POST /v1/provisioningcategory  { "categoryname": "Doubtful",     "description": "61-180 days" }
+POST /v1/provisioningcategory  { "categoryname": "Loss",         "description": "180+ days" }
+
+# 2. criterion bound to product 12
+POST /v1/provisioningcriteria
+{
+  "criteriaName": "Microloan default",
+  "loanProducts": [{ "id": 12 }],
+  "provisioningcriteria": [
+    { "categoryId": 1, "minAge": 0,   "maxAge": 30,  "provisioningPercentage": 1,
+      "liabilityAccount": 21001, "expenseAccount": 51001 },
+    { "categoryId": 2, "minAge": 31,  "maxAge": 60,  "provisioningPercentage": 10,
+      "liabilityAccount": 21001, "expenseAccount": 51001 },
+    { "categoryId": 3, "minAge": 61,  "maxAge": 180, "provisioningPercentage": 50,
+      "liabilityAccount": 21001, "expenseAccount": 51001 },
+    { "categoryId": 4, "minAge": 181, "maxAge": 9999,"provisioningPercentage": 100,
+      "liabilityAccount": 21001, "expenseAccount": 51001 }
+  ],
+  "locale": "en"
+}
+
+# 3. nightly job (or this manual call) runs the calc
+POST /v1/provisioningentries
+{ "date": "30 June 2024", "createjournalentries": true,
+  "locale": "en", "dateFormat": "dd MMMM yyyy" }
+```
+
+After step 3 the API returns the entry id; `acc_gl_journal_entry` carries `entityType = PROVISIONING` rows totalling the reserve; `m_provisioning_history` carries the parent run plus the per-product breakdown.
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Journal Entries" icon="book" href="/accounting/journal-entries">
+    The final posting surface for every provisioning entry.
+  </Card>
+  <Card title="Product → Account Mapping" icon="link" href="/accounting/product-to-account-mapping">
+    How loan products bind to GL accounts (mirrors how criteria bind to expense/liability accounts here).
+  </Card>
+  <Card title="Loans Overview" icon="hand-holding-dollar" href="/loans/overview">
+    The source data — overdue loans and their ageing.
+  </Card>
+  <Card title="Closures" icon="lock" href="/accounting/closures">
+    A provisioning post still respects per-office closures.
+  </Card>
+</CardGroup>
+
+- REST reference: [Journal Entries API](/api/journal-entries) — provisioning journal entries are queryable with `entityType=3`.
+- ER reference: [GL account entity model](/models/gl-account-entities) — see `m_provision_category`, `m_provisioning_criteria*`, `m_provisioning_history`.

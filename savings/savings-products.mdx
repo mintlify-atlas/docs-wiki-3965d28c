@@ -1,0 +1,309 @@
+---
+title: "Savings products"
+description: "SavingsProduct configuration, charge and interest-rate chart wiring, dormancy thresholds, ProductMix and the SavingsProductsApiResource."
+---
+
+`SavingsProduct` is the **template** every `SavingsAccount` is instantiated from. It owns the
+currency, default interest configuration, lock-in, overdraft, dormancy thresholds and the set of
+charges and interest-rate charts the account starts with.
+
+## Class declaration
+
+```java
+// fineract-savings/.../portfolio/savings/domain/SavingsProduct.java
+@Entity
+@Table(name = "m_savings_product",
+    uniqueConstraints = {
+        @UniqueConstraint(columnNames = { "name" },       name = "sp_unq_name"),
+        @UniqueConstraint(columnNames = { "short_name" }, name = "sp_unq_short_name")
+    })
+@Inheritance
+@DiscriminatorColumn(name = "deposit_type_enum", discriminatorType = DiscriminatorType.INTEGER)
+@DiscriminatorValue("100")
+public class SavingsProduct extends AbstractPersistableCustom<Long> {
+```
+
+Like the account, the product uses **single-table inheritance** with `deposit_type_enum` as the
+discriminator. `FixedDepositProduct` (200) and `RecurringDepositProduct` (300) extend it and live in
+the same table.
+
+## Field overview
+
+```mermaid
+classDiagram
+    class SavingsProduct {
+      String name
+      String shortName
+      String description
+      MonetaryCurrency currency (embedded)
+      BigDecimal nominalAnnualInterestRate
+      Integer interestCompoundingPeriodType
+      Integer interestPostingPeriodType
+      Integer interestCalculationType
+      Integer interestCalculationDaysInYearType
+      BigDecimal minRequiredOpeningBalance
+      Integer lockinPeriodFrequency
+      Integer lockinPeriodFrequencyType
+      Integer accountingRule
+      boolean withdrawalFeeApplicableForTransfer
+      boolean allowOverdraft
+      BigDecimal overdraftLimit
+      BigDecimal nominalAnnualInterestRateOverdraft
+      BigDecimal minOverdraftForInterestCalculation
+      boolean enforceMinRequiredBalance
+      BigDecimal minRequiredBalance
+      boolean lienAllowed
+      BigDecimal maxAllowedLienLimit
+      BigDecimal minBalanceForInterestCalculation
+      boolean withHoldTax
+      Boolean isDormancyTrackingActive
+      Long daysToInactive
+      Long daysToDormancy
+      Long daysToEscheat
+    }
+    SavingsProduct "n" --> "n" Charge : charges
+    SavingsProduct "1" --> "0..1" TaxGroup : taxGroup
+    FixedDepositProduct --|> SavingsProduct
+    RecurringDepositProduct --|> SavingsProduct
+    FixedDepositProduct "n" --> "n" InterestRateChart : charts
+    FixedDepositProduct "1" --> "1" DepositProductTermAndPreClosure : preClosure
+    RecurringDepositProduct "1" --> "1" DepositProductRecurringDetail : recurringDetail
+```
+
+### Currency
+
+`MonetaryCurrency` is embedded as `code`, `digitsAfterDecimal` and `inMultiplesOf`. Every account
+created from the product is forced to the same currency.
+
+### Interest defaults
+
+Four integer enum fields together describe how interest is computed:
+
+```java
+@Column(name = "nominal_annual_interest_rate")              protected BigDecimal nominalAnnualInterestRate;
+@Column(name = "interest_compounding_period_enum")          protected Integer interestCompoundingPeriodType;
+@Column(name = "interest_posting_period_enum")              protected Integer interestPostingPeriodType;
+@Column(name = "interest_calculation_type_enum")            protected Integer interestCalculationType;
+@Column(name = "interest_calculation_days_in_year_type_enum") protected Integer interestCalculationDaysInYearType;
+```
+
+They map to `SavingsCompoundingInterestPeriodType`, `SavingsPostingInterestPeriodType`,
+`SavingsInterestCalculationType` and `SavingsInterestCalculationDaysInYearType` respectively (all in
+`org.apache.fineract.portfolio.savings`).
+
+### Opening, lock-in and minimums
+
+```java
+@Column(name = "min_required_opening_balance") protected BigDecimal minRequiredOpeningBalance;
+@Column(name = "lockin_period_frequency")      protected Integer    lockinPeriodFrequency;
+@Column(name = "lockin_period_frequency_enum") protected Integer    lockinPeriodFrequencyType;
+@Column(name = "min_required_balance")         private   BigDecimal minRequiredBalance;
+@Column(name = "enforce_min_required_balance") private   boolean    enforceMinRequiredBalance;
+@Column(name = "min_balance_for_interest_calculation") private BigDecimal minBalanceForInterestCalculation;
+```
+
+### Overdraft
+
+```java
+@Column(name = "allow_overdraft")                            private boolean    allowOverdraft;
+@Column(name = "overdraft_limit")                            private BigDecimal overdraftLimit;
+@Column(name = "nominal_annual_interest_rate_overdraft")     private BigDecimal nominalAnnualInterestRateOverdraft;
+@Column(name = "min_overdraft_for_interest_calculation")     private BigDecimal minOverdraftForInterestCalculation;
+```
+
+### Lien (regular savings only)
+
+```java
+@Column(name = "is_lien_allowed", nullable = false) private boolean    lienAllowed;
+@Column(name = "max_allowed_lien_limit")            private BigDecimal maxAllowedLienLimit;
+```
+
+### Withholding tax
+
+```java
+@Column(name = "withhold_tax", nullable = false) private boolean withHoldTax;
+@ManyToOne @JoinColumn(name = "tax_group_id")    private TaxGroup taxGroup;
+```
+
+A product can withhold tax on every interest posting. When the flag is on and a `TaxGroup` is wired,
+each interest posting on accounts using this product creates a paired `WITHHOLD_TAX` transaction
+with a `SavingsAccountTransactionTaxDetails` child row.
+
+### Dormancy
+
+```java
+@Column(name = "is_dormancy_tracking_active") private Boolean isDormancyTrackingActive;
+@Column(name = "days_to_inactive")            private Long    daysToInactive;
+@Column(name = "days_to_dormancy")            private Long    daysToDormancy;
+@Column(name = "days_to_escheat")             private Long    daysToEscheat;
+```
+
+When `isDormancyTrackingActive` is on, the
+[`UpdateSavingsDormantAccountsTasklet`](/savings/savings-cob-and-jobs#updatesavingsdormantaccounts)
+walks accounts under this product and transitions their sub-status using these thresholds.
+
+### Charges
+
+```java
+@ManyToMany
+@JoinTable(name = "m_savings_product_charge",
+    joinColumns = @JoinColumn(name = "savings_product_id"),
+    inverseJoinColumns = @JoinColumn(name = "charge_id"))
+protected Set<Charge> charges;
+```
+
+`Charge` is the shared portfolio entity. A product's charges become the **default** set every new
+account inherits (the account-side wrapper is `SavingsAccountCharge`). Both `SavingsAccountAssembler`
+and the FD/RD assemblers run the product charges through `SavingsProductChargeAssembler` /
+`SavingsAccountChargeAssembler` when a new account is created.
+
+### Accounting rule
+
+```java
+@Column(name = "accounting_type", nullable = false) protected Integer accountingRule;
+```
+
+This is an `AccountingRuleType` value (`NONE`, `CASH_BASED`, `ACCRUAL_PERIODIC`, …). When non-`NONE`,
+the journal-entry mappings stored against this product decide the GL accounts the savings write
+services post to — see [Product-to-account mapping](/accounting/product-to-account-mapping).
+
+## Construction
+
+There is **only one factory method**, and the JPA constructor is private:
+
+```java
+public static SavingsProduct createNew(final String name, final String shortName,
+        final String description, final MonetaryCurrency currency, final BigDecimal interestRate,
+        final SavingsCompoundingInterestPeriodType interestCompoundingPeriodType,
+        final SavingsPostingInterestPeriodType interestPostingPeriodType,
+        final SavingsInterestCalculationType interestCalculationType,
+        final SavingsInterestCalculationDaysInYearType interestCalculationDaysInYearType,
+        final BigDecimal minRequiredOpeningBalance,
+        final Integer lockinPeriodFrequency, final SavingsPeriodFrequencyType lockinPeriodFrequencyType,
+        final boolean withdrawalFeeApplicableForTransfer, final AccountingRuleType accountingRuleType,
+        final Set<Charge> charges, final boolean allowOverdraft, final BigDecimal overdraftLimit,
+        final boolean enforceMinRequiredBalance, final BigDecimal minRequiredBalance,
+        final boolean lienAllowed, final BigDecimal maxAllowedLienLimit,
+        final BigDecimal minBalanceForInterestCalculation,
+        final BigDecimal nominalAnnualInterestRateOverdraft,
+        final BigDecimal minOverdraftForInterestCalculation,
+        boolean withHoldTax, TaxGroup taxGroup,
+        final Boolean isDormancyTrackingActive, final Long daysToInactive,
+        final Long daysToDormancy, final Long daysToEscheat) {
+    return new SavingsProduct(...);
+}
+```
+
+`SavingsProductAssembler`
+(`fineract-provider/.../savings/domain/SavingsProductAssembler.java`) is the bridge from
+`JsonCommand` to this factory. It is invoked by `SavingsProductWritePlatformService`.
+
+## Fixed and recurring deposit products
+
+`FixedDepositProduct` adds a one-to-one term/pre-closure detail and a many-to-many `InterestRateChart`
+join:
+
+```java
+// fineract-savings/.../portfolio/savings/domain/FixedDepositProduct.java
+@Entity
+@DiscriminatorValue("200")
+public class FixedDepositProduct extends SavingsProduct {
+
+    @ManyToMany
+    @JoinTable(name = "m_deposit_product_interest_rate_chart",
+        joinColumns        = @JoinColumn(name = "deposit_product_id"),
+        inverseJoinColumns = @JoinColumn(name = "interest_rate_chart_id", unique = true))
+    protected Set<InterestRateChart> charts;
+
+    @Transient
+    protected InterestRateChartAssembler chartAssembler;
+    // ...
+}
+```
+
+`RecurringDepositProduct` (`@DiscriminatorValue("300")`) adds a `DepositProductRecurringDetail` —
+mandatory/recommended deposit amounts, frequency and "adjust advance towards future payments" flags.
+
+Both also carry a `DepositProductTermAndPreClosure` describing minimum / maximum deposit term, term
+frequency and pre-closure penalty configuration that flows into every account.
+
+## ProductMix (loan-side)
+
+A separate `ProductMix` entity exists for loan products only — it lives under
+`org.apache.fineract.portfolio.loanproduct.productmix.domain.ProductMix`:
+
+```java
+@Entity
+@Table(name = "m_product_mix")
+public class ProductMix extends AbstractPersistableCustom<Long> {
+    @ManyToOne @JoinColumn(name = "product_id",            nullable = false) private LoanProduct product;
+    @ManyToOne @JoinColumn(name = "restricted_product_id", nullable = false) private LoanProduct restrictedProduct;
+}
+```
+
+There is **no equivalent restriction matrix for savings products** in the current codebase — every
+new savings account chooses a single product directly. Cross-product restrictions, where they exist
+for savings, are enforced ad-hoc through the assemblers or charge-level rules.
+
+## REST surface — `SavingsProductsApiResource`
+
+`SavingsProductsApiResource`
+(`fineract-provider/.../portfolio/savings/api/SavingsProductsApiResource.java`):
+
+```java
+@Path("/v1/savingsproducts")
+public class SavingsProductsApiResource {
+    // ...
+}
+```
+
+| Method  | Path                  | Operation                                  |
+| ------- | --------------------- | ------------------------------------------ |
+| POST    | `/`                   | Create a savings product                   |
+| PUT     | `/{productId}`        | Update a savings product                   |
+| GET     | `/`                   | List savings products                      |
+| GET     | `/{productId}`        | Retrieve one product (full configuration)  |
+| GET     | `/template`           | Bootstrap data: charges, charts, currencies, accounting options |
+| DELETE  | `/{productId}`        | Delete a savings product                   |
+
+Writes always flow through `CommandsSourceWritePlatformService` with command source codes like
+`CREATE_SAVINGSPRODUCT` and are eventually processed by `SavingsProductWritePlatformService`, which
+in turn delegates to `SavingsProductAssembler` and saves through `SavingsProductRepository`.
+
+`FixedDepositProductsApiResource` (`/v1/fixeddepositproducts`) and
+`RecurringDepositProductsApiResource` (`/v1/recurringdepositproducts`) follow the same shape but
+return the FD/RD-augmented configuration and template payloads. See
+[Fixed deposit](/savings/fixed-deposit) and [Recurring deposit](/savings/recurring-deposit) for the
+extra fields.
+
+## How a new account picks up its defaults
+
+When a new application lands, `SavingsAccountAssembler.assembleFrom(JsonCommand, AppUser)` runs the
+following short script:
+
+1. Resolve `clientId`, `groupId`, `productId`, `fieldOfficerId` from the JSON.
+2. Load the product through `SavingsProductRepository` (or `FixedDepositProductRepository` /
+   `RecurringDepositProductRepository` for FD/RD).
+3. For each field the JSON does not override, copy the product's default
+   (`nominalAnnualInterestRate`, period types, overdraft, lien, dormancy thresholds, …).
+4. Build the charge set: for each `Charge` on the product, create a `SavingsAccountCharge`.
+5. Call `SavingsAccount.createNewApplicationForSubmittal(...)` with the merged values.
+
+For fixed and recurring deposits, the assembler additionally:
+
+1. Picks one `InterestRateChart` from the product's chart set.
+2. Copies it to a `DepositAccountInterestRateChart` (with its `DepositAccountInterestRateChartSlabs`
+   and `DepositAccountInterestIncentives`) pinned to the new account so the rate at maturity does not
+   drift when the product's chart is later edited.
+
+## See also
+
+- [Savings account domain](/savings/savings-account-domain) — the account aggregate the product
+  feeds.
+- [Interest rate charts](/savings/interest-rate-charts) — charts, slabs and incentives in detail.
+- [Fixed deposit](/savings/fixed-deposit) and [Recurring deposit](/savings/recurring-deposit) — the
+  specialised products.
+- [Accounting overview](/accounting/overview) and
+  [Product-to-account mapping](/accounting/product-to-account-mapping) — how `accountingRule` and
+  product mappings drive journal entries.
+- [Savings REST API](/savings/savings-api) — a flat reference to every resource and path.

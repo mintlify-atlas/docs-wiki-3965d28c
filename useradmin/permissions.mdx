@@ -1,0 +1,349 @@
+---
+title: "Permissions"
+description: "Permission entity, code naming convention ({action}_{entity}), maker-checker flag mechanics, and the /v1/permissions endpoint."
+---
+
+A *permission* in Fineract is a single, atomic capability that a user may or may not have — `READ_CLIENT`, `APPROVE_LOAN`, `DISBURSE_LOAN`, `CHANGEPWD_USER`. Permissions are pre-seeded into `m_permission` by the Liquibase changelogs in `fineract-db` and grouped onto roles via `m_role_permission`. They are not creatable from the API; the only runtime mutation supported is flipping each permission's *maker-checker* flag.
+
+## The `Permission` entity
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/useradministration/domain/Permission.java
+@Entity
+@Table(name = "m_permission")
+public class Permission extends AbstractPersistableCustom<Long> implements Serializable {
+
+    @Column(name = "grouping", nullable = false, length = 45)
+    private String grouping;
+
+    @Column(name = "code", nullable = false, length = 100)
+    private String code;
+
+    @Column(name = "entity_name", nullable = true, length = 100)
+    private String entityName;
+
+    @Column(name = "action_name", nullable = true, length = 100)
+    private String actionName;
+
+    @Column(name = "can_maker_checker", nullable = false)
+    private boolean canMakerChecker;
+
+    public Permission(final String grouping, final String entityName, final String actionName) {
+        this.grouping = grouping;
+        this.entityName = entityName;
+        this.actionName = actionName;
+        this.code = actionName + "_" + entityName;
+        this.canMakerChecker = false;
+    }
+
+    public boolean hasCode(final String checkCode) {
+        return this.code.equalsIgnoreCase(checkCode);
+    }
+
+    public boolean enableMakerChecker(final boolean canMakerChecker) {
+        final boolean isUpdatedValueSame = this.canMakerChecker == canMakerChecker;
+        this.canMakerChecker = canMakerChecker;
+        return !isUpdatedValueSame;       // true = something changed
+    }
+}
+```
+
+| Column | Notes |
+| --- | --- |
+| `grouping` | UI tab name — `portfolio`, `transaction_loan`, `configuration`, `special` (special groupings are reserved and not maker-checkerable). |
+| `code` | The string the rest of the codebase checks against. Computed as `actionName + "_" + entityName`. |
+| `entity_name` | E.g. `LOAN`, `CLIENT`, `USER`, `ROLE`. |
+| `action_name` | `READ`, `CREATE`, `UPDATE`, `DELETE`, `APPROVE`, `DISBURSE`, `CHANGEPWD`, `ACTIVATE`, etc. |
+| `can_maker_checker` | Per-permission flag: when `true`, that action goes through maker-checker review. |
+
+### Code naming convention
+
+```
+{action_name}_{entity_name}
+```
+
+Examples from the seed catalogue (a partial list — the full set lives in Liquibase changelog `0011_permissions_for_acl.xml` and downstream files):
+
+| Grouping | Code | Meaning |
+| --- | --- | --- |
+| `special` | `ALL_FUNCTIONS` | Bypass every write check |
+| `special` | `ALL_FUNCTIONS_READ` | Bypass every read check |
+| `special` | `REPORTING_SUPER_USER` | Bypass per-report `READ_<name>` checks |
+| `portfolio` | `READ_CLIENT` | List/read clients |
+| `portfolio` | `CREATE_CLIENT` | Create a client |
+| `portfolio` | `UPDATE_CLIENT` | Update a client |
+| `portfolio` | `ACTIVATE_CLIENT` | Activate a pending client |
+| `portfolio` | `READ_LOAN` | List/read loans |
+| `transaction_loan` | `APPROVE_LOAN` | Approve a pending loan |
+| `transaction_loan` | `DISBURSE_LOAN` | Disburse an approved loan |
+| `transaction_loan` | `BYPASS_LOAN_WRITE_PROTECTION` | Allow loan writes during write-protection |
+| `transaction_loan` | `APPROVEINPAST_LOAN` | Approve a loan with a backdated approval date |
+| `configuration` | `READ_USER`, `CREATE_USER`, `UPDATE_USER`, `DELETE_USER`, `CHANGEPWD_USER` | User management |
+| `configuration` | `READ_ROLE`, `CREATE_ROLE`, `UPDATE_ROLE`, `DELETE_ROLE`, `PERMISSIONS_ROLE` | Role management |
+| `configuration` | `READ_PERMISSION`, `UPDATE_PERMISSION` | Permission management (only `UPDATE` toggles maker-checker) |
+| `configuration` | `READ_PASSWORD_PREFERENCES`, `UPDATE_PASSWORD_PREFERENCES` | Password policy |
+| Various | `CHECKER_<code>` | Approve a maker-checker request raised against `<code>` |
+| Various | `READ_<reportName>` | Per-report read permission consulted by `hasNotPermissionForReport` |
+
+## Permission checks at runtime
+
+REST resources guard themselves like this:
+
+```java
+this.context.authenticatedUser().validateHasReadPermission("USER");           // any read on /v1/users
+this.context.authenticatedUser().validateHasReadPermission("USER", userId);   // single-object read
+this.context.authenticatedUser().validateHasPermission("CREATE_USER");        // explicit code
+```
+
+The methods on `AppUser` resolve to walking `this.roles → role.permissions → permission.code`:
+
+```java
+public boolean hasAnyPermission(final String... permissionCodes) {
+    for (Role role : this.roles) {
+        if (Boolean.TRUE.equals(role.isDisabled())) continue;
+        for (String code : permissionCodes) {
+            if (role.hasPermissionTo(code)) return true;
+        }
+    }
+    return false;
+}
+```
+
+`ALL_FUNCTIONS` is treated as the universal write wildcard:
+
+```java
+// AppUser.validateHasReadPermission(...)
+if (hasAnyPermission("ALL_FUNCTIONS", "ALL_FUNCTIONS_READ", "READ_" + resource)) return;
+throw new NoAuthorizationException(...);
+```
+
+So an admin granted `ALL_FUNCTIONS` passes every action check; a read-only operator with `ALL_FUNCTIONS_READ` passes only GET-shaped checks.
+
+## The maker-checker flag
+
+```java
+@Column(name = "can_maker_checker", nullable = false)
+private boolean canMakerChecker;
+```
+
+When this flag is `true` on, say, `APPROVE_LOAN`, then every approve-loan command submitted by a user *without* `CHECKER_APPROVE_LOAN` is queued for a checker to approve — instead of executing immediately. The check happens in the command bus:
+
+```mermaid
+flowchart TD
+  CMD[REST resource builds CommandWrapper] --> BUS[CommandsSourceWritePlatformService.logCommandSource]
+  BUS --> Q{Permission canMakerChecker?<br/>+ user has CHECKER_*?}
+  Q -->|both yes| EXEC[Skip approval, execute immediately]
+  Q -->|maker only| HOLD[Persist as PENDING in m_portfolio_command_source]
+  Q -->|maker-checker flag off| EXEC
+
+  HOLD --> NOTIFY[Notification to CHECKER_* holders]
+  NOTIFY --> APP[Checker approves via /v1/makercheckers/{id}?command=approve]
+  APP --> EXEC
+```
+
+The flag itself is per-*permission*, not per-role; turning it on makes *every* call of that action subject to maker-checker globally for the tenant. See [Maker-checker](/command/maker-checker) for the full pipeline.
+
+### Updating the flag — `PUT /v1/permissions`
+
+There is no UI for individual permission creation, but operators do toggle the maker-checker flag. The endpoint:
+
+```java
+// fineract-provider/.../useradministration/api/PermissionsApiResource.java
+@PUT
+public String updatePermissionsDetails(@Parameter(hidden = true) final String apiRequestBodyAsJson) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder()
+            .updatePermissions()
+            .withJson(apiRequestBodyAsJson)
+            .build();
+    final CommandProcessingResult result = this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+    return this.toApiJsonSerializer.serialize(result);
+}
+```
+
+Builds a `PERMISSION/UPDATE` command. The handler is `UpdateMakerCheckerPermissionsCommandHandler`:
+
+```java
+@Service
+@CommandType(entity = "PERMISSION", action = "UPDATE")
+public class UpdateMakerCheckerPermissionsCommandHandler implements NewCommandSourceHandler {
+
+    private final PermissionWritePlatformService writePlatformService;
+
+    @Transactional
+    @Override
+    public CommandProcessingResult processCommand(final JsonCommand command) {
+        return this.writePlatformService.updateMakerCheckerPermissions(command);
+    }
+}
+```
+
+Request body shape (deserialised into `PermissionsCommand`):
+
+```json
+{
+  "permissions": {
+    "APPROVE_LOAN":  true,
+    "DISBURSE_LOAN": true,
+    "CREATE_CLIENT": false
+  }
+}
+```
+
+`PermissionsCommandFromApiJsonDeserializer` enforces that the body's *only* parameter is `permissions`:
+
+```java
+private static final Set<String> SUPPORTED_PARAMETERS = new HashSet<>(Arrays.asList("permissions"));
+```
+
+### Service-side rules
+
+`PermissionWritePlatformServiceJpaRepositoryImpl.updateMakerCheckerPermissions(command)` enforces three guardrails that decide whether a permission code can be toggled:
+
+```java
+if (permission.getCode().endsWith("_CHECKER")
+        || permission.getCode().startsWith("READ_")
+        || permission.getGrouping().equalsIgnoreCase("special")) {
+    throw new PermissionNotFoundException(entry.getKey());
+}
+```
+
+| Rule | Why |
+| --- | --- |
+| `endsWith("_CHECKER")` | A `CHECKER_*` permission is itself the maker-checker approval grant. Maker-checking the checker grant would create a recursive deadlock. |
+| `startsWith("READ_")` | Read operations don't change state; no point in approving them. |
+| `grouping = "special"` | `ALL_FUNCTIONS` and friends are too broad to maker-check — toggling that flag would lock the system. |
+
+Beyond the rule check the implementation walks every entry, calls `permission.enableMakerChecker(isSelected)` (returns `true` if a change happened), and accumulates `changedPermissions` for the response:
+
+```java
+@Caching(evict = { @CacheEvict(value = "users", allEntries = true),
+                   @CacheEvict(value = "usersByUsername", allEntries = true) })
+@Transactional
+public CommandProcessingResult updateMakerCheckerPermissions(final JsonCommand command) {
+    ...
+    final boolean changed = permission.enableMakerChecker(isSelected);
+    if (changed) {
+        changedPermissions.put(entry.getKey(), isSelected);
+        this.permissionRepository.saveAndFlush(permission);
+    }
+    ...
+    if (!changedPermissions.isEmpty()) {
+        changes.put("permissions", changedPermissions);
+    }
+    return new CommandProcessingResultBuilder().withCommandId(command.commandId()).with(changes).build();
+}
+```
+
+The `@CacheEvict` is important: `AppUser` permissions are cached per-user-id and per-username. Changing the maker-checker landscape requires those caches to be flushed so the next request reflects the new flag.
+
+## `/v1/permissions` REST surface
+
+```java
+// fineract-provider/.../useradministration/api/PermissionsApiResource.java
+@Path("/v1/permissions")
+public class PermissionsApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "PERMISSION";
+    ...
+}
+```
+
+Two endpoints:
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/v1/permissions` | List permissions. With `?makerCheckerable=true`, return only maker-checkerable permissions and use `selected` to indicate whether the flag is currently on. |
+| `PUT` | `/v1/permissions` | Toggle maker-checker flag for a set of permission codes. |
+
+### GET behaviour
+
+```java
+@GET
+public String retrieveAllPermissions(@Context final UriInfo uriInfo) {
+    this.context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+
+    final ApiRequestJsonSerializationSettings settings = this.apiRequestParameterHelper.process(uriInfo.getQueryParameters());
+
+    Collection<PermissionData> permissions;
+    if (settings.isMakerCheckerable()) {
+        permissions = this.permissionReadPlatformService.retrieveAllMakerCheckerablePermissions();
+    } else {
+        permissions = this.permissionReadPlatformService.retrieveAllPermissions();
+    }
+
+    return this.toApiJsonSerializer.serialize(settings, permissions, RESPONSE_DATA_PARAMETERS);
+}
+```
+
+Response field set (`RESPONSE_DATA_PARAMETERS`): `grouping, code, entityName, actionName, selected, isMakerChecker`.
+
+- Without `makerCheckerable`: `selected=true` for every row (interpretation: "is this permission allowed to be granted?").
+- With `?makerCheckerable=true`: `selected=true` only when `can_maker_checker=true`. The body filters out non-maker-checkerable permissions entirely (those special / READ_ / *_CHECKER rows).
+
+### Example
+
+```bash
+curl -u mifos:password -H "Fineract-Platform-TenantId: default" \
+  "https://fineract.example.org/fineract-provider/api/v1/permissions?makerCheckerable=true&fields=code,selected"
+```
+
+```json
+[
+  {"code":"APPROVE_LOAN","selected":true},
+  {"code":"DISBURSE_LOAN","selected":true},
+  {"code":"CREATE_CLIENT","selected":false},
+  ...
+]
+```
+
+Toggle:
+
+```bash
+curl -u mifos:password -H "Fineract-Platform-TenantId: default" -H "Content-Type: application/json" \
+  -X PUT "https://fineract.example.org/fineract-provider/api/v1/permissions" \
+  -d '{"permissions":{"CREATE_CLIENT":true}}'
+```
+
+Response:
+
+```json
+{
+  "commandId": 4711,
+  "changes": { "permissions": { "CREATE_CLIENT": true } }
+}
+```
+
+## Granting permissions to a role
+
+Permissions are not granted to users directly. The path is **permission → role → user**. To give a user the right to approve loans you must:
+
+<Steps>
+  <Step title="Add APPROVE_LOAN to a role">
+    `PUT /v1/roles/{roleId}/permissions` with `{"permissions":{"APPROVE_LOAN":true}}`. Internally `Role.updatePermission(permission, true)` calls `permissions.add(permission)`.
+  </Step>
+  <Step title="Add the role to the user">
+    `PUT /v1/users/{userId}` with a `roles` array containing the role id.
+  </Step>
+  <Step title="(If maker-checker is on)">
+    Either grant `CHECKER_APPROVE_LOAN` too (so the user can approve their own requests), or grant it to a different reviewer role.
+  </Step>
+</Steps>
+
+## Read service
+
+`PermissionReadPlatformServiceImpl` provides:
+
+| Method | Used by |
+| --- | --- |
+| `retrieveAllPermissions()` | `GET /v1/permissions` (no flag) |
+| `retrieveAllMakerCheckerablePermissions()` | `GET /v1/permissions?makerCheckerable=true` |
+| `retrieveAllRolePermissions(Long roleId)` | `GET /v1/roles/{id}/permissions` (joins with `m_role_permission` to mark selected ones) |
+
+## See also
+
+- [User administration overview](/useradmin/overview)
+- [Users & roles](/useradmin/users-and-roles)
+- [Password preferences](/useradmin/password-preferences)
+- [Maker-checker](/command/maker-checker) — `can_maker_checker` + `CHECKER_*` semantics
+- [Security — users, roles & permissions](/security/users-roles-permissions)
+- [Maker-checker & audit API](/api/maker-checker-and-audit) — approving held commands

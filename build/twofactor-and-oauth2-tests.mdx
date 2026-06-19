@@ -1,0 +1,353 @@
+---
+title: "Two-Factor & OAuth2 Test Suites"
+sidebarTitle: "2FA & OAuth2 Tests"
+description: "The twofactor-tests and oauth2-tests sub-projects — Cargo-deployed Tomcat with security flags flipped, GreenMail SMTP for 2FA tokens, and Selenium driving the OAuth2 authorization-code flow."
+---
+
+Fineract's authentication is configurable via system properties — basic-auth, two-factor email tokens, and OAuth2 authorization-code flow are three mutually-exclusive modes. The shared integration-test harness can't toggle these freely across tests, so Fineract ships two dedicated sub-projects whose only job is to boot a Tomcat with the matching flag set and exercise the security flow end-to-end.
+
+[`twofactor-tests`](https://github.com/apache/fineract/tree/develop/twofactor-tests) and [`oauth2-tests`](https://github.com/apache/fineract/tree/develop/oauth2-tests) are structurally identical to [`integration-tests`](/build/integration-tests) — same Cargo plugin, same Tomcat 10.1.49, same WAR — but with different JVM flag stacks and dramatically different (and smaller) test surfaces.
+
+## What each suite proves
+
+| Suite | Security flags | What it tests |
+| --- | --- | --- |
+| `twofactor-tests` | `basicauth.enabled=true`, `oauth2.enabled=false`, `2fa.enabled=true` | A second factor is required for protected endpoints; email delivers the token; `Fineract-Platform-TFA-Token` header unlocks access. |
+| `oauth2-tests` | `basicauth.enabled=false`, `oauth2.enabled=true`, `2fa.enabled=false` | OAuth2 authorization-code-with-PKCE flow against Fineract's `/oauth2/authorize` and `/oauth2/token`, and that a `Bearer` token grants access. |
+
+Both suites use a single `*Test` class and bring up the same Tomcat infrastructure — the value is the security-flag combination, not test breadth.
+
+## twofactor-tests
+
+### build.gradle — flags and Cargo
+
+The Cargo block in [`twofactor-tests/build.gradle`](https://github.com/apache/fineract/blob/develop/twofactor-tests/build.gradle) is identical to `integration-tests` *except* for the JVM args:
+
+```groovy twofactor-tests/build.gradle
+def jvmArgs = '--add-exports=java.naming/com.sun.jndi.ldap=ALL-UNNAMED ' +
+    '--add-opens=java.base/java.lang=ALL-UNNAMED ' +
+    // ... standard JDK exports ...
+    '-Dfineract.security.basicauth.enabled=true ' +
+    '-Dfineract.security.oauth2.enabled=false ' +
+    '-Dfineract.security.2fa.enabled=true '
+```
+
+The downstream DB-flavor branch (`-PdbType=postgresql` / `mysql` / default MariaDB) is identical to integration-tests. The HTTPS keystore is the same `fineract-provider/src/main/resources/keystore.jks` with password `openmf` and Tomcat listens on 8443.
+
+The task graph is also identical — `test` depends on `cargoStartLocal`, is finalized by `cargoStopLocal`, and `cargoStartLocal.mustRunAfter 'testClasses'`:
+
+```groovy twofactor-tests/build.gradle
+cargoRunLocal.dependsOn ':fineract-war:war'
+cargoStartLocal.dependsOn ':fineract-war:war'
+cargoStartLocal.mustRunAfter 'testClasses'
+
+test {
+    dependsOn(cargoStartLocal)
+    finalizedBy cargoStopLocal
+}
+```
+
+### dependencies.gradle — GreenMail SMTP
+
+The Cargo classpath plus a few specific additions:
+
+```groovy twofactor-tests/dependencies.gradle
+tomcat 'org.apache.tomcat:tomcat:10.1.49@zip'
+testImplementation( files("$rootDir/fineract-provider/build/classes/java/main/"),
+        project(path: ':fineract-provider', configuration: 'runtimeElements'),
+        'org.junit.jupiter:junit-jupiter-api',
+        'com.icegreen:greenmail-junit5',         // in-process SMTP server
+        'org.bouncycastle:bcpkix-jdk18on',
+        'org.bouncycastle:bcprov-jdk18on',
+        'org.bouncycastle:bcutil-jdk18on',
+)
+testImplementation ('io.rest-assured:rest-assured') { ... }
+testRuntimeOnly 'org.junit.jupiter:junit-jupiter-engine'
+```
+
+[GreenMail](https://greenmail-mail-test.github.io/greenmail/) is an in-process SMTP/IMAP server. The test registers it as a JUnit 5 extension so Fineract's mailer drops the 2FA token into a server the test can read.
+
+### TwoFactorAuthenticationTest — the only class
+
+[`twofactor-tests/src/test/java/.../TwoFactorAuthenticationTest.java`](https://github.com/apache/fineract/blob/develop/twofactor-tests/src/test/java/org/apache/fineract/twofactortests/TwoFactorAuthenticationTest.java) registers the GreenMail extension with a pre-configured `support@cloudmicrofinance.com` mailbox and a per-method lifecycle so each test starts with an empty inbox:
+
+```java twofactor-tests/.../TwoFactorAuthenticationTest.java
+@RegisterExtension
+static GreenMailExtension greenMail = new GreenMailExtension(ServerSetupTest.SMTP)
+        .withConfiguration(GreenMailConfiguration.aConfig()
+            .withUser("support@cloudmicrofinance.com", "support81"))
+        .withPerMethodLifecycle(true);
+
+@BeforeEach
+public void setup() throws InterruptedException {
+    initializeRestAssured();
+    this.requestSpec = new RequestSpecBuilder().setContentType(ContentType.JSON).build();
+    awaitSpringBootActuatorHealthyUp();
+
+    // Login with basic authentication
+    String json = RestAssured.given()
+        .contentType(ContentType.JSON)
+        .body("{\"username\":\"mifos\", \"password\":\"password\"}")
+        .when().post(LOGIN_URL).asString();
+    this.basicAuthenticationKey = JsonPath.with(json).get("base64EncodedAuthenticationKey");
+    this.requestSpec.header("Authorization", "Basic " + basicAuthenticationKey);
+    // ...
+}
+```
+
+It then proves each property of the 2FA mode with a single method:
+
+| Test method | Asserts |
+| --- | --- |
+| `testActuatorAccess` | `/actuator/info` is unauthenticated even with 2FA on |
+| `testApiDocsAccess` | Legacy API docs at `/legacy-docs/apiLive.htm` are unauthenticated |
+| `testAccessWithoutTwofactor` | Authenticated basic-auth gets `403` on a protected endpoint without the TFA token |
+| `testCheckTwofactorEnabled` | Login response includes `isTwoFactorAuthenticationRequired=true` |
+| `testGetTwofactorMethods` | `GET /twofactor` returns `[{name: "email", target: "demomfi@mifos.org"}]` |
+| `testTwofactorLogin` | Full happy path: request token → read SMTP message → extract token → validate → use `Fineract-Platform-TFA-Token` |
+
+The happy-path test is the heart of the suite. After requesting delivery, the test reads the message GreenMail captured, parses the token with a regex, validates it via `POST /twofactor/validate`, and replays the `Fineract-Platform-TFA-Token` header on a subsequent protected call:
+
+```java twofactor-tests/.../TwoFactorAuthenticationTest.java [expandable]
+@Test
+public void testTwofactorLogin() throws IOException, MessagingException {
+    assertEquals(0, greenMail.getReceivedMessages().length);
+    performServerPost(requestSpec, responseSpec,
+            "/fineract-provider/api/v1/twofactor?deliveryMethod=email&extendedToken=false&" + TENANT_IDENTIFIER, "", "");
+    assertEquals(1, greenMail.getReceivedMessages().length);
+
+    Pattern p = Pattern.compile("token is (.+).");
+    Matcher m = p.matcher((CharSequence) greenMail.getReceivedMessages()[0].getContent());
+
+    String token = null;
+    while (m.find()) {
+        token = m.group(1);
+    }
+    assertNotNull(token);
+
+    String tfaToken = performServerPost(requestSpec, responseSpec,
+            "/fineract-provider/api/v1/twofactor/validate?token=" + token + "&" + TENANT_IDENTIFIER, "", "token");
+    assertNotNull(tfaToken);
+
+    RequestSpecification requestSpecWithTFA = new RequestSpecBuilder()
+            .setContentType(ContentType.JSON)
+            .addHeader("Fineract-Platform-TFA-Token", tfaToken)
+            // ...
+            .build();
+}
+```
+
+### Running
+
+```bash
+./gradlew :twofactor-tests:test
+```
+
+Builds the WAR, downloads Tomcat (first run only), boots it with the three security flags above, runs the six test methods, and shuts Tomcat down.
+
+<Note>
+The test depends on the default `demomfi@mifos.org` user being seeded with a valid email address that maps to GreenMail's intercepted `support@cloudmicrofinance.com`. Fineract's mail configuration in `test` profile uses GreenMail's port — see `application-test.properties` for the SMTP host / port wiring.
+</Note>
+
+## oauth2-tests
+
+### build.gradle — flags and Selenium
+
+[`oauth2-tests/build.gradle`](https://github.com/apache/fineract/blob/develop/oauth2-tests/build.gradle) flips the same three flags the other way:
+
+```groovy oauth2-tests/build.gradle
+def jvmArgs = '... '
+    '-Dfineract.security.basicauth.enabled=false ' +
+    '-Dfineract.security.oauth2.enabled=true ' +
+    '-Dfineract.security.2fa.enabled=false '
+```
+
+And declares Selenium + WebDriverManager:
+
+```groovy oauth2-tests/build.gradle
+testImplementation 'org.seleniumhq.selenium:selenium-java:4.21.0'
+testImplementation 'io.github.bonigarcia:webdrivermanager:6.3.3'
+```
+
+The Cargo wiring is identical to `twofactor-tests` — same Tomcat 10.1.49, same keystore, same DB-flavor switch.
+
+### dependencies.gradle
+
+The classpath additionally pulls `:fineract-security:runtimeElements` because the OAuth2 authorization-server beans live in that module:
+
+```groovy oauth2-tests/dependencies.gradle
+testImplementation( files("$rootDir/fineract-provider/build/classes/java/main/"),
+        project(path: ':fineract-provider', configuration: 'runtimeElements'),
+        project(path: ':fineract-security', configuration: 'runtimeElements'),
+        'org.junit.jupiter:junit-jupiter-api',
+        'org.bouncycastle:bcpkix-jdk18on',
+        ...
+)
+```
+
+### OAuth2AuthenticationTest — Selenium drives the browser
+
+The class lives at [`oauth2-tests/src/test/java/.../OAuth2AuthenticationTest.java`](https://github.com/apache/fineract/blob/develop/oauth2-tests/src/test/java/org/apache/fineract/oauth2tests/OAuth2AuthenticationTest.java). The interesting case is `testGetOAuth2UserDetails`:
+
+1. Confirm `GET /offices/1` returns `401` without a token.
+2. Construct an authorization URL with PKCE (`code_challenge`, `code_challenge_method=S256`).
+3. Spin up an in-process `HttpServer` on `localhost:3000/callback` to receive the redirect.
+4. Drive headless Chrome via Selenium against `/oauth2/authorize?...`.
+5. Fill in `username=mifos`, `password=password`, `tenantId=default` and submit.
+6. The browser is redirected to `http://localhost:3000/callback?code=...`; the HTTP server exchanges the code for a token.
+7. Replay the access token in an `Authorization: Bearer ...` header on `/userdetails` and assert `authenticated == true`.
+
+```java oauth2-tests/.../OAuth2AuthenticationTest.java
+@Test
+public void testGetOAuth2UserDetails() throws IOException, InterruptedException {
+    performServerGet(requestSpec, responseSpec401,
+        "/fineract-provider/api/v1/offices/1?" + TENANT_IDENTIFIER, null);
+
+    String token = loginAndClaimToken(
+            "https://localhost:8443/fineract-provider/oauth2/authorize"
+            + "?response_type=code&client_id=frontend-client"
+            + "&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&scope=read&state=xyz"
+            + "&code_challenge=zudG_xkz8WrPPMq2MwmFP-NRvNapCL0OD-xYWRapTsU"
+            + "&code_challenge_method=S256",
+            requestFormSpec);
+
+    RequestSpecification requestSpecWithToken = new RequestSpecBuilder()
+            .setContentType(ContentType.JSON)
+            .addHeader("Authorization", "Bearer " + token)
+            .build();
+
+    Boolean authenticationCheck = performServerGet(requestSpecWithToken, responseSpec,
+            "/fineract-provider/api/v1/userdetails?" + TENANT_IDENTIFIER, "authenticated");
+    assertEquals(authenticationCheck, true);
+}
+```
+
+The Selenium plumbing uses headless Chrome:
+
+```java oauth2-tests/.../OAuth2AuthenticationTest.java
+@NonNull
+private static WebDriver getWebDriver() {
+    ChromeOptions options = new ChromeOptions();
+    options.addArguments("--headless");
+    options.addArguments("--no-sandbox");
+    options.addArguments("--disable-dev-shm-usage");
+    return new ChromeDriver(options);
+}
+```
+
+The `loginAndClaimToken` helper coordinates the callback server and browser:
+
+```java oauth2-tests/.../OAuth2AuthenticationTest.java [expandable]
+public String loginAndClaimToken(String url, RequestSpecification requestSpec) throws IOException {
+    CompletableFuture<String> futureToken = new CompletableFuture<>();
+    HttpServer server = HttpServer.create(new InetSocketAddress(3000), 0);
+    server.createContext("/callback", exchange -> {
+        try {
+            String token = claimTokenOnCallback(requestSpec, exchange);
+            futureToken.complete(token);
+            exchange.sendResponseHeaders(200, 0);
+        } catch (Exception e) {
+            futureToken.completeExceptionally(e);
+        } finally {
+            exchange.close();
+        }
+    });
+    server.start();
+    WebDriver driver = getWebDriver();
+    try {
+        driver.get(url);
+        driver.findElement(By.name("username")).sendKeys("mifos");
+        driver.findElement(By.name("password")).sendKeys("password");
+        driver.findElement(By.name("tenantId")).sendKeys("default");
+        driver.findElement(By.cssSelector("button[type='submit'], input[type='submit']")).click();
+        return futureToken.get(5, TimeUnit.SECONDS);
+    } finally {
+        driver.quit();
+        server.stop(0);
+    }
+}
+```
+
+The exchange-and-extract logic in `claimTokenOnCallback` parses `?code=...`, POSTs to `/oauth2/token` with the PKCE `code_verifier`, and extracts the `access_token` field from the response.
+
+### Running
+
+```bash
+./gradlew :oauth2-tests:test
+```
+
+Requires Chrome (or Chromium) installed on the host — WebDriverManager will download the matching ChromeDriver binary. On CI runners, the standard `actions/setup-chrome` step is enough.
+
+## Side-by-side comparison
+
+| Aspect | `twofactor-tests` | `oauth2-tests` |
+| --- | --- | --- |
+| Cargo container | tomcat10x | tomcat10x |
+| Cargo timeout | 240 000 ms (4 min) | 240 000 ms |
+| Keystore | `fineract-provider/src/main/resources/keystore.jks` | same |
+| Flag: basicauth | `true` | `false` |
+| Flag: oauth2 | `false` | `true` |
+| Flag: 2fa | `true` | `false` |
+| Extra dependency | `com.icegreen:greenmail-junit5` | `selenium-java:4.21.0`, `webdrivermanager:6.3.3`, `:fineract-security:runtimeElements` |
+| External services | None (SMTP is in-process) | Headless Chrome via WebDriverManager |
+| Test class | `TwoFactorAuthenticationTest` (6 methods) | `OAuth2AuthenticationTest` (3 methods) |
+| Other side | Reads SMTP inbox | Runs HTTP callback server on `localhost:3000` |
+| Validates | Email-based 2FA loop, `Fineract-Platform-TFA-Token` header | Authorization-code-with-PKCE, `Authorization: Bearer ...` header |
+
+## Why two whole sub-projects?
+
+Each Cargo lifecycle launches one Tomcat instance with one set of JVM args. The security flags are mutually exclusive — you cannot have basic-auth `+` 2FA `+` OAuth2 all on at once, because the request filter chain branches differently. Putting each combination in its own sub-project gives:
+
+* **Clean test runs**, no cross-test flag pollution.
+* **Parallelizable CI** — `:integration-tests:test`, `:twofactor-tests:test`, and `:oauth2-tests:test` run in three CI matrix slots without competing for `localhost:8443`.
+* **Targeted skip flags** — if `chrome` is unavailable on a runner, `oauth2-tests` is the only thing to skip.
+
+<Note>
+If you add a new security mode (e.g. SAML), the established pattern is: clone `twofactor-tests` into `saml-tests`, change the JVM flag triple, and write the single test that proves the new flow.
+</Note>
+
+## Running the security suites
+
+<CardGroup cols={2}>
+<Card title="2FA suite">
+```bash
+./gradlew :twofactor-tests:test
+```
+Downloads Tomcat first time, runs all six tests. ~3 min.
+</Card>
+
+<Card title="OAuth2 suite">
+```bash
+./gradlew :oauth2-tests:test
+```
+Requires Chrome on PATH. WebDriverManager pulls ChromeDriver.
+</Card>
+
+<Card title="Postgres backend">
+```bash
+./gradlew :twofactor-tests:test -PdbType=postgresql
+./gradlew :oauth2-tests:test -PdbType=postgresql
+```
+Same flag selection as integration-tests.
+</Card>
+
+<Card title="CI matrix">
+```yaml
+strategy:
+  matrix:
+    suite: [integration-tests, twofactor-tests, oauth2-tests]
+steps:
+  - run: ./gradlew :${{ matrix.suite }}:test
+```
+Three runners, three flag combinations, in parallel.
+</Card>
+</CardGroup>
+
+## Where to next
+
+* [Integration Tests](/build/integration-tests) — the parent pattern these suites mirror.
+* [Testing Strategy](/build/testing-strategy) — the full test pyramid.
+* [E2E Tests](/build/e2e-tests) — the broader Cucumber suite that runs on a default-security instance.
+* [Gradle Build](/build/gradle-build) — Cargo plugin and shared `:fineract-war` artifact.
+* [Architecture](/overview/architecture) — `fineract-security` and the `:fineract-provider` filter chain these tests exercise.
+* [Multi-tenancy](/core/multi-tenancy) — the `Fineract-Platform-TenantId=default` header that every test sends.

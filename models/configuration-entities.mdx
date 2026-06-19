@@ -1,0 +1,183 @@
+---
+title: "GlobalConfigurationProperty, ExternalService, ExternalServicesProperties entities"
+sidebarTitle: "Configuration"
+description: "Persistent model for tenant-level global configuration toggles and the external-service credential store (SMTP, S3, SMS provider, NotificationServer, …)."
+---
+
+The configuration cluster covers two related but distinct stores:
+
+- `c_configuration` — `GlobalConfigurationProperty`. One row per *named tenant setting*. Each row
+  carries an enable flag plus an optional numeric, date, or string value. Things like
+  `"office-specific-products-enabled"`, `"penalty-wait-period"`, `"reschedule-future-repayments"`,
+  `"force-business-date"`, etc. live here.
+- `c_external_service` + `c_external_service_properties` — `ExternalService` /
+  `ExternalServicesProperties`. A name + a name/value bag, used to store credentials for SMTP,
+  Amazon S3, SMS gateways, the notification websocket, and so on. The bag is keyed on a composite
+  PK so multiple keys per service do not need a surrogate id.
+
+Both tables use the `c_` (configuration) prefix to distinguish them from business tables.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    c_configuration {
+        bigint id PK
+        string name UK
+        boolean enabled
+        bigint value
+        date date_value
+        string string_value
+        string description
+        boolean is_trap_door
+    }
+    c_external_service ||--o{ c_external_service_properties : "external_service_id"
+```
+
+`c_external_service_properties` is the only table in the cluster with a composite primary key
+(`external_service_id`, `name`). Everything else uses a surrogate `id`.
+
+## `GlobalConfigurationProperty` — `c_configuration`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/infrastructure/configuration/domain/GlobalConfigurationProperty.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR` | NO | The well-known setting key |
+| `enabled` | `enabled` | `BOOLEAN` | NO | Master on/off — many settings honour this even when `value` is present |
+| `value` | `value` | `BIGINT` | YES | Numeric payload — e.g. number of days, max retries |
+| `date_value` | `dateValue` | `DATE` | YES | Date payload — used by date-driven settings (e.g. cob-date) |
+| `string_value` | `stringValue` | `VARCHAR` | YES | String payload — e.g. timezone id |
+| `description` | `description` | `VARCHAR` | YES | Free text shown in the admin UI |
+| `is_trap_door` | `isTrapDoor` | `BOOLEAN` | NO | If `true`, the row is settable exactly once. Used for settings that cannot be safely reverted (e.g. business-date enablement that triggers a one-way data migration) |
+
+### Behaviour
+
+- `GlobalConfigurationProperty.newSurveyConfiguration(name)` is the only static factory exposed;
+  most rows are seeded by db migrations.
+- `toData()` projects to `GlobalConfigurationPropertyData` for the API.
+- The runtime read path is `ConfigurationDomainServiceJpa` (see
+  `fineract-provider/.../configuration/domain/ConfigurationDomainServiceJpa.java`) which exposes
+  typed getters like `isMakerCheckerEnabledForTask(task)`,
+  `retreivePenaltyWaitPeriod()`, `retrievePivotDate()`.
+- The trap-door check lives in the write service: an attempt to update a row whose
+  `is_trap_door = true` is rejected once it has been set.
+
+### Common keys
+
+A non-exhaustive list of settings seeded by the migration that creates `c_configuration`:
+
+| Name | Type | Purpose |
+| --- | --- | --- |
+| `maker-checker` | boolean | Master maker-checker toggle |
+| `office-specific-products-enabled` | boolean | Restrict loan products to specific offices |
+| `reschedule-future-repayments` | boolean | Whether holiday rescheduling cascades forward |
+| `penalty-wait-period` | numeric (`value`) | Grace days before overdue penalty triggers |
+| `force-password-reset-days` | numeric (`value`) | Password expiry policy |
+| `meetings-mandatory-for-jlg-loans` | boolean | Group loan meeting enforcement |
+| `business-date-enabled` | boolean (trap-door) | Activates business-date support |
+| `cob-date` | date (`date_value`) | Last successful close-of-business date |
+
+## `ExternalService` — `c_external_service`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/configuration/domain/ExternalService.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint `name_UNIQUE` on `name`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR(50)` | YES | The service identifier — `SMTP_EMAIL_ACCOUNT`, `S3`, `SMS`, `NOTIFICATION` |
+
+`ExternalService` is *just* a name + id. All of the meaningful data hangs off
+`ExternalServicesProperties` referencing this id.
+
+The `@OneToMany` to `ExternalServicesProperties` was disabled (commented out in the source) —
+the read path uses an explicit repository (`ExternalServicesPropertiesRepository`) keyed by
+`external_service_id` and `name`.
+
+```java
+public static ExternalService fromJson(final JsonCommand command) {
+    final String name = command.stringValueOfParameterNamed("name");
+    return new ExternalService().setName(name);
+}
+```
+
+## `ExternalServicesProperties` — `c_external_service_properties`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/configuration/domain/ExternalServicesProperties.java`
+- *Does not* extend `AbstractPersistableCustom` — the PK is a composite embedded id.
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `external_service_id` | `externalServicePropertiesPK.externalServiceId` | `BIGINT` | NO | Part 1 of PK |
+| `name` | `externalServicePropertiesPK.name` | `VARCHAR(150)` | NO | Part 2 of PK |
+| `value` | `value` | `VARCHAR(250)` | YES | The credential or setting payload |
+
+The composite PK is modelled by `ExternalServicePropertiesPK`:
+
+```java
+@Embeddable
+public class ExternalServicePropertiesPK implements Serializable {
+    @Column(name = "name", length = 150)
+    private String name;
+
+    @Column(name = "external_service_id")
+    private Long externalServiceId;
+}
+```
+
+`equals`/`hashCode` are implemented via Apache Commons builders on (`externalServiceId`, `name`).
+
+### Update logic
+
+`update(JsonCommand, paramName)` has one special case worth knowing:
+
+```java
+if (paramName.equals(SMTPJSONinputParams.PASSWORD.getValue())
+        && newValue.equals("XXXX")) {
+    // Password unchanged — the API returns "XXXX" as a placeholder for read,
+    // and treats a write of "XXXX" as "leave it alone".
+}
+```
+
+This is what makes the SMTP screen safe to re-save without re-entering the password every time.
+
+## Common service/property pairs
+
+| Service name | Common property names |
+| --- | --- |
+| `SMTP_EMAIL_ACCOUNT` | `username`, `password`, `host`, `port`, `useTLS`, `fromEmail`, `fromName` |
+| `S3` | `s3_access_key`, `s3_secret_key`, `s3_bucket_name` |
+| `SMS` | `tenantAppKey`, `host`, `port`, `tenantId` (provider depends on integration) |
+| `NOTIFICATION` | `host`, `port`, `username`, `password` (WebSocket notification gateway) |
+
+The property names are not enforced by the schema — they are constants in
+`ExternalServicesConstants.SMTPJSONinputParams`, `.S3JSONinputParams`, etc.
+
+## Lifecycle and cross-links
+
+- `c_configuration` rows are seeded by Liquibase migrations and updated through `/configurations`
+  and `/configurations/{id}`. The runtime path is `ConfigurationDomainServiceJpa` — caching is
+  *not* applied, so reads go to the database every time (cheap because the table is small).
+- `c_external_service` / `c_external_service_properties` are seeded with empty rows by migration
+  (one per known service); admins fill in values via `/externalservice/{servicename}`.
+  See the [External services API reference](/api/external-services).
+- The [SMS & Campaign cluster](/models/sms-and-campaign-entities) reads its provider credentials
+  from this table; the [Document & Image cluster](/models/document-entities) reads the S3 bucket
+  config; the [Hook cluster](/models/hook-entities) sometimes reads SMTP from here.
+- The configuration tables are *tenant-scoped*: in a multi-tenant deployment, each tenant has its
+  own `c_configuration` and `c_external_service_properties`.
+- Operational view of all configuration knobs: [Infrastructure › Global configuration](/infrastructure/global-configuration)
+  and [Infrastructure › External services](/infrastructure/external-services).
+
+## Schema reminders
+
+- `c_configuration.name` is unique by index, but the unique constraint is not declared as
+  `UNIQUE` on the column definition in the entity — it is enforced by application-level checks
+  on create.
+- `c_external_service_properties` cannot be modelled as an `@OneToMany` because of the
+  composite PK + the unusual joining pattern. The repository pattern is the canonical access.
+- A trap-door setting is "one-way" in the sense that the *update API* refuses to flip it back,
+  but a direct SQL `UPDATE` will still go through. Migration writers should not rely on this for
+  data integrity.

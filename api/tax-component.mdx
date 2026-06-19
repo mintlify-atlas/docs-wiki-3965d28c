@@ -1,0 +1,214 @@
+---
+title: "Tax Components API"
+sidebarTitle: "Tax component"
+description: "TaxComponentApiResource — atomic tax-rate definitions with debit/credit GL accounts and percentage history at /v1/taxes/component."
+---
+
+`TaxComponentApiResource` (`fineract-tax/.../portfolio/tax/api/TaxComponentApiResource.java`) defines a **single tax** (e.g. "VAT 10%"). Each component records a name, a percentage, the GL accounts to debit/credit when applied and a history of percentage changes so historical postings remain auditable.
+
+```java
+@Path("/v1/taxes/component")
+@Component
+@Tag(name = "Tax Components", description = "This defines the Tax Components")
+@RequiredArgsConstructor
+public class TaxComponentApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "TAXCOMPONENT";
+```
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as TaxComponentApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateTaxComponentCommandHandler
+    participant Repo as TaxComponentRepository
+
+    Client->>API: POST /v1/taxes/component { name, percentage, ... }
+    API->>API: validateHasReadPermission(TAXCOMPONENT)
+    API->>CB: createTaxComponent().withJson(...)
+    CB-->>API: CommandWrapper(CREATE_TAXCOMPONENT)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>Repo: save(TaxComponent + initial TaxComponentHistory row)
+    H-->>Bus: CommandProcessingResult(resourceId=1)
+    API-->>Client: 200 OK { "resourceId": 1 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-tax/.../portfolio/tax/api/TaxComponentApiResource.java` | JAX-RS resource. |
+| `fineract-tax/.../portfolio/tax/api/TaxApiConstants.java` | Allowed JSON parameter names. |
+| `fineract-tax/.../portfolio/tax/api/TaxComponentApiResourceSwagger.java` | Schemas. |
+| `fineract-tax/.../portfolio/tax/request/TaxComponentRequest.java` | DTO. |
+| `fineract-tax/.../portfolio/tax/domain/TaxComponent.java` | JPA entity (with `TaxComponentHistory` child). |
+
+## Allowed JSON parameters
+
+```java
+String nameParamName              = "name";
+String percentageParamName        = "percentage";
+String debitAccountTypeParamName  = "debitAccountType";
+String debitAccountIdParamName    = "debitAccountId";
+String creditAccountTypeParamName = "creditAccountType";
+String creditAccountIdParamName   = "creditAccountId";
+String startDateParamName         = "startDate";
+String endDateParamName           = "endDate";
+```
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/taxes/component` | `retrieveAllTaxComponents` | `READ_TAXCOMPONENT` | |
+| `GET` | `/v1/taxes/component/{taxComponentId}` | `retrieveOneTaxComponent` | `READ_TAXCOMPONENT` | |
+| `GET` | `/v1/taxes/component/template` | `retrieveTemplateTaxComponent` | `READ_TAXCOMPONENT` | Allowed-value lists. |
+| `POST` | `/v1/taxes/component` | `createTaxComponent` | `CREATE_TAXCOMPONENT` | |
+| `PUT` | `/v1/taxes/component/{taxComponentId}` | `updateTaxComponent` | `UPDATE_TAXCOMPONENT` | GL accounts are immutable. |
+
+Tax components are never deleted — they accumulate history rows.
+
+## `GET /v1/taxes/component`
+
+### Response
+
+```json
+[
+  {
+    "id": 1,
+    "name": "tax component 1",
+    "percentage": 10.000000,
+    "creditAccountType": { "id": 2, "code": "accountType.liability", "value": "LIABILITY" },
+    "creditAccount": { "id": 4, "name": "ACCOUNT_NAME_7BR9C", "glCode": "LIABILITY_PA1460364665046" },
+    "startDate": [2016, 4, 11],
+    "taxComponentHistories": []
+  }
+]
+```
+
+## `GET /v1/taxes/component/{taxComponentId}`
+
+Same shape, plus `taxComponentHistories` populated:
+
+```json
+{
+  "id": 1,
+  "name": "tax component 1",
+  "percentage": 15.000000,
+  "creditAccount": { "id": 4, "name": "..." },
+  "startDate": [2024, 7, 1],
+  "taxComponentHistories": [
+    { "id": 11, "percentage": 10, "startDate": [2024, 1, 1], "endDate": [2024, 6, 30] },
+    { "id": 12, "percentage": 15, "startDate": [2024, 7, 1], "endDate": null }
+  ]
+}
+```
+
+When a charge / savings posting refers to the component, the platform consults `taxComponentHistories` for the row whose `[startDate, endDate)` window contains the transaction date.
+
+## `GET /v1/taxes/component/template`
+
+Returns dropdowns: `glAccountOptions` (DETAIL accounts) for both debit and credit, plus `glAccountTypeOptions` (the `GLAccountType` enum).
+
+## `POST /v1/taxes/component`
+
+```java
+@Operation(summary = "Create a new Tax Component", operationId = "createTaxComponent",
+    description = "Creates a new Tax Component\n\nMandatory Fields: name, percentage\n\n"
+        + "Optional Fields: debitAccountType, debitAccountId, creditAccountType, creditAccountId, startDate")
+```
+
+### Request body
+
+```json
+{
+  "name": "tax component 1",
+  "percentage": 10,
+  "creditAccountType": 2,
+  "creditAccountId": 4,
+  "debitAccountType": 4,
+  "debitAccountId": 4,
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "startDate": "11 April 2016"
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `name` | string | yes | Unique. |
+| `percentage` | BigDecimal | yes | 0–100. |
+| `creditAccountType` | int | no | `GLAccountType` value: 1=ASSET, 2=LIABILITY, 3=EQUITY, 4=INCOME, 5=EXPENSE. |
+| `creditAccountId` | long | conditional | Must match `creditAccountType`. |
+| `debitAccountType` | int | no | Same enum. |
+| `debitAccountId` | long | conditional | |
+| `startDate` | string | no | Defaults to "today" of the business date. |
+
+### Response
+
+```json
+{ "resourceId": 1 }
+```
+
+## `PUT /v1/taxes/component/{taxComponentId}`
+
+```java
+@Operation(summary = "Update Tax Component", operationId = "updateTaxComponent",
+    description = "Updates Tax component. Debit and credit account details cannot be modified. "
+        + "All the future tax components would be replaced with the new percentage.")
+```
+
+### Request body
+
+```json
+{
+  "name": "tax component 2",
+  "percentage": 15,
+  "startDate": "01 July 2024",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+`debitAccount*` and `creditAccount*` fields in the body are ignored — the validator refuses to modify the linked GL accounts. The handler closes the current history row by stamping `endDate = startDate - 1 day` and opens a new history row with the new percentage.
+
+### Response
+
+```json
+{
+  "resourceId": 1,
+  "changes": { "percentage": 15.000000 }
+}
+```
+
+## How tax components are consumed
+
+`TaxComponent`s are aggregated into `TaxGroup`s (see [Tax group API](/api/tax-group)). The group is then referenced from:
+
+| Surface | How |
+| --- | --- |
+| Charges | `taxGroupId` on `POST /v1/charges`. The charge applies tax on top of its own amount. |
+| Savings products | `withHoldTaxGroupId` deducts withholding tax on interest postings. |
+| Savings account interest | When the product has a tax group attached, every interest posting carries an additional `WITHHOLD_TAX` transaction posted to the configured liability GL. |
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.taxcomponent.name.cannot.be.blank` | Missing name. |
+| 400 | `error.msg.taxcomponent.percentage.cannot.be.negative` | `percentage < 0`. |
+| 400 | `error.msg.taxcomponent.gl.account.type.mismatch` | `debitAccountId` / `creditAccountId` of wrong type. |
+| 400 | `error.msg.taxcomponent.debit.credit.accounts.cannot.be.modified` | PUT changed the GL accounts. |
+| 403 | `error.msg.no.permission` | Missing `*_TAXCOMPONENT`. |
+| 404 | `error.msg.taxcomponent.id.invalid` | Unknown id. |
+| 409 | `error.msg.taxcomponent.duplicate.name` | Name collision. |
+
+## See also
+
+- [Tax → Component & group](/tax/tax-component-and-group) for the long-form domain model and posting algorithm.
+- [Tax group API](/api/tax-group) — the next layer that groups components.
+- [GL accounts API](/api/gl-accounts) for `debitAccountId` / `creditAccountId`.
+- [Charges API](/api/charges) — most-frequent consumer via `taxGroupId`.

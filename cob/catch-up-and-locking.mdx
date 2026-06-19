@@ -1,0 +1,592 @@
+---
+title: "Catch‑up and locking — the loan account lock model"
+sidebarTitle: "Catch‑up & locking"
+description: "How m_loan_account_locks works, how chunks acquire and release locks, the stayed‑locked business event, and the catch‑up endpoints that let operators unwedge stalled loans."
+---
+
+Locking is the safety net for CoB. Without it, a worker chunk that crashes halfway through a loan's business steps would leave that loan in an inconsistent state — but with no marker telling anyone to leave it alone. The lock model in `cob/domain` plus the writer‑side hooks together guarantee three properties: no two CoB runs touch the same loan; failed loans survive long enough to be diagnosed; and operators have an explicit, audited way to clear stuck locks.
+
+This page covers the JPA entity, the locking service hierarchy, the apply/stayed‑locked tasklets, the `LoanAccountsStayedLockedBusinessEvent`, and the three REST resources that expose it all to operators.
+
+## The lock row — `LoanAccountLock`
+
+The persistent shape lives in `fineract-cob`. The mapped superclass `AccountLock` is shared between loan and working‑capital loan variants:
+
+```java
+@Getter
+@Setter
+@MappedSuperclass
+@NoArgsConstructor
+public abstract class AccountLock implements Persistable<Long>, Serializable {
+
+    @Id
+    @Column(name = "loan_id", nullable = false)
+    private Long loanId;
+
+    @Version
+    @Column(name = "version")
+    private Long version;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "lock_owner", nullable = false)
+    private LockOwner lockOwner;
+
+    @Column(name = "lock_placed_on", nullable = false)
+    private OffsetDateTime lockPlacedOn;
+
+    @Column(name = "error")
+    private String error;
+
+    @Column(name = "stacktrace")
+    private String stacktrace;
+
+    @Column(name = "lock_placed_on_cob_business_date")
+    private LocalDate lockPlacedOnCobBusinessDate;
+    // ...
+}
+```
+
+Six columns carry the semantics:
+
+| Column                                | Meaning                                                                                                                               |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `loan_id`                             | Primary key. One lock row per loan, ever.                                                                                              |
+| `version`                             | JPA `@Version` for optimistic locking on top of the row lock — protects against concurrent upgrades.                                   |
+| `lock_owner`                          | Enum: `LOAN_COB_CHUNK_PROCESSING` or `LOAN_INLINE_COB_PROCESSING`. Tells you which pipeline grabbed it.                                |
+| `lock_placed_on`                      | Audit `OffsetDateTime` of when the row was inserted/last upgraded. Wall‑clock time.                                                    |
+| `error`, `stacktrace`                 | Populated by the chunk listener when a business step throws. **A lock row with a non‑null `error` is a stayed‑locked loan.**           |
+| `lock_placed_on_cob_business_date`    | The COB date the lock was acquired for. Used to expire/age locks by business day, not by wall‑clock.                                   |
+
+`LoanAccountLock` itself just maps the table:
+
+```java
+@Entity
+@Table(name = "m_loan_account_locks")
+@NoArgsConstructor
+public class LoanAccountLock extends AccountLock {
+
+    public LoanAccountLock(Long loanId, LockOwner lockOwner, LocalDate lockPlacedOnCobBusinessDate) {
+        super(loanId, lockOwner, lockPlacedOnCobBusinessDate);
+    }
+}
+```
+
+### Lock owners
+
+```java
+public enum LockOwner {
+    LOAN_COB_CHUNK_PROCESSING, //
+    LOAN_INLINE_COB_PROCESSING;
+}
+```
+
+Only two values — bulk CoB and inline CoB. Each pipeline writes its own owner into the row so that the *correct* writer is the one that deletes it on success.
+
+## The locking service hierarchy
+
+`LockingService<T>` is the SPI:
+
+```java
+public interface LockingService<T extends AccountLock> {
+    void upgradeLock(List<Long> accountsToLock, LockOwner lockOwner);
+    void deleteByLoanIdInAndLockOwner(List<Long> loanIds, LockOwner lockOwner);
+    List<T> findAllByLoanIdIn(List<Long> loanIds);
+    T findByLoanIdAndLockOwner(Long loanId, LockOwner lockOwner);
+    List<T> findAllByLoanIdInAndLockOwner(List<Long> loanIds, LockOwner lockOwner);
+    void applyLock(List<Long> loanIds, LockOwner lockOwner);
+}
+```
+
+`AbstractLockingService<T>` provides the JDBC batch implementation common to both loan types — it's templated on two SQL strings that the subclass supplies. The interesting parts:
+
+```java
+@Override
+public void applyLock(List<Long> loanIds, LockOwner lockOwner) {
+    LocalDate cobBusinessDate = ThreadLocalContextUtil.getBusinessDateByType(BusinessDateType.COB_DATE);
+    jdbcTemplate.batchUpdate(getBatchLoanLockInsert(), loanIds, loanIds.size(), (PreparedStatement ps, Long loanId) -> {
+        ps.setLong(1, loanId);
+        ps.setLong(2, 1);
+        ps.setString(3, lockOwner.name());
+        ps.setObject(4, DateUtils.getAuditOffsetDateTime());
+        ps.setObject(5, cobBusinessDate);
+    });
+}
+
+@Override
+public void upgradeLock(List<Long> accountsToLock, LockOwner lockOwner) {
+    jdbcTemplate.batchUpdate(getBatchLoanLockUpgrade(), accountsToLock, getInClauseParameterSizeLimit(), (ps, id) -> {
+        ps.setString(1, lockOwner.name());
+        ps.setObject(2, DateUtils.getAuditOffsetDateTime());
+        ps.setLong(3, id);
+    });
+}
+```
+
+`applyLock` is plain INSERT — it's called when the loan has no existing lock row. `upgradeLock` is UPDATE that **increments `version`** — used when an already‑locked loan needs its owner switched (e.g. inline CoB overruling a stuck chunk lock).
+
+### `LoanLockingServiceImpl`
+
+The loan‑side concrete subclass supplies the SQL:
+
+```java
+@Slf4j
+public class LoanLockingServiceImpl extends AbstractLockingService<LoanAccountLock> {
+
+    private static final String BATCH_LOAN_LOCK_INSERT = """
+                INSERT INTO m_loan_account_locks (loan_id, version, lock_owner, lock_placed_on, lock_placed_on_cob_business_date) VALUES (?,?,?,?,?)
+            """;
+
+    private static final String BATCH_LOAN_LOCK_UPGRADE = """
+                UPDATE m_loan_account_locks SET version= version + 1, lock_owner = ?, lock_placed_on = ? WHERE loan_id = ?
+            """;
+
+    @Override protected String getBatchLoanLockUpgrade() { return BATCH_LOAN_LOCK_UPGRADE; }
+    @Override protected String getBatchLoanLockInsert()  { return BATCH_LOAN_LOCK_INSERT;  }
+}
+```
+
+### `LoanLockingConfiguration`
+
+Wires the service into the Spring context with `@ConditionalOnMissingBean` so deployments can substitute their own implementation:
+
+```java
+@Configuration
+public class LoanLockingConfiguration {
+
+    @Autowired private JdbcTemplate jdbcTemplate;
+    @Autowired private FineractProperties fineractProperties;
+    @Autowired private LoanAccountLockRepository loanAccountLockRepository;
+
+    @Bean
+    @ConditionalOnMissingBean
+    public LockingService<LoanAccountLock> retrieveLoanLockingService() {
+        return new LoanLockingServiceImpl(jdbcTemplate, fineractProperties, loanAccountLockRepository);
+    }
+}
+```
+
+## `AccountLockService` — the read side
+
+The locking service writes; `AccountLockService` reads and decides. It's used by the inline filter and by catch‑up:
+
+```java
+public interface AccountLockService<T extends AccountLock> {
+
+    List<T> getLockedLoanAccountByPage(int page, int limit);
+
+    boolean isLoanHardLocked(Long loanId);
+
+    boolean isLockOverrulable(Long loanId);
+
+    void updateCobAndRemoveLocks();
+}
+```
+
+`AbstractAccountLockService<T>` implements all four:
+
+```java
+@Override
+public boolean isLoanHardLocked(Long loanId) {
+    return loanAccountLockRepository.existsByLoanIdAndLockOwner(loanId, LockOwner.LOAN_COB_CHUNK_PROCESSING) //
+            || loanAccountLockRepository.existsByLoanIdAndLockOwner(loanId, LockOwner.LOAN_INLINE_COB_PROCESSING);
+}
+
+@Override
+public boolean isLockOverrulable(Long loanId) {
+    return loanAccountLockRepository.existsByLoanIdAndLockOwnerAndErrorIsNotNull(loanId, LockOwner.LOAN_COB_CHUNK_PROCESSING) //
+            || loanAccountLockRepository.existsByLoanIdAndLockOwnerAndErrorIsNotNull(loanId, LockOwner.LOAN_INLINE_COB_PROCESSING);
+}
+
+@Override
+@Transactional(propagation = Propagation.REQUIRES_NEW)
+public void updateCobAndRemoveLocks() {
+    customLoanAccountLockRepository.updateLoanFromAccountLocks();
+    loanAccountLockRepository.removeByLockOwnerInAndErrorIsNotNullAndLockPlacedOnCobBusinessDateIsNotNull(
+            List.of(LockOwner.LOAN_COB_CHUNK_PROCESSING, LockOwner.LOAN_INLINE_COB_PROCESSING));
+}
+```
+
+Three semantically distinct questions:
+
+<CardGroup cols={3}>
+  <Card title="isLoanHardLocked" icon="lock">
+    Is *any* lock row present? — used by the inline filter to decide whether to fire.
+  </Card>
+  <Card title="isLockOverrulable" icon="lock-open">
+    Is the lock a stuck‑with‑error row? — only then can inline CoB take it over.
+  </Card>
+  <Card title="updateCobAndRemoveLocks" icon="broom">
+    Bump the loan's `last_closed_business_date` from the lock row's COB date and delete the stuck locks. The catch‑up entry point.
+  </Card>
+</CardGroup>
+
+The two `existsByLoanIdAndLockOwner...` repository methods translate to single‑row index lookups against `m_loan_account_locks`; both are O(1) and called on the hot path of every write request.
+
+## Apply‑lock tasklet — `ApplyLoanLockTasklet`
+
+The bulk loan CoB job, between partitioning and the worker step, runs an "apply lock" tasklet on each partition. The class itself is thin — it adapts the generic `ApplyCommonLockTasklet`:
+
+```java
+@Slf4j
+public class ApplyLoanLockTasklet extends ApplyCommonLockTasklet<LoanAccountLock> {
+
+    public ApplyLoanLockTasklet(FineractProperties fineractProperties, LockingService<LoanAccountLock> loanLockingService,
+            RetrieveIdService retrieveIdService, TransactionTemplate transactionTemplate) {
+        super(fineractProperties, loanLockingService, retrieveIdService, transactionTemplate);
+    }
+
+    @Override
+    public String getCOBParameter() {
+        return COBConstant.COB_PARAMETER;
+    }
+
+    @Override
+    public LockOwner getLockOwner() {
+        return LockOwner.LOAN_COB_CHUNK_PROCESSING;
+    }
+}
+```
+
+Two overrides:
+
+- `getCOBParameter()` returns the execution‑context key the loan IDs are stored under (`"loanCobParameter"`).
+- `getLockOwner()` returns `LOAN_COB_CHUNK_PROCESSING`, distinguishing this lock from inline CoB locks.
+
+The base class reads the ID list, calls `applyLock(...)` for unlocked loans and `upgradeLock(...)` for any already‑locked ones the worker still needs to claim. All inserts happen inside a single new transaction (`PROPAGATION_REQUIRES_NEW`) so locks become visible before any business step runs.
+
+## Stayed‑locked detection — `StayedLockedLoansTasklet`
+
+At the end of every bulk `LOAN_COB` job, a final tasklet looks for loans whose lock row was *not* deleted (because their chunk failed) and emits a business event:
+
+```java
+@Slf4j
+@RequiredArgsConstructor
+public class StayedLockedLoansTasklet implements Tasklet {
+
+    private final BusinessEventNotifierService businessEventNotifierService;
+    private final RetrieveIdService retrieveIdService;
+
+    @Override
+    public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) throws Exception {
+        LoanAccountsStayedLockedData lockedLoanAccounts = buildLoanAccountData();
+        if (!lockedLoanAccounts.getLoanAccounts().isEmpty()) {
+            businessEventNotifierService.notifyPostBusinessEvent(new LoanAccountsStayedLockedBusinessEvent(lockedLoanAccounts));
+        }
+        return RepeatStatus.FINISHED;
+    }
+
+    private LoanAccountsStayedLockedData buildLoanAccountData() {
+        LocalDate cobBusinessDate = ThreadLocalContextUtil.getBusinessDateByType(BusinessDateType.COB_DATE);
+        List<COBIdAndExternalIdAndAccountNo> stayedLockedLoanAccounts = retrieveIdService
+                .findAllStayedLockedByCobBusinessDate(cobBusinessDate);
+        List<LoanAccountStayedLockedData> loanAccounts = new ArrayList<>();
+        stayedLockedLoanAccounts.forEach(loanAccount -> {
+            loanAccounts.add(new LoanAccountStayedLockedData(loanAccount.getId(), loanAccount.getExternalId(), loanAccount.getAccountNo()));
+        });
+        return new LoanAccountsStayedLockedData(loanAccounts);
+    }
+}
+```
+
+The query `findAllStayedLockedByCobBusinessDate` returns the ID, external ID, and account number of every loan with a lock row whose `lock_placed_on_cob_business_date` matches the current COB date — i.e. locks left over from this very run. The tasklet then fires one event, even if dozens of loans are stuck:
+
+```java
+public class LoanAccountsStayedLockedBusinessEvent extends AbstractBusinessEvent<LoanAccountsStayedLockedData> {
+
+    private static final String CATEGORY = "Loan COB";
+    private static final String TYPE = "LoanAccountsStayedLockedBusinessEvent";
+
+    public LoanAccountsStayedLockedBusinessEvent(LoanAccountsStayedLockedData value) {
+        super(value);
+    }
+
+    @Override public String getType()     { return TYPE; }
+    @Override public String getCategory() { return CATEGORY; }
+    @Override public Long getAggregateRootId() { return null; }
+}
+```
+
+<Note>
+`getAggregateRootId()` returns `null` because the event is about *a set* of loans, not a single aggregate. Subscribers (typically alerting webhooks) should walk the payload's `loanAccounts` list.
+</Note>
+
+## Catch‑up — operator‑driven recovery
+
+Stayed‑locked loans are by design *visible*, not *self‑healing*. Two REST surfaces let operators recover.
+
+### `LoanCOBCatchUpApiResource`
+
+```java
+@Path("/v1/loans")
+@Component
+@Tag(name = "Loan COB Catch Up", description = "")
+@RequiredArgsConstructor
+public class LoanCOBCatchUpApiResource {
+
+    private final Optional<LoanCOBCatchUpServiceImpl> loanCOBCatchUpServiceOp;
+
+    @GET
+    @Path("oldest-cob-closed")
+    @Produces({ MediaType.APPLICATION_JSON })
+    public OldestCOBProcessedLoanDTO getOldestCOBProcessedLoan() {
+        return loanCOBCatchUpServiceOp.map(COBCatchUpService::getOldestCOBProcessedLoan)
+                .orElseThrow(() -> new JobIsNotFoundOrNotEnabledException(JobName.LOAN_COB.name()));
+    }
+
+    @POST
+    @Path("catch-up")
+    @Consumes({ MediaType.APPLICATION_JSON })
+    @Produces({ MediaType.APPLICATION_JSON })
+    @ApiResponse(responseCode = "200", description = "All loans are up to date")
+    @ApiResponse(responseCode = "202", description = "Catch Up has been started")
+    @ApiResponse(responseCode = "400", description = "Catch Up is already running")
+    public Response executeLoanCOBCatchUp() {
+        return loanCOBCatchUpServiceOp.map(COBCatchUpExecutorHelper::executeLoanCOBCatchUp)
+                .orElseThrow(() -> new JobIsNotFoundOrNotEnabledException(JobName.LOAN_COB.name()));
+    }
+
+    @GET
+    @Path("is-catch-up-running")
+    @Produces({ MediaType.APPLICATION_JSON })
+    public IsCatchUpRunningDTO isCatchUpRunning() {
+        return loanCOBCatchUpServiceOp.map(COBCatchUpService::isCatchUpRunning).orElseGet(() -> new IsCatchUpRunningDTO(false, null));
+    }
+}
+```
+
+Three endpoints, mapped to the three operational questions:
+
+| Endpoint                                | Question                                                                 |
+| --------------------------------------- | ------------------------------------------------------------------------ |
+| `GET /v1/loans/oldest-cob-closed`       | What's the oldest loan we still need to close out, and to what date?     |
+| `POST /v1/loans/catch-up`               | Please re‑run CoB on the laggards. (202 if started, 200 if nothing to do.) |
+| `GET /v1/loans/is-catch-up-running`     | Is a catch‑up currently in flight?                                       |
+
+`Optional<LoanCOBCatchUpServiceImpl>` makes the resource a no‑op (returns 503‑equivalent `JobIsNotFoundOrNotEnabledException`) when `fineract.job.loanCobEnabled=false`.
+
+### `COBCatchUpExecutorHelper`
+
+The actual decision logic for the POST endpoint:
+
+```java
+public static Response executeLoanCOBCatchUp(COBCatchUpService loanCOBCatchUpService) {
+    if (loanCOBCatchUpService.isCatchUpRunning().isCatchUpRunning()) {
+        return Response.status(Response.Status.BAD_REQUEST).build();
+    }
+    loanCOBCatchUpService.unlockHardLockedLoans();
+    OldestCOBProcessedLoanDTO oldestCOBProcessedLoan = loanCOBCatchUpService.getOldestCOBProcessedLoan();
+
+    if (oldestCOBProcessedLoan.getCobProcessedDate().equals(oldestCOBProcessedLoan.getCobBusinessDate())) {
+        return Response.status(Response.Status.OK).build();
+    }
+    loanCOBCatchUpService.executeLoanCOBCatchUp();
+    return Response.status(Response.Status.ACCEPTED).build();
+}
+```
+
+In words: refuse if already running; otherwise clear the stuck locks (`unlockHardLockedLoans`), check if there's anything still behind, and if so launch an asynchronous catch‑up job.
+
+### `CommonCOBCatchUpService` — what catch‑up actually does
+
+```java
+@Override
+public void unlockHardLockedLoans() {
+    accountLockService.updateCobAndRemoveLocks();
+}
+
+@Override
+public OldestCOBProcessedLoanDTO getOldestCOBProcessedLoan() {
+    List<COBIdAndLastClosedBusinessDate> loanIdAndLastClosedBusinessDate = retrieveIdService
+            .retrieveLoanIdsOldestCobProcessed(ThreadLocalContextUtil.getBusinessDateByType(BusinessDateType.COB_DATE));
+    OldestCOBProcessedLoanDTO oldestCOBProcessedLoanDTO = new OldestCOBProcessedLoanDTO();
+    oldestCOBProcessedLoanDTO.setLoanIds(loanIdAndLastClosedBusinessDate.stream().map(COBIdAndLastClosedBusinessDate::getId).toList());
+    oldestCOBProcessedLoanDTO
+            .setCobProcessedDate(loanIdAndLastClosedBusinessDate.stream().map(COBIdAndLastClosedBusinessDate::getLastClosedBusinessDate)
+                    .findFirst().orElse(ThreadLocalContextUtil.getBusinessDateByType(BusinessDateType.COB_DATE)));
+    oldestCOBProcessedLoanDTO.setCobBusinessDate(ThreadLocalContextUtil.getBusinessDateByType(BusinessDateType.COB_DATE));
+    return oldestCOBProcessedLoanDTO;
+}
+
+@Override
+public void executeLoanCOBCatchUp() {
+    FineractContext context = ThreadLocalContextUtil.getContext();
+    asyncLoanCOBExecutorService.executeLoanCOBCatchUpAsync(context);
+}
+
+@Override
+public IsCatchUpRunningDTO isCatchUpRunning() {
+    LocalDate runningCatchUpBusinessDate = jobExecutionRepository.getBusinessDateOfRunningJobByExecutionParameter(getJobName(),
+            COBConstant.COB_CUSTOM_JOB_PARAMETER_KEY, COBConstant.IS_CATCH_UP_PARAMETER_NAME, "true",
+            COBConstant.BUSINESS_DATE_PARAMETER_NAME);
+    return new IsCatchUpRunningDTO(runningCatchUpBusinessDate != null, runningCatchUpBusinessDate);
+}
+```
+
+Each method maps directly to one endpoint:
+
+- `unlockHardLockedLoans` delegates to `accountLockService.updateCobAndRemoveLocks()`, which bumps every stuck loan's `last_closed_business_date` from `lock_placed_on_cob_business_date` and deletes the row. The loan is now usable again, but it has not actually been *re‑run* — that happens next.
+- `getOldestCOBProcessedLoan` returns the laggard set: IDs, their last successful CoB date, and the current COB date.
+- `executeLoanCOBCatchUp` snapshots the current `FineractContext` (tenant, auth token, business dates, action context) and hands it to `asyncLoanCOBExecutorService` which runs the catch‑up off‑thread. Returning immediately is why the endpoint replies 202.
+- `isCatchUpRunning` looks up Spring Batch job execution rows where `IS_CATCH_UP=true` is set on the custom job parameter; presence ⇒ catch‑up in progress.
+
+### `LoanCOBCatchUpServiceImpl`
+
+The loan concrete subclass is purely a binding:
+
+```java
+@Service
+@Conditional(LoanCOBEnabledCondition.class)
+public class LoanCOBCatchUpServiceImpl extends CommonCOBCatchUpService<LoanAccountLock> implements LoanCOBCatchUpService {
+
+    public LoanCOBCatchUpServiceImpl(AsyncLoanCOBExecutorService asyncLoanCOBExecutorService, JobExecutionRepository jobExecutionRepository,
+            RetrieveLoanIdService retrieveIdService, LoanAccountLockService accountLockService) {
+        super(asyncLoanCOBExecutorService, jobExecutionRepository, retrieveIdService, accountLockService);
+    }
+
+    @Override
+    public String getJobName() {
+        return LoanCOBConstant.JOB_NAME;
+    }
+}
+```
+
+The job name returned (`"LOAN_COB"`) is the one `isCatchUpRunning` greps for in `m_job_execution`.
+
+### `LoanAccountLockApiResource`
+
+Listing locks is a separate, simpler endpoint:
+
+```java
+@Path("/v1/loans")
+@Component
+@Tag(name = "Loan Account Lock", description = "")
+@RequiredArgsConstructor
+public class LoanAccountLockApiResource {
+
+    private final LoanAccountLockService loanAccountLockService;
+
+    @GET
+    @Path("locked")
+    @Produces({ MediaType.APPLICATION_JSON })
+    public LoanAccountLockResponseDTO retrieveLockedAccounts(@QueryParam("page") Integer pageParam,
+            @QueryParam("limit") Integer limitParam) {
+        int page = Objects.requireNonNullElse(pageParam, 0);
+        int limit = Objects.requireNonNullElse(limitParam, 50);
+        return new LoanAccountLockResponseDTO(page, limit, loanAccountLockService.getLockedLoanAccountByPage(page, limit));
+    }
+}
+```
+
+`GET /v1/loans/locked?page=0&limit=50` returns the next page of currently‑locked loans. Operators use this to confirm what catch‑up will pick up, and to inspect `error` and `stacktrace` for each row before re‑running.
+
+### `InternalCOBApiResource` — test‑profile helpers
+
+Bound to `@Profile(FineractProfiles.TEST)`, this resource is **not** loaded in production. It exists so integration tests can warp loans and inspect partitions:
+
+```java
+@Profile(FineractProfiles.TEST)
+@Component
+@Path("/v1/internal/cob")
+@Slf4j
+public class InternalCOBApiResource implements InitializingBean {
+
+    @Override
+    public void afterPropertiesSet() throws Exception {
+        log.warn("DO NOT USE THIS IN PRODUCTION!");
+        log.warn("Internal client services mode is enabled");
+        log.warn("DO NOT USE THIS IN PRODUCTION!");
+    }
+
+    @GET
+    @Path("partitions/{partitionSize}")
+    public String getCobPartitions(@Context final UriInfo uriInfo, @PathParam("partitionSize") int partitionSize) {
+        LocalDate businessDate = ThreadLocalContextUtil.getBusinessDateByType(BusinessDateType.BUSINESS_DATE);
+        List<COBPartition> loanCOBPartitions = retrieveIdService.retrieveLoanCOBPartitions(LoanCOBConstant.NUMBER_OF_DAYS_BEHIND,
+                businessDate, false, partitionSize);
+        // ...
+    }
+
+    @POST
+    @Path("fast-forward-cob-date-of-loan/{loanId}")
+    public void updateLoanCobLastDate(@Context final UriInfo uriInfo, @PathParam("loanId") long loanId, String jsonBody) {
+        JsonElement root = JsonParser.parseString(jsonBody);
+        String lastClosedBusinessDate = root.getAsJsonObject().get("lastClosedBusinessDate").getAsString();
+        Loan loan = loanRepositoryWrapper.findOneWithNotFoundDetection(loanId);
+        LocalDate localDate = LocalDate.parse(lastClosedBusinessDate, dateTimeFormatter);
+        loan.setLastClosedBusinessDate(localDate);
+        loanRepositoryWrapper.save(loan);
+    }
+
+    @POST
+    @Path("loan-reprocess/{loanId}")
+    @Transactional
+    public void loanReprocess(@Context final UriInfo uriInfo, @PathParam("loanId") long loanId) {
+        loanScheduleService.regenerateScheduleWithReprocessingTransactions(loanRepositoryWrapper.findOneWithNotFoundDetection(loanId));
+    }
+}
+```
+
+Three endpoints — inspect partitions, set a loan's `lastClosedBusinessDate` directly (to simulate "behind" loans), trigger a schedule rebuild. All three are guarded by the `TEST` profile.
+
+## End‑to‑end sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Op as Operator
+    participant API as LoanCOBCatchUpApiResource
+    participant H as COBCatchUpExecutorHelper
+    participant Svc as LoanCOBCatchUpServiceImpl
+    participant ALS as LoanAccountLockService
+    participant Async as AsyncLoanCOBExecutorService
+    participant Job as LOAN_COB job
+    participant DB as m_loan_account_locks / m_loan
+
+    Op->>API: GET /v1/loans/locked
+    API->>ALS: getLockedLoanAccountByPage(0, 50)
+    ALS-->>API: list of LoanAccountLock with error / stacktrace
+    API-->>Op: 200 page payload
+
+    Op->>API: POST /v1/loans/catch-up
+    API->>H: executeLoanCOBCatchUp(svc)
+    H->>Svc: isCatchUpRunning()
+    alt already running
+        Svc-->>H: true
+        H-->>API: 400 BAD_REQUEST
+        API-->>Op: 400
+    else not running
+        Svc-->>H: false
+        H->>Svc: unlockHardLockedLoans()
+        Svc->>ALS: updateCobAndRemoveLocks()
+        ALS->>DB: bump m_loan.last_closed_business_date<br/>delete stuck lock rows
+        H->>Svc: getOldestCOBProcessedLoan()
+        alt nothing behind
+            H-->>API: 200 OK
+        else still behind
+            H->>Svc: executeLoanCOBCatchUp()
+            Svc->>Async: executeLoanCOBCatchUpAsync(context)
+            Async->>Job: launch LOAN_COB with IS_CATCH_UP=true
+            H-->>API: 202 ACCEPTED
+        end
+        API-->>Op: 200 / 202
+    end
+
+    Op->>API: GET /v1/loans/is-catch-up-running
+    API->>Svc: isCatchUpRunning()
+    Svc-->>API: { isCatchUpRunning: true, businessDate: ... }
+    API-->>Op: 200
+```
+
+## Why the lock survives the chunk
+
+The single most important invariant: **on success, the writer deletes the lock; on failure, the writer does not.** The writer base class (`AbstractLoanItemWriter`, see [Loan CoB pipeline](/cob/loan-cob-pipeline)) commits the loan update *and* the lock delete in the same transaction. If a business step throws inside that transaction, the rollback removes both the loan update and the (would‑be) delete — the lock row stays. The chunk listener then writes the exception's message into `error` + `stacktrace` on the existing lock row in a *separate* transaction, so even after a hard rollback the diagnostic information persists.
+
+This is what makes `isLockOverrulable` meaningful: a lock with `error != null` is by construction the leftover of a failed previous run, never an active concurrent one.
+
+## See also
+
+- [CoB overview](/cob/overview) for where locking sits in the bigger picture.
+- [Loan CoB pipeline](/cob/loan-cob-pipeline) for `AbstractLoanItemWriter` and the chunk listener.
+- [Inline CoB](/cob/inline-cob) for the per‑request lock interaction.
+- [Business date and conditions](/cob/business-date-and-conditions) for `ThreadLocalContextUtil.getBusinessDateByType` and the conditionals that gate this whole package.
+- [Loan jobs and CoB](/loans/loan-jobs-and-cob) · [Loan account lock API](/api/loan-account-lock) · [Loan CoB catch‑up API](/api/loan-cob-catchup).

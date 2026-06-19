@@ -1,0 +1,97 @@
+---
+title: "Poverty line — Score-to-poverty-band mapping"
+sidebarTitle: "Poverty line"
+description: "Apache Fineract /v1/povertyLine/{ppiName} — read the score-to-poverty-line mapping (PPI cutoffs by likelihood band) for a given PPI."
+---
+
+For each PPI, the **poverty-line** table stores the mapping from a *PPI score range*
+(0–4, 5–9, 10–14, …) to a likelihood under a particular national/international
+poverty line. The mapping is consulted by the SPM scoring engine after a
+[scorecard](/api/scorecard) is recorded.
+
+```mermaid
+flowchart LR
+  Score[PPI score] --> Range["Range bucket (0-4, 5-9, ...)"]
+  Range --> Lookup["m_ppi_poverty_line"]
+  Likelihood[likelihoodId] --> Lookup
+  Lookup --> Pct["% below poverty line"]
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../infrastructure/survey/api/PovertyLineApiResource.java` | fineract-provider |
+| `fineract-provider/.../infrastructure/survey/data/PovertyLineData.java` | fineract-provider |
+| `fineract-provider/.../infrastructure/survey/service/ReadPovertyLineService.java` | fineract-provider |
+
+Class: `org.apache.fineract.infrastructure.survey.api.PovertyLineApiResource`,
+`@Path("/v1/povertyLine")`, `@Tag(name = "Poverty Line")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/povertyLine/{ppiName}` | `retrieveAll` | All poverty-line rows for the PPI, grouped by likelihood |
+| GET | `/v1/povertyLine/{ppiName}/{likelihoodId}` | `retrieveAll` | Rows for one likelihood band |
+
+## All rows
+
+```
+GET /v1/povertyLine/PPI_IN
+```
+
+```json
+[
+  {
+    "ppiName":      "PPI_IN",
+    "likelihoodId": 2,
+    "likelihoodName": "Below $1.25/day PPP",
+    "rows": [
+      { "scoreFrom": 0,  "scoreTo": 4,   "povertyPercentage": 98.5 },
+      { "scoreFrom": 5,  "scoreTo": 9,   "povertyPercentage": 92.7 },
+      { "scoreFrom": 10, "scoreTo": 14,  "povertyPercentage": 85.2 },
+      { "scoreFrom": 15, "scoreTo": 19,  "povertyPercentage": 73.1 }
+    ]
+  },
+  {
+    "ppiName":      "PPI_IN",
+    "likelihoodId": 3,
+    "likelihoodName": "Below $2.50/day PPP",
+    "rows": [
+      { "scoreFrom": 0,  "scoreTo": 4,   "povertyPercentage": 99.8 }
+    ]
+  }
+]
+```
+
+## One likelihood band
+
+```
+GET /v1/povertyLine/PPI_IN/2
+```
+
+```json
+{
+  "ppiName":      "PPI_IN",
+  "likelihoodId": 2,
+  "likelihoodName": "Below $1.25/day PPP",
+  "rows": [
+    { "scoreFrom": 0,  "scoreTo": 4,   "povertyPercentage": 98.5 },
+    { "scoreFrom": 5,  "scoreTo": 9,   "povertyPercentage": 92.7 }
+  ]
+}
+```
+
+## Notes
+
+- The endpoint is **read-only**. Tables are seeded via Liquibase per PPI release; to
+  change them you must run a database migration.
+- `scoreFrom`/`scoreTo` are inclusive integer bounds in 5-point buckets matching the
+  standard PPI grid.
+
+## See also
+
+- [Likelihood API](/api/likelihood)
+- [SPM surveys](/api/spm) and [Scorecards](/api/scorecard)
+- [SPM overview](/spm/overview)

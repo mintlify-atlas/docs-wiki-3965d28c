@@ -1,0 +1,292 @@
+---
+title: "Financial Activity Accounts"
+description: "Organisation-wide bindings: which GL account should the platform debit when assets move between branches, when cash hits the vault, or when opening balances are seeded."
+---
+
+A `FinancialActivityAccount` answers the question "when the platform performs *this* organisation-wide function, which GL account does it touch?". Unlike product-to-account mappings, which are scoped per loan or savings product, financial activity mappings are *global*: there is at most one binding per `FinancialActivity` value, and the platform looks them up by enum name.
+
+## When the platform consults them
+
+| Scenario | Activity | Why |
+| --- | --- | --- |
+| Cross-branch funds transfer (savings → loan in a different office) | `ASSET_TRANSFER`, `LIABILITY_TRANSFER` | The originating office credits / debits the transfer-suspense account; the receiving office mirrors it. |
+| Operator deposits day's collections in the main vault | `CASH_AT_MAINVAULT` | Cash account for organisation-wide vault. |
+| Teller cash management | `CASH_AT_TELLER` | Per-teller cash holding. |
+| `POST /v1/journalentries?command=defineOpeningBalance` | `OPENING_BALANCES_TRANSFER_CONTRA` | The contra equity account used as the "other side" of opening-balance postings. |
+| Self-financing fund source for own-funded products | `ASSET_FUND_SOURCE` | Default fund-source asset when the product doesn't pin its own. |
+| Dividend processing | `PAYABLE_DIVIDENDS` | Liability account credited when dividends are declared. |
+
+If a scenario fires and the mapping is missing, the platform raises `FinancialActivityAccountNotFoundException` — *not* a generic data error — making the configuration gap obvious.
+
+## Entity
+
+```java
+// fineract-accounting/.../financialactivityaccount/domain/FinancialActivityAccount.java
+@Entity
+@Table(name = "acc_gl_financial_activity_account")
+@NoArgsConstructor(access = AccessLevel.PROTECTED)
+@AllArgsConstructor
+@Getter
+public class FinancialActivityAccount extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne(fetch = FetchType.EAGER)
+    @JoinColumn(name = "gl_account_id")
+    private GLAccount glAccount;
+
+    @Column(name = "financial_activity_type", nullable = false)
+    private Integer financialActivityType;
+
+    public static FinancialActivityAccount createNew(final GLAccount glAccount, final Integer financialAccountType) {
+        return new FinancialActivityAccount(glAccount, financialAccountType);
+    }
+
+    public void updateGlAccount(final GLAccount glAccount) {
+        this.glAccount = glAccount;
+    }
+
+    public void updateFinancialActivityType(final Integer financialActivityType) {
+        this.financialActivityType = financialActivityType;
+    }
+}
+```
+
+### Field reference
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `id` | inherited | Surrogate key. |
+| `gl_account_id` | `glAccount` | FK to `acc_gl_account`. Must be a *detail* account of the type required by the activity. |
+| `financial_activity_type` | `financialActivityType` | One of `FinancialActivity` values (100, 101, 102, 103, 200, 201, 300). Implicit unique constraint at the application layer. |
+
+## `FinancialActivity` enum
+
+The full set of activities is in `AccountingConstants.FinancialActivity`:
+
+```java
+// fineract-core/.../accounting/common/AccountingConstants.java
+public enum FinancialActivity {
+
+    ASSET_TRANSFER                    (100, "assetTransfer",                  GLAccountType.ASSET),
+    LIABILITY_TRANSFER                (200, "liabilityTransfer",              GLAccountType.LIABILITY),
+    CASH_AT_MAINVAULT                 (101, "cashAtMainVault",                GLAccountType.ASSET),
+    CASH_AT_TELLER                    (102, "cashAtTeller",                   GLAccountType.ASSET),
+    OPENING_BALANCES_TRANSFER_CONTRA  (300, "openingBalancesTransferContra",  GLAccountType.EQUITY),
+    ASSET_FUND_SOURCE                 (103, "fundSource",                     GLAccountType.ASSET),
+    PAYABLE_DIVIDENDS                 (201, "payableDividends",               GLAccountType.LIABILITY);
+
+    private final Integer value;
+    private final String code;
+    private final GLAccountType mappedGLAccountType;
+}
+```
+
+### Activity reference
+
+| Value | Constant | Code | Required `GLAccountType` | Purpose |
+| --- | --- | --- | --- | --- |
+| 100 | `ASSET_TRANSFER` | `assetTransfer` | ASSET | Suspense leg used when transferring funds out of an office where the destination is another office. |
+| 200 | `LIABILITY_TRANSFER` | `liabilityTransfer` | LIABILITY | Liability-side counterpart for liability accounts in transit. |
+| 101 | `CASH_AT_MAINVAULT` | `cashAtMainVault` | ASSET | Organisation-wide main vault cash account. |
+| 102 | `CASH_AT_TELLER` | `cashAtTeller` | ASSET | Per-teller cash holding (sub-ledger detail). |
+| 300 | `OPENING_BALANCES_TRANSFER_CONTRA` | `openingBalancesTransferContra` | EQUITY | Contra used by `defineOpeningBalance` to balance opening postings. |
+| 103 | `ASSET_FUND_SOURCE` | `fundSource` | ASSET | Default asset fund source for products that don't specify their own. |
+| 201 | `PAYABLE_DIVIDENDS` | `payableDividends` | LIABILITY | Liability raised when dividends are declared, cleared when paid. |
+
+Validation enforces the mapped `GLAccountType`. Trying to map `CASH_AT_MAINVAULT` to an equity account is rejected by `FinancialActivityAccountDataValidator`.
+
+### Enum lookups
+
+`FinancialActivity` exposes the helpers a generator needs:
+
+```java
+public static FinancialActivity fromInt(final int financialActivityId) { … }
+
+public static FinancialActivityData toFinancialActivityData(final int financialActivityId) {
+    final FinancialActivity type = fromInt(financialActivityId);
+    return convertToFinancialActivityData(type);
+}
+
+public static List<FinancialActivityData> getAllFinancialActivities() { … }
+```
+
+The DTO it produces is `FinancialActivityData` (in `fineract-core/.../accounting/financialactivityaccount/data`):
+
+```java
+@Data
+public class FinancialActivityData {
+    private final Integer id;
+    private final String name;
+    private final GLAccountType mappedGLAccountType;
+}
+```
+
+## REST API — `FinancialActivityAccountsApiResource`
+
+`@Path("/v1/financialactivityaccounts")` — full file: `fineract-accounting/.../financialactivityaccount/api/FinancialActivityAccountsApiResource.java`.
+
+| Verb | Path | Operation | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/v1/financialactivityaccounts/template` | (no operationId) | Dropdown lookups: list of all `FinancialActivity` values and eligible GL accounts. |
+| `GET` | `/v1/financialactivityaccounts` | (no operationId) | List all mappings. |
+| `GET` | `/v1/financialactivityaccounts/{mappingId}` | (no operationId) | Single mapping; with `?template=true`, embeds the picker lists. |
+| `POST` | `/v1/financialactivityaccounts` | `createGLAccountMappingFinancialActivityAccount` | Create. |
+| `PUT` | `/v1/financialactivityaccounts/{mappingId}` | `updateGLAccountMappingFinancialActivityAccount` | Update only the GL account. |
+| `DELETE` | `/v1/financialactivityaccounts/{mappingId}` | `deleteGLAccountMappingFinancialActivityAccount` | Delete. |
+
+### Create
+
+```java
+@POST
+@Operation(summary = "Create a new Financial Activity to Accounts Mapping",
+           operationId = "createGLAccountMappingFinancialActivityAccount",
+           description = "Mandatory Fields\nfinancialActivityId, glAccountId")
+public CommandProcessingResult createGLAccount(FinancialActivityAccRequest activityAccRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().createOfficeToGLAccountMapping()
+            .withJson(apiJsonSerializerService.serialize(activityAccRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+```java
+// fineract-accounting/.../financialactivityaccount/data/request/FinancialActivityAccRequest.java
+public class FinancialActivityAccRequest {
+    private Integer financialActivityId;  // FinancialActivity value (100, 101, …)
+    private Long    glAccountId;
+}
+```
+
+```http
+POST /v1/financialactivityaccounts
+Content-Type: application/json
+
+{
+  "financialActivityId": 101,
+  "glAccountId": 110001
+}
+```
+
+### Update
+
+`PUT` re-runs validation: it loads the existing mapping, optionally swaps `glAccount` and/or `financialActivityType`, and ensures the resulting type still matches the activity's required `GLAccountType`. The entity carries explicit mutator methods (`updateGlAccount`, `updateFinancialActivityType`) used by the write service.
+
+### Delete
+
+`DELETE` removes the mapping. Subsequent attempts to perform that activity (e.g. another opening-balance posting) will fail with `FinancialActivityAccountNotFoundException` until a new mapping is created.
+
+## Write service
+
+`FinancialActivityAccountWritePlatformService` (in `fineract-accounting`) exposes three methods:
+
+```java
+public interface FinancialActivityAccountWritePlatformService {
+    CommandProcessingResult createFinancialActivityAccount(JsonCommand command);
+    CommandProcessingResult updateFinancialActivityAccount(Long mappingId, JsonCommand command);
+    CommandProcessingResult deleteFinancialActivityAccount(Long mappingId);
+}
+```
+
+The implementation:
+
+1. Validates the JSON with `FinancialActivityAccountDataValidator` — `financialActivityId` must be a known value, `glAccountId` must exist.
+2. Resolves the `FinancialActivity` enum.
+3. Loads the `GLAccount` and checks it has `GLAccountUsage.DETAIL` and the right `GLAccountType` for the activity.
+4. Persists, raising `FinancialActivityAccountInvalidException` on type mismatch or duplicate `financialActivityType`.
+
+## Read service
+
+`FinancialActivityAccountReadPlatformService` retrieves either one mapping or the full list, and exposes the template:
+
+```java
+public interface FinancialActivityAccountReadPlatformService {
+    FinancialActivityAccountData getFinancialActivityAccountTemplate();
+    List<FinancialActivityAccountData> retrieveAll();
+    FinancialActivityAccountData retrieve(Long mappingId);
+    FinancialActivityAccountData addTemplateDetails(FinancialActivityAccountData data);
+    FinancialActivityAccountData findByFinancialActivityType(int financialActivityType);
+}
+```
+
+`findByFinancialActivityType` is the lookup the rest of the platform uses. The cash/accrual processors, the opening-balance handler, and the inter-branch transfer handler all call it to obtain the configured GL account.
+
+`FinancialActivityAccountRepositoryWrapper#findOneByFinancialActivityTypeWithNotFoundDetection` wraps the same call and raises `FinancialActivityAccountNotFoundException` when missing.
+
+## Worked example — opening balances
+
+Configure an organisation-wide contra account:
+
+```http
+POST /v1/financialactivityaccounts
+{
+  "financialActivityId": 300,
+  "glAccountId": 39001
+}
+```
+
+Now seed branch HQ:
+
+```http
+POST /v1/journalentries?command=defineOpeningBalance
+{
+  "officeId": 1,
+  "transactionDate": "1 Jan 2024",
+  "currencyCode": "USD",
+  "credits": [{ "glAccountId": 11001, "amount": 50000 }],
+  "debits":  [{ "glAccountId": 15500, "amount": 50000 }],
+  "locale": "en",
+  "dateFormat": "dd MMM yyyy"
+}
+```
+
+Internally the write service:
+
+1. Looks up activity 300 → GL account 39001 (contra equity).
+2. Walks the debit/credit arrays and ensures they balance against the contra:
+   - DR 15500 50,000 / CR 39001 50,000 (the equity contra)
+   - CR 11001 50,000 / DR 39001 50,000 (and the reverse leg)
+3. Posts everything as one transaction so the trial balance is consistent.
+
+If activity 300 is unmapped, the call fails fast — no half-posted opening balance.
+
+## Worked example — cross-branch transfer
+
+Branch A initiates a transfer of USD 1,000 from a savings account at A to a loan repayment at B:
+
+| Office | Direction | Account | Amount |
+| --- | --- | --- | --- |
+| A | DR | Savings withdrawal — customer's savings | 1,000 |
+| A | CR | `ASSET_TRANSFER` (suspense) | 1,000 |
+| B | DR | `ASSET_TRANSFER` (suspense) | 1,000 |
+| B | CR | Loan repayment — fund source | 1,000 |
+
+Both offices end up balanced. The `ASSET_TRANSFER` mapping resolves to the same global GL account, so the org-wide net is zero even though each office sees a one-sided transit.
+
+If `ASSET_TRANSFER` is unmapped, the transfer aborts before it touches either ledger.
+
+## Exceptions
+
+| Exception | Cause |
+| --- | --- |
+| `FinancialActivityAccountNotFoundException` | Unknown id, or the platform requested a mapping that hasn't been configured. |
+| `FinancialActivityAccountInvalidException` | The GL account is not a *detail* account, or its `type` does not match `FinancialActivity.mappedGLAccountType`, or a duplicate `financialActivityType` already exists. |
+
+Both live in `fineract-accounting/.../financialactivityaccount/exception`.
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="GL Accounts" icon="folder-tree" href="/accounting/gl-accounts">
+    Where the mapped accounts live.
+  </Card>
+  <Card title="Journal Entries" icon="book" href="/accounting/journal-entries">
+    Opening-balance and transfer postings all flow through here.
+  </Card>
+  <Card title="Product → Account Mapping" icon="link" href="/accounting/product-to-account-mapping">
+    The product-scoped counterpart of these org-wide bindings.
+  </Card>
+  <Card title="Savings Overview" icon="piggy-bank" href="/savings/overview">
+    Where cross-branch savings transfers come from.
+  </Card>
+</CardGroup>
+
+- REST reference: [GL Accounts API](/api/gl-accounts) — for the underlying account picker.
+- ER reference: [GL account entity model](/models/gl-account-entities) — see `acc_gl_financial_activity_account`.

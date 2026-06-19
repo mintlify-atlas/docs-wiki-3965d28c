@@ -1,0 +1,276 @@
+---
+title: "Loan domain model"
+description: "The Loan aggregate root, its fields, statuses, child collections and supporting domain types."
+---
+
+The `Loan` aggregate is the largest persistent entity in Fineract. It lives in
+`fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/Loan.java` and is mapped to
+the `m_loan` table. It extends `AbstractAuditableWithUTCDateTimeCustom<Long>` so every mutation is audited
+with created/updated timestamps and user ids.
+
+## The aggregate
+
+```java
+@Entity
+@Component
+@Table(name = "m_loan", uniqueConstraints = { @UniqueConstraint(columnNames = { "account_no" }, name = "loan_account_no_UNIQUE"),
+        @UniqueConstraint(columnNames = { "external_id" }, name = "loan_externalid_UNIQUE") })
+public class Loan extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+```
+
+`Loan` is created through static factory methods — `newIndividualLoanApplication`,
+`newGroupLoanApplication`, `newIndividualLoanApplicationFromGroup`, `newGlimLoanApplication` — each producing
+a fresh aggregate in `SUBMITTED_AND_PENDING_APPROVAL` status. The `LoanAssemblerImpl` in `fineract-provider`
+is responsible for orchestrating these factories from API command payloads.
+
+## Identity & references
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `account_no` | `accountNumber` | `String(20)` | Unique, generated via `AccountNumberGenerator` |
+| `external_id` | `externalId` | `ExternalId` | Unique, optional, supplied by the client |
+| `client_id` | `client` | `Client` (LAZY) | Set for individual loans |
+| `group_id` | `group` | `Group` (LAZY) | Set for group / JLG / GLIM loans |
+| `glim_id` | `glim` | `GroupLoanIndividualMonitoringAccount` | Set only when part of a GLIM bundle |
+| `loan_type_enum` | `loanType` | `AccountType` | `INDIVIDUAL`, `GROUP`, `JLG`, `GLIM` |
+| `product_id` | `loanProduct` | `LoanProduct` (LAZY) | Required, never null after creation |
+| `fund_id` | `fund` | `Fund` (LAZY) | Optional |
+| `loan_officer_id` | `loanOfficer` | `Staff` (LAZY) | Optional, tracked via `LoanOfficerAssignmentHistory` |
+| `loanpurpose_cv_id` | `loanPurpose` | `CodeValue` | Optional, from `LoanPurpose` code |
+| `loan_transaction_strategy_code` | `transactionProcessingStrategyCode` | `String` | Identifies the `LoanRepaymentScheduleTransactionProcessor` (e.g. `mifos-standard-strategy`, `creocore-strategy`). |
+| `loan_transaction_strategy_name` | `transactionProcessingStrategyName` | `String` | Cached display name |
+
+## Status & sub-status
+
+| Column | Field | Type |
+| --- | --- | --- |
+| `loan_status_id` | `loanStatus` | `LoanStatus` (converted via `LoanStatusConverter`) |
+| `loan_sub_status_id` | `loanSubStatus` | `LoanSubStatus` (converted via `LoanSubStatusConverter`) |
+
+`LoanStatus` has 11 entries (see [lifecycle](/loans/loan-lifecycle-and-state-machine)). `LoanSubStatus`
+captures secondary states:
+
+```java
+public enum LoanSubStatus {
+    INVALID(0, "loanSubStatusType.invalid"),
+    FORECLOSED(100, "loanSubStatusType.foreclosed"),
+    CONTRACT_TERMINATION(900, "loanSubStatusType.contractTermination");
+}
+```
+
+## Lifecycle dates
+
+| Column | Field |
+| --- | --- |
+| `submittedon_date` | `submittedOnDate` |
+| `rejectedon_date` / `rejectedon_userid` | `rejectedOnDate`, `rejectedBy` |
+| `withdrawnon_date` / `withdrawnon_userid` | `withdrawnOnDate`, `withdrawnBy` |
+| `approvedon_date` / `approvedon_userid` | `approvedOnDate`, `approvedBy` |
+| `expected_disbursedon_date` | `expectedDisbursementDate` |
+| `disbursedon_date` / `disbursedon_userid` | `actualDisbursementDate`, `disbursedBy` |
+| `closedon_date` / `closedon_userid` | `closedOnDate`, `closedBy` |
+| `writtenoffon_date` / `rescheduledon_date` / `rescheduledon_userid` | written-off and reschedule dates |
+| `expected_maturedon_date` | `expectedMaturityDate` |
+| `maturedon_date` | `actualMaturityDate` |
+| `expected_firstrepaymenton_date` | `expectedFirstRepaymentOnDate` |
+| `interest_calculated_from_date` | `interestChargedFromDate` |
+| `overpaidon_date` | `overpaidOnDate` |
+
+## Term & amount fields
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `term_frequency` / `term_period_frequency_enum` | `termFrequency`, `termPeriodFrequencyType` | Loan term length |
+| `principal_amount_proposed` | `proposedPrincipal` | Amount asked for at submission |
+| `approved_principal` | `approvedPrincipal` | Approved amount (≤ proposed unless over-applied is allowed) |
+| `net_disbursal_amount` | `netDisbursalAmount` | Approved − up-front charges |
+| `fixed_emi_amount` | `fixedEmiAmount` | Set when product allows fixed EMI |
+| `max_outstanding_loan_balance` | `maxOutstandingLoanBalance` | Cap for multi-tranche disbursals |
+| `total_overpaid_derived` | `totalOverpaid` | Computed by `LoanBalanceService` |
+| `total_recovered_derived` | `totalRecovered` | Post write-off recovery |
+| `guarantee_amount_derived` | `guaranteeAmountDerived` | Sum of on-hold guarantor funds |
+| `fixed_principal_percentage_per_installment` | `fixedPrincipalPercentagePerInstallment` | Equal-principal product option |
+
+## Embedded value object
+
+`LoanProductRelatedDetail` is embedded directly into `Loan` and contains the per-account snapshot of the
+product configuration (currency, nominal interest rate, repayment frequency, interest method, amortization
+type, etc.). This is the immutable copy used by the schedule generators even if the underlying product
+changes later.
+
+## Child collections
+
+```java
+@OneToMany(cascade = ALL, mappedBy = "loan", orphanRemoval = true, fetch = LAZY)
+private Set<LoanCharge> charges = new HashSet<>();
+
+@OneToMany(cascade = ALL, mappedBy = "loan", orphanRemoval = true, fetch = LAZY)
+private Set<LoanTrancheCharge> trancheCharges = new HashSet<>();
+
+@OneToMany(cascade = ALL, mappedBy = "loan", orphanRemoval = true, fetch = LAZY)
+private Set<LoanCollateralManagement> loanCollateralManagements = new HashSet<>();
+
+@OneToMany(cascade = ALL, mappedBy = "loan", orphanRemoval = true, fetch = LAZY)
+private List<LoanRepaymentScheduleInstallment> repaymentScheduleInstallments = new ArrayList<>();
+
+@OneToMany(cascade = ALL, mappedBy = "loan", orphanRemoval = true, fetch = LAZY)
+private List<LoanTransaction> loanTransactions = new ArrayList<>();
+
+@OneToMany(cascade = ALL, mappedBy = "loan", orphanRemoval = true, fetch = LAZY)
+private List<LoanDisbursementDetails> disbursementDetails = new ArrayList<>();
+
+@OneToMany(cascade = ALL, mappedBy = "loan", orphanRemoval = true, fetch = LAZY)
+private List<LoanTermVariations> loanTermVariations = new ArrayList<>();
+
+@OneToMany(cascade = ALL, mappedBy = "loan", orphanRemoval = true, fetch = LAZY)
+private Set<LoanOfficerAssignmentHistory> loanOfficerHistory;
+```
+
+### Aggregates owned by `Loan`
+
+| Collection | Element | Mapped by | Cascade |
+| --- | --- | --- | --- |
+| `charges` | `LoanCharge` | `loan` | ALL + orphanRemoval |
+| `trancheCharges` | `LoanTrancheCharge` | `loan` | ALL + orphanRemoval |
+| `collateral` (legacy) | `LoanCollateral` | `loan` | ALL + orphanRemoval |
+| `loanCollateralManagements` | `LoanCollateralManagement` | `loan` | ALL + orphanRemoval |
+| `loanOfficerHistory` | `LoanOfficerAssignmentHistory` | `loan` | ALL + orphanRemoval |
+| `repaymentScheduleInstallments` | `LoanRepaymentScheduleInstallment` | `loan` | ALL + orphanRemoval |
+| `loanTransactions` | `LoanTransaction` | `loan` | ALL + orphanRemoval |
+| `disbursementDetails` | `LoanDisbursementDetails` | `loan` | ALL + orphanRemoval |
+| `postDatedChecks` | `PostDatedChecks` | `loan` | ALL + orphanRemoval |
+| `loanTermVariations` | `LoanTermVariations` | `loan` | ALL + orphanRemoval |
+| `paymentAllocationRules` | `LoanPaymentAllocationRule` | (eager) | ALL |
+| `creditAllocationRules` | `LoanCreditAllocationRule` | (eager) | ALL |
+| `rates` | `Rate` (M2M via `m_loan_rate`) | — | none |
+| `summary` | `LoanSummary` (1:1) | `loan` | ALL + orphanRemoval |
+| `loanInterestRecalculationDetails` | `LoanInterestRecalculationDetails` (1:1) | `loan` | ALL + orphanRemoval |
+| `loanTopupDetails` | `LoanTopupDetails` (1:1) | `loan` | ALL + orphanRemoval |
+
+`LoanSummary` is the denormalized totals object (`principalDisbursed`, `principalRepaid`, `principalWrittenOff`,
+`feeChargesDue`, `penaltyChargesPaid`, `totalExpectedRepayment`, …). It is kept in sync by
+`LoanBalanceService.updateLoanSummaryDerivedFields(loan)`.
+
+## Top-up and floating rate
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `is_topup` | `isTopup` | True when the loan replaces a prior loan |
+| `loanTopupDetails` | `LoanTopupDetails` (1:1) | Holds reference to the parent loan being topped-up |
+| `is_floating_interest_rate` | `isFloatingInterestRate` | Product must allow it |
+| `interest_rate_differential` | `interestRateDifferential` | Markup over floating base rate |
+
+## Charge-off, fraud and NPA flags
+
+| Column | Field |
+| --- | --- |
+| `is_npa` | `isNpa` |
+| `accrued_till` | `accruedTill` |
+| `is_fraud` | `fraud` |
+| `is_charged_off` | `chargedOff` |
+| `charge_off_reason_cv_id` | `chargeOffReason` |
+| `charged_off_on_date` | `chargedOffOnDate` |
+| `charged_off_by_userid` | `chargedOffBy` |
+| `last_closed_business_date` | `lastClosedBusinessDate` |
+| `enable_installment_level_delinquency` | `enableInstallmentLevelDelinquency` |
+| `allow_full_term_for_tranche` | `allowFullTermForTranche` |
+| `writeoff_reason_cv_id` | `writeOffReason` |
+| `interest_recalcualated_on` | `interestRecalculatedOn` |
+
+## `LoanRepository` and the wrapper
+
+`LoanRepository` is a Spring Data JPA repository with hand-crafted JPQL queries (page, sorts, group filters,
+office hierarchy). `LoanRepositoryWrapper` (`fineract-provider`) is a façade used everywhere in services
+and CoB. It adds:
+
+- Existence checks that throw `LoanNotFoundException`.
+- Pre-loaded variants — `findOneWithNotFoundDetection(Long)`, `findOneWithNotFoundDetection(Long, boolean)`
+  to also force loading of charges/transactions.
+- Helpers like `getActiveLoansByLoanIDs`, `findLoanIdsForCob`, `findLoansHavingDelinquencyTags`.
+
+```java
+public Loan findOneWithNotFoundDetection(final Long id, final boolean loadLazyCollections) {
+    final Loan loan = this.repository.findById(id).orElseThrow(() -> new LoanNotFoundException(id));
+    if (loadLazyCollections) {
+        loan.initializeLazyCollections();
+    }
+    return loan;
+}
+```
+
+`Loan.initializeLazyCollections()` triggers `Hibernate.initialize` on charges, transactions, installments,
+disbursements and term variations — the call you make right before mutating multiple branches of the
+aggregate inside the same transaction.
+
+## Supporting domain types
+
+### `AmortizationType`
+
+```java
+public enum AmortizationType implements ApiFacingEnum<AmortizationType> {
+    AM("amortizationTransaction.type.amortization", "Amortization"),
+    AM_ADJ("amortizationTransaction.type.amortizationAdjustment", "Amortization Adjustment");
+}
+```
+
+This is the amortization classification used on `LoanAmortizationAllocationMapping` rows that link an
+`AccrualActivity` / capitalized-income amortization transaction to a specific installment. The
+amortization _method_ of the schedule itself (`EQUAL_INSTALLMENTS` vs `EQUAL_PRINCIPAL`) lives in
+`org.apache.fineract.portfolio.loanproduct.domain.AmortizationMethod`.
+
+### `AccountingRuleTypeConverter`
+
+A JPA `@Converter(autoApply = true)` that maps the integer column to the
+`org.apache.fineract.accounting.common.AccountingRuleType` enum:
+
+```java
+@Converter(autoApply = true)
+public class AccountingRuleTypeConverter implements AttributeConverter<AccountingRuleType, Integer> {
+    public Integer convertToDatabaseColumn(AccountingRuleType a) { return a == null ? null : a.getValue(); }
+    public AccountingRuleType convertToEntityAttribute(Integer dbData) { return AccountingRuleType.fromInt(dbData); }
+}
+```
+
+It is auto-applied to any `AccountingRuleType` field — used on `LoanProduct.accountingRule`.
+
+### `ChangedTransactionDetail`
+
+Used by the transaction processor to communicate replay results: the list of reversed transactions plus
+the brand-new transactions that took their place. Each entry is a `TransactionChangeData(oldTx, newTx)`.
+
+```java
+public class ChangedTransactionDetail {
+    private final List<TransactionChangeData> transactionChanges = new ArrayList<>();
+    public void addTransactionChange(final TransactionChangeData change) { ... }
+    public void addNewTransactionChangeBeforeExistingOne(...) { ... }
+    public void removeTransactionChange(LoanTransaction newTransaction) { ... }
+}
+```
+
+`LoanWritePlatformServiceJpaRepositoryImpl` consumes it after every repayment / adjustment to:
+1. mark replaced transactions as reversed,
+2. cascade-save the new transactions, and
+3. emit `LoanAdjustTransactionBusinessEvent` for each pair.
+
+### `LoanStatusChangeHistory` and listener
+
+Every status transition is captured in `m_loan_status_change_history` via
+`LoanStatusChangeHistoryListener` (a JPA `@EntityListener` style component) and persisted through
+`LoanStatusChangeHistoryRepository`. Columns: `loan_id`, `from_status`, `to_status`, `change_date`,
+`changed_by`. See [lifecycle](/loans/loan-lifecycle-and-state-machine#status-change-history).
+
+## Cross-cutting derived data
+
+- `LoanSummary` is rebuilt by `LoanBalanceService.updateLoanSummaryDerivedFields(loan)`. It is the canonical
+  source for `principalOutstanding`, `totalExpectedRepayment`, etc.
+- `LoanInterestRecalculationDetails` (1:1) — only present when the product enables interest recalculation.
+- `LoanApprovedAmountHistory` (1:N via separate repository) — every change to the approved amount.
+- `LoanAmortizationAllocationMapping` (1:N) — connects amortization-style transactions to installments.
+
+## Cross references
+
+- [Loan products](/loans/loan-products) — the upstream configuration.
+- [Repayment schedule](/loans/repayment-schedule) — the `repaymentScheduleInstallments` child.
+- [Transactions & processors](/loans/transactions-and-processors) — the `loanTransactions` child.
+- [Charges & fees](/loans/charges-and-fees) — `charges` and `trancheCharges`.
+- [Models — loan entities ERD](/models/loan-entities) — full schema diagram.

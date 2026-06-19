@@ -1,0 +1,361 @@
+---
+title: "Close-of-Business (CoB) Job Flow"
+description: "How the Loan COB Spring Batch job is partitioned, distributed, and executed business-step by business-step."
+---
+
+The **Loan Close-of-Business (CoB)** job is Fineract's daily end-of-day pipeline. Once a day (per tenant), it walks every active loan and runs a configurable chain of **business steps** — fee accrual, charge accrual, delinquency classification, lock-cleanup, accrual transactions, asset externalisation — under a chunked, partitioned, retried, and locked Spring Batch job. The same plumbing supports the Savings CoB and Investor (asset externalisation) CoB jobs.
+
+This page traces the full flow for the **Loan COB** job. See [CoB overview](/cob/overview) and [Loan COB pipeline](/cob/loan-cob-pipeline) for the catalog of steps and the broader feature.
+
+## Big picture
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SC as JobLauncher (Spring scheduler / API)
+    participant LJ as loanCOBJob (LoanCOBManagerConfiguration)
+    participant L1 as resolveCustomJobParametersStep
+    participant L2 as loanCOBStep (partitioner)
+    participant CH as DirectChannel outboundRequests
+    participant W as Remote partitioning worker (LoanCOBWorkerConfiguration)
+    participant LCB as cobFlow
+    participant IS as initialisationStep
+    participant AL as applyLockStep
+    participant LBS as loanBusinessStep (chunk reader/processor/writer)
+    participant RD as RetrieveLoanIdService
+    participant LK as LockingService
+    participant BS as COBBusinessStepService
+    participant LR as LoanRepository
+    participant EV as BusinessEventNotifierService
+    participant RC as resetContextStep
+    participant SL as stayedLockedStep
+
+    SC->>LJ: launch(LOAN_COB) with jobParameters={businessDate, isCatchUp}
+    LJ->>L1: resolveCustomJobParametersStep
+    L1-->>LJ: promote businessDate + isCatchUp to job context
+    LJ->>L2: loanCOBStep
+    L2->>L2: partitioner builds N partitions (LOAN_COB_PARTITION_SIZE)
+    L2->>CH: emit partition messages
+    CH->>W: routed via Spring Integration / message handler
+    W->>IS: initialisationStep
+    IS->>IS: push fineractContext into ThreadLocal
+    W->>AL: applyLockStep
+    AL->>RD: fetch loan ids in partition window
+    AL->>LK: applyLock(loanIds)
+    W->>LBS: loanBusinessStep (chunk reader/processor/writer)
+    LBS->>LR: read N loans
+    LBS->>BS: execute business steps per loan
+    BS->>EV: notifyPostBusinessEvent (per step)
+    LBS->>LR: write updated loans
+    LBS-->>LBS: skip+retry on Exception (faultTolerant)
+    LBS->>RC: resetContextStep
+    LJ->>SL: stayedLockedStep (after all partitions)
+    SL->>EV: emit LoanAccountLockStayedBusinessEvent for locks not cleared
+    LJ-->>SC: BatchStatus.COMPLETED
+```
+
+## Stage 1 — Manager configuration
+
+`fineract-provider/src/main/java/org/apache/fineract/cob/loan/LoanCOBManagerConfiguration.java` defines the manager-side job (running on instances where `fineract.mode.batch-manager-enabled=true`):
+
+```java
+@Configuration
+@EnableBatchIntegration
+@Conditional(BatchManagerCondition.class)
+public class LoanCOBManagerConfiguration {
+
+    @Bean(name = "loanCOBJob")
+    public Job loanCOBJob(LoanCOBPartitioner partitioner) {
+        return new JobBuilder(JobName.LOAN_COB.name(), jobRepository)
+                .listener(new COBExecutionListenerRunner(applicationContext, JobName.LOAN_COB.name()))
+                .start(resolveCustomJobParametersStep())
+                .next(loanCOBStep(partitioner))
+                .next(stayedLockedStep())
+                .incrementer(new RunIdIncrementer())
+                .build();
+    }
+
+    @Bean("loanCOBStep")
+    public Step loanCOBStep(LoanCOBPartitioner partitioner) {
+        return stepBuilderFactory.get(LoanCOBConstant.LOAN_COB_PARTITIONER_STEP)
+                .partitioner(LoanCOBConstant.LOAN_COB_WORKER_STEP, partitioner)
+                .pollInterval(propertyService.getPollInterval(JOB_NAME))
+                .outputChannel(outboundRequests)
+                .build();
+    }
+}
+```
+
+Three steps wired together:
+
+| Step | Bean | What it does |
+| --- | --- | --- |
+| `resolveCustomJobParametersStep` | `ResolveLoanCOBCustomJobParametersTasklet` | Resolves `businessDate` (default = `ThreadLocalContextUtil.getBusinessDate()`) and `isCatchUp` from custom job parameters; promotes both into the step execution context so workers can read them |
+| `loanCOBStep` | `RemotePartitioningManagerStepBuilderFactory` step | Partitions loans into N batches, emits partition messages onto `outboundRequests` `DirectChannel`, polls workers for completion at the configured `pollInterval` |
+| `stayedLockedStep` | `StayedLockedLoansTasklet` | After workers finish, emits `LoanAccountLockStayedBusinessEvent` for any loan whose lock was not released (so monitoring can alert) |
+
+The job uses `RunIdIncrementer` so each launch gets a fresh `run.id` — required for Spring Batch's job-instance dedup.
+
+## Stage 2 — Partitioning
+
+`LoanCOBPartitioner` (constructed `@StepScope` so it can read the step execution context) is built with:
+
+```java
+new LoanCOBPartitioner(propertyService, cobBusinessStepService, retrieveIdService, jobOperator, stepExecution,
+        LoanCOBConstant.NUMBER_OF_DAYS_BEHIND);
+```
+
+It:
+
+1. Calls `RetrieveLoanIdService.retrieveAllNonClosedLoansByLastClosedBusinessDateAndMinAndMaxLoanId(...)` to enumerate every loan needing CoB.
+2. Splits the id list into N partitions of `partition-size` ids each (`LOAN_COB_PARTITION_SIZE`, default 100).
+3. Stamps each partition with a `partition` name and an id range.
+
+If no loans need CoB, the partitioner emits an empty set and the job short-circuits.
+
+## Stage 3 — Worker configuration
+
+`fineract-provider/src/main/java/org/apache/fineract/cob/loan/LoanCOBWorkerConfiguration.java`:
+
+```java
+@Configuration
+@Conditional(BatchWorkerCondition.class)
+public class LoanCOBWorkerConfiguration {
+
+    @Bean(name = LoanCOBConstant.LOAN_COB_WORKER_STEP)
+    public Step loanCOBWorkerStep(Flow cobFlow) {
+        return stepBuilderFactory.get("Loan COB worker - Step").inputChannel(inboundRequests).flow(cobFlow).build();
+    }
+
+    @Bean("cobFlow")
+    public Flow flow(Step initialisationStep, Step applyLockStep, Step loanBusinessStep, Step resetContextStep) {
+        return new FlowBuilder<Flow>("cobFlow").start(initialisationStep).next(applyLockStep)
+                .next(loanBusinessStep).next(resetContextStep).build();
+    }
+}
+```
+
+The worker step subscribes to `inboundRequests` (the matching channel of `outboundRequests` on the manager). For each partition message it runs the `cobFlow`:
+
+| Step | Tasklet / chunk | Purpose |
+| --- | --- | --- |
+| `initialisationStep` | `InitialisationTasklet(userRepository)` | Pushes a system AppUser + tenant + business date into `ThreadLocalContextUtil` so domain code sees the same context as an HTTP request |
+| `applyLockStep` | `ApplyLoanLockTasklet` | Persists `m_loan_account_lock` rows for every loan in the partition's id range. Subsequent HTTP writes against those loans are rejected by `LoanCOBApiFilter` until CoB releases the lock |
+| `loanBusinessStep` | Chunk `<Loan, Loan>` with `LoanItemReader` → `LoanItemProcessor` → `LoanItemWriter` | Executes the configured business-step chain per loan |
+| `resetContextStep` | `ResetContextTasklet` | Clears `ThreadLocalContextUtil` so the worker thread can pick the next partition |
+
+### Chunked execution
+
+```java
+SimpleStepBuilder<Loan, Loan> stepBuilder = new StepBuilder("Loan Business - Step:" + partitionName, jobRepository)
+        .<Loan, Loan>chunk(propertyService.getChunkSize(JobName.LOAN_COB.name()), transactionManager)
+        .reader(cobWorkerItemReader())
+        .processor(cobWorkerItemProcessor())
+        .writer(cobWorkerItemWriter())
+        .faultTolerant()
+        .retry(Exception.class)
+        .retryLimit(propertyService.getRetryLimit(LoanCOBConstant.JOB_NAME))
+        .skip(Exception.class)
+        .skipLimit(propertyService.getChunkSize(LoanCOBConstant.JOB_NAME) + 1)
+        .listener(loanItemListener())
+        .transactionManager(transactionManager);
+
+if (propertyService.getThreadPoolMaxPoolSize(LoanCOBConstant.JOB_NAME) == 1) {
+    return new SyncTaskExecutor();
+} else {
+    // ThreadPoolTaskExecutor with cobTaskExecutor settings
+}
+```
+
+`LoanItemReader`, `LoanItemProcessor`, `LoanItemWriter` are the only three classes touching per-loan domain work:
+
+- **Reader**: `LoanItemReader(loanRepository, BeforeStepLockingItemReaderHelper<>(retrieveIdService, loanLockingService))` — paginated read over the partition's id range with safety re-check that the lock is still held.
+- **Processor**: `LoanItemProcessor(cobBusinessStepService, progressiveLoanModelProcessingService)` — runs the configured chain of business steps per loan, in order.
+- **Writer**: `LoanItemWriter(loanLockingService)` — saves loan changes back via `LoanRepository.saveAll(...)` and **releases the lock** for that loan id (so HTTP traffic can resume).
+
+The fault-tolerant settings mean a failed item is logged, skipped, and the rest of the chunk continues — preventing one broken loan from blocking the daily close.
+
+## Stage 4 — Business steps
+
+`COBBusinessStepService` reads the configured chain for the job from `m_batch_business_step_configuration` (table managed via [Business step config API](/api/business-step-config)). Each step is a Spring bean implementing `COBBusinessStep<Loan>`:
+
+```java
+public interface COBBusinessStep<T> {
+    T execute(T input);
+    String getEnumStyledNameOfBusinessStep();
+    Long getOrderingOfBusinessStep();
+}
+```
+
+The default Loan COB chain includes (alphabetical, ordered by `m_batch_business_step_configuration.step_order`):
+
+| Step bean | Purpose |
+| --- | --- |
+| `ApplyChargeToOverdueLoansBusinessStep` | Apply penalty charges to overdue installments per `apply-penalty-to-overdue-loans` |
+| `LoanAccrualActivityPostingBusinessStep` | Compute accruals up to the business date |
+| `LoanAccrualTransactionBusinessStep` | Persist accrual `LoanTransaction` rows for products configured `Add Accrual Transactions` |
+| `LoanInterestRecalculationBusinessStep` | For interest-recalculation products, rebuild the schedule |
+| `LoanDelinquencyClassificationBusinessStep` | Recompute delinquency bucket; emit `LoanDelinquencyRangeChangeBusinessEvent` |
+| `LoanArrearsAgingBusinessStep` | Refresh `m_loan_arrears_aging` |
+| `LoanCheckDueInstallmentsBusinessStep` | Emit `LoanRepaymentDueBusinessEvent` for installments due today (window `days-before-repayment-is-due`) |
+| `LoanCheckOverdueInstallmentsBusinessStep` | Emit `LoanRepaymentOverdueBusinessEvent` for installments overdue >= `days-after-repayment-is-overdue` |
+| `LoanCloseAsObligationsMetBusinessStep` | Close zero-outstanding loans |
+| `LoanAssetExternalisationBusinessStep` | When investor module is enabled, externalise active loans matching the strategy |
+| ... | (and other partner-specific steps registered through the API) |
+
+The list is **per tenant** and **mutable at runtime** via `PUT /jobs/{jobName}/steps`. See [Business steps](/cob/business-steps).
+
+## Stage 5 — Lock lifecycle
+
+```mermaid
+sequenceDiagram
+    participant H as HTTP write
+    participant LCBF as LoanCOBApiFilter
+    participant DB as m_loan_account_lock
+    participant LK as LockingService
+    participant LBS as loanBusinessStep
+    participant W as LoanItemWriter
+
+    LBS->>LK: applyLock(loanIds)
+    LK->>DB: INSERT m_loan_account_lock (loanId, lockOwner=COB)
+    Note over LBS: HTTP traffic for these loans is now blocked
+    H->>LCBF: POST /loans/{id}/transactions
+    LCBF->>DB: SELECT m_loan_account_lock WHERE loan_id=?
+    DB-->>LCBF: row found
+    LCBF-->>H: 423 Locked (or custom payload)
+    LBS->>W: process + write loan
+    W->>LK: releaseLock(loanId)
+    LK->>DB: DELETE m_loan_account_lock WHERE loan_id=?
+    Note over H,LCBF: Next HTTP attempt succeeds
+```
+
+Stuck locks (left over from a crashed worker) are reaped:
+
+- `stayedLockedStep` emits `LoanAccountLockStayedBusinessEvent` per stuck row so monitoring can alert.
+- `fineract.job.stuck-retry-threshold` (default `5`) controls how many job runs a lock can persist before being treated as stuck.
+- The dedicated job **Account allocation rules update** (and others) also relies on this lock infrastructure.
+
+## Stage 6 — Job parameters & configuration
+
+The CoB job reads:
+
+- `businessDate` — defaults to `ThreadLocalContextUtil.getBusinessDate()` (a per-tenant value managed via [Business date API](/api/business-date)).
+- `isCatchUp` — when true, the job runs CoB for **every missed day** between the loan's `last_closed_business_date` and the current business date, in order.
+
+Both are promoted by `ResolveLoanCOBCustomJobParametersTasklet` via `ExecutionContextPromotionListener`:
+
+```java
+listener.setKeys(new String[] { LoanCOBConstant.BUSINESS_DATE_PARAMETER_NAME,
+                                LoanCOBConstant.IS_CATCH_UP_PARAMETER_NAME });
+```
+
+Catch-up behaviour is critical when nodes go down for a day or two; without it, missed days would silently drop.
+
+## Stage 7 — Scheduling
+
+`SchedulerJobRunnerReadService` (and the underlying Quartz scheduler) trigger the job via:
+
+- `m_job` row with `job_key=LOAN_COB_JOB` and a cron expression.
+- Or an API call `POST /jobs/{jobName}` to launch manually.
+- Or `POST /jobs/{jobName}/inline` to run with a custom business date / payload (used by the **inline CoB** flow for back-office testing). The size of the inline-COB body is bounded by `fineract.api.body-item-size-limit.inline-loan-cob` (default `1000`).
+
+The pipeline is gated by:
+
+```properties
+fineract.job.loan-cob-enabled=${FINERACT_JOB_LOAN_COB_ENABLED:true}
+```
+
+## Stage 8 — Partitioning + remote dispatch
+
+The manager and workers are bound by a `DirectChannel`/`QueueChannel` pair (`outboundRequests`/`inboundRequests`). The actual transport is selected by:
+
+```properties
+fineract.remote-job-message-handler.spring-events.enabled=${FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED:true}
+fineract.remote-job-message-handler.jms.enabled=${FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_ENABLED:false}
+fineract.remote-job-message-handler.kafka.enabled=${FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ENABLED:false}
+```
+
+Three modes:
+
+| Mode | Behaviour |
+| --- | --- |
+| **Spring events** (default) | Manager and worker run in the same JVM, channel messages are dispatched in-process. Used in single-node / dev. |
+| **JMS** | `JMS-request-queue` (default queue name) on a broker URL `tcp://127.0.0.1:61616`. Manager publishes partitions, workers subscribe. |
+| **Kafka** | Topic `job-topic` (auto-created when `fineract.remote-job-message-handler.kafka.topic.auto-create=true`), consumer group `fineract-consumer-group-id`. |
+
+When JMS/Kafka modes are on, `fineract.mode.batch-manager-enabled=true` runs only on the manager node and `fineract.mode.batch-worker-enabled=true` runs on workers (any number). The manager polls completion at `LOAN_COB_POLL_INTERVAL` ms (default 500).
+
+## Properties matrix
+
+From `application.properties`:
+
+```properties
+# Partitioned job - LOAN_COB
+fineract.partitioned-job.partitioned-job-properties[0].job-name=LOAN_COB
+fineract.partitioned-job.partitioned-job-properties[0].chunk-size=${LOAN_COB_CHUNK_SIZE:100}
+fineract.partitioned-job.partitioned-job-properties[0].partition-size=${LOAN_COB_PARTITION_SIZE:100}
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-core-pool-size=${LOAN_COB_THREAD_POOL_CORE_POOL_SIZE:5}
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-max-pool-size=${LOAN_COB_THREAD_POOL_MAX_POOL_SIZE:5}
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-queue-capacity=${LOAN_COB_THREAD_POOL_QUEUE_CAPACITY:20}
+fineract.partitioned-job.partitioned-job-properties[0].retry-limit=${LOAN_COB_RETRY_LIMIT:5}
+fineract.partitioned-job.partitioned-job-properties[0].poll-interval=${LOAN_COB_POLL_INTERVAL:500}
+
+# Mode toggles per process
+fineract.mode.batch-worker-enabled=${FINERACT_MODE_BATCH_WORKER_ENABLED:true}
+fineract.mode.batch-manager-enabled=${FINERACT_MODE_BATCH_MANAGER_ENABLED:true}
+
+# Job stuck retry threshold
+fineract.job.stuck-retry-threshold=${FINERACT_JOB_STUCK_RETRY_THRESHOLD:5}
+fineract.job.loan-cob-enabled=${FINERACT_JOB_LOAN_COB_ENABLED:true}
+
+# Inline CoB
+fineract.api.body-item-size-limit.inline-loan-cob=${FINERACT_API_REQUEST_BODY_SIZE_LIMIT_INLINE_COB:1000}
+```
+
+The thread pool is built lazily — if `max-pool-size=1`, `LoanCOBWorkerConfiguration.cobTaskExecutor()` returns a `SyncTaskExecutor` to avoid thread overhead.
+
+## Per-step result + observability
+
+Each business step's outcome is captured via:
+
+- A `COBBusinessStepRunListener` (registered through `COBExecutionListenerRunner`).
+- `BusinessEventNotifierService` notifications — every step that changes state emits a domain event.
+- Spring Batch step execution rows in `BATCH_STEP_EXECUTION` (auto-created by Liquibase changeset `0021_add_spring_batch_db_structure.xml`).
+
+Step state is persisted in `BATCH_JOB_EXECUTION`, `BATCH_STEP_EXECUTION`, `BATCH_JOB_EXECUTION_CONTEXT`, etc. — readable via the [Jobs API](/api/jobs).
+
+## Catch-up + recovery
+
+When a tenant's nodes are offline for several days:
+
+1. The first CoB run with `isCatchUp=true` walks loans where `last_closed_business_date < businessDate`.
+2. Each loan is processed once per missing day, in chronological order, by repeatedly applying the business-step chain.
+3. The final business date for that loan is bumped on each loop.
+
+Recovery scenarios:
+
+- **Worker crash mid-partition**: `m_loan_account_lock` rows remain. Next CoB run reuses them; the writer eventually releases or `stayedLockedStep` flags them stuck.
+- **Step error inside a chunk**: `faultTolerant().skip(Exception.class).skipLimit(...)` skips that loan, records the failure, and continues.
+- **Optimistic-lock during step**: `retry(Exception.class).retryLimit(LOAN_COB_RETRY_LIMIT)` retries the chunk up to the configured limit.
+
+## Related jobs in the same pipeline
+
+| Job | Configuration class | Purpose |
+| --- | --- | --- |
+| LOAN_COB | `LoanCOBManagerConfiguration` + `LoanCOBWorkerConfiguration` | Per-loan business steps |
+| Working capital loan CoB | `WorkingCapitalLoanCOBManagerConfiguration` (`fineract-working-capital-loan`) | Specialised steps for WCL products |
+| Send Asynchronous Events | `SendAsynchronousEventsConfig` | Drains `external_event` outbox to Kafka/JMS (see [`flows/external-event-publishing`](/flows/external-event-publishing)) |
+| Purge External Events | `PurgeExternalEventsConfig` | Deletes `external_event` rows older than configured threshold |
+| Purge Processed Commands | (`m_portfolio_command_source` cleanup) | Deletes finished CommandSource rows older than `purge-processed-commands-older-than-days` |
+| Journal Entry Aggregation | controlled by `fineract.job.journal-entry-aggregation.*` | Aggregates GL entries by submission date once per day, excluding the most recent N days (default 1) |
+
+## Related pages
+
+- [CoB overview](/cob/overview)
+- [Business steps](/cob/business-steps)
+- [Loan COB pipeline](/cob/loan-cob-pipeline)
+- [Savings COB pipeline](/cob/savings-cob-pipeline)
+- [Jobs & scheduler](/infrastructure/jobs-and-scheduler)
+- [External event publishing](/flows/external-event-publishing)
+- [Loan disbursal flow](/flows/loan-disbursal-flow) (lock interaction)
+- [Loan repayment flow](/flows/loan-repayment-flow) (lock interaction)

@@ -1,0 +1,322 @@
+---
+title: "Savings Deposit Flow"
+description: "Trace POST /savingsaccounts/{id}/transactions?command=deposit through SavingsAccountDomainServiceJpa.handleDeposit and the journal entries it posts."
+---
+
+The savings deposit path mirrors the loan repayment path but with one extra layer of complexity: **interest posting**. Whenever a deposit lands, the savings account may need to first close an interest posting period and then apply the new transaction.
+
+This page walks the canonical call:
+
+```
+POST /fineract-provider/api/v1/savingsaccounts/{savingsId}/transactions?command=deposit
+Headers:
+  Fineract-Platform-TenantId: default
+  Authorization: Basic ...
+  Idempotency-Key: ...
+Body: { "transactionDate": "2024-09-15", "transactionAmount": "1000.00", "paymentTypeId": 3, ... }
+```
+
+## Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant J as Jersey
+    participant TR as SavingsAccountTransactionsApiResource
+    participant B as CommandWrapperBuilder
+    participant P as PortfolioCommandSourceWritePlatformServiceImpl
+    participant S as SynchronousCommandProcessingService
+    participant H as DepositSavingsAccountCommandHandler
+    participant WPS as SavingsAccountWritePlatformServiceJpaRepositoryImpl
+    participant V as SavingsAccountTransactionDataValidator
+    participant LA as SavingsAccountAssembler
+    participant PD as PaymentDetailWritePlatformService
+    participant DS as SavingsAccountDomainServiceJpa
+    participant CD as ConfigurationDomainService
+    participant SA as SavingsAccount aggregate
+    participant TR2 as SavingsAccountTransactionRepository
+    participant SR as SavingsAccountRepository
+    participant JE as Journal entry poster (savings)
+    participant E as BusinessEventNotifierService
+    participant DB as Tenant DB
+
+    C->>J: POST /savingsaccounts/{id}/transactions?command=deposit
+    J->>TR: transaction(savingsId, "deposit", json)
+    TR->>B: builder.savingsAccountDeposit(savingsId).withJson(json).build()
+    TR->>P: logCommandSource(wrapper)
+    P->>S: executeCommand(wrapper, command, false)
+    S->>H: handler.processCommand(command)
+    H->>WPS: deposit(savingsId, command)
+    WPS->>V: validate(command)
+    WPS->>LA: assembleFrom(savingsId)
+    WPS->>PD: createAndPersistPaymentDetail(command, changes)
+    WPS->>DS: handleDeposit(account, fmt, txnDate, amount, paymentDetail, false, true, backdatedTxnsAllowedTill)
+    DS->>DS: context.authenticatedUser()
+    DS->>SA: validateForAccountBlock + validateForCreditBlock
+    DS->>CD: isSavingsInterestPostingAtCurrentPeriodEnd()
+    DS->>CD: retrieveFinancialYearBeginningMonth()
+    DS->>CD: retrieveRelaxingDaysConfigForPivotDate()
+    DS->>SA: updateExistingTransactionsDetails / updateTransactionDetailsWithPivotConfig
+    DS->>SA: account.deposit(dto, DEPOSIT, backdated, relaxingDays, refNo)
+    DS->>SA: isBeforeLastPostingPeriod? postInterest : calculateInterestUsing
+    DS->>TR2: saveAndFlush(deposit transaction)
+    DS->>SR: saveAndFlush(account)
+    DS->>JE: postJournalEntries(account, existingIds, isAccountTransfer, backdatedTxnsAllowedTill)
+    DS->>E: notifyPostBusinessEvent(SavingsDepositBusinessEvent)
+    DS-->>WPS: SavingsAccountTransaction
+    WPS-->>H: CommandProcessingResult
+    H-->>S: result
+    S->>DB: UPDATE m_portfolio_command_source -> PROCESSED
+    S-->>C: 200 OK
+```
+
+## Stage 1 — Resource
+
+`fineract-provider/.../portfolio/savings/api/SavingsAccountTransactionsApiResource.java` exposes the `POST /savingsaccounts/{savingsId}/transactions` endpoint. It dispatches by `?command=`:
+
+| `?command=` | Builder |
+| --- | --- |
+| `deposit` | `savingsAccountDeposit(savingsId)` |
+| `withdrawal` | `savingsAccountWithdrawal(savingsId)` |
+| `postInterestAsOn` | `postInterestAsOnSavingsAccountTransaction(savingsId)` |
+| `holdAmount` | `holdAmountOnSavingsAccountTransaction(savingsId)` |
+| `releaseAmount` | `releaseAmountOnSavingsAccountTransaction(savingsId)` |
+| `dividendPayout` | `payoutDividendTransaction(savingsId)` |
+
+The `deposit` action maps to permission `DEPOSIT_SAVINGSACCOUNT`. The resource returns a `CommandProcessingResult` JSON envelope identical in shape to the loan side.
+
+## Stage 2 — Handler
+
+```java
+@Service
+@CommandType(entity = "SAVINGSACCOUNT", action = "DEPOSIT")
+@RequiredArgsConstructor
+public class DepositSavingsAccountCommandHandler implements NewCommandSourceHandler {
+    private final SavingsAccountWritePlatformService writePlatformService;
+
+    @Override @Transactional
+    public CommandProcessingResult processCommand(JsonCommand command) {
+        return writePlatformService.deposit(command.entityId(), command);
+    }
+}
+```
+
+## Stage 3 — Write platform service
+
+`SavingsAccountWritePlatformServiceJpaRepositoryImpl.deposit(savingsId, command)`:
+
+```java
+this.savingsAccountTransactionDataValidator.validate(command);
+final SavingsAccount account = this.savingsAccountAssembler.assembleFrom(savingsId);
+checkClientOrGroupActive(account);
+
+final boolean backdatedTxnsAllowedTill = this.savingsAccountReadPlatformService
+        .isBackdatedTransactionAllowedTill(account.getId());
+final PaymentDetail paymentDetail = this.paymentDetailWritePlatformService.createAndPersistPaymentDetail(command, changes);
+final DateTimeFormatter fmt = DateTimeFormatter.ofPattern(command.dateFormat()).withLocale(command.extractLocale());
+final LocalDate transactionDate = command.localDateValueOfParameterNamed("transactionDate");
+final BigDecimal transactionAmount = command.bigDecimalValueOfParameterNamed("transactionAmount");
+
+final SavingsAccountTransaction deposit = this.savingsAccountDomainService.handleDeposit(account, fmt,
+        transactionDate, transactionAmount, paymentDetail, false /*isAccountTransfer*/, true /*isRegularTransaction*/,
+        backdatedTxnsAllowedTill);
+```
+
+## Stage 4 — `SavingsAccountDomainServiceJpa.handleDeposit`
+
+`fineract-provider/.../portfolio/savings/domain/SavingsAccountDomainServiceJpa.java`:
+
+```java
+@Transactional
+@Override
+public SavingsAccountTransaction handleDeposit(final SavingsAccount account, final DateTimeFormatter fmt,
+        final LocalDate transactionDate, final BigDecimal transactionAmount, final PaymentDetail paymentDetail,
+        final boolean isAccountTransfer, final boolean isRegularTransaction, final boolean backdatedTxnsAllowedTill) {
+    final SavingsAccountTransactionType savingsAccountTransactionType = SavingsAccountTransactionType.DEPOSIT;
+    return handleDeposit(account, fmt, transactionDate, transactionAmount, paymentDetail, isAccountTransfer,
+            isRegularTransaction, savingsAccountTransactionType, backdatedTxnsAllowedTill);
+}
+
+private SavingsAccountTransaction handleDeposit(final SavingsAccount account, final DateTimeFormatter fmt,
+        final LocalDate transactionDate, final BigDecimal transactionAmount, final PaymentDetail paymentDetail,
+        final boolean isAccountTransfer, final boolean isRegularTransaction,
+        final SavingsAccountTransactionType savingsAccountTransactionType, final boolean backdatedTxnsAllowedTill) {
+    context.authenticatedUser();
+    account.validateForAccountBlock();
+    account.validateForCreditBlock();
+
+    // Global configurations
+    final boolean isSavingsInterestPostingAtCurrentPeriodEnd =
+        this.configurationDomainService.isSavingsInterestPostingAtCurrentPeriodEnd();
+    final Integer financialYearBeginningMonth = this.configurationDomainService.retrieveFinancialYearBeginningMonth();
+    final Long relaxingDaysConfigForPivotDate = this.configurationDomainService.retrieveRelaxingDaysConfigForPivotDate();
+    if (isRegularTransaction && !account.allowDeposit()) {
+        throw new DepositAccountTransactionNotAllowedException(account.getId(), "deposit", account.depositAccountType());
+    }
+
+    boolean isInterestTransfer = false;
+    final Set<Long> existingTransactionIds = new HashSet<>();
+    final Set<Long> existingReversedTransactionIds = new HashSet<>();
+
+    if (backdatedTxnsAllowedTill) {
+        updateTransactionDetailsWithPivotConfig(account, existingTransactionIds, existingReversedTransactionIds);
+    } else {
+        updateExistingTransactionsDetails(account, existingTransactionIds, existingReversedTransactionIds);
+    }
+
+    Integer accountType = null;
+    final SavingsAccountTransactionDTO transactionDTO = new SavingsAccountTransactionDTO(fmt, transactionDate,
+            transactionAmount, paymentDetail, null, accountType);
+    UUID refNo = UUID.randomUUID();
+    final SavingsAccountTransaction deposit = account.deposit(transactionDTO, savingsAccountTransactionType,
+            backdatedTxnsAllowedTill, relaxingDaysConfigForPivotDate, refNo.toString());
+    final LocalDate postInterestOnDate = null;
+    final MathContext mc = MathContext.DECIMAL64;
+
+    final LocalDate today = DateUtils.getBusinessLocalDate();
+    boolean postReversals = this.configurationDomainService.isReversalTransactionAllowed();
+    if (account.isBeforeLastPostingPeriod(transactionDate, backdatedTxnsAllowedTill)) {
+        account.postInterest(mc, today, isInterestTransfer, isSavingsInterestPostingAtCurrentPeriodEnd,
+                financialYearBeginningMonth, postInterestOnDate, backdatedTxnsAllowedTill, postReversals);
+    } else {
+        account.calculateInterestUsing(mc, today, isInterestTransfer, isSavingsInterestPostingAtCurrentPeriodEnd,
+                financialYearBeginningMonth, postInterestOnDate, backdatedTxnsAllowedTill, postReversals);
+    }
+
+    saveTransactionToGenerateTransactionId(deposit);
+
+    if (backdatedTxnsAllowedTill) {
+        saveUpdatedTransactionsOfSavingsAccount(account.getSavingsAccountTransactionsWithPivotConfig());
+    }
+
+    this.savingsAccountRepository.saveAndFlush(account);
+
+    postJournalEntries(account, existingTransactionIds, existingReversedTransactionIds, isAccountTransfer,
+            backdatedTxnsAllowedTill);
+    businessEventNotifierService.notifyPostBusinessEvent(new SavingsDepositBusinessEvent(deposit));
+    return deposit;
+}
+```
+
+## What gets persisted
+
+In one transaction:
+
+1. **`m_payment_detail`** — payment method.
+2. **`m_savings_account_transaction`** — type `1` (DEPOSIT), with `amount`, `running_balance_derived`, `is_reversed=false`, `ref_no` (UUID v4), `created_date`, `submitted_on_date`.
+3. **`m_savings_account`** — `account_balance_derived`, `total_deposits_derived`, `last_interest_calculation_date` updated.
+4. **`m_savings_account_transaction`** — interest posting transactions (type `4` INTEREST_POSTING) inserted by `account.postInterest(...)` when the deposit lands in a new posting period.
+5. **`m_savings_account_transaction_charge`** / **`m_savings_account_charge`** — any deposit-time charges applied.
+6. **`acc_gl_journal_entry`** — see below.
+7. **`m_portfolio_command_source`** — finalised by the command bus.
+
+## Backdated transactions
+
+The `backdatedTxnsAllowedTill` flag depends on global config `allow-backdated-transaction-before-interest-posting`. When enabled:
+
+- The service walks transactions with the pivot config (`updateTransactionDetailsWithPivotConfig`).
+- New backdated transactions are inserted between existing ones and the chain of `running_balance_derived` values is re-stitched.
+- `saveUpdatedTransactionsOfSavingsAccount(...)` writes the corrected balances back.
+
+When disabled, the deposit is rejected unless its `transactionDate` ≥ the last interest posting date plus the `allow-backdated-transaction-before-interest-posting-date-for-days` relaxing window.
+
+## Interest posting
+
+`account.isBeforeLastPostingPeriod(transactionDate, backdatedTxnsAllowedTill)` chooses between:
+
+- `postInterest(...)` — closes the previous interest period, inserts an `INTEREST_POSTING` transaction, and accrues fresh interest.
+- `calculateInterestUsing(...)` — recomputes the running interest accrual without posting.
+
+Both honour:
+
+- `isSavingsInterestPostingAtCurrentPeriodEnd` (global config) — controls whether posting hits the current period or the prior period.
+- `financialYearBeginningMonth` (global config) — defines posting period boundaries.
+- `isReversalTransactionAllowed` — when on, the posting can also produce reversal lines for previously over-posted interest.
+
+For **interest recalculation** of fixed-deposit / recurring-deposit accounts, the same code paths apply with different `SavingsAccountTransactionType` (`DIVIDEND_PAYOUT`, `WITHHOLD_TAX`, etc.).
+
+## Journal entries
+
+`postJournalEntries(account, existingTransactionIds, existingReversedTransactionIds, isAccountTransfer, backdatedTxnsAllowedTill)`:
+
+- Compares `findExistingTransactionIds()` / `findExistingReversedTransactionIds()` snapshots vs the current state to discover **newly created or newly reversed** transactions.
+- Reads `acc_product_mapping` for the product to find the configured GL accounts.
+
+| Component | Debit | Credit |
+| --- | --- | --- |
+| Deposit (DEPOSIT) | Savings Reference (asset, e.g. Cash/Bank) | Savings Control (liability) |
+| Interest Posting (INTEREST_POSTING) | Interest on Savings (expense) | Savings Control (liability) |
+| Withholding Tax (WITHHOLD_TAX) | Savings Control | Withholding Tax Payable |
+| Charge applied (PAY_CHARGE) | Savings Control | Income from Fees / Penalties |
+| Reversal | mirror entries | mirror entries |
+
+The journal entries are tagged `entity_type=SAVING`, `entity_id=savingsId`, `transaction_id=savingsTxnId`, `manual_entry=false`.
+
+When `isAccountTransfer=true` (the deposit was funded by a withdrawal from another account or a loan disbursal to savings), the journal entries omit the "Cash" side because the counter-side is posted by the source-account flow.
+
+## Business events emitted
+
+- **Post**: `SavingsDepositBusinessEvent(deposit)` — fires last, after persistence + JE posting.
+- The path-related parent events (`SavingsAccountActivateBusinessEvent`, etc.) come from their own handlers.
+
+If interest posting fires, `SavingsPostInterestBusinessEvent` is emitted by `account.postInterest(...)` as part of the same transaction.
+
+## Account blocking
+
+`account.validateForAccountBlock()` and `account.validateForCreditBlock()` reject the deposit if:
+
+- `m_savings_account.sub_status_enum` is set to `BLOCK` or `BLOCK_CREDIT`.
+- An active `m_savings_account_dormancy_tracker` row marks the account dormant past the dormancy threshold.
+
+The respective exceptions (`SavingsAccountBlockedException`, `SavingsAccountCreditsBlockedException`) translate to HTTP 403.
+
+## Hold amount interplay
+
+If a `holdAmount` transaction exists, the available balance for withdrawal is the running balance minus the held total. Deposits do not interact with holds, but the lien (`lienAllowed`) feature treats negative balances within the hold as legitimate.
+
+## Force-withdrawal sibling flow
+
+Global config `allow-force-withdrawal-on-savings-account` and `force-withdrawal-on-savings-account-limit` allow the **withdrawal** flow to push the balance negative. Deposits don't trigger this path but the resulting negative balance can be paid down by future deposits.
+
+## CommandProcessingResult
+
+```json
+{
+  "officeId": 1,
+  "clientId": 42,
+  "savingsId": 56,
+  "resourceId": 12345,     // SavingsAccountTransaction id
+  "changes": {
+    "transactionDate": "15 September 2024",
+    "transactionAmount": "1000.00",
+    "locale": "en",
+    "dateFormat": "dd MMMM yyyy"
+  }
+}
+```
+
+## Idempotency
+
+Same mechanism as loans: the resolved `Idempotency-Key` is stored on `m_portfolio_command_source`. A retry returns the previously stored response and never re-posts the deposit or its journal entries.
+
+## Failure scenarios
+
+| Error | Cause |
+| --- | --- |
+| `SavingsAccountNotFoundException` (404) | Wrong `savingsId` or wrong tenant |
+| `DepositAccountTransactionNotAllowedException` | `account.allowDeposit()` returns false (status closed/inactive) |
+| `SavingsAccountBlockedException` | Account is fully blocked |
+| `SavingsAccountCreditsBlockedException` | Credits blocked (deposits, transfers in) |
+| `SavingsAccountTransactionBeforeAccountActivationException` | Transaction date before activation date |
+| `InsufficientAccountBalanceException` (counter-flow) | If account-transfer source has no balance |
+| Optimistic-lock retry | Two threads writing same savings; resilience4j retries via `commandSavingsAccountDeposit` config |
+
+## Related pages
+
+- [Savings overview](/savings/overview)
+- [Loan disbursal flow](/flows/loan-disbursal-flow)
+- [Journal entries](/accounting/journal-entries)
+- [Global configuration flags](/config/global-configuration-flags) — especially `allow-backdated-transaction-before-interest-posting`, `savings-interest-posting-current-period-end`
+- [Command execution](/flows/command-execution)
+- [External event publishing](/flows/external-event-publishing)

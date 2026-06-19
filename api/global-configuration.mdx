@@ -1,0 +1,106 @@
+---
+title: "Global Configuration — tenant-wide enable/disable toggles"
+sidebarTitle: "Global Configuration"
+description: "List and update tenant-wide global configuration toggles (maker-checker, holiday rules, JLG meetings, financial year) by id or by name."
+---
+
+`/v1/configurations` is the **tenant-wide settings registry** — a key/value table whose rows toggle platform-level behaviour such as maker-checker, repayment rescheduling on holidays, JLG meeting mandates, and the financial-year start month. Each row is a `GlobalConfigurationPropertyData` with `id`, `name`, `value`, optional `dateValue`, `stringValue` and `enabled` columns. The same configuration can be addressed by numeric `configId` or by string `name`. Survey-related configuration lives in the same table but is exposed with `?survey=true` on the list endpoint.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as /v1/configurations
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    Admin->>API: GET /v1/configurations
+    API-->>Admin: { globalConfiguration: [...] }
+    Admin->>API: PUT /v1/configurations/name/maker-checker { enabled:true }
+    API->>Cmd: updateGlobalConfiguration(id)
+    Cmd-->>API: CommandProcessingResult
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/configuration/api/GlobalConfigurationApiResource.java` | `fineract-provider` |
+| Permission resource name: `CONFIGURATION` | |
+
+## Known configuration keys
+
+| Name | Default | Description |
+|------|---------|-------------|
+| `maker-checker` | `false` | Maker-checker workflow on/off. |
+| `reschedule-future-repayments` | `false` | Reschedule repayments that fall on a non-working day. |
+| `allow-transactions-on-non-workingday` | `false` | Allow transactions on non-working days. |
+| `reschedule-repayments-on-holidays` | `false` | Reschedule repayments that fall on holidays. |
+| `allow-transactions-on-holiday` | `false` | Allow transactions on holidays. |
+| `savings-interest-posting-current-period-end` | `false` (DB-set) | If `true`, post interest on last date of current period instead of first date of next period. |
+| `financial-year-beginning-month` | `1` (DB-set) | Allowed values 1–12. |
+| `meetings-mandatory-for-jlg-loans` | `false` | Enforce JLG loans follow group/center meeting schedule. |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/configurations` | Retrieve Global Configuration | `READ_CONFIGURATION` | `?survey=true` for survey-related entries. |
+| GET | `/v1/configurations/{configId}` | Retrieve Global Configuration (`retrieveOneGlobalConfiguration`) | `READ_CONFIGURATION` | |
+| GET | `/v1/configurations/name/{name}` | Retrieve Global Configuration by name | `READ_CONFIGURATION` | |
+| PUT | `/v1/configurations/{configId}` | Update Global Configuration (`updateGlobalConfiguration`) | `UPDATE_CONFIGURATION` | |
+| PUT | `/v1/configurations/name/{configName}` | Update Global Configuration by name | `UPDATE_CONFIGURATION` | Resolves name → id internally. |
+
+### GET /v1/configurations
+
+```json
+{
+  "globalConfiguration": [
+    { "id": 1, "name": "maker-checker", "value": null, "enabled": false, "trapDoor": false },
+    { "id": 4, "name": "reschedule-future-repayments", "value": null, "enabled": true, "trapDoor": false },
+    { "id": 9, "name": "financial-year-beginning-month", "value": 1, "enabled": true, "trapDoor": true }
+  ]
+}
+```
+
+A `trapDoor: true` row may only be set; once enabled it cannot be turned off — used for configurations like `financial-year-beginning-month` that change interest accrual.
+
+### GET /v1/configurations/name/enable-address
+
+```json
+{ "id": 27, "name": "enable-address", "value": null, "enabled": false, "trapDoor": false }
+```
+
+### PUT /v1/configurations/{configId}
+
+```json
+{ "enabled": true }
+```
+
+For typed configurations:
+
+```json
+{ "enabled": true, "value": 1 }
+```
+
+Response:
+
+```json
+{ "resourceId": 1, "changes": { "enabled": true } }
+```
+
+### PUT /v1/configurations/name/maker-checker
+
+Same body as above; the platform resolves the id from the name first.
+
+## Errors
+
+- **400** — attempt to toggle a `trapDoor` configuration back to false.
+- **403** — `READ_CONFIGURATION` / `UPDATE_CONFIGURATION` missing.
+- **404** — unknown id / name.
+
+## Related
+
+- [Working days](/api/working-days) — `reschedule-future-repayments` interacts here.
+- [Holidays](/api/holidays) — `reschedule-repayments-on-holidays` toggle.
+- [External services configuration](/api/external-services-config) — separate, per-service.
+- [`GlobalConfigurationData`](/models/global-configuration)

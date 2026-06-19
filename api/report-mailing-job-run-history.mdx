@@ -1,0 +1,75 @@
+---
+title: "Report Mailing Job Run History — per-execution audit trail"
+sidebarTitle: "Mailing Job History"
+description: "Page through the per-execution history of a scheduled report mailing job, including run status, run time and any error message."
+---
+
+`/v1/reportmailingjobrunhistory` is a **read-only paged listing** of execution rows written by the scheduler each time a [Report Mailing Job](/api/report-mailing-jobs) fires. One row per scheduler tick records the start/end times, the resolved recipient list, the file format produced, the email message, and — when delivery failed — the error log written by the SMTP client. Use this endpoint from an ops dashboard or a scheduled audit task to spot failures (typically SMTP timeouts or malformed `stretchyReportParamMap` values) without trawling logs.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Ops
+    participant API as /v1/reportmailingjobrunhistory
+    participant Read as ReportMailingJobRunHistoryReadPlatformService
+    Ops->>API: GET ?reportMailingJobId=1&limit=10
+    API->>Read: retrieveRunHistoryByJobId(1, SearchParameters)
+    Read-->>API: Page<ReportMailingJobRunHistoryData>
+    API-->>Ops: 200 OK
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/reportmailingjob/api/ReportMailingJobRunHistoryApiResource.java` | `fineract-provider` |
+| `ReportMailingJobConstants.REPORT_MAILING_JOB_RUN_HISTORY_RESOURCE_NAME = "reportmailingjobrunhistory"` | same package |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/reportmailingjobrunhistory` | List Report Mailing Job History (`retrieveAllReportMailingJobRunHistory`) | `READ_REPORTMAILINGJOB` | Filter by `reportMailingJobId`; paged. `orderBy`/`sortOrder` SQL-validated. |
+
+### Query parameters
+
+| Name | Type | Notes |
+|------|------|-------|
+| `reportMailingJobId` | `Long` | Required to filter by job. |
+| `offset` | `Integer` | Page offset. |
+| `limit` | `Integer` | Page size. |
+| `orderBy` | `String` | SQL column — validated, no quoting allowed. |
+| `sortOrder` | `String` | `ASC` / `DESC` — validated. |
+
+### GET /v1/reportmailingjobrunhistory?reportMailingJobId=1&limit=10
+
+```json
+{
+  "totalFilteredRecords": 1,
+  "pageItems": [
+    {
+      "id": 101,
+      "reportMailingJobId": 1,
+      "startDateTime": "2024-01-15T07:00:00",
+      "endDateTime": "2024-01-15T07:00:08",
+      "status": "success",
+      "errorMessage": null,
+      "errorLog": null
+    }
+  ]
+}
+```
+
+A failed run keeps `status` as `error` and exposes the SMTP / report-generation stack trace in `errorLog`.
+
+## Errors
+
+- **400** — `orderBy` or `sortOrder` rejected by `SqlValidator`.
+- **403** — `READ_REPORTMAILINGJOB` missing.
+
+## Related
+
+- [Report Mailing Jobs](/api/report-mailing-jobs) — the parent schedules.
+- [External services configuration](/api/external-services-config) — SMTP config governing delivery.
+- [`ReportMailingJobRunHistoryData`](/models/report-mailing-job-run-history)

@@ -1,0 +1,335 @@
+---
+title: "Teller and Cashier"
+description: "The Teller, Cashier and CashierTransaction entities, the three REST resources that drive them, and the allocate/settle cash-management workflow."
+---
+
+A **teller** is a named cash desk that belongs to an office and has a pair of GL accounts. A **cashier** is a staff member assigned to that teller for a date range and a daily time window. **Cashier transactions** are the four cash-flow events — Allocate, Settle, Cash In, Cash Out — that move money between the teller's till, the cashier's drawer, and the customer.
+
+This page walks through the data model, the REST surface (`TellerApiResource`, `CashierApiResource`, `TellerJournalApiResource`) and the command-handler wiring.
+
+## Data model
+
+### `Teller`
+
+```java
+// org.apache.fineract.organisation.teller.domain.Teller
+@Entity
+@Table(name = "m_tellers", uniqueConstraints = {
+        @UniqueConstraint(name = "ux_tellers_name", columnNames = { "name" }) })
+public class Teller extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "office_id", nullable = false)
+    private Office office;
+
+    @ManyToOne(fetch = FetchType.EAGER)
+    @JoinColumn(name = "debit_account_id", nullable = true)
+    private GLAccount debitAccount;
+
+    @ManyToOne(fetch = FetchType.EAGER)
+    @JoinColumn(name = "credit_account_id", nullable = true)
+    private GLAccount creditAccount;
+
+    @Column(name = "name", nullable = false, length = 100)   private String name;
+    @Column(name = "description", length = 500)             private String description;
+    @Column(name = "valid_from")                            private LocalDate startDate;
+    @Column(name = "valid_to")                              private LocalDate endDate;
+    @Column(name = "state", nullable = false)               private Integer status;
+
+    @OneToMany(mappedBy = "teller", fetch = FetchType.LAZY)
+    private Set<Cashier> cashiers;
+}
+```
+
+| Column | Meaning |
+| --- | --- |
+| `name` | Globally unique teller name (across all offices). |
+| `office_id` | Branch the teller belongs to — also constrains who can see it via the office hierarchy. |
+| `debit_account_id` / `credit_account_id` | The GL pair posted to by cash management. |
+| `valid_from` / `valid_to` | Window during which the teller is legitimate. |
+| `state` | Status enum (see below). |
+
+#### `TellerStatus`
+
+`Teller.state` is an integer encoded via the `TellerStatus` enum — note the gaps between values, kept for forward compatibility:
+
+```java
+public enum TellerStatus {
+    INVALID(0,   "tellerStatusType.invalid"),
+    PENDING(100, "tellerStatusType.pending"),
+    ACTIVE(300,  "tellerStatusType.active"),
+    INACTIVE(400,"tellerStatusType.inactive"),
+    CLOSED(600,  "tellerStatusType.closed");
+}
+```
+
+`PENDING` is the initial state when a teller is created but not yet usable. `ACTIVE` is the only state in which cashiers can be assigned or transactions posted. `INACTIVE` is reserved for a temporarily disabled till; `CLOSED` is terminal.
+
+### `Cashier`
+
+```java
+// org.apache.fineract.organisation.teller.domain.Cashier
+@Entity
+@Table(name = "m_cashiers", uniqueConstraints = {
+        @UniqueConstraint(name = "ux_cashiers_staff_teller",
+                          columnNames = { "staff_id", "teller_id" }) })
+public class Cashier extends AbstractPersistableCustom<Long> {
+
+    @Transient                                      private Office office;
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "staff_id", nullable = false)  private Staff staff;
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "teller_id", nullable = false) private Teller teller;
+
+    @Column(name = "description", length = 500) private String description;
+    @Column(name = "start_date", nullable = false) private LocalDate startDate;
+    @Column(name = "end_date",   nullable = false) private LocalDate endDate;
+    @Column(name = "full_day")                     private Boolean   isFullDay;
+    @Column(name = "start_time", length = 10)      private String    startTime;
+    @Column(name = "end_time",   length = 10)      private String    endTime;
+}
+```
+
+The unique constraint `(staff_id, teller_id)` means **a given staff member can be assigned to a given teller only once** — to re-assign, the existing row must first be deleted. The date range and the optional `start_time`/`end_time` together define the shift; if `isFullDay = true` the times are ignored.
+
+`office` is `@Transient` — it's not persisted because it's reachable via `teller.office`, but the entity carries it as a convenience field set up during loading.
+
+### `CashierTransaction`
+
+```java
+// org.apache.fineract.organisation.teller.domain.CashierTransaction
+@Entity
+@Table(name = "m_cashier_transactions")
+public class CashierTransaction extends AbstractPersistableCustom<Long> {
+
+    @Transient                                       private Office office;
+    @Transient                                       private Teller teller;
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "cashier_id", nullable = false) private Cashier cashier;
+
+    @Column(name = "txn_type",   nullable = false) private Integer    txnType;
+    @Column(name = "txn_date",   nullable = false) private LocalDate  txnDate;
+    @Column(name = "txn_amount", scale = 6, precision = 19,
+            nullable = false)                      private BigDecimal txnAmount;
+    @Column(name = "txn_note")                     private String     txnNote;
+    @Column(name = "entity_type")                  private String     entityType;
+    @Column(name = "entity_id")                    private Long       entityId;
+    @Column(name = "created_date", nullable = false)
+    private LocalDateTime createdDate = DateUtils.getLocalDateTimeOfSystem();
+    @Column(name = "currency_code")                private String     currencyCode;
+}
+```
+
+`txnType` is one of the four `CashierTxnType` constants:
+
+```java
+public static final CashierTxnType ALLOCATE         = new CashierTxnType(101, "Allocate Cash");
+public static final CashierTxnType SETTLE           = new CashierTxnType(102, "Settle Cash");
+public static final CashierTxnType INWARD_CASH_TXN  = new CashierTxnType(103, "Cash In");
+public static final CashierTxnType OUTWARD_CASH_TXN = new CashierTxnType(104, "Cash Out");
+```
+
+`entityType` + `entityId` are an optional back-pointer to a portfolio transaction (a savings deposit, a loan repayment) — they let the cashier journal reconcile against the underlying portfolio movement. `currency_code` lets a single cashier handle multiple currencies.
+
+### `TellerTransaction` (lightweight customer transaction)
+
+```java
+@Entity
+@Table(name = "m_teller_transactions")
+public class TellerTransaction extends AbstractPersistableCustom<Long> {
+    @ManyToOne  @JoinColumn(name = "office_id",   nullable = false)  private Office  office;
+    @ManyToOne  @JoinColumn(name = "teller_id",   nullable = false)  private Teller  teller;
+    @ManyToOne  @JoinColumn(name = "cashier_id",  nullable = false)  private Cashier cashier;
+    @ManyToOne  @JoinColumn(name = "client_id",   nullable = false)  private Client  client;
+    @Column(name = "type",         nullable = false)  private Integer   type;
+    @Column(name = "amount",       nullable = false)  private Double    amount;
+    @Column(name = "posting_date", nullable = false)  private LocalDate postingDate;
+}
+```
+
+A single customer-facing receipt at a teller. The handler is `CreateTellerTransactionCommandHandler`; the row is created by `TellerTransactionWritePlatformService`.
+
+### The daily journal — derived, not stored
+
+There is no `m_teller_journal` table. `TellerJournalData` is computed by `TellerManagementReadPlatformService` by aggregating `m_cashier_transactions` rows for a `(officeId, tellerId, cashierId, day)` tuple:
+
+```java
+public final class TellerJournalData implements Serializable {
+    private Long officeId;
+    private Long tellerId;
+    private LocalDate day;
+    private Double openingBalance;
+    private Double settledBalance;
+    private Double closingBalance;
+    private Double sumReceipts;
+    private Double sumPayments;
+    // ...
+}
+```
+
+The empty `TellerJournal.java` class in `domain/` is a deliberate placeholder — the journal *is* the query result.
+
+## REST resources
+
+### `TellerApiResource` — `/v1/tellers`
+
+The largest of the three, hosting CRUD for tellers and nested CRUD for cashiers and transactions.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET`    | `/v1/tellers?officeId={id}`                          | List tellers (optionally per office). |
+| `GET`    | `/v1/tellers/{tellerId}`                             | Read one teller. |
+| `POST`   | `/v1/tellers`                                        | Create a teller. Mandatory: `name`, `officeId`, `description`, `startDate`, `status`. |
+| `PUT`    | `/v1/tellers/{tellerId}`                             | Update a teller (`UpdateTellerCommandHandler`). |
+| `DELETE` | `/v1/tellers/{tellerId}`                             | Delete (`DeleteTellerCommandHandler`). |
+| `GET`    | `/v1/tellers/{tellerId}/cashiers?fromdate=&todate=`  | List cashiers for a teller in a date range — wrapped in `CashiersForTeller`. |
+| `GET`    | `/v1/tellers/{tellerId}/cashiers/{cashierId}`        | Read one cashier. |
+| `GET`    | `/v1/tellers/{tellerId}/cashiers/template`           | Template — list of staff available to be assigned. |
+| `POST`   | `/v1/tellers/{tellerId}/cashiers`                    | Create a cashier (`AllocateCashierToTellerCommandHandler`). |
+| `PUT`    | `/v1/tellers/{tellerId}/cashiers/{cashierId}`        | Update (`UpdateCashierAllocationCommandHandler`). |
+| `DELETE` | `/v1/tellers/{tellerId}/cashiers/{cashierId}`        | Delete (`DeleteCashierAllocationCommandHandler`). |
+| `POST`   | `/v1/tellers/{tellerId}/cashiers/{cashierId}/allocate` | Allocate cash from the till to the drawer (`AllocateCashToCashierCommandHandler`). |
+| `POST`   | `/v1/tellers/{tellerId}/cashiers/{cashierId}/settle`   | Settle cash from the drawer back to the till (`SettleCashFromCashierCommandHandler`). |
+| `GET`    | `/v1/tellers/{tellerId}/cashiers/{cashierId}/transactions` | Paged list of cashier transactions. |
+| `GET`    | `/v1/tellers/{tellerId}/cashiers/{cashierId}/summaryandtransactions` | Paged list + summary totals by `CashierTxnType`. |
+| `GET`    | `/v1/tellers/{tellerId}/cashiers/{cashierId}/transactions/template` | Template for creating a manual transaction. |
+| `GET`    | `/v1/tellers/{tellerId}/transactions`                | `TellerTransaction` rows for a teller. |
+| `GET`    | `/v1/tellers/{tellerId}/transactions/{transactionId}`| One `TellerTransaction`. |
+| `GET`    | `/v1/tellers/{tellerId}/journals`                    | Daily `TellerJournalData` for a teller in a date range. |
+
+The resource is a thin shell over two collaborators — see the class declaration:
+
+```java
+@Path("/v1/tellers")
+@Component
+@Tag(name = "Teller Cash Management",
+     description = "Teller cash management which will allow an organization to manage their cash transactions ...")
+@RequiredArgsConstructor
+public class TellerApiResource {
+    private final TellerManagementReadPlatformService readPlatformService;
+    private final PortfolioCommandSourceWritePlatformService commandWritePlatformService;
+    private final DefaultToApiJsonSerializer<String> apiJsonSerializer;
+    // ...
+}
+```
+
+All mutating endpoints build a `CommandWrapper` and post it via `commandWritePlatformService.logCommandSource(...)` — that's the same `CommandSource` queue described in [Command Processing](/command/dispatching-and-handlers), so every teller / cashier action is **audited and replayable** by the Maker–Checker pipeline.
+
+### `CashierApiResource` — `/v1/cashiers`
+
+A small read-side helper. It's used by the UI to fetch the list of *currently active* cashiers across all tellers for a given office and date range, without having to enumerate tellers first.
+
+```java
+@Path("/v1/cashiers")
+@Component
+@RequiredArgsConstructor
+public class CashierApiResource {
+    @GET
+    // returns CashierData for active cashiers
+}
+```
+
+### `TellerJournalApiResource` — `/v1/cashiersjournal`
+
+Pure read-only roll-up. Given an office, a teller, a cashier and a date range, it returns the per-day `TellerJournalData` summary:
+
+```java
+@Path("/v1/cashiersjournal")
+@Component
+@Tag(name = "Cashier Journals", description = "")
+@RequiredArgsConstructor
+public class TellerJournalApiResource {
+
+    private final TellerManagementReadPlatformService readPlatformService;
+
+    @GET
+    @Produces(MediaType.APPLICATION_JSON)
+    @Operation(summary = "List Cashier Journals", operationId = "retrieveAllCashierJournals")
+    public Collection<TellerJournalData> getJournalData(
+            @QueryParam("officeId")  final Long officeId,
+            @QueryParam("tellerId")  final Long tellerId,
+            @QueryParam("cashierId") final Long cashierId,
+            @QueryParam("dateRange") final String dateRange) {
+        final DateRange dateRangeHolder = DateRange.fromString(dateRange);
+        return readPlatformService.getJournals(officeId, tellerId, cashierId,
+                dateRangeHolder.getStartDate(), dateRangeHolder.getEndDate());
+    }
+}
+```
+
+Note the `dateRange` parameter — it's a single string like `2024-01-01..2024-01-31`, parsed by `DateRange.fromString`. That helper lives in `organisation/teller/util/DateRange.java`.
+
+## Commands and handlers
+
+`fineract-branch` follows the standard Fineract pattern: each mutating REST action turns into a `CommandWrapper`, lands in `m_portfolio_command_source`, and is dispatched to a handler annotated with `@CommandType`. The handlers under `teller/handler` are:
+
+| Handler | Trigger | Service |
+| --- | --- | --- |
+| `CreateTellerCommandHandler`            | `POST /v1/tellers`                                       | `TellerWritePlatformService.createTeller` |
+| `UpdateTellerCommandHandler`            | `PUT /v1/tellers/{id}`                                   | `TellerWritePlatformService.modifyTeller` |
+| `DeleteTellerCommandHandler`            | `DELETE /v1/tellers/{id}`                                | `TellerWritePlatformService.deleteTeller` |
+| `AllocateCashierToTellerCommandHandler` | `POST /v1/tellers/{id}/cashiers`                         | `CashierWritePlatformService.createCashier` |
+| `ModifyCashierCommandHandler`           | `PUT /v1/tellers/{id}/cashiers/{cid}` (cashier metadata) | `CashierWritePlatformService.modifyCashier` |
+| `UpdateCashierAllocationCommandHandler` | `PUT /v1/tellers/{id}/cashiers/{cid}` (allocation dates) | `CashierWritePlatformService.updateCashierAllocation` |
+| `DeleteCashierAllocationCommandHandler` | `DELETE /v1/tellers/{id}/cashiers/{cid}`                 | `CashierWritePlatformService.deleteCashierAllocation` |
+| `AllocateCashToCashierCommandHandler`   | `POST .../allocate`                                      | `CashierWritePlatformService.allocateCashToCashier` |
+| `SettleCashFromCashierCommandHandler`   | `POST .../settle`                                        | `CashierWritePlatformService.settleCashFromCashier` |
+| `CreateTellerTransactionCommandHandler` | `POST .../transactions`                                  | `TellerTransactionWritePlatformService.createTellerTransaction` |
+
+See [Command Processing → Dispatching and handlers](/command/dispatching-and-handlers) for how `@CommandType` plugs into the command bus.
+
+## Cash management lifecycle
+
+```mermaid
+sequenceDiagram
+  participant Admin as Branch Manager
+  participant T as Teller (till)
+  participant C as Cashier (drawer)
+  participant Cust as Customer
+
+  Admin->>T: POST /v1/tellers  (create till, status=ACTIVE)
+  Admin->>C: POST /v1/tellers/{t}/cashiers  (assign staff, shift)
+
+  Note over T,C: Start of day
+  Admin->>C: POST .../allocate  (txnType=101, ALLOCATE)
+  Note right of C: CashierTransaction row<br/>and a journal entry pair
+
+  loop During shift
+    C->>Cust: cash out (txnType=104, OUTWARD_CASH_TXN)
+    Cust->>C: cash in  (txnType=103, INWARD_CASH_TXN)
+  end
+
+  Note over T,C: End of day
+  Admin->>C: POST .../settle  (txnType=102, SETTLE)
+  Note right of C: Daily journal computed<br/>by aggregating txns
+```
+
+A few subtleties worth knowing:
+
+- **GL impact is owned by the write-platform service, not the entity.** `Teller` only *holds references* to the debit/credit GL accounts. The decision to post `JournalEntry` rows lives in `CashierWritePlatformService` (for allocate/settle) and `TellerTransactionWritePlatformService` (for customer transactions). That keeps the entity transport-agnostic.
+- **`CashierTxnType` is not an enum** — it's a `Serializable` final class with public-static instances. The reason is that newer codes (above 104) can be added without recompiling all clients that switch on it. `getCashierTxnType(Integer id)` returns `null` for unknown ids rather than throwing.
+- **The journal is computed live.** Re-running `/v1/cashiersjournal` after a back-dated `INWARD_CASH_TXN` will reflect the new totals immediately — there is no nightly batch to recompute it. The trade-off is that the query gets more expensive as `m_cashier_transactions` grows.
+- **Status transitions are not gated by a state machine.** `Teller.update(...)` simply sets whatever `status` value the JSON command supplies. Validation happens upstream in `CashierTransactionDataValidator` and friends.
+
+## Security and audit
+
+Every endpoint is guarded by per-action permissions checked in `PortfolioCommandSourceWritePlatformService`. The typical names are `CREATE_TELLER`, `UPDATE_TELLER`, `DELETE_TELLER`, `ALLOCATECASHIER_CASHIER`, `SETTLECASHIER_CASHIER`, `MODIFY_CASHIER`, etc.; the exact list lives in `m_permission` seed data. See [Security → Users, roles, permissions](/security/users-roles-permissions).
+
+Because each action lands as a `CommandSource` row first, the full audit trail — *who*, *when*, *what JSON* — is preserved even for cash movements. That row is also what the Maker–Checker workflow flips between `awaitingApproval` and `processed` states.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Tellers API reference" href="/api/tellers" icon="cash-register">
+    The auto-generated OpenAPI surface for `/v1/tellers`, `/v1/cashiers`, `/v1/cashiersjournal`.
+  </Card>
+  <Card title="Office hierarchy" href="/organisation/offices" icon="building">
+    What `Teller.office_id` points at and how office hierarchy constrains visibility.
+  </Card>
+  <Card title="Staff" href="/organisation/staff" icon="user">
+    The people who become cashiers.
+  </Card>
+  <Card title="Journal entries" href="/accounting/journal-entries" icon="book">
+    Where the debit/credit GL postings actually live.
+  </Card>
+</CardGroup>

@@ -1,0 +1,213 @@
+---
+title: "Tax Groups API"
+sidebarTitle: "Tax group"
+description: "TaxGroupApiResource — bundle tax components with start/end dates and expose them to charges and savings products at /v1/taxes/group."
+---
+
+`TaxGroupApiResource` (`fineract-tax/.../portfolio/tax/api/TaxGroupApiResource.java`) groups one or more **tax components** under a single label so a charge or savings product can reference one identifier. Each membership row in a tax group has its own `startDate` / `endDate`, so a single group can express something like "VAT 10% from 2020 + GST 7.5% from 2023".
+
+```java
+@Path("/v1/taxes/group")
+@Component
+@Tag(name = "Tax Group", description = "This defines the Tax Group")
+@RequiredArgsConstructor
+public class TaxGroupApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "TAXGROUP";
+```
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as TaxGroupApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateTaxGroupCommandHandler
+    participant Repo as TaxGroupRepository
+
+    Client->>API: POST /v1/taxes/group { name, taxComponents[] }
+    API->>API: validateHasReadPermission(TAXGROUP)
+    API->>CB: createTaxGroup().withJson(...)
+    CB-->>API: CommandWrapper(CREATE_TAXGROUP)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>Repo: save(TaxGroup + TaxGroupMappings rows)
+    H-->>Bus: CommandProcessingResult(resourceId=1)
+    API-->>Client: 200 OK { "resourceId": 1 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-tax/.../portfolio/tax/api/TaxGroupApiResource.java` | JAX-RS resource. |
+| `fineract-tax/.../portfolio/tax/api/TaxGroupApiResourceSwagger.java` | Schemas. |
+| `fineract-tax/.../portfolio/tax/request/TaxGroupRequest.java` | DTO. |
+| `fineract-tax/.../portfolio/tax/domain/TaxGroup.java` | JPA entity. |
+| `fineract-tax/.../portfolio/tax/domain/TaxGroupMappings.java` | Join entity with `[startDate, endDate)`. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/taxes/group` | `retrieveAllTaxGroups` | `READ_TAXGROUP` | |
+| `GET` | `/v1/taxes/group/{taxGroupId}` | `retrieveOneTaxGroup` | `READ_TAXGROUP` | `?template=true` adds dropdowns. |
+| `GET` | `/v1/taxes/group/template` | `retrieveTemplateTaxGroup` | `READ_TAXGROUP` | Available components. |
+| `POST` | `/v1/taxes/group` | `createTaxGroup` | `CREATE_TAXGROUP` | |
+| `PUT` | `/v1/taxes/group/{taxGroupId}` | `updateTaxGroup` | `UPDATE_TAXGROUP` | Only `endDate` is mutable; new components can be added. |
+
+Tax groups, like components, are never deleted.
+
+## `GET /v1/taxes/group`
+
+### Response
+
+```json
+[
+  {
+    "id": 1,
+    "name": "tax",
+    "taxAssociations": [
+      {
+        "id": 11,
+        "taxComponent": {
+          "id": 1, "name": "tax component 1", "percentage": 10.000000,
+          "creditAccount": { "id": 4, "name": "..." }
+        },
+        "startDate": [2024, 1, 1],
+        "endDate": null
+      }
+    ]
+  }
+]
+```
+
+## `GET /v1/taxes/group/{taxGroupId}`
+
+```java
+public TaxGroupData retrieveTaxGroup(@PathParam("taxGroupId") final Long taxGroupId,
+        @Context final UriInfo uriInfo) {
+    context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+    final ApiRequestJsonSerializationSettings settings = apiRequestParameterHelper.process(uriInfo.getQueryParameters());
+    return settings.isTemplate()
+        ? readPlatformService.retrieveTaxGroupWithTemplate(taxGroupId)
+        : readPlatformService.retrieveTaxGroupData(taxGroupId);
+}
+```
+
+`?template=true` merges `taxComponents` (available components) onto the returned `TaxGroupData`.
+
+## `GET /v1/taxes/group/template`
+
+Returns:
+
+```json
+{
+  "taxComponents": [
+    { "id": 1, "name": "VAT",  "percentage": 10.0 },
+    { "id": 2, "name": "GST",  "percentage": 7.5 }
+  ]
+}
+```
+
+## `POST /v1/taxes/group`
+
+```java
+@Operation(summary = "Create a new Tax Group", operationId = "createTaxGroup",
+    description = "Create a new Tax Group\n"
+        + "Mandatory Fields: name and taxComponents\n"
+        + "Mandatory Fields in taxComponents: taxComponentId\n"
+        + "Optional Fields in taxComponents: id, startDate and endDate")
+```
+
+### Request body
+
+```json
+{
+  "name": "Default tax",
+  "taxComponents": [
+    { "taxComponentId": 1, "startDate": "01 January 2024" },
+    { "taxComponentId": 2, "startDate": "01 January 2024", "endDate": "30 June 2024" }
+  ],
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `name` | string | yes | Unique. |
+| `taxComponents[].taxComponentId` | long | yes | References `/v1/taxes/component/{id}`. |
+| `taxComponents[].startDate` | string | no | Defaults to business date. |
+| `taxComponents[].endDate` | string | no | When null, the component applies forever. |
+
+The validator rejects overlapping windows for the same component within the same group.
+
+### Response
+
+```json
+{ "resourceId": 1 }
+```
+
+## `PUT /v1/taxes/group/{taxGroupId}`
+
+```java
+@Operation(summary = "Update Tax Group", operationId = "updateTaxGroup",
+    description = "Updates Tax Group. Only end date can be up-datable and can insert new tax components.")
+```
+
+### Request body
+
+```json
+{
+  "taxComponents": [
+    { "id": 11, "endDate": "30 June 2024" },
+    { "taxComponentId": 3, "startDate": "01 July 2024" }
+  ],
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+- For an **existing** mapping row, send the row's `id` (from the GET response) and the new `endDate`. The handler does not allow re-opening a previously-closed mapping.
+- To **add** a new component, omit `id` and supply `taxComponentId` + `startDate`.
+
+### Response
+
+```json
+{
+  "resourceId": 1,
+  "changes": { "taxComponents": [ { "id": 11 }, { "taxComponentId": 3 } ] }
+}
+```
+
+## Calculation algorithm
+
+When a charge or savings transaction is taxed, the platform:
+
+1. Looks up the `TaxGroup` by id.
+2. Filters `taxAssociations` to rows whose `[startDate, endDate)` contains the transaction date.
+3. For each surviving row, walks `taxComponentHistories` for that component, picks the percentage in effect on the transaction date, and multiplies it by the gross taxable amount.
+4. Posts a balanced journal entry for each component:
+   - `Dr taxComponent.debitAccount` / `Cr taxComponent.creditAccount`
+
+If `chargeIncludesTax = true` on the charge, the gross amount is treated as tax-inclusive and the components are reversed-out.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.taxgroup.name.cannot.be.blank` | Missing name. |
+| 400 | `validation.msg.taxgroup.taxComponents.cannot.be.empty` | Missing components. |
+| 400 | `error.msg.taxgroup.duplicate.taxcomponent` | Same component referenced twice with overlapping windows. |
+| 400 | `error.msg.taxgroup.cannot.modify.existing.mapping` | PUT tried to change a closed row. |
+| 403 | `error.msg.no.permission` | Missing `*_TAXGROUP`. |
+| 404 | `error.msg.taxgroup.id.invalid` | Unknown id. |
+| 409 | `error.msg.taxgroup.duplicate.name` | Name collision. |
+
+## See also
+
+- [Tax → Component & group](/tax/tax-component-and-group) for the long-form domain reference.
+- [Tax component API](/api/tax-component) — the building block referenced here.
+- [Charges API](/api/charges) — consumes `taxGroupId`.
+- [Savings products](/savings/savings-products) — `withHoldTaxGroupId` deducts withholding tax on interest postings.

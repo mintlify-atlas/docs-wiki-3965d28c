@@ -1,0 +1,130 @@
+---
+title: "Loan disbursement detail — Tranche editing for multi-disburse loans"
+sidebarTitle: "Disbursement detail"
+description: "Apache Fineract /v1/loans/{loanId}/disbursements — update an expected tranche date, add or delete tranches, and read disbursement details on multi-disburse loans."
+---
+
+Multi-disburse loan products carry a list of expected disbursement *tranches* (date +
+principal) below the parent loan account. This resource lets operators reshape that
+plan after the loan is approved — change a tranche's expected date, add or remove
+tranches in bulk, and read the audit history of a single disbursement entry.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Officer
+    participant API as LoanDisbursementDetailApiResource
+    participant CmdSvc as PortfolioCommandSourceWritePlatformService
+    participant Loan as Loan (multi-disburse)
+    Officer->>API: PUT /v1/loans/1/disbursements/editDisbursements { disbursementData }
+    API->>CmdSvc: addAndDeleteDisbursementDetails
+    CmdSvc->>Loan: applyTrancheChanges()
+    Loan-->>Officer: 200 OK { changes, schedule recomputed }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/loanaccount/api/LoanDisbursementDetailApiResource.java` | fineract-provider |
+| `fineract-provider/.../portfolio/loanaccount/api/LoanDisbursementDetailApiResourceSwagger.java` | fineract-provider |
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.LoanDisbursementDetailApiResource`,
+`@Path("/v1/loans/{loanId}/disbursements")`, `@Tag(name = "Loan Disbursement Details")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| PUT | `/v1/loans/{loanId}/disbursements/{disbursementId}` | `updateDisbursementDate` | `UPDATE_DISBURSEMENT_DATA` | Edit a single tranche's expected date |
+| PUT | `/v1/loans/{loanId}/disbursements/editDisbursements` | `addAndDeleteDisbursementDetail` | `UPDATE_DISBURSEMENT_DATA` | Add and/or delete tranches in one call |
+| GET | `/v1/loans/{loanId}/disbursements/{disbursementId}` | `retriveDetail` | `READ_LOAN` | Audit / current state |
+
+Only loans on a product with `multiDisburseLoan=true` accept these endpoints.
+
+## Update a tranche date
+
+```
+PUT /v1/loans/{loanId}/disbursements/{disbursementId}
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "expectedDisbursementDate": "12 August 2024"
+}
+```
+
+Returns a standard `CommandProcessingResult` referencing the loan as the resource and
+the disbursement id as the sub-resource. The repayment schedule is recomputed on
+commit.
+
+## Bulk add / delete tranches
+
+```
+PUT /v1/loans/{loanId}/disbursements/editDisbursements
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "disbursementData": [
+    {
+      "expectedDisbursementDate": "01 September 2024",
+      "principal": 5000.00
+    },
+    {
+      "id": 17,
+      "expectedDisbursementDate": "01 October 2024",
+      "principal": 2500.00
+    }
+  ],
+  "disbursementDataToDelete": [
+    { "id": 12 }
+  ]
+}
+```
+
+- Entries with an `id` field update the existing tranche.
+- Entries without an `id` create a new tranche.
+- Tranches listed under `disbursementDataToDelete` are removed.
+
+The request body shape is `PostAddAndDeleteDisbursementDetailRequest`; only the
+canonical fields above are required. The handler uses
+`CommandWrapperBuilder.addAndDeleteDisbursementDetails(loanId)`.
+
+## Read a tranche
+
+```
+GET /v1/loans/{loanId}/disbursements/{disbursementId}
+```
+
+Returns the `DisbursementData` for a single tranche:
+
+```json
+{
+  "id": 12,
+  "expectedDisbursementDate": "01 September 2024",
+  "principal": 5000.00,
+  "approvedPrincipal": 5000.00,
+  "netDisbursalAmount": 4800.00,
+  "disbursementDate": null,
+  "transactionId": null,
+  "chargeAmount": 200.00
+}
+```
+
+`disbursementDate` and `transactionId` are populated once the tranche is actually
+disbursed via `POST /v1/loans/{loanId}?command=disburse`.
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 400 | `validation.msg.loan.…` | Tranche total exceeds approved principal |
+| 403 | `error.msg.permission.denied` | Missing `UPDATE_DISBURSEMENT_DATA` |
+| 404 | `error.msg.loan.id.invalid` / `disbursement.id.invalid` | Unknown id |
+| 409 | `error.msg.loan.disbursement.cannot.be.modified.after.disbursal` | Tranche already disbursed |
+
+## See also
+
+- Multi-disburse design: [/loans/disbursement](/loans/disbursement)
+- Loan state machine: [/loans/loan-lifecycle-and-state-machine](/loans/loan-lifecycle-and-state-machine)
+- Disbursal flow: [/flows/loan-disbursal-flow](/flows/loan-disbursal-flow)
+- Data model: [/models/loan-entities](/models/loan-entities)

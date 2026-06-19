@@ -1,0 +1,150 @@
+---
+title: "Loan capitalized income — Deferred-income reads on progressive loans"
+sidebarTitle: "Capitalized income"
+description: "Apache Fineract /v1/loans/{loanId}/deferredincome and /v1/loans/{loanId}/capitalized-incomes — read deferred-income balances and amortisation allocations for capitalised-income transactions."
+---
+
+Progressive-loan products can be configured to **capitalise income** — for example, the
+upfront premium of a buy-down deal — and amortise it over the schedule rather than
+recognising it in full at disbursement. This resource exposes the read side of that
+feature: the current deferred-income balance per loan plus, for each
+capitalised-income transaction, the per-installment amortisation allocation.
+
+The *create* side (posting a capitalised-income transaction or an adjustment) lives
+on [`/v1/loans/{loanId}/transactions?command=capitalizedIncome`](/api/loan-transactions)
+and `?command=capitalizedIncomeAdjustment`.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Analyst
+    participant API as LoanCapitalizedIncomeApiResource
+    participant Svc as BuyDownFeeReadPlatformService
+    participant Alloc as LoanAmortizationAllocationService
+    Analyst->>API: GET /v1/loans/1/capitalized-incomes
+    API->>Svc: retrieveLoanCapitalizedIncomeAmortizationDetails(1)
+    Svc-->>Analyst: 200 OK [ ...CapitalizedIncomeAmortizationDetails ]
+    Analyst->>API: GET /v1/loans/1/capitalized-incomes/{txId}
+    API->>Alloc: retrieveLoanAmortizationAllocationsForCapitalizedIncomeTransaction(txId, loanId)
+    Alloc-->>Analyst: 200 OK { LoanAmortizationAllocationData }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-progressive-loan/.../portfolio/loanaccount/api/LoanCapitalizedIncomeApiResource.java` | fineract-progressive-loan |
+| `fineract-progressive-loan/.../portfolio/loanaccount/data/CapitalizedIncomeAmortizationDetails.java` | fineract-progressive-loan |
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.LoanCapitalizedIncomeApiResource`,
+`@Path("/v1/loans")`, `@Tag(name = "Loan Capitalized Income")`. Permission:
+`READ_LOAN`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/loans/{loanId}/deferredincome` | `retrieveLoanDeferredIncomeData` | `READ_LOAN` | Aggregate deferred-income balance |
+| GET | `/v1/loans/external-id/{loanExternalId}/deferredincome` | by ext id | `READ_LOAN` | |
+| GET | `/v1/loans/{loanId}/capitalized-incomes` | `retrieveLoanCapitalizedIncomeAmortizationDetails` | `READ_LOAN` | List of capitalised-income postings with amortisation |
+| GET | `/v1/loans/external-id/{loanExternalId}/capitalized-incomes` | by ext id | `READ_LOAN` | |
+| GET | `/v1/loans/{loanId}/capitalized-incomes/{loanTransactionId}` | `retrieveCapitalizedIncomeAllocationData` | `READ_LOAN` | Per-installment allocation for one transaction |
+| GET | `/v1/loans/external-id/{loanExternalId}/capitalized-incomes/{loanTransactionId}` | by ext id | `READ_LOAN` | |
+| GET | `/v1/loans/{loanId}/capitalized-incomes/external-id/{loanTransactionExternalId}` | by tx ext id | `READ_LOAN` | |
+| GET | `/v1/loans/external-id/{loanExternalId}/capitalized-incomes/external-id/{loanTransactionExternalId}` | both ext ids | `READ_LOAN` | |
+
+## Read deferred-income balance
+
+```
+GET /v1/loans/{loanId}/deferredincome
+```
+
+Returns the current snapshot of the deferred-income balance — i.e. the remaining
+capitalised-income amount yet to be recognised through the schedule.
+
+```json
+{
+  "loanId": 1,
+  "loanExternalId": "95174ff9-1a75-4d72-a413-6f9b1cb988b7",
+  "deferredIncomeBalance": 350.00,
+  "currency": { "code": "USD", "decimalPlaces": 2 }
+}
+```
+
+## List capitalized-income postings
+
+```
+GET /v1/loans/{loanId}/capitalized-incomes
+```
+
+Returns an array of `CapitalizedIncomeAmortizationDetails`, one per capitalised-income
+transaction on the loan:
+
+```json
+[
+  {
+    "loanId": 1,
+    "loanExternalId": "95174ff9-1a75-4d72-a413-6f9b1cb988b7",
+    "baseLoanTransactionId": 42,
+    "baseLoanTransactionDate": "2024-04-01",
+    "baseLoanTransactionAmount": 500.00,
+    "unrecognizedAmount": 350.00,
+    "chargedOffAmount": 0.00,
+    "adjustmentAmount": 0.00,
+    "amortizationMappings": [
+      { "installmentNumber": 1, "amount": 50.00 },
+      { "installmentNumber": 2, "amount": 50.00 }
+    ]
+  }
+]
+```
+
+## Read per-transaction allocation
+
+```
+GET /v1/loans/{loanId}/capitalized-incomes/{loanTransactionId}
+```
+
+Returns `LoanAmortizationAllocationData` for a single capitalised-income transaction —
+the installment-by-installment recognition that the engine will book over the schedule.
+The optional `?fields=baseLoanTransaction,unrecognizedAmount` query parameter
+(handled by `ApiRequestParameterHelper`) trims the projection.
+
+```json
+{
+  "baseLoanTransaction": {
+    "id": 42,
+    "date": "2024-04-01",
+    "amount": 500.00,
+    "externalId": "abc-123"
+  },
+  "unrecognizedAmount": 350.00,
+  "chargedOffAmount": 0.00,
+  "adjustmentAmount": 0.00,
+  "amortizationMappings": [
+    { "installmentNumber": 1, "dueDate": "2024-05-01", "amount": 50.00 },
+    { "installmentNumber": 2, "dueDate": "2024-06-01", "amount": 50.00 }
+  ]
+}
+```
+
+The external-id variants resolve their ids through `LoanReadPlatformService`
+(`getResolvedLoanId`, `getResolvedLoanTransactionId`) before dispatching.
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 403 | `error.msg.permission.denied` | Missing `READ_LOAN` |
+| 404 | `error.msg.loan.id.invalid` | Unknown loan |
+| 404 | `error.msg.loan.transaction.id.invalid` | Unknown transaction or wrong loan |
+| 409 | `error.msg.loan.transaction.not.capitalized.income` | Transaction is not of capitalized-income type |
+
+## See also
+
+- Progressive loan domain: [/loans/loan-domain-model](/loans/loan-domain-model) and
+  [/progressive-loan](/progressive-loan/overview)
+- Post a capitalised-income transaction:
+  [/api/loan-transactions](/api/loan-transactions) (`?command=capitalizedIncome`)
+- Buy-down fee companion: [/api/loan-buy-down-fee](/api/loan-buy-down-fee)
+- Data model: [/models/progressive-loan-entities](/models/progressive-loan-entities)

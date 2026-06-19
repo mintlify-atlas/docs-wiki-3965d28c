@@ -1,0 +1,299 @@
+---
+title: "SavingsProduct entity, charges and currency embedding"
+sidebarTitle: "Savings Products"
+description: "Persistent model for SavingsProduct: embedded MonetaryCurrency, product-charge link table, dormancy / lien / tax columns and deposit_type discriminator."
+---
+
+`SavingsProduct` is the root product entity for the Savings & Deposit domain. The same JPA table
+`m_savings_product` backs Fixed-Deposit and Recurring-Deposit products through JPA single-table
+inheritance keyed on the `deposit_type_enum` column. Subclasses are documented in
+[FixedDepositProduct](/models/fixed-deposit-entities) and
+[RecurringDepositProduct](/models/recurring-deposit-entities); the embedded interest-rate chart
+machinery is documented in [Interest Rate Charts](/models/interest-rate-chart-entities). This page
+covers `SavingsProduct` itself, the embeddable `MonetaryCurrency` mapping, the `m_savings_product_charge`
+join table and the supporting enums.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_savings_product ||--o{ m_savings_product_charge : "savings_product_id"
+    m_charge ||--o{ m_savings_product_charge : "charge_id"
+    m_tax_group ||--o{ m_savings_product : "tax_group_id"
+    m_organisation_currency ..|| m_savings_product : "currency_code (embedded)"
+    m_savings_product ||--o| m_deposit_product_term_and_preclosure : "savings_product_id (FD/RD only)"
+    m_savings_product ||--o| m_deposit_product_recurring_detail : "savings_product_id (RD only)"
+    m_savings_product ||--o{ m_deposit_product_interest_rate_chart : "deposit_product_id (FD/RD only)"
+    m_interest_rate_chart ||--o{ m_deposit_product_interest_rate_chart : "interest_rate_chart_id"
+```
+
+## `SavingsProduct` — `m_savings_product`
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsProduct.java`
+- Extends `AbstractPersistableCustom<Long>`
+- JPA single-table inheritance:
+  - `@Inheritance` (defaults to `InheritanceType.SINGLE_TABLE`)
+  - `@DiscriminatorColumn(name = "deposit_type_enum", discriminatorType = DiscriminatorType.INTEGER)`
+  - Root `@DiscriminatorValue("100")` — plain savings
+  - `FixedDepositProduct` carries `@DiscriminatorValue("200")`
+  - `RecurringDepositProduct` carries `@DiscriminatorValue("300")`
+- Unique constraints declared on the entity:
+  - `sp_unq_name` on `name`
+  - `sp_unq_short_name` on `short_name`
+
+### Identity, naming and currency
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | NO | Auto-increment PK |
+| `name` | `name` | `VARCHAR(100)` | NO | Unique (`sp_unq_name`) |
+| `short_name` | `shortName` | `VARCHAR(4)` | NO | Unique (`sp_unq_short_name`) |
+| `description` | `description` | `VARCHAR(500)` | NO | |
+| `deposit_type_enum` | discriminator | `SMALLINT` | NO | `100` / `200` / `300` — see `DepositAccountType` |
+| `currency_code` | `currency.code` | `VARCHAR(3)` | NO | Embedded `MonetaryCurrency.code` |
+| `currency_digits` | `currency.digitsAfterDecimal` | `SMALLINT` | NO | Embedded |
+| `currency_multiplesof` | `currency.inMultiplesOf` | `SMALLINT` | YES | Embedded |
+
+`MonetaryCurrency` is mapped via `@Embedded` and contributes the three `currency_*` columns above. It
+is declared in `fineract-core` (`org.apache.fineract.organisation.monetary.domain.MonetaryCurrency`)
+and is shared with loan and accounting domains.
+
+### Interest configuration
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `nominal_annual_interest_rate` | `nominalAnnualInterestRate` | `DECIMAL(19,6)` | NO | |
+| `interest_compounding_period_enum` | `interestCompoundingPeriodType` | `SMALLINT` | NO | `SavingsCompoundingInterestPeriodType` |
+| `interest_posting_period_enum` | `interestPostingPeriodType` | `SMALLINT` | NO | `SavingsPostingInterestPeriodType`, default `4` (monthly) |
+| `interest_calculation_type_enum` | `interestCalculationType` | `SMALLINT` | NO | `SavingsInterestCalculationType` |
+| `interest_calculation_days_in_year_type_enum` | `interestCalculationDaysInYearType` | `SMALLINT` | NO | `SavingsInterestCalculationDaysInYearType` |
+| `min_balance_for_interest_calculation` | `minBalanceForInterestCalculation` | `DECIMAL(19,6)` | YES | |
+
+### Balance, lock-in and lien
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `min_required_opening_balance` | `minRequiredOpeningBalance` | `DECIMAL(19,6)` | YES | |
+| `lockin_period_frequency` | `lockinPeriodFrequency` | `DECIMAL(19,6)` | YES | Numeric value |
+| `lockin_period_frequency_enum` | `lockinPeriodFrequencyType` | `SMALLINT` | YES | `SavingsPeriodFrequencyType` |
+| `enforce_min_required_balance` | `enforceMinRequiredBalance` | `BOOLEAN` | NO | |
+| `min_required_balance` | `minRequiredBalance` | `DECIMAL(19,6)` | YES | |
+| `is_lien_allowed` | `lienAllowed` | `BOOLEAN` | NO | |
+| `max_allowed_lien_limit` | `maxAllowedLienLimit` | `DECIMAL(19,6)` | YES | |
+| `withdrawal_fee_for_transfer` | `withdrawalFeeApplicableForTransfer` | `BOOLEAN` | YES | Default `false` |
+
+### Overdraft
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `allow_overdraft` | `allowOverdraft` | `BOOLEAN` | YES | |
+| `overdraft_limit` | `overdraftLimit` | `DECIMAL(19,6)` | YES | |
+| `nominal_annual_interest_rate_overdraft` | `nominalAnnualInterestRateOverdraft` | `DECIMAL(19,6)` | YES | |
+| `min_overdraft_for_interest_calculation` | `minOverdraftForInterestCalculation` | `DECIMAL(19,6)` | YES | |
+
+### Accounting and tax
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `accounting_type` | `accountingRule` | `SMALLINT` | NO | `AccountingRuleType` (`NONE`, `CASH_BASED`, …) |
+| `withhold_tax` | `withHoldTax` | `BOOLEAN` | NO | |
+| `tax_group_id` | `taxGroup` → `TaxGroup` | `BIGINT` | YES | `@ManyToOne`; FK index `FK_savings_product_tax_group` |
+
+### Dormancy tracking
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `is_dormancy_tracking_active` | `isDormancyTrackingActive` | `BOOLEAN` | YES | |
+| `days_to_inactive` | `daysToInactive` | `BIGINT` | YES | |
+| `days_to_dormancy` | `daysToDormancy` | `BIGINT` | YES | |
+| `days_to_escheat` | `daysToEscheat` | `BIGINT` | YES | |
+
+These four columns drive the COB job that flips
+[`SavingsAccount.subStatus`](/models/savings-account-entities) to `INACTIVE`, `DORMANT` or `ESCHEAT`.
+
+### Relations
+
+| Mapping | Target | Notes |
+| --- | --- | --- |
+| `@ManyToMany` `charges` | `Set<Charge>` via `m_savings_product_charge` | Join table; `savings_product_id` / `charge_id` |
+| `@ManyToOne` `taxGroup` | `TaxGroup` | `tax_group_id` |
+| `@Embedded` `currency` | `MonetaryCurrency` | Three `currency_*` columns |
+
+Subclasses add:
+
+- `FixedDepositProduct` — `productTermAndPreClosure` (`@OneToOne` mapped by `product`) and `charts`
+  (`@OneToMany` via `m_deposit_product_interest_rate_chart`).
+- `RecurringDepositProduct` — additionally `recurringDetail` (`@OneToOne` mapped by `product`).
+
+## `m_savings_product_charge` — product → charge link
+
+- Declared via `@ManyToMany` + `@JoinTable` on `SavingsProduct.charges`.
+- Both columns form the composite primary key (per `0001_initial_schema.xml`).
+
+| Column | Type | Nullable | Notes |
+| --- | --- | --- | --- |
+| `savings_product_id` | `BIGINT` | NO | FK → `m_savings_product.id` (composite PK part) |
+| `charge_id` | `BIGINT` | NO | FK → `m_charge.id` (composite PK part) |
+
+A product references only `Charge` definitions whose `charge_applies_to_enum` is `SAVINGS`. The
+account-level copies of these charges live in `m_savings_account_charge` and are documented in the
+[savings account entities](/models/savings-account-entities) page.
+
+## `MonetaryCurrency` — embedded value object
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/organisation/monetary/domain/MonetaryCurrency.java`
+- `@Embeddable` — contributes the columns listed under "Identity, naming and currency" above. The same
+  embeddable also appears on `m_loan`, `m_loan_product`, `acc_gl_journal_entry` and others.
+
+| Column | Field |
+| --- | --- |
+| `currency_code` | `code` |
+| `currency_digits` | `digitsAfterDecimal` |
+| `currency_multiplesof` | `inMultiplesOf` |
+
+## Enums
+
+### `SavingsCompoundingInterestPeriodType`
+
+Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/SavingsCompoundingInterestPeriodType.java`
+
+| Value | Constant |
+| --- | --- |
+| `0` | `INVALID` |
+| `1` | `DAILY` |
+| `4` | `MONTHLY` |
+| `5` | `QUATERLY` |
+| `6` | `BI_ANNUAL` |
+| `7` | `ANNUAL` |
+
+### `SavingsPostingInterestPeriodType`
+
+Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/SavingsPostingInterestPeriodType.java`
+
+| Value | Constant |
+| --- | --- |
+| `0` | `INVALID` |
+| `1` | `DAILY` |
+| `4` | `MONTHLY` |
+| `5` | `QUATERLY` |
+| `6` | `BIANNUAL` |
+| `7` | `ANNUAL` |
+
+### `SavingsInterestCalculationType`
+
+Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/SavingsInterestCalculationType.java`
+
+| Value | Constant |
+| --- | --- |
+| `0` | `INVALID` |
+| `1` | `DAILY_BALANCE` |
+| `2` | `AVERAGE_DAILY_BALANCE` |
+
+### `SavingsInterestCalculationDaysInYearType`
+
+Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/SavingsInterestCalculationDaysInYearType.java`
+
+| Value | Constant |
+| --- | --- |
+| `0` | `INVALID` |
+| `360` | `DAYS_360` |
+| `365` | `DAYS_365` |
+
+### `SavingsPeriodFrequencyType`
+
+Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/SavingsPeriodFrequencyType.java`
+
+| Value | Constant |
+| --- | --- |
+| `0` | `DAYS` |
+| `1` | `WEEKS` |
+| `2` | `MONTHS` |
+| `3` | `YEARS` |
+| `4` | `INVALID` |
+
+Used by `lockin_period_frequency_enum`, deposit term type columns and interest-rate-chart slabs.
+
+### `DepositAccountType` — discriminator values
+
+Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/DepositAccountType.java`
+
+| Value | Constant | Class |
+| --- | --- | --- |
+| `0` | `INVALID` | — |
+| `100` | `SAVINGS_DEPOSIT` | `SavingsProduct` / `SavingsAccount` |
+| `200` | `FIXED_DEPOSIT` | `FixedDepositProduct` / `FixedDepositAccount` |
+| `300` | `RECURRING_DEPOSIT` | `RecurringDepositProduct` / `RecurringDepositAccount` |
+| `400` | `CURRENT_DEPOSIT` | reserved (no JPA class on `m_savings_product`) |
+
+### `AccountingRuleType`
+
+Source: `fineract-core/src/main/java/org/apache/fineract/accounting/common/AccountingRuleType.java`
+
+Drives the `accounting_type` column. Typical values for savings products: `NONE`, `CASH_BASED`,
+`ACCRUAL_PERIODIC`, `ACCRUAL_UPFRONT`.
+
+## Accounting mapping (`acc_product_mapping`)
+
+Savings products do not own their GL-account links inline. Instead the row in `m_savings_product`
+points at zero or more `acc_product_mapping` rows keyed by `(product_id = m_savings_product.id,
+product_type = 2)` where `product_type = 2` is the discriminator for savings (loans use `1`). The
+mapping table is documented under the Accounting domain; the key point for the savings model is that
+the `accounting_type` column above controls **which** mappings are required:
+
+| `accounting_type` (`AccountingRuleType.value`) | Required GL mappings |
+| --- | --- |
+| `1` `NONE` | None |
+| `2` `CASH_BASED` | Savings reference, savings control, interest on savings, income from fees, income from penalties, overdraft account, savings transfers in suspense |
+| `3` `ACCRUAL_PERIODIC` | All of the above plus interest payable and fee/penalty receivable |
+| `4` `ACCRUAL_UPFRONT` | Same as accrual periodic; differs only in posting cadence |
+
+Charge-level GL overrides additionally key on `(product_id, product_type, charge_id)` — the
+`charge_id` column on `acc_product_mapping`.
+
+## Inheritance and querying
+
+Because `SavingsProduct` uses `InheritanceType.SINGLE_TABLE` (the JPA default for `@Inheritance`), all
+three product subtypes live in `m_savings_product` and are distinguished only by
+`deposit_type_enum`:
+
+| `deposit_type_enum` | Java class | Reads via |
+| --- | --- | --- |
+| `100` | `SavingsProduct` | `SavingsProductRepository` returns plain savings products |
+| `200` | `FixedDepositProduct` | `FixedDepositProductRepository` filters by discriminator |
+| `300` | `RecurringDepositProduct` | `RecurringDepositProductRepository` filters by discriminator |
+
+JPA emits the `WHERE deposit_type_enum = ?` predicate automatically; callers querying through the
+subclass repositories never see the other types. Cross-cutting reports (for example
+`SavingsProductData` projections) read the discriminator directly and dispatch on it.
+
+The fact that all three share one table also means columns introduced for one subtype (e.g. lockin,
+overdraft, dormancy) are physically present for every row — they are simply `NULL` for product types
+that do not use them.
+
+## Indexes and constraints (DDL)
+
+From `fineract-provider/src/main/resources/db/changelog/tenant/parts/0001_initial_schema.xml`:
+
+- `name` — `UNIQUE` (`sp_unq_name`)
+- `short_name` — `UNIQUE` (`sp_unq_short_name`)
+- `tax_group_id` — secondary index `FK_savings_product_tax_group`
+- `m_savings_product_charge` — composite `PRIMARY KEY (savings_product_id, charge_id)`
+
+## Common queries
+
+- All plain savings products: `SELECT * FROM m_savings_product WHERE deposit_type_enum = 100`
+- All product types together: `SELECT id, name, short_name, deposit_type_enum FROM m_savings_product`
+- Products in a given currency: `SELECT * FROM m_savings_product WHERE currency_code = ?`
+- Products that levy a specific charge:
+  `SELECT sp.* FROM m_savings_product sp JOIN m_savings_product_charge spc ON spc.savings_product_id = sp.id WHERE spc.charge_id = ?`
+
+## Cross-references
+
+- **Behavior**: [Savings Products](/savings/savings-products), [Fixed Deposits](/savings/fixed-deposit),
+  [Recurring Deposits](/savings/recurring-deposit), [Interest Rate Charts](/savings/interest-rate-charts)
+- **APIs**: [Savings Products API](/api/savings-products), [Fixed Deposit Products API](/api/fixed-deposit-products),
+  [Recurring Deposit Products API](/api/recurring-deposit-products), [Interest Rate Charts API](/api/interest-rate-charts)
+- **Related models**: [Savings Accounts](/models/savings-account-entities),
+  [Fixed Deposit entities](/models/fixed-deposit-entities),
+  [Recurring Deposit entities](/models/recurring-deposit-entities),
+  [Interest Rate Chart entities](/models/interest-rate-chart-entities)

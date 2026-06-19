@@ -1,0 +1,355 @@
+---
+title: "Kafka producer (Kafka / MSK)"
+sidebarTitle: "Kafka producer"
+description: "Spring Kafka wiring in fineract-provider: KafkaTemplate<Long, byte[]>, ProducerFactory, optional KafkaAdmin auto-topic-creation, and the per-aggregate-id partitioning model. Includes MSK-IAM friendly extra-properties pattern."
+---
+
+`KafkaExternalEventProducer` is the Kafka-backed implementation of [`ExternalEventProducer`](/events/overview). It is activated by:
+
+```properties
+fineract.events.external.producer.kafka.enabled=true
+```
+
+Everything in this page lives under `fineract-provider/src/main/java/org/apache/fineract/infrastructure/event/external/`:
+
+```
+config/
+├── ExternalEventKafkaConfiguration.java
+├── ExternalEventsKafkaTopicAutoCreateCondition.java
+└── KafkaExternalEventTopicConfig.java
+producer/kafka/
+└── KafkaExternalEventProducer.java
+```
+
+The producer is intentionally much smaller than the JMS one — it leans on Spring Kafka's `KafkaTemplate` for batching, retries, and idempotence so the Fineract code only has to do the per-aggregate routing.
+
+## Where it fits
+
+```mermaid
+flowchart LR
+    tasklet["SEND_ASYNCHRONOUS_EVENTS"]
+    map["Map&lt;Long, List&lt;byte[]&gt;&gt;<br/>keyed by aggregateRootId"]
+    producer["KafkaExternalEventProducer"]
+    template["KafkaTemplate&lt;Long, byte[]&gt;"]
+    factory["DefaultKafkaProducerFactory"]
+    broker[("Kafka cluster<br/>(Confluent / MSK / vanilla)")]
+    topic[("fineract-events topic<br/>N partitions")]
+    consumer1["Consumer group A"]
+    consumer2["Consumer group B"]
+    tasklet --> map --> producer --> template --> factory --> broker --> topic
+    topic --> consumer1
+    topic --> consumer2
+```
+
+The per-aggregate partitioning here is delegated to Kafka itself: the aggregate root id is sent as the Kafka record key, the broker hashes the key to a partition, and Kafka guarantees per-partition ordering. Two events for loan 42 always land on the same partition because they hash to the same value.
+
+## Configuration class
+
+```java
+// fineract-provider/.../event/external/config/ExternalEventKafkaConfiguration.java
+@Configuration
+@ConditionalOnProperty(value = "fineract.events.external.producer.kafka.enabled", havingValue = "true")
+public class ExternalEventKafkaConfiguration {
+
+    @Autowired
+    private FineractProperties fineractProperties;
+
+    @Bean
+    public ProducerFactory<Long, byte[]> externalEventsProducerFactory() {
+        FineractProperties.FineractExternalEventsProducerKafkaProperties kafkaProp =
+                fineractProperties.getEvents().getExternal().getProducer().getKafka();
+        Map<String, Object> props = new HashMap<>(kafkaProp.getProducer().getExtraPropertiesMap());
+        props.put(BOOTSTRAP_SERVERS_CONFIG, kafkaProp.getBootstrapServers());
+        props.put(KEY_SERIALIZER_CLASS_CONFIG, LongSerializer.class);
+        props.put(VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class);
+        return new DefaultKafkaProducerFactory<>(props);
+    }
+
+    @Bean
+    public KafkaTemplate<Long, byte[]> externalEventsKafkaTemplate(
+            ProducerFactory<Long, byte[]> externalEventsProducerFactory) {
+        return new KafkaTemplate<>(externalEventsProducerFactory);
+    }
+}
+```
+
+Three things to notice:
+
+1. **The serializer pair is hard-coded** to `LongSerializer` for the key and `ByteArraySerializer` for the value. The key is `BusinessEvent.getAggregateRootId()` (always a `Long`); the value is the Avro byte array from the outbox. Schema registry integration is *not* baked into the producer — schemas live in [`fineract-avro-schemas`](/avro/overview) and consumers compile against them directly.
+2. **`extraPropertiesMap` is the escape hatch.** `kafkaProp.getProducer().getExtraPropertiesMap()` is copied into the producer `Map<String, Object>` *before* the bootstrap and serializer overrides, so anything you set in `fineract.events.external.producer.kafka.producer.extra-properties.*` flows through unchanged. That is how SSL, SASL/IAM, idempotence, batching, and acks tuning are configured — there are no first-class properties for them.
+3. **`@ConditionalOnProperty`** keeps the entire bean graph dormant unless the master switch is on. With Kafka disabled there is no Kafka client on the classpath path at runtime — important because the Kafka client pulls in non-trivial dependencies.
+
+## Topic auto-creation (optional)
+
+If you want Fineract to create the topic for you on startup, set:
+
+```properties
+fineract.events.external.producer.kafka.enabled=true
+fineract.events.external.producer.kafka.topic.auto-create=true
+```
+
+That activates `KafkaExternalEventTopicConfig`:
+
+```java
+// fineract-provider/.../event/external/config/KafkaExternalEventTopicConfig.java
+@Configuration
+@Conditional(ExternalEventsKafkaTopicAutoCreateCondition.class)
+public class KafkaExternalEventTopicConfig {
+
+    @Bean
+    public KafkaAdmin admin() {
+        Map<String, Object> props = new HashMap<>(fineractProperties.getEvents().getExternal()
+                .getProducer().getKafka().getAdmin().getExtraPropertiesMap());
+        props.put(BOOTSTRAP_SERVERS_CONFIG, fineractProperties.getEvents().getExternal()
+                .getProducer().getKafka().getBootstrapServers());
+        return new KafkaAdmin(props);
+    }
+
+    @Bean
+    public NewTopic externalEventsTopic() {
+        FineractProperties.KafkaTopicProperties topicProperties = fineractProperties.getEvents()
+                .getExternal().getProducer().getKafka().getTopic();
+        return TopicBuilder.name(topicProperties.getName())
+                .partitions(topicProperties.getPartitions())
+                .replicas(topicProperties.getReplicas())
+                .build();
+    }
+}
+```
+
+The gating condition is an `AllNestedConditions` — both nested conditions must be true:
+
+```java
+// ExternalEventsKafkaTopicAutoCreateCondition.java
+public class ExternalEventsKafkaTopicAutoCreateCondition extends AllNestedConditions {
+
+    public ExternalEventsKafkaTopicAutoCreateCondition() {
+        super(ConfigurationPhase.PARSE_CONFIGURATION);
+    }
+
+    @ConditionalOnProperty(value = "fineract.events.external.producer.kafka.enabled",
+                           havingValue = "true")
+    static class ExternalEventsKafkaCondition {}
+
+    @ConditionalOnProperty(value = "fineract.events.external.producer.kafka.topic.auto-create",
+                           havingValue = "true")
+    static class TopicAutoCreateCondition {}
+}
+```
+
+The `KafkaAdmin` bean Spring then picks up the `NewTopic` bean and idempotently creates the topic (Spring Kafka's `KafkaAdmin` calls `AdminClient.createTopics(...)` and ignores `TopicExistsException`). In production with managed Kafka you usually want this *off* — let the platform team provision the topic with the right partition count and replication factor.
+
+## Producer class
+
+```java
+// fineract-provider/.../event/external/producer/kafka/KafkaExternalEventProducer.java
+@Component
+@Slf4j
+@ConditionalOnProperty(value = "fineract.events.external.producer.kafka.enabled", havingValue = "true")
+@AllArgsConstructor
+public class KafkaExternalEventProducer implements ExternalEventProducer {
+
+    @Autowired
+    private KafkaTemplate<Long, byte[]> externalEventsKafkaTemplate;
+
+    @Autowired
+    private FineractProperties fineractProperties;
+
+    @Override
+    public void sendEvents(Map<Long, List<byte[]>> partitions) throws AcknowledgementTimeoutException {
+        FineractProperties.FineractExternalEventsProducerKafkaProperties kafkaProperties =
+                fineractProperties.getEvents().getExternal().getProducer().getKafka();
+        String topicName = kafkaProperties.getTopic().getName();
+        List<CompletableFuture<SendResult<Long, byte[]>>> sendResults = new ArrayList<>();
+        measure(() -> {
+            Set<Long> keys = partitions.keySet();
+            for (Map.Entry<Long, List<byte[]>> entry : partitions.entrySet()) {
+                for (byte[] message : entry.getValue()) {
+                    sendResults.add(externalEventsKafkaTemplate.send(topicName, entry.getKey(), message));
+                }
+            }
+
+            try {
+                CompletableFuture<Void> allOf = CompletableFuture.allOf(
+                        sendResults.toArray(new CompletableFuture[0]));
+                allOf.get(kafkaProperties.getTimeoutInSeconds(), TimeUnit.SECONDS);
+            } catch (Exception exception) {
+                throw new RuntimeException("Could not send the messages", exception);
+            }
+        }, timeTaken -> {
+            if (log.isDebugEnabled()) {
+                int eventCount = partitions.values().stream()
+                        .map(Collection::size).reduce(0, Integer::sum);
+                int msgPerSec = (int) (((double) eventCount / timeTaken.toMillis()) * 1000);
+                log.debug("Sent messages with {} msg/s", msgPerSec);
+            }
+        });
+    }
+}
+```
+
+What that loop does, decoded:
+
+<Steps>
+  <Step title="Fire all sends asynchronously">
+    Walk the `Map<Long, List<byte[]>>` and call `kafkaTemplate.send(topic, key, value)` for each message. Each call returns a `CompletableFuture<SendResult<Long, byte[]>>` — the future completes when the broker acknowledges the produce request (subject to `acks` config in `extra-properties`).
+  </Step>
+  <Step title="Combine into one big future">
+    `CompletableFuture.allOf(futures).get(timeoutSeconds, SECONDS)` blocks until either every send has been acknowledged or the deadline lapses.
+  </Step>
+  <Step title="Translate timeout into failure">
+    Any exception (timeout, broker rejection, serializer failure) is wrapped in `RuntimeException("Could not send the messages", exception)`. The Spring Batch tasklet treats that as a job failure; outbox rows stay un-sent and the next tick will retry.
+  </Step>
+  <Step title="Log throughput at DEBUG">
+    Same `MeasuringUtil.measure(...)` block as the JMS producer.
+  </Step>
+</Steps>
+
+Note that the `Set<Long> keys = partitions.keySet();` line is currently dead — it's read but not used after the assignment. Useful as a hook if you ever want to log distinct keys per batch.
+
+### Key insight: partition key is the aggregate root id
+
+```java
+sendResults.add(externalEventsKafkaTemplate.send(topicName, entry.getKey(), message));
+//                                                          ^^^^^^^^^^^^^^^
+//                                                          aggregateRootId
+```
+
+That `entry.getKey()` is the `Long` aggregate root id from `BusinessEvent.getAggregateRootId()` (loan id, savings id, client id, …). Kafka's default partitioner — `org.apache.kafka.clients.producer.internals.DefaultPartitioner` — hashes the serialized key (the 8 bytes of the `Long`) to a partition modulo the partition count. Two events with the same key always land on the same partition, and Kafka guarantees ordering per partition.
+
+This is the same per-aggregate ordering guarantee the [JMS producer](/events/jms-producer) achieves with consistent hashing — but on Kafka the implementation is one method call.
+
+## Property reference
+
+`FineractExternalEventsProducerKafkaProperties` maps:
+
+| Property                                                                                            | Used at                                            | Notes                                                                       |
+|-----------------------------------------------------------------------------------------------------|----------------------------------------------------|-----------------------------------------------------------------------------|
+| `fineract.events.external.producer.kafka.enabled`                                                   | `@ConditionalOnProperty` on producer + config       | Master switch.                                                              |
+| `fineract.events.external.producer.kafka.bootstrap-servers`                                         | `ProducerConfig.BOOTSTRAP_SERVERS_CONFIG`           | e.g. `kafka:9092` or `b-1.msk:9098`.                                        |
+| `fineract.events.external.producer.kafka.timeout-in-seconds`                                        | `CompletableFuture.allOf(...).get(timeout, SECONDS)`| Per-batch send timeout.                                                     |
+| `fineract.events.external.producer.kafka.topic.name`                                                | `kafkaTemplate.send(topicName, ...)`               | Destination topic.                                                          |
+| `fineract.events.external.producer.kafka.topic.partitions`                                          | `TopicBuilder.partitions(...)`                      | Only used if `topic.auto-create=true`.                                      |
+| `fineract.events.external.producer.kafka.topic.replicas`                                            | `TopicBuilder.replicas(...)`                        | Only used if `topic.auto-create=true`.                                      |
+| `fineract.events.external.producer.kafka.topic.auto-create`                                         | `ExternalEventsKafkaTopicAutoCreateCondition`       | When true, `KafkaAdmin` + `NewTopic` beans are created.                     |
+| `fineract.events.external.producer.kafka.producer.extra-properties.*`                               | Copied into the `ProducerFactory` map               | The escape hatch for any standard Kafka producer config.                    |
+| `fineract.events.external.producer.kafka.admin.extra-properties.*`                                  | Copied into the `KafkaAdmin` map                    | The escape hatch for admin client config (e.g. for IAM-only clusters).      |
+
+See [`/config/application-properties`](/config/application-properties) for the rendered list with defaults.
+
+## extra-properties: the SSL / SASL / MSK story
+
+The producer config never hard-codes SSL, SASL, or IAM. Everything flows through `extra-properties.*`. Examples:
+
+### SASL_SSL with PLAIN
+
+```properties
+fineract.events.external.producer.kafka.bootstrap-servers=kafka-broker:9093
+fineract.events.external.producer.kafka.producer.extra-properties.security.protocol=SASL_SSL
+fineract.events.external.producer.kafka.producer.extra-properties.sasl.mechanism=PLAIN
+fineract.events.external.producer.kafka.producer.extra-properties.sasl.jaas.config=\
+  org.apache.kafka.common.security.plain.PlainLoginModule required \
+  username="fineract" password="${KAFKA_PASSWORD}";
+```
+
+### AWS MSK with IAM
+
+```properties
+fineract.events.external.producer.kafka.bootstrap-servers=b-1.msk.amazonaws.com:9098,b-2.msk.amazonaws.com:9098
+fineract.events.external.producer.kafka.producer.extra-properties.security.protocol=SASL_SSL
+fineract.events.external.producer.kafka.producer.extra-properties.sasl.mechanism=AWS_MSK_IAM
+fineract.events.external.producer.kafka.producer.extra-properties.sasl.jaas.config=software.amazon.msk.auth.iam.IAMLoginModule required;
+fineract.events.external.producer.kafka.producer.extra-properties.sasl.client.callback.handler.class=software.amazon.msk.auth.iam.IAMClientCallbackHandler
+# Same set under .admin.extra-properties.* if topic.auto-create=true
+fineract.events.external.producer.kafka.admin.extra-properties.security.protocol=SASL_SSL
+fineract.events.external.producer.kafka.admin.extra-properties.sasl.mechanism=AWS_MSK_IAM
+fineract.events.external.producer.kafka.admin.extra-properties.sasl.jaas.config=software.amazon.msk.auth.iam.IAMLoginModule required;
+fineract.events.external.producer.kafka.admin.extra-properties.sasl.client.callback.handler.class=software.amazon.msk.auth.iam.IAMClientCallbackHandler
+```
+
+(The `aws-msk-iam-auth` library must be on the runtime classpath; in containerised deployments the recommended path is `custom/docker` — see [`/war/custom-docker`](/war/custom-docker).)
+
+### Tuning batching, retries, idempotence
+
+```properties
+fineract.events.external.producer.kafka.producer.extra-properties.acks=all
+fineract.events.external.producer.kafka.producer.extra-properties.enable.idempotence=true
+fineract.events.external.producer.kafka.producer.extra-properties.max.in.flight.requests.per.connection=5
+fineract.events.external.producer.kafka.producer.extra-properties.linger.ms=20
+fineract.events.external.producer.kafka.producer.extra-properties.batch.size=131072
+fineract.events.external.producer.kafka.producer.extra-properties.compression.type=lz4
+```
+
+`enable.idempotence=true` combined with `acks=all` is the standard recommendation for any production event-driven Kafka workload. The Fineract producer is compatible with these settings because each `send` carries the aggregate root id as the key — duplicates produced under transient failures are de-duplicated by Kafka's idempotent producer protocol.
+
+## Compose example
+
+The repository ships two ready-to-run profiles:
+
+- `docker-compose-postgresql-kafka.yml` — vanilla Kafka.
+- `docker-compose-postgresql-kafka-msk.yml` — wired for MSK IAM (you still supply credentials / VPC routing).
+
+A minimal vanilla setup:
+
+```yaml
+services:
+  kafka:
+    image: bitnami/kafka:latest
+    ports: ["9092:9092"]
+  fineract-server:
+    environment:
+      FINERACT_EVENTS_EXTERNAL_ENABLED: "true"
+      FINERACT_EVENTS_EXTERNAL_PRODUCER_KAFKA_ENABLED: "true"
+      FINERACT_EVENTS_EXTERNAL_PRODUCER_KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      FINERACT_EVENTS_EXTERNAL_PRODUCER_KAFKA_TOPIC_NAME: "fineract-events"
+      FINERACT_EVENTS_EXTERNAL_PRODUCER_KAFKA_TOPIC_PARTITIONS: "12"
+      FINERACT_EVENTS_EXTERNAL_PRODUCER_KAFKA_TOPIC_REPLICAS: "1"
+      FINERACT_EVENTS_EXTERNAL_PRODUCER_KAFKA_TOPIC_AUTO_CREATE: "true"
+      FINERACT_EVENTS_EXTERNAL_PRODUCER_KAFKA_TIMEOUT_IN_SECONDS: "30"
+```
+
+See [`/build/docker-and-compose`](/build/docker-and-compose) for the wider compose-file catalog.
+
+## Diagnostics
+
+<AccordionGroup>
+  <Accordion title="`Could not send the messages` → TimeoutException">
+    The wrapped exception is `TimeoutException` from `CompletableFuture.get(timeout, SECONDS)`. Either the broker is unreachable, `acks=all` is set with insufficient ISR, or `timeout-in-seconds` is too low for the batch size handed by the tasklet. Raise `timeout-in-seconds` or reduce the batch size on the drain side.
+  </Accordion>
+  <Accordion title="Throughput log line">
+    Same `MeasuringUtil.measure(...)` pattern as JMS:
+    ```
+    Sent messages with 18420 msg/s
+    ```
+    Enable `org.apache.fineract.infrastructure.event.external.producer.kafka=DEBUG`.
+  </Accordion>
+  <Accordion title="Partitions imbalanced">
+    Per-partition skew tracks per-aggregate event volume — a handful of very active loans will dominate one partition. Increase `topic.partitions` and the partitioner will spread better across keys, but ordering per loan is still preserved.
+  </Accordion>
+  <Accordion title="`TopicExistsException` on startup">
+    `KafkaAdmin` is idempotent — this is logged at INFO and is not a failure. If you don't want any topic-creation traffic from Fineract, leave `topic.auto-create` unset.
+  </Accordion>
+</AccordionGroup>
+
+## Source vs the JMS path — at a glance
+
+| Concern                       | Kafka path                                                            | [JMS path](/events/jms-producer)                                  |
+|-------------------------------|-----------------------------------------------------------------------|-------------------------------------------------------------------|
+| Class count                   | 1 producer + 2 config classes + 1 condition                            | 1 producer + 1 config class                                       |
+| Parallelism                   | Inside `KafkaTemplate` (client batching + multiple sockets)            | Explicit N-thread `ThreadPoolTaskExecutor`                        |
+| Partitioning                  | Broker side — by Kafka record key                                      | Client side — Guava consistent hash                               |
+| Tunable knobs                 | Mostly through `extra-properties.*`                                   | Explicit Fineract properties                                      |
+| Ordering guarantee            | Per partition (Kafka)                                                  | Per producer slot (Fineract)                                      |
+| Multiple consumers            | Consumer groups (downstream concern)                                   | Topic vs Queue (Fineract concern)                                 |
+| Topic / destination creation  | Optional `KafkaAdmin` bean                                             | Manual on broker                                                  |
+
+## See also
+
+- [`/events/overview`](/events/overview) — the four-stage pipeline.
+- [`/events/jms-producer`](/events/jms-producer) — the ActiveMQ alternative.
+- [`/events/business-event-model`](/events/business-event-model) — domain event class hierarchy.
+- [`/infrastructure/external-events`](/infrastructure/external-events) — outbox table, Spring Batch jobs, serializer registry.
+- [`/avro/overview`](/avro/overview) — the on-the-wire format.
+- [`/api/external-event-config`](/api/external-event-config) — toggle which event types are produced.
+- [`/core/messaging-and-events`](/core/messaging-and-events) — the in-process notifier.
+- [`/war/custom-docker`](/war/custom-docker) — packaging the producer JAR with extra runtime libraries (e.g. MSK IAM).

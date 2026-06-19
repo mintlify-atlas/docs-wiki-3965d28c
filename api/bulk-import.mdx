@@ -1,0 +1,134 @@
+---
+title: "Bulk import — Excel-based bulk data loaders"
+sidebarTitle: "Bulk import"
+description: "Apache Fineract /v1/imports — discover available Excel import templates, upload them and download the processed output workbook with results."
+---
+
+The bulk-import facility lets back-office users upload a populated Excel workbook —
+clients, groups, loans, journal entries, fixed deposits — and have the platform
+process every row asynchronously. The output workbook is the same file annotated
+with a "Status" column showing which rows succeeded and which failed.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Admin as Admin
+    participant API as BulkImportApiResource
+    participant Svc as BulkImportWorkbookService
+    participant Doc as DocumentReadPlatformService
+    Admin->>API: GET /v1/imports?entityType=client
+    API->>Svc: getImports(CLIENTS_ENTITY)
+    API-->>Admin: List<ImportData>
+    Note over Admin: Upload populated workbook via the matching POST endpoint for the entity
+    Admin->>API: GET /v1/imports/getOutputTemplateLocation?importDocumentId=42
+    API->>Svc: getImport(42)
+    Svc->>Doc: retrieveDocument(...)
+    API-->>Admin: file path
+    Admin->>API: GET /v1/imports/downloadOutputTemplate?importDocumentId=42
+    API-->>Admin: application/vnd.ms-excel
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../infrastructure/bulkimport/api/BulkImportApiResource.java` | fineract-provider |
+| `fineract-provider/.../infrastructure/bulkimport/data/ImportData.java` | fineract-provider |
+| `fineract-provider/.../infrastructure/bulkimport/service/BulkImportWorkbookService.java` | fineract-provider |
+| `fineract-provider/.../infrastructure/bulkimport/constants/GlobalEntityType.java` | fineract-provider |
+| (per-entity) `Clients{...}ApiResource`, `GroupsBulkImport...`, `LoansBulkImport...`, etc. | fineract-provider |
+
+Class: `org.apache.fineract.infrastructure.bulkimport.api.BulkImportApiResource`,
+`@Path("/v1/imports")`, `@Tag(name = "Bulk Import")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/imports?entityType={code}` | `retrieveImportDocuments` | List uploaded imports for an entity |
+| GET | `/v1/imports/getOutputTemplateLocation?importDocumentId={id}` | `retriveOutputTemplateLocation` | Path on disk |
+| GET | `/v1/imports/downloadOutputTemplate?importDocumentId={id}` | `getOutputTemplate` | `application/vnd.ms-excel` |
+
+The **upload** endpoints live on the per-entity API resources (for example
+`POST /v1/clients/uploadtemplate`, `POST /v1/loans/uploadtemplate`,
+`POST /v1/groups/uploadtemplate`) — they all funnel into the same
+`BulkImportWorkbookService` and become visible via this listing API once accepted.
+
+## Entity types
+
+Supplied as the `entityType` query parameter — see `GlobalEntityType`:
+
+| Code | Meaning |
+| --- | --- |
+| `client` | Clients (entity + person aggregated) |
+| `group` | Groups |
+| `center` | Centers |
+| `office` | Offices |
+| `staff` | Staff |
+| `loans` | Loan accounts |
+| `loan repayments` | Loan repayments |
+| `chart of accounts` | GL accounts |
+| `journal entry` | Journal entries |
+| `guarantor` | Guarantors |
+| `employees` | Employees |
+| `users` | Application users |
+| `fixed deposit accounts` | Fixed deposit accounts |
+| `fixed deposit transactions` | Fixed deposit transactions |
+| `recurring deposit accounts` | Recurring deposit accounts |
+| `recurring deposit transactions` | Recurring deposit transactions |
+| `share accounts` | Share accounts |
+
+(Use the `getCode()` value from `GlobalEntityType` — the API responds with
+`ImportTypeNotFoundException` if the code is unknown.)
+
+## List imports
+
+```
+GET /v1/imports?entityType=client
+```
+
+```json
+[
+  {
+    "importId":  42,
+    "documentId":58,
+    "importTime":"2024-04-12T09:00:00Z",
+    "endTime":   "2024-04-12T09:01:24Z",
+    "completed": true,
+    "name":      "clients-april-2024.xlsx",
+    "totalRecords":   250,
+    "successCount":   247,
+    "failureCount":   3,
+    "entityType":    "CLIENTS_ENTITY"
+  }
+]
+```
+
+When you ask for `entityType=client` the resource aggregates both `CLIENTS_ENTITY`
+(legal-entity clients) and `CLIENTS_PERSON` (natural-person clients) into the same
+list.
+
+## Download the processed workbook
+
+```
+GET /v1/imports/getOutputTemplateLocation?importDocumentId=42
+```
+
+Returns a plain-text disk path. For the actual file, call:
+
+```
+GET /v1/imports/downloadOutputTemplate?importDocumentId=42
+```
+
+The response is an Excel stream (`Content-Type: application/vnd.ms-excel`,
+`Content-Disposition: attachment; filename=clients-april-2024.xlsx`) — open it to
+see the per-row status and any error messages in the appended columns.
+
+## See also
+
+- [Clients](/api/clients), [Groups](/api/groups), [Loans](/api/loans) — entity-specific
+  upload endpoints
+- [Journal entries](/api/journal-entries) and [GL accounts](/api/gl-accounts) —
+  accounting bulk import
+- [Documents](/infrastructure/documents) — backing store for uploaded files
+- [Bulk loans](/api/bulk-loans) — bulk command on existing loan accounts

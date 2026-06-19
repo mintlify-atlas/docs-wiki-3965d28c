@@ -1,0 +1,212 @@
+---
+title: "SMS and email campaigns"
+sidebarTitle: "Campaigns (SMS + email)"
+description: "SmsCampaign, EmailCampaign, EmailConfiguration — scheduled or business-event-triggered customer messaging with templated stretchy reports as the data source."
+---
+
+`infrastructure/campaigns/` is Fineract's outbound-messaging campaign engine. A *campaign* is a stored "rule" — a stretchy report query, a message template, a trigger (direct / scheduled / triggered-by-business-event) — that generates either an `SmsMessage` or an `EmailMessage` per resulting row, then hands those messages to the SMS gateway ([sms](/infrastructure/sms)) or to JavaMail respectively.
+
+Two parallel sub-trees:
+
+- `campaigns/sms/` — SMS campaigns. Run by `SmsCampaignDomainService` + Quartz jobs `UPDATE_SMS_OUTBOUND_WITH_CAMPAIGN_MESSAGE`, `SEND_MESSAGES_TO_SMS_GATEWAY`, `GET_DELIVERY_REPORTS_FROM_SMS_GATEWAY`.
+- `campaigns/email/` — Email campaigns. Run by `EmailCampaignDomainService` + Quartz jobs `EXECUTE_EMAIL`, `UPDATE_EMAIL_OUTBOUND_WITH_CAMPAIGN_MESSAGE`.
+
+Helpers (`campaigns/helper/`) hold the `SmsConfigUtils` HTTP signing helper shared with the [SMS](/infrastructure/sms) page.
+
+## File inventory
+
+```
+campaigns/
+├── constants/CampaignType.java                (INVALID, SMS, NOTIFICATION)
+├── email/
+│   ├── EmailApiConstants.java
+│   ├── ScheduledEmailConstants.java
+│   ├── api/EmailApiResource.java              (/v1/email — ad-hoc)
+│   ├── api/EmailCampaignApiResource.java      (/v1/email/campaign)
+│   ├── api/EmailConfigurationApiResource.java (/v1/email/configuration — SMTP creds)
+│   ├── data/EmailCampaignData, EmailConfigurationData,
+│   │   EmailCampaignValidator, EmailConfigurationValidator, …
+│   ├── domain/EmailCampaign(.java|Repository|Status|Type|StatusEnumerations)
+│   ├── domain/EmailConfiguration(.java|Repository)
+│   ├── domain/EmailMessage(.java|Repository|StatusType|Enumerations|Assembler)
+│   ├── domain/ScheduledEmailAttachmentFileFormat.java
+│   ├── handler/{Activate|Close|Create|Delete|Reactivate|Update}EmailCampaign*
+│   ├── handler/{Create|Delete}EmailCommandHandler.java
+│   ├── handler/UpdateEmailConfigurationCommandHandler.java
+│   └── service/EmailCampaignDomainService(Impl), EmailMessageJobEmailService(Impl), …
+└── sms/
+    ├── api/SmsCampaignApiResource.java        (/v1/smscampaigns)
+    ├── constants/SmsCampaignStatus.java, SmsCampaignTriggerType.java, …
+    ├── data/SmsCampaignData, SmsBusinessRulesData, …
+    ├── domain/SmsCampaign(.java|Repository|StatusEnumerations)
+    ├── handler/{Activate|Close|Create|Delete|Reactivate|Update}SmsCampaignCommandHandler
+    ├── mapper/{BusinessRule|SmsCampaign}Mapper.java
+    ├── serialization/SmsCampaignValidator.java
+    └── service/SmsCampaignDomainService(Impl), SmsCampaignReadPlatformService(Impl), …
+```
+
+## Domain model
+
+### `SmsCampaign` / `EmailCampaign`
+
+Both are `@Entity` types in `m_sms_campaign` / `m_email_campaign` and share a similar shape:
+
+| Column | Notes |
+| --- | --- |
+| `id` | PK |
+| `campaign_name` | Unique within tenant |
+| `campaign_type` | `CampaignType.SMS` or `NOTIFICATION` for SMS; emails use their own enum |
+| `trigger_type` | `DIRECT`, `SCHEDULE`, `TRIGGERED` — see table below |
+| `report_id` | FK to `stretchy_report` — the data source for variable substitution |
+| `param_value` | JSON of parameter overrides for the report |
+| `status_enum` | `PENDING(100) / ACTIVE(300) / CLOSED(600)` (also `INVALID(-1/0)`) |
+| `message` | The template body (`{{loan.accountNo}}` style placeholders) |
+| `recurrence` / `recurrence_start_date` / `next_trigger_date` | Cron-style scheduling for `SCHEDULE` campaigns |
+| `business_rule_id` | For `TRIGGERED` campaigns — links to the in-process BusinessEvent that fires the campaign |
+| `email_attachment_file_format` (email only) | PDF / XLSX / CSV — `ScheduledEmailAttachmentFileFormat` |
+| `smtp_username` / `smtp_password` / … | On `EmailConfiguration`, not the campaign itself |
+
+### `SmsCampaignStatus`
+
+```java
+INVALID(-1, "smsCampaignStatus.invalid"),
+PENDING(100, "smsCampaignStatus.pending"),
+ACTIVE (300, "smsCampaignStatus.active"),
+CLOSED (600, "smsCampaignStatus.closed");
+```
+
+### `SmsCampaignTriggerType`
+
+```java
+INVALID  (-1, "triggerType.invalid"),
+DIRECT   ( 1, "triggerType.direct"),    // fire once, immediately after activate
+SCHEDULE ( 2, "triggerType.schedule"),  // cron / recurrence
+TRIGGERED( 3, "triggerType.triggered"); // bound to a BusinessEvent
+```
+
+### `EmailCampaignStatus` and `EmailMessageStatusType`
+
+```java
+EmailCampaignStatus  : INVALID(0), PENDING(100), ACTIVE(300), CLOSED(600)
+EmailMessageStatusType: INVALID(0), PENDING(100), SENT(200), DELIVERED(300), FAILED(400)
+```
+
+### `CampaignType`
+
+```java
+INVALID(-1), SMS(1), NOTIFICATION(2);
+```
+
+## REST endpoints
+
+### `EmailApiResource` — `/v1/email`
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/v1/email` | List all `EmailMessage`. |
+| `GET` | `/v1/email/pendingEmail` | Filter `PENDING`. |
+| `GET` | `/v1/email/sentEmail` | Filter `SENT`. |
+| `GET` | `/v1/email/messageByStatus?status=&offset=&limit=` | Paged by status. |
+| `GET` | `/v1/email/failedEmail` | Filter `FAILED`. |
+| `POST` | `/v1/email` | Ad-hoc send. |
+| `GET` | `/v1/email/{resourceId}` | Fetch one. |
+| `PUT` | `/v1/email/{resourceId}` | Mutate. |
+| `DELETE` | `/v1/email/{resourceId}` | Cancel a pending message. |
+
+### `EmailCampaignApiResource` — `/v1/email/campaign`
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `GET` | `/v1/email/campaign` | List campaigns. |
+| `GET` | `/v1/email/campaign/{resourceId}` | One campaign. |
+| `POST` | `/v1/email/campaign` | Create. |
+| `PUT` | `/v1/email/campaign/{resourceId}` | Update. |
+| `POST` | `/v1/email/campaign/{resourceId}?command=activate|close|reactivate` | Lifecycle. |
+| `POST` | `/v1/email/campaign/preview` | Render message against report sample. |
+| `DELETE` | `/v1/email/campaign/{resourceId}` | Delete (only when CLOSED). |
+| `GET` | `/v1/email/campaign/template` | Drop-downs (reports, triggers, formats). |
+| `GET` | `/v1/email/campaign/template/{resourceId}` | One stored template. |
+
+### `EmailConfigurationApiResource` — `/v1/email/configuration`
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `GET` | `/v1/email/configuration` | Read SMTP settings. |
+| `PUT` | `/v1/email/configuration` | Update host/port/user/password/from/use-tls. |
+
+Backed by `EmailConfiguration` rows in `c_external_service_properties` (one row per property key).
+
+### `SmsCampaignApiResource` — `/v1/smscampaigns`
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `GET` | `/v1/smscampaigns` | List. |
+| `GET` | `/v1/smscampaigns/template` | Drop-downs (reports, business rules, providers). |
+| `GET` | `/v1/smscampaigns/{resourceId}` | One. |
+| `POST` | `/v1/smscampaigns` | Create. |
+| `PUT` | `/v1/smscampaigns/{campaignId}` | Update. |
+| `POST` | `/v1/smscampaigns/{campaignId}?command=activate|close|reactivate` | Lifecycle. |
+| `POST` | `/v1/smscampaigns/preview` | Render. |
+| `DELETE` | `/v1/smscampaigns/{campaignId}` | Delete (CLOSED only). |
+
+## Lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> PENDING : POST create
+  PENDING --> ACTIVE : command=activate
+  ACTIVE --> CLOSED : command=close
+  CLOSED --> ACTIVE : command=reactivate
+  ACTIVE --> ACTIVE : Quartz tick — generate SmsMessages
+  CLOSED --> [*] : DELETE
+```
+
+When a campaign moves to `ACTIVE`:
+
+- `DIRECT` triggers a one-shot `SmsCampaignDomainService.insertDirectCampaignIntoSmsOutboundTable(...)` call right then.
+- `SCHEDULE` registers `next_trigger_date`, and the next tick of `UPDATE_SMS_OUTBOUND_WITH_CAMPAIGN_MESSAGE` / `UPDATE_EMAIL_OUTBOUND_WITH_CAMPAIGN_MESSAGE` will pick it up.
+- `TRIGGERED` registers an in-process listener so that the configured `BusinessEvent` (`LoanApprovedBusinessEvent`, `ClientCreatedBusinessEvent`, …) drives message generation.
+
+## End-to-end SMS campaign flow
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant User
+  participant API as SmsCampaignApiResource
+  participant CS as Command bus
+  participant SVC as SmsCampaignDomainService
+  participant Q1 as UPDATE_SMS_OUTBOUND_WITH_CAMPAIGN_MESSAGE
+  participant Q2 as SEND_MESSAGES_TO_SMS_GATEWAY
+  participant GW as External SMS gateway
+  participant Q3 as GET_DELIVERY_REPORTS_FROM_SMS_GATEWAY
+
+  User->>API: POST /v1/smscampaigns (create + activate)
+  API->>CS: createSmsCampaign / activateSmsCampaign
+  CS->>SVC: handle
+  Note over Q1: scheduled cron
+  Q1->>SVC: insertDirectCampaignIntoSmsOutboundTable
+  SVC->>SVC: run stretchyReport, render template
+  SVC->>SVC: persist SmsMessage rows (status=PENDING)
+  Q2->>GW: POST batches (SmsMessageApiQueueResourceData)
+  GW-->>Q2: 200
+  Q3->>GW: poll delivery reports
+  GW-->>Q3: list of delivery statuses
+  Q3->>SVC: update SmsMessageStatusType per row
+```
+
+## Configuration
+
+| Source | Key | Effect |
+| --- | --- | --- |
+| `m_external_service_properties` (SMTP) | `host`, `port`, `username`, `password`, `useTLS`, `fromEmail` | Drives `EmailConfiguration`. |
+| `m_external_service_properties` (SMS) | `host`, `tenantAppKey` | Drives `MessageGatewayConfigurationData` for outbound SMS. |
+| `application.properties` | `fineract.notification.notification-provider-url` | Optional override of the SMS gateway base URL. |
+| Job arguments | `cronExpression` on the three Quartz jobs above | Controls how often campaigns are processed. |
+
+## Cross-references
+
+- [Sms](/infrastructure/sms) — single-message API and gateway wiring.
+- [Report mailing job](/infrastructure/report-mailing-job) — also emails stretchy reports but on a per-row dispatch model.
+- [Jobs & scheduler](/infrastructure/jobs-and-scheduler) — the campaign jobs (`UPDATE_SMS_*`, `EXECUTE_EMAIL`, …).
+- [Api/sms](/api/sms) — REST contract reference.

@@ -1,0 +1,233 @@
+---
+title: "Global configuration"
+sidebarTitle: "Global configuration"
+description: "m_configuration / c_configuration — runtime-mutable global flags, their write platform service, every documented key from GlobalConfigurationConstants, and the trap-door semantics that protect dangerous toggles."
+---
+
+`infrastructure/configuration/` implements the runtime flag system. A row in `c_configuration` holds `(name, enabled, value, dateValue, stringValue, description, is_trap_door)`. Every flag has a stable string key, documented in `GlobalConfigurationConstants` in `fineract-core`. Domain code reads them through `ConfigurationDomainServiceJpa`; administrators edit them through `PUT /api/v1/configurations/{id}` or `PUT /api/v1/configurations/name/{name}`.
+
+A second resource (`ExternalServicesConfigurationApiResource`) reads/writes per-tenant credentials for SMTP, S3, SMS gateway and notification provider — those live in `c_external_service_properties`.
+
+The third resource (`InternalConfigurationsApiResource`) is an internal hatch that bypasses maker-checker for system tests.
+
+## File inventory
+
+```
+configuration/
+├── api/
+│   ├── ExternalServiceConfigurationApiConstant.java
+│   ├── ExternalServicesConfigurationApiResource.java  (/v1/externalservice)
+│   ├── GlobalConfigurationApiResource.java            (/v1/configurations)
+│   └── InternalConfigurationsApiResource.java         (/v1/internal/configurations)
+├── async/
+│   ├── SpringAsyncConfig.java                         (@EnableAsync, LOAN_COB_CATCH_UP pool)
+│   └── CustomAsyncExceptionHandler.java
+├── command/UpdateGlobalConfigurationCommand.java
+├── data/
+│   ├── ExternalServicesData.java
+│   ├── ExternalServicesPropertiesData.java
+│   ├── S3CredentialsData.java
+│   └── SMTPCredentialsData.java
+├── domain/
+│   ├── ConfigurationDomainServiceJpa.java             (the read-side façade for code)
+│   ├── ExternalService.java
+│   ├── ExternalServicePropertiesPK.java
+│   ├── ExternalServicesProperties.java
+│   └── ExternalServicesPropertiesRepository(Wrapper)
+├── exception/
+│   ├── ExternalServiceConfigurationNotFoundException.java
+│   └── GlobalConfigurationPropertyCannotBeModfied.java
+├── handler/{UpdateExternalServiceConfiguration|UpdateGlobalConfiguration}CommandHandler
+├── serialization/
+│   ├── ExternalServicesPropertiesCommandFromApiJsonDeserializer
+│   └── GlobalConfigurationCommandFromApiJsonDeserializer
+└── service/
+    ├── ConfigurationReadPlatformServiceImpl.java
+    ├── ExternalService{Read,Write}PlatformService(Impl)
+    ├── ExternalServicesPropertiesReadPlatformService(Impl)
+    ├── GlobalConfigurationPropertyUpdateService.java
+    └── GlobalConfigurationWritePlatformService(JpaRepositoryImpl)
+```
+
+The entity (`GlobalConfigurationProperty`, table `c_configuration`) lives in `fineract-core`:
+
+```java
+@Entity
+@Table(name = "c_configuration")
+public class GlobalConfigurationProperty extends AbstractPersistableCustom<Long> {
+    @Column(name = "name",           nullable = false) private String  name;
+    @Column(name = "enabled",        nullable = false) private boolean enabled;
+    @Column(name = "value")                            private Long    value;
+    @Column(name = "date_value")                       private LocalDate dateValue;
+    @Column(name = "string_value")                     private String  stringValue;
+    @Column(name = "description")                      private String  description;
+    @Column(name = "is_trap_door",   nullable = false) private boolean isTrapDoor;
+}
+```
+
+`is_trap_door = true` flags are immutable once flipped — useful for irreversible decisions like "this tenant has gone live" or "external asset transfer is enabled".
+
+## REST endpoints
+
+### `GlobalConfigurationApiResource` — `/v1/configurations`
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `GET` | `/v1/configurations` | List every flag. |
+| `GET` | `/v1/configurations/{configId}` | Read one. |
+| `GET` | `/v1/configurations/name/{name}` | Read by name. |
+| `PUT` | `/v1/configurations/{configId}` | Update — wrapped in `UpdateGlobalConfigurationCommandHandler`. |
+| `PUT` | `/v1/configurations/name/{configName}` | Same, addressed by name. |
+
+### `ExternalServicesConfigurationApiResource` — `/v1/externalservice`
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `GET` | `/v1/externalservice/{servicename}` | Read all properties of a service (`S3`, `SMTP`, `SMS`, `Notification`). |
+| `PUT` | `/v1/externalservice/{servicename}` | Update properties. |
+
+### `InternalConfigurationsApiResource` — `/v1/internal/configurations`
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `PUT` | `/v1/internal/configurations/name/{configName}/value/{configValue}` | Direct mutation — bypasses command bus; used by integration tests. |
+
+## All documented configuration keys
+
+The list below is the complete set of `public static final String` constants in `GlobalConfigurationConstants` plus five "inline" keys referenced by literal in `ConfigurationDomainServiceJpa`. They all map 1:1 to a row in `c_configuration`.
+
+| Key | Type | Purpose / consumer |
+| --- | --- | --- |
+| `maker-checker` | enabled | Master switch for the maker-checker workflow. See [command/maker-checker](/command/maker-checker). |
+| `enable-same-maker-checker` | enabled | Allow the same user to be both maker and checker. |
+| `amazon-s3` | enabled | Use S3 as document-store + report-export backend. |
+| `reschedule-future-repayments` | enabled | When closing/rescheduling, also slide future repayments. |
+| `reschedule-repayments-on-holidays` | enabled | Move repayment dates that land on holidays. |
+| `allow-transactions-on-holiday` | enabled | Permit txns on holiday dates. |
+| `allow-transactions-on-non-workingday` | enabled | Permit txns on weekends/non-working days. |
+| `constraint-approach-for-datatables` | enabled | Use SQL CHECK constraints for datatable column rules. |
+| `penalty-wait-period` | value (days) | Days to wait after due date before applying penalty. |
+| `force-password-reset-days` | value (days) | Days before user must rotate password. |
+| `force-password-reset-on-first-login` | enabled | Force password change on first login. |
+| `password-reuse-check-history-count` | value | History depth for password-reuse check. |
+| `max-login-retry-attempts` | enabled / value | Lock user after N failed logins. |
+| `grace-on-penalty-posting` | value (days) | Grace before penalty posts. |
+| `savings-interest-posting-current-period-end` | enabled | Post interest at current period end vs. start of next. |
+| `financial-year-beginning-month` | value (1–12) | Drives accrual + reporting periods. |
+| `min-clients-in-group` | value | Group rule. |
+| `max-clients-in-group` | value | Group rule. |
+| `meetings-mandatory-for-jlg-loans` | enabled | JLG loan rule. |
+| `office-specific-products-enabled` | enabled | Enable [Entity access](/infrastructure/entity-access-and-checks). |
+| `restrict-products-to-user-office` | enabled | Hide other offices' products from API consumers. |
+| `office-opening-balances-contra-account` | value | GL account id for opening-balance contra. |
+| `rounding-mode` | value (RoundingMode ordinal) | Money rounding for all interest/charge calcs. |
+| `backdate-penalties-enabled` | enabled | Allow penalties to be back-dated. |
+| `organisation-start-date` | dateValue | Earliest valid business date for the tenant. |
+| `paymenttype-applicable-for-disbursement-charges` | enabled | Disbursement-charge payment-type rule. |
+| `interest-charged-from-date-same-as-disbursal-date` | enabled | Interest start anchor. |
+| `skip-repayment-on-first-day-of-month` | enabled | Skip a repayment that would land on the 1st. |
+| `change-emi-if-repaymentdate-same-as-disbursementdate` | enabled | EMI quirk handling. |
+| `daily-tpt-limit` | value | Daily teller-payment-transfer ceiling. |
+| `enable-address` | enabled | Turn on the address sub-resource on Client. |
+| `sub-rates` | enabled | Enables sub-interest-rate handling. |
+| `loan-reschedule-is-first-payday-allowed-on-holiday` | enabled | Reschedule rule. |
+| `account-mapping-for-payment-type` | enabled | Optional per-payment-type GL mapping. |
+| `account-mapping-for-charge` | enabled | Optional per-charge GL mapping. |
+| `fixed-deposit-transfer-interest-next-day-for-period-end-posting` | enabled | FD interest-transfer quirk. |
+| `allow-backdated-transaction-before-interest-posting` | enabled | Back-date txn semantics. |
+| `allow-backdated-transaction-before-interest-posting-date-for-days` | value (days) | Lookback window for the above. |
+| `custom-account-number-length` | value | See [Account number format](/infrastructure/account-number-format). |
+| `random-account-number` | enabled | Random vs sequential. |
+| `is-interest-to-be-recovered-first-when-greater-than-emi` | enabled | Repayment-allocation tweak. |
+| `is-principal-compounding-disabled-for-overdue-loans` | enabled | Overdue interest behaviour. |
+| `enable-business-date` | enabled | Activate business-date framework (see [COB](/cob/overview)). |
+| `enable-automatic-cob-date-adjustment` | enabled | Auto-advance COB on new business day. |
+| `enable-post-reversal-txns-for-reverse-transactions` | enabled | Reverse-txn emission. |
+| `purge-external-events-older-than-days` | value | Used by `PURGE_EXTERNAL_EVENTS` job. |
+| `purge-processed-commands-older-than-days` | value | Used by `PURGE_PROCESSED_COMMANDS` job. |
+| `days-before-repayment-is-due` | value | Reporting horizon. |
+| `days-after-repayment-is-overdue` | value | Reporting horizon. |
+| `enable-auto-generated-external-id` | enabled | Auto-fill `external_id` on creation. |
+| `enable-cob-bulk-event` | enabled | Bulk-emit a single COB business event. |
+| `external-event-batch-size` | value | Page size for `SEND_ASYNCHRONOUS_EVENTS`. |
+| `report-export-s3-folder-name` | stringValue | S3 prefix for stretchy-report exports. |
+| `loan-arrears-delinquency-display-data` | stringValue (`due-date` / `earliest-unpaid-date`) | Selects delinquency display column. |
+| `charge-accrual-date` | stringValue | Accrual date strategy for charges. |
+| `asset-externalization-of-non-active-loans` | enabled | Allow externalising non-active loans. |
+| `outstanding-interest-calculation-strategy-for-external-asset-transfer` | stringValue | Strategy id for asset-transfer pricing. |
+| `allowed-loan-statuses-for-external-asset-transfer` | stringValue (csv) | Whitelist of statuses. |
+| `allowed-loan-statuses-of-delayed-settlement-for-external-asset-transfer` | stringValue (csv) | Whitelist for delayed settlement. |
+| `next-payment-due-date` | stringValue (`due-date` / `earliest-unpaid-date`) | Selects which column populates `nextPaymentDueDate`. |
+| `enable-payment-hub-integration` | enabled | Toggle the [PaymentHub EE](/integrations/paymenthub) integration. |
+| `enable-immediate-charge-accrual-post-maturity` | enabled | Accrual immediately after maturity. |
+| `enable-originator-creation-during-loan-application` | enabled | Investor pipeline. |
+| `enable-instant-delinquency-calculation` | enabled | Inline delinquency recalc on each loan txn. |
+| `allow-force-withdrawal-on-savings-account` | enabled | Force-withdrawal command. |
+| `force-withdrawal-on-savings-account-limit` | value | Limit for the above. |
+| `allow-cash-and-non-cash-accrual` | enabled | Hybrid accrual mode. |
+| `block-transactions-on-closed-overpaid-loans` | enabled | Refuse txns when loan is OVERPAID. |
+| `use-sms-for-2fa` | enabled | Use SMS as 2FA delivery. |
+| `use-email-for-2fa` | enabled | Use email as 2FA delivery. |
+| `otp-character-length` | value | Length of 2FA OTP. |
+| `otp-validity-period` | value (seconds) | OTP TTL. |
+
+<Tip>
+The keys with a `due-date` / `earliest-unpaid-date` enum sit in the `stringValue` column. The `dateValue` column is only used for `organisation-start-date`.
+</Tip>
+
+For the live, prescriptive flag reference (what each does to runtime behaviour and what API change it implies), see [config/global-configuration-flags](/config/global-configuration-flags).
+
+## How a flag is read
+
+```java
+// ConfigurationDomainServiceJpa
+public boolean isOfficeSpecificProductsEnabled() {
+    return getGlobalConfigurationPropertyData(GlobalConfigurationConstants.OFFICE_SPECIFIC_PRODUCTS_ENABLED).isEnabled();
+}
+public Long retrieveCustomAccountNumberLength() {
+    return getGlobalConfigurationPropertyData(GlobalConfigurationConstants.CUSTOM_ACCOUNT_NUMBER_LENGTH).getValue();
+}
+```
+
+`getGlobalConfigurationPropertyData(name)` delegates to a tenant-local cache (`globalConfigurationRepository.findOneByNameWithNotFoundDetection(...)`) and emits a `not-found` error if the key is missing — which protects against typos.
+
+After a write, `GlobalConfigurationPropertyUpdateService` evicts the cache so the next read sees the new value.
+
+## Write flow
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Admin
+  participant API as GlobalConfigurationApiResource
+  participant CMD as Command bus
+  participant H as UpdateGlobalConfigurationCommandHandler
+  participant W as GlobalConfigurationWritePlatformService
+  participant DB as c_configuration
+  participant CACHE as Repo cache
+
+  Admin->>API: PUT /v1/configurations/{id} { enabled, value, … }
+  API->>CMD: updateGlobalConfiguration(id, body)
+  CMD->>H: dispatch
+  H->>W: update(JsonCommand)
+  W->>W: refuse if is_trap_door = true
+  W->>DB: save row
+  W->>CACHE: removeFromCache(name)
+```
+
+## Async / cache config
+
+`SpringAsyncConfig` (in this package, despite the name) defines:
+
+- `@EnableAsync` for the whole application.
+- Two single-threaded `ThreadPoolTaskExecutor`s: `LOAN_COB_CATCH_UP_TASK_EXECUTOR_BEAN_NAME` and `WORKING_CAPITAL_LOAN_COB_CATCH_UP_TASK_EXECUTOR_BEAN_NAME` — both single-pool because COB catch-up must be serialised per tenant.
+- A `CustomAsyncExceptionHandler` so uncaught `@Async` errors are logged with tenant context.
+
+## Cross-references
+
+- [Command bus + maker-checker](/command/maker-checker) for the `maker-checker` flag.
+- [Jobs & scheduler](/infrastructure/jobs-and-scheduler) — `PURGE_EXTERNAL_EVENTS` consumes `purge-external-events-older-than-days`; `PURGE_PROCESSED_COMMANDS` consumes the matching key.
+- [External events](/infrastructure/external-events) — `external-event-batch-size`.
+- [S3 content](/infrastructure/s3-content) — `amazon-s3`, `report-export-s3-folder-name`.
+- [Entity access](/infrastructure/entity-access-and-checks) — `office-specific-products-enabled`, `restrict-products-to-user-office`.
+- [Config/global-configuration-flags](/config/global-configuration-flags) — prescriptive reference.

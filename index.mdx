@@ -1,20 +1,207 @@
 ---
-title: "Introduction"
-description: "Welcome to your project"
+title: "Apache Fineract: Codebase Wiki for Core Banking Platform"
+sidebarTitle: "Home"
+description: "Internal engineering reference for the Apache Fineract multi-module Spring Boot core banking platform — architecture, subsystems, APIs, data models."
 ---
 
-Write a short description of your product here. What it does, who it's for, and what they can accomplish with it.
+Apache Fineract is an open-source core banking platform implemented as a multi-module Spring Boot 3 / Java 21 application. The repository at `apache/fineract` is organized into ~35 Gradle modules — each module owns a discrete subsystem (loans, savings, accounting, close-of-business, command bus, security, investor, etc.) and is wired into a single deployable provider (`fineract-provider`) that boots from `org.apache.fineract.ServerApplication` and exposes ~160 JAX-RS API resources.
 
-<Tip>
-  Ready to make this your own? Start by editing this page. Update your `docs.json` file to customize your site. Then fill out the [Quickstart](/quickstart) page.
-</Tip>
+This wiki is the **engineering reference** for that codebase. It is written for engineers landing on the source cold and for coding agents that index the wiki to navigate, modify, and extend it. Each page is grounded in concrete file paths and symbol names from the source tree.
 
-<Card title="Quickstart" icon="rocket" href="/quickstart">
-  This card links to the quickstart page in your project.
-</Card>
-<Card title="Components" icon="puzzle-piece" href="https://mintlify.com/docs/components">
-  Add cards, callouts, steps, tabs, and more to design and structure your pages.
-</Card>
-<Card title="Settings" icon="gear" href="https://mintlify.com/docs/organize/settings">
-  Set your site name, branding, and navigation in the `docs.json` file.
-</Card>
+## Architecture overview
+
+```mermaid
+flowchart TB
+  subgraph EntryPoint["Entry Point"]
+    SA["ServerApplication<br/>fineract-provider"]
+  end
+  subgraph WebLayer["JAX-RS Web Layer (Jersey)"]
+    API["~160 *ApiResource classes<br/>under fineract-*/api/"]
+  end
+  subgraph Sec["fineract-security"]
+    Auth["Basic / OAuth2 / 2FA filters<br/>infrastructure/security/filter"]
+  end
+  subgraph Bus["fineract-command*"]
+    Cmd["CommandHandler dispatch<br/>JDBC + Async + Disruptor + Audit"]
+  end
+  subgraph Domain["Domain Modules"]
+    Loan["fineract-loan<br/>fineract-progressive-loan<br/>fineract-working-capital-loan"]
+    Sav["fineract-savings"]
+    Acc["fineract-accounting"]
+    Inv["fineract-investor"]
+    Org["fineract-branch<br/>+ organisation"]
+    Char["fineract-charge<br/>fineract-tax<br/>fineract-rates"]
+    Doc["fineract-document"]
+    Rep["fineract-report<br/>fineract-mix"]
+  end
+  subgraph CoB["fineract-cob"]
+    Steps["COBBusinessStep<br/>Spring Batch pipeline"]
+  end
+  subgraph Core["fineract-core"]
+    Persist["JPA / Liquibase / Multi-tenant"]
+    Evt["Business Events"]
+  end
+  subgraph Ext["External I/O"]
+    Kafka["Kafka producer"]
+    JMS["ActiveMQ producer"]
+    S3["S3 content store"]
+    SMS["SMS / Email / GCM"]
+  end
+  subgraph DB["fineract-db (Liquibase)"]
+    Tenants["fineract_tenants (store)"]
+    Default["fineract_default (tenant)"]
+  end
+
+  SA --> API
+  API --> Auth
+  Auth --> Cmd
+  Cmd --> Loan & Sav & Acc & Inv & Org & Char & Doc & Rep
+  Loan & Sav & Acc & Inv & Org & Char & Doc & Rep --> Core
+  Core --> DB
+  CoB --> Loan & Sav
+  Loan & Sav & Acc --> Evt
+  Evt --> Kafka & JMS
+  Doc --> S3
+  API --> SMS
+```
+
+Read the [Architecture](/overview/architecture) page for the full layered model, and the [Repository Layout](/overview/repository-layout) for an annotated directory map.
+
+## Repository map
+
+| Path | Contents | Wiki page |
+| --- | --- | --- |
+| `fineract-core/` | Boot, multi-tenancy, JPA, Jersey, serialization, business events, exception handling | [Core Infrastructure](/core/overview) |
+| `fineract-security/` | Basic auth, OAuth2 resource server, 2FA, CORS filters, users/roles/permissions | [Security](/security/overview) |
+| `fineract-command*/` | Command bus: core, JDBC backend, async, LMAX Disruptor pipeline, audit, test | [Command Bus](/command/overview) |
+| `fineract-cob/` | Close-of-business Spring Batch pipeline, business steps, locking | [Close of Business](/cob/overview) |
+| `fineract-accounting/` | GL accounts, journal entries, closures, accrual, provisioning, product mapping | [Accounting](/accounting/overview) |
+| `fineract-loan/` | Loan domain, lifecycle, schedule, transactions, charges, collateral, delinquency | [Loans](/loans/overview) |
+| `fineract-progressive-loan/` | Progressive loan schedule and transaction processor | [Progressive Loan](/progressive-loan/overview) |
+| `fineract-working-capital-loan/` | Working capital loan domain, breach schedule, CoB steps | [Working Capital Loan](/wcl/overview) |
+| `fineract-loan-origination/` | Loan originators, application enrichers | [Loan Origination](/origination/overview) |
+| `fineract-savings/` | Savings accounts, fixed deposits, recurring deposits, interest rate charts | [Savings & Deposits](/savings/overview) |
+| `fineract-investor/` | External asset owners, securitization, loan attribute enricher | [Investor](/investor/overview) |
+| `fineract-charge/`, `fineract-tax/`, `fineract-rates/` | Charges, tax components/groups, floating rates | [Charges, Tax & Rates](/charges/overview) |
+| `fineract-branch/` | Teller and cashier domain | [Branch & Organisation](/branch/overview) |
+| `fineract-document/` | Document management, content store, S3 backend | [Documents](/documents/overview) |
+| `fineract-report/`, `fineract-mix/` | Report providers, MIX XBRL taxonomy | [Reports](/reports/overview) |
+| `fineract-validation/` | Custom Jakarta Bean Validation constraints | [Validation](/validation/overview) |
+| `fineract-provider/` | Main runnable Spring Boot service; portfolio + infrastructure + notification + batch + adhocquery + interoperation + spm + useradministration | [Portfolio](/portfolio/overview), [Infrastructure](/infrastructure/overview) |
+| `fineract-db/` | Bootstrap SQL and legacy schema dumps; Liquibase changelogs live in `fineract-provider/src/main/resources/db/changelog/` | [Database](/db/overview) |
+| `fineract-avro-schemas/` | Avro `.avsc` definitions for external business events | [Avro Schemas](/avro/overview) |
+| `fineract-client/`, `fineract-client-feign/` | Generated Java SDK and OpenFeign client | [Clients](/client/fineract-client) |
+| `fineract-war/` | Legacy WAR distribution | [WAR & Custom](/war/fineract-war) |
+| `fineract-doc/` | Antora documentation source (not the wiki) | [fineract-doc](/fineract-doc/overview) |
+| `integration-tests/`, `twofactor-tests/`, `oauth2-tests/`, `fineract-e2e-tests-*` | JUnit5 + Cucumber/Gherkin suites | [Testing](/build/testing-strategy) |
+| `custom/` | Plugin-style custom modules (example: `custom/acme/...`) | [Custom Modules](/build/custom-modules) |
+| `docker/`, `docker-compose-*.yml`, `kubernetes/` | Deployment artifacts | [Docker](/build/docker-and-compose), [Kubernetes](/build/kubernetes) |
+
+## Subsystem map
+
+<CardGroup cols={2}>
+  <Card title="Core Infrastructure" icon="layer-group" href="/core/overview">
+    Boot, multi-tenant routing, JPA, serialization, Jersey, exception mapping, events
+  </Card>
+  <Card title="Security" icon="shield-halved" href="/security/overview">
+    Basic auth, OAuth2 resource server, 2FA, CORS, users/roles/permissions
+  </Card>
+  <Card title="Command Bus" icon="bolt" href="/command/overview">
+    Maker-checker command pipeline with JDBC, async, Disruptor, and audit backends
+  </Card>
+  <Card title="Close of Business" icon="moon" href="/cob/overview">
+    Spring Batch pipeline of business steps for loans, savings, and working capital
+  </Card>
+  <Card title="Accounting" icon="book" href="/accounting/overview">
+    GL accounts, journal entries, closures, accrual, financial activity, provisioning
+  </Card>
+  <Card title="Loans" icon="hand-holding-dollar" href="/loans/overview">
+    Loan lifecycle, products, schedule, transactions, charges, collateral, delinquency
+  </Card>
+  <Card title="Progressive Loan" icon="forward" href="/progressive-loan/overview">
+    Progressive loan schedule generator and transaction processor
+  </Card>
+  <Card title="Working Capital Loan" icon="briefcase" href="/wcl/overview">
+    WCL domain, amortization, breach schedule, dedicated CoB steps
+  </Card>
+  <Card title="Loan Origination" icon="folder-plus" href="/origination/overview">
+    Originator network, application enrichers, attribute mapping
+  </Card>
+  <Card title="Savings & Deposits" icon="piggy-bank" href="/savings/overview">
+    Savings, fixed deposit, recurring deposit, interest rate charts
+  </Card>
+  <Card title="Investor" icon="chart-line" href="/investor/overview">
+    External asset owners, securitization, loan attribute enrichment
+  </Card>
+  <Card title="Charges, Tax & Rates" icon="percent" href="/charges/overview">
+    Charge domain, tax components/groups, floating rates
+  </Card>
+  <Card title="Branch & Organisation" icon="building" href="/branch/overview">
+    Offices, staff, holidays, working days, currencies, tellers, cashiers
+  </Card>
+  <Card title="Documents" icon="file-lines" href="/documents/overview">
+    Document management and pluggable content store (filesystem / S3)
+  </Card>
+  <Card title="Reports" icon="chart-pie" href="/reports/overview">
+    Report providers, run-reports endpoint, MIX XBRL taxonomy
+  </Card>
+  <Card title="Portfolio Subsystems" icon="users" href="/portfolio/overview">
+    Client, group/center, account transfers, calendar, share products
+  </Card>
+  <Card title="Infrastructure Services" icon="gears" href="/infrastructure/overview">
+    Jobs, codes, datatables, hooks, SMS/email, bulk import, credit bureau
+  </Card>
+  <Card title="External Event Producers" icon="tower-broadcast" href="/events/overview">
+    JMS (ActiveMQ) and Kafka producers for business event Avro payloads
+  </Card>
+  <Card title="Avro Schemas" icon="file-code" href="/avro/overview">
+    `.avsc` definitions for external event payloads
+  </Card>
+  <Card title="Notifications" icon="bell" href="/notifications/overview">
+    Internal notification fan-out and Notification API
+  </Card>
+  <Card title="Batch & Ad-hoc" icon="layer-group" href="/batch/overview">
+    Batch API (atomic / non-atomic) and ad-hoc SQL query endpoints
+  </Card>
+  <Card title="Interoperation (Mojaloop)" icon="arrows-left-right" href="/interop/overview">
+    Mojaloop interop API for cross-FSP transfers
+  </Card>
+  <Card title="User Administration" icon="user-gear" href="/useradmin/overview">
+    Users, roles, permissions, password preferences
+  </Card>
+  <Card title="SPM" icon="square-poll-vertical" href="/spm/overview">
+    Surveys, scorecards, likelihood, poverty line
+  </Card>
+  <Card title="Database (Liquibase)" icon="database" href="/db/overview">
+    Tenant-store and per-tenant Liquibase changelog organization
+  </Card>
+  <Card title="Java Client SDK" icon="java" href="/client/fineract-client">
+    Generated OpenAPI Java client (`fineract-client`, `fineract-client-feign`)
+  </Card>
+  <Card title="Custom Modules & WAR" icon="puzzle-piece" href="/war/custom-modules-acme">
+    Plugin layout under `custom/` and the legacy `fineract-war` distribution
+  </Card>
+  <Card title="Key Flows" icon="diagram-project" href="/flows/request-lifecycle">
+    End-to-end traces for request, command, CoB, disbursal, repayment, events
+  </Card>
+</CardGroup>
+
+## Where to start
+
+<Info>
+**For an engineer onboarding cold:** start with [Architecture](/overview/architecture), then [Runtime & Entry Points](/overview/runtime-and-entry-points) to understand how `ServerApplication` boots, then [Request Lifecycle](/flows/request-lifecycle) to follow a single HTTP call through the JAX-RS layer, the command bus, and the domain services.
+
+**For a coding agent indexing this wiki:** every deep-dive page lists the exact file paths and symbol names that ground its claims. Use the [Repository Layout](/overview/repository-layout) page as a sitemap from path → wiki page.
+</Info>
+
+Key entry points to keep open as references:
+
+| Concern | File |
+| --- | --- |
+| Main method | `fineract-provider/src/main/java/org/apache/fineract/ServerApplication.java` |
+| Spring Boot config import | `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/boot/FineractWebApplicationConfiguration.java` |
+| Application properties | `fineract-provider/src/main/resources/application.properties` |
+| Liquibase master changelog | `fineract-provider/src/main/resources/db/changelog/db.changelog-master.xml` |
+| Multi-tenant resolver | `fineract-core` under `infrastructure/core/domain` and `infrastructure/security` |
+| Jersey resource registration | JAX-RS `@Path` annotations on every `*ApiResource` |
+| Build orchestration | `settings.gradle`, `build.gradle`, `fineract-provider/build.gradle` |

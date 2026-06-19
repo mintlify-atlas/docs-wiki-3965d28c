@@ -1,0 +1,383 @@
+---
+title: "Antora modules — page-by-page enumeration"
+sidebarTitle: "Antora modules"
+description: "Every Antora module under fineract-doc/modules/: ROOT (introduction + FAQ), contributor (the PR + style guide), committer (the committer onboarding), community (governance), and development (dev setup). Includes nav.adoc listings, page content, and the antora.yml component descriptor."
+---
+
+The `fineract-doc/modules/` tree is the source for the [Antora](https://antora.org)-based versioned site at `fineract.apache.org/docs/`. It runs in parallel with the comprehensive single-version AsciiDoctor manual under `fineract-doc/src/docs/en/` — see [`/fineract-doc/overview`](/fineract-doc/overview) for the relationship.
+
+This page enumerates **every module, every navigation file, and every page** in the modules tree.
+
+## The component descriptor — `antora.yml`
+
+```yaml
+# fineract-doc/antora.yml
+name: modules
+title: Fineract Docs
+version: '~'
+# display_version: ''
+nav:
+- modules/ROOT/nav.adoc
+- modules/contributor/nav.adoc
+- modules/committer/nav.adoc
+- modules/community/nav.adoc
+```
+
+| Field           | Value           | Meaning                                                                                                                                |
+|-----------------|-----------------|----------------------------------------------------------------------------------------------------------------------------------------|
+| `name`          | `modules`        | The Antora component name. Note the repo intentionally names the component `modules` to avoid hard-coding a project name in URLs.       |
+| `title`         | `Fineract Docs`  | Display title in the site header.                                                                                                       |
+| `version`       | `~`              | The Antora marker for an "unversioned" component. The actual version is supplied by the external playbook from the Git branch name.     |
+| `nav`           | 4 module navs    | The ordered top-level navigation. Note that `development` is **not** listed here — see below.                                            |
+
+The `development` module exists in the tree (`modules/development/nav.adoc`) but is not referenced in `antora.yml`. It is preserved as a working draft / staging area and is rendered by the AsciiDoctor manual indirectly but not by Antora.
+
+## Module tree at a glance
+
+```mermaid
+flowchart TB
+    yml["antora.yml<br/>name: modules"]
+    root["modules/ROOT/<br/>Project Overview"]
+    contrib["modules/contributor/<br/>Contributors Zone"]
+    commit["modules/committer/<br/>Committer Zone"]
+    comm["modules/community/<br/>Community"]
+    dev["modules/development/<br/>(not in nav)"]
+    yml --> root
+    yml --> contrib
+    yml --> commit
+    yml --> comm
+    yml -. excluded .-> dev
+    root --> r1["pages/index.adoc<br/>Introduction"]
+    root --> r2["pages/faq.adoc<br/>FAQs"]
+    contrib --> c1["take-your-first-steps"]
+    contrib --> c2["submitting-a-pull-request"]
+    contrib --> c3["key-design-principles"]
+    contrib --> c4["coding-conventions"]
+    contrib --> c5["checkstyle-and-spotless"]
+    contrib --> c6["error-handling"]
+    contrib --> c7["logging-guidelines"]
+    commit --> cm1["becoming-a-committer"]
+    comm --> co1["index"]
+    comm --> co2["governance"]
+    dev --> d1["development"]
+    dev --> d2["contributor-guide"]
+```
+
+## Module: `ROOT`
+
+The Antora convention reserves `ROOT` for the unprefixed, top-of-site module.
+
+### `modules/ROOT/nav.adoc`
+
+```asciidoc
+.Project Overview
+* xref:index.adoc[Introduction]
+* xref:faq.adoc[FAQs]
+```
+
+Two pages:
+
+#### `pages/index.adoc` — Introduction
+
+> = Introduction
+>
+> == Platform for Digital Financial Services
+>
+> Apache Fineract (`\'fīn-,ә-,rakt\`) is open source software for financial services.
+>
+> At Apache Fineract, our mission is to build, maintain and enhance a cloud-ready core banking system for robust, scalable, and secure operations of financial institutions.
+
+The page covers:
+
+- **Platform for Digital Financial Services** — the mission statement.
+- **About** — what Fineract is, who runs it, where it deploys, the relationship to Fineract CN.
+- **Contribute** — the high-level invitation for new contributors.
+- **Mailing Lists** — `dev@fineract.apache.org`, `users@fineract.apache.org`, and the ASF mailing-list etiquette.
+
+#### `pages/faq.adoc` — FAQs
+
+The frequently-asked questions list, including operational topics (DB choice, browser support), licensing questions, and "where do I report a bug".
+
+## Module: `contributor`
+
+The most-edited module — it's where the day-to-day contributor experience is documented.
+
+### `modules/contributor/nav.adoc`
+
+```asciidoc
+.Contributors Zone
+* xref:take-your-first-steps.adoc[Getting started]
+* xref:submitting-a-pull-request.adoc[Guidelines for submitting a PR]
+* xref:key-design-principles.adoc[Key Design principles]
+* xref:coding-conventions.adoc[Coding Conventions]
+* xref:checkstyle-and-spotless.adoc[Checkstyle and Spotless]
+* xref:error-handling.adoc[Error handling]
+* xref:logging-guidelines.adoc[Logging guidelines]
+```
+
+Seven pages. Each is `<filename>.adoc` under `modules/contributor/pages/`.
+
+#### `take-your-first-steps.adoc`
+
+```asciidoc
+== Take Your First Steps
+
+=== Understand the basics
+Not sure what a pull request is, or how to submit one? Take a look at GitHub's excellent help documentation first.
+
+=== Search Issues first; create an issue if necessary
+Is there already an issue that addresses your concern? Do a bit of searching in our
+https://issues.apache.org/jira/projects/FINERACT/issues/FINERACT-1221?filter=allopenissues[issue tracker] ...
+```
+
+The newcomer's entry point. Mentions:
+
+- The GitHub PR primer.
+- The Apache Fineract JIRA on `issues.apache.org/jira/projects/FINERACT`.
+- The dev mailing list `dev@fineract.apache.org` as the second escalation channel.
+
+#### `submitting-a-pull-request.adoc`
+
+The PR review checklist. Covers:
+
+- Branching off `develop`.
+- The DCO sign-off requirement.
+- Required CI green-light.
+- The reviewer/maintainer responsibilities.
+- Squash-merge expectations.
+
+#### `key-design-principles.adoc`
+
+The non-negotiables of platform design. Examples (excerpted from the repo):
+
+- Treat multi-tenancy as a first-class concern (see [`/core/multi-tenancy`](/core/multi-tenancy)).
+- Idempotency on every command (see [`/command/overview`](/command/overview)).
+- Event-driven extension over direct entity coupling (see [`/events/overview`](/events/overview)).
+- Strict separation of `fineract-core` from concrete domain modules.
+
+#### `coding-conventions.adoc`
+
+```asciidoc
+= Coding Conventions
+
+== How We Code
+
+We recommend that you configure your favourite Java IDE to match the project conventions.
+```
+
+The page documents:
+
+- The Spotless / Checkstyle formatting rules (see next page).
+- The Lombok policy.
+- The Java 21 source level for `fineract-provider`, Java 17 for everything else, Java 8 for `fineract-client`.
+- The package layout convention.
+
+#### `checkstyle-and-spotless.adoc`
+
+The mechanics of running `./gradlew spotlessApply` and `./gradlew checkstyleMain`. Documents:
+
+- The `config/checkstyle/checkstyle.xml` rule set.
+- The `config/spotless/eclipse-formatter.xml` formatter.
+- The pre-commit hook setup.
+
+#### `error-handling.adoc`
+
+```asciidoc
+= Error Handling Guidelines
+
+== Exception Handling
+
+* **Log or Rethrow**: When catching exceptions, either rethrow them or log them. Include the root cause.
+```
+
+Companion to [`/core/exception-handling`](/core/exception-handling). The page documents:
+
+- The "log or rethrow, never swallow" rule.
+- The platform's `RuntimeException` philosophy.
+- When `AbstractPlatformDomainRuleException` and its `Resource…NotFoundException` subclasses are appropriate.
+- The HTTP mapping in `RestExceptionMapper` and friends.
+
+#### `logging-guidelines.adoc`
+
+Companion to the SLF4J usage in the codebase. Documents:
+
+- Use `@Slf4j` (Lombok) for the logger.
+- Parameterised logging: `log.info("X={}", x)`, never string concatenation.
+- Log levels — DEBUG for trace, INFO for state transitions, WARN for recoverable issues, ERROR for unrecoverable.
+- MDC keys used across the platform (tenant id, command correlation id).
+
+## Module: `committer`
+
+### `modules/committer/nav.adoc`
+
+```asciidoc
+.Committer Zone
+* xref:becoming-a-committer.adoc[Becoming a Committer]
+```
+
+A single page.
+
+#### `becoming-a-committer.adoc`
+
+```asciidoc
+Being a committer in FINERACT is a responsibility that we wish to encourage as many good contributors as possible to share with us.
+It is also an honor which is earned by good behavior.
+
+Apache explains what values underlie Apache community work here: https://community.apache.org/contributors/
+
+FINERACT will designate contributors to committers via the following process.
+```
+
+The page describes:
+
+- The contribution track record expected (number of merged PRs, sustained activity).
+- The nomination process on the `private@fineract.apache.org` list.
+- The PMC vote.
+- The ICLA / CCLA paperwork through the Apache Software Foundation Secretary.
+- Post-grant onboarding (commit bit on the ASF Git mirror, write access to the JIRA, etc.).
+
+## Module: `community`
+
+### `modules/community/nav.adoc`
+
+```asciidoc
+.Community
+* xref:index.adoc[Introduction]
+* xref:governance.adoc[Governance]
+```
+
+Two pages.
+
+#### `index.adoc` (community module)
+
+> == About the project
+
+The community-facing introduction — distinct from the platform-introduction page in `ROOT`. It covers:
+
+- The relationship to the Apache Software Foundation.
+- The PMC and current chair.
+- The contributor demographics (which financial-inclusion organisations actively deploy or contribute).
+- Public meeting cadence (the periodic community Zoom calls).
+
+#### `governance.adoc`
+
+> == PMC
+>
+> == How decisions are made
+
+Documents:
+
+- The Project Management Committee composition and how new PMC members are added.
+- ASF voting conventions (`+1`, `+0`, `-1`, lazy consensus vs supermajority for releases).
+- Branch protection and merge policy.
+- Code of conduct enforcement.
+
+## Module: `development` (not in nav)
+
+The `development` module is present in `modules/` but excluded from `antora.yml.nav`. The content is preserved but isn't surfaced in the rendered Antora site — useful for in-progress documentation that isn't ready to publish.
+
+### `modules/development/nav.adoc`
+
+```asciidoc
+.Contributor Zone
+* xref:development.adoc[How to Setup Project for development]
+```
+
+Note the heading is `Contributor Zone` — the same label as the `contributor/` module's nav. The content here is older and was superseded by the `contributor/` module pages.
+
+### Pages
+
+#### `development.adoc`
+
+```asciidoc
+= Welcome
+
+There are lots of ways to contribute to Apache Fineract: coding, testing, improving the build process and tools, or contributing to the documentation. This guide provides information that will not only help you get started as a contributor, but that you'll find handy to refer to even as an old hand.
+
+== Newcomers to Apache
+```
+
+The older "how to set up" guide. Most of its content is now in the more thorough chapters under `src/docs/en/chapters/development/` in the AsciiDoctor manual:
+
+- Docker / Docker Compose / Podman / Rancher.
+- Git fork & configuration / GPG.
+- Gradle.
+- IDE setup for Eclipse / IntelliJ / VS Code.
+- Kubernetes flavours: Helm / K3d / MicroK8s / Minikube.
+- Toolchain via Brew / SDKMAN.
+
+For contemporary dev-environment instructions consult [`/build/gradle-build`](/build/gradle-build), [`/build/docker-and-compose`](/build/docker-and-compose), and [`/build/kubernetes`](/build/kubernetes) in this wiki.
+
+#### `contributor-guide.adoc`
+
+```asciidoc
+= Introduction
+
+There are lots of ways to contribute to Apache Fineract: coding, testing, improving the build process and tools,
+or contributing to the documentation. This guide provides information that will not only help you get started as a
+contributor, but that you'll find handy to refer to even as an old hand.
+```
+
+The page is largely the same as the `contributor/take-your-first-steps.adoc` content. It is retained as a redirect target / aliasing source rather than the active source of truth.
+
+## Summary table
+
+| Module        | Pages | nav.adoc top-level title | In `antora.yml`? |
+|---------------|-------|--------------------------|------------------|
+| `ROOT`        | 2     | `Project Overview`        | yes              |
+| `contributor` | 7     | `Contributors Zone`       | yes              |
+| `committer`   | 1     | `Committer Zone`          | yes              |
+| `community`   | 2     | `Community`               | yes              |
+| `development` | 2     | `Contributor Zone`        | **no** (excluded) |
+
+Twelve pages in published nav, two more in the staging `development` module — fourteen Antora pages total.
+
+## How pages cross-link
+
+Antora uses `xref:` for inter-page links inside the same component:
+
+```asciidoc
+See xref:submitting-a-pull-request.adoc[the PR submission guide] for the steps.
+See xref:committer:becoming-a-committer.adoc[the committer process] for the long version.
+```
+
+The form `xref:<module>:<page>.adoc[]` crosses modules within the same component. There is no Antora-level cross-component xref because there's only one component (`modules`).
+
+In the rendered HTML, these become regular site-relative anchor links.
+
+## Editing workflow
+
+<Steps>
+  <Step title="Make the edit">
+    `modules/<module>/pages/<page>.adoc`. Standard AsciiDoc, no Antora-specific extensions in this repo.
+  </Step>
+  <Step title="Add or rename a page">
+    Create or rename the `.adoc` file, then update `modules/<module>/nav.adoc` to add the `* xref:<page>.adoc[Title]` entry.
+  </Step>
+  <Step title="Add or rename a module">
+    Add `modules/<newname>/{nav.adoc,pages/index.adoc}`, then add `- modules/<newname>/nav.adoc` to `antora.yml.nav`.
+  </Step>
+  <Step title="Preview">
+    There is no in-repo Antora playbook. To preview locally, set up a minimal Antora playbook pointing at the local clone as the content source. Most contributors preview by running `:fineract-doc:asciidoctor` and viewing the resulting HTML (the page content is mostly portable between the two systems).
+  </Step>
+  <Step title="PR">
+    Same PR process as code — see `contributor/submitting-a-pull-request.adoc`.
+  </Step>
+</Steps>
+
+## Why Antora at all?
+
+The AsciiDoctor JVM build under `src/docs/en/` already produces a complete single-version HTML site and PDF. Antora is layered on top for one reason: **per-version site management**. The published `fineract.apache.org/docs/` URL space wants `/1.10/`, `/1.9/`, `/1.8/` etc., each rendered from the corresponding Git branch. Antora's playbook resolves that by scanning multiple branches in one pass.
+
+The trade-off is that the Antora set is a **curated subset** of what's in `src/docs/en/chapters/`. Long deep dives stay in the chapter set; the per-version published site only carries the "evergreen" pages — the introduction, the contributor process, the committer onboarding, governance.
+
+## See also
+
+- [`/fineract-doc/overview`](/fineract-doc/overview) — the AsciiDoctor + Antora pipeline.
+- The corresponding chapters in the AsciiDoctor manual:
+  - `chapters/development/git*.adoc` for the deep version of `development/development.adoc`.
+  - `chapters/documentation/asciidoc*.adoc` for AsciiDoc syntax reference.
+  - `chapters/release/process-step*.adoc` for the ASF release process.
+- [`/build/gradle-build`](/build/gradle-build) — Gradle setup superseding `development/development.adoc`.
+- [`/build/docker-and-compose`](/build/docker-and-compose) — Compose recipes superseding parts of `development/`.
+- [`/core/exception-handling`](/core/exception-handling) — code-side companion to `error-handling.adoc`.

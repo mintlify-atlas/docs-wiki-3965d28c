@@ -1,0 +1,315 @@
+---
+title: "HTTP Request Lifecycle"
+description: "End-to-end trace of an HTTP request through Tomcat, the Spring Security filter chain, Jersey, the command bus, JPA, and back."
+---
+
+Fineract is a Spring Boot 3 application that embeds **Tomcat**, fronts JAX‑RS resources with **Jersey 3**, and routes every state‑changing call through the **command bus** before it ever reaches a service class. Understanding this pipeline is the prerequisite for everything else in this wiki: the loan disbursal flow, the savings deposit flow, even the CoB worker — all of them are specialisations of the same skeleton.
+
+This page traces a single HTTP request — `POST /fineract-provider/api/v1/loans/123?command=disburse` — from the TCP socket all the way back to the response. Every annotated class is a real file you can open in the Fineract sources.
+
+## Entry point: `ServerApplication`
+
+`fineract-provider/src/main/java/org/apache/fineract/ServerApplication.java` is the Spring Boot main class. It is intentionally tiny — its only job is to import two configurations and start `SpringApplicationBuilder`:
+
+```java
+public class ServerApplication extends SpringBootServletInitializer {
+
+    @Import({ FineractWebApplicationConfiguration.class, FineractLiquibaseOnlyApplicationConfiguration.class })
+    private static final class Configuration {}
+
+    public static void main(String[] args) throws IOException {
+        configureApplication(new SpringApplicationBuilder(ServerApplication.class)).run(args);
+    }
+}
+```
+
+`FineractWebApplicationConfiguration` brings in the web stack (Tomcat, Jersey, Spring Security, Spring Batch integration). `FineractLiquibaseOnlyApplicationConfiguration` brings in Liquibase so the tenant store and per‑tenant schemas are migrated on startup. The choice is controlled by Spring profiles defined in `FineractProfiles` (`fineract-core`).
+
+See [Boot & Spring config](/core/boot-and-spring-config) and [Runtime & entry points](/overview/runtime-and-entry-points) for the bean wiring.
+
+## Layered pipeline
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as HTTP Client
+    participant T as Tomcat (embedded)
+    participant SC as SecurityContextHolderFilter
+    participant TF as TenantAwareBasicAuthenticationFilter
+    participant RR as RequestResponseFilter
+    participant CH as CorrelationHeaderFilter
+    participant IM as FineractInstanceModeApiFilter
+    participant LCOB as LoanCOBApiFilter
+    participant ID as IdempotencyStoreFilter
+    participant J as Jersey (JerseyConfig /api/*)
+    participant R as LoanTransactionsApiResource
+    participant B as CommandWrapperBuilder
+    participant P as PortfolioCommandSourceWritePlatformServiceImpl
+    participant S as SynchronousCommandProcessingService
+    participant H as Command Handler (Loan*Handler)
+    participant SV as LoanWritePlatformServiceJpaRepositoryImpl
+    participant DB as RoutingDataSource → tenant DB
+
+    C->>T: POST /fineract-provider/api/v1/loans/123?command=disburse
+    T->>SC: ServletRequest with Authorization, Fineract-Platform-TenantId
+    SC->>TF: Filter chain
+    TF->>TF: Resolve tenant + Basic auth, push into ThreadLocalContextUtil
+    TF->>RR: Authenticated request
+    RR->>CH: Log request/response metadata
+    CH->>IM: Inject correlationId into MDC
+    IM->>LCOB: Reject if instance mode disabled writes
+    LCOB->>ID: Block in-flight loans being processed by CoB
+    ID->>J: Capture Idempotency-Key for later store
+    J->>R: Dispatch to @Path resource by URI pattern
+    R->>B: builder.disburseLoanApplication(loanId)
+    B->>P: logCommandSource(wrapper)
+    P->>S: executeCommand(wrapper, command, isApprovedByChecker)
+    S->>H: handlerProvider.findHandler(action, entity)
+    H->>SV: disburseLoan(loanId, command, isAccountTransfer)
+    SV->>DB: persist Loan, LoanTransaction, JournalEntry
+    DB-->>SV: rows committed (within @Transactional)
+    SV-->>H: CommandProcessingResult
+    H-->>S: result
+    S->>S: commandSourceService.saveResultNewTransaction
+    S-->>P: CommandProcessingResult
+    P-->>R: serialized JSON
+    R-->>J: 200 OK body
+    J-->>T: write response
+    T-->>C: HTTP 200
+```
+
+## Stage 1 — Tomcat acceptor
+
+Tomcat is configured entirely via `application.properties` (no XML). The relevant keys come straight from `fineract-provider/src/main/resources/application.properties`:
+
+| Property | Default | Purpose |
+| --- | --- | --- |
+| `server.port` | `8443` | Bound listener port |
+| `server.ssl.enabled` | `true` | TLS on/off (channel security upgrade enforced in `SecurityConfig`) |
+| `server.servlet.context-path` | `/fineract-provider` | Servlet root |
+| `server.tomcat.threads.max` | `200` | Worker pool size |
+| `server.tomcat.accept-count` | `100` | Backlog beyond max threads |
+| `server.tomcat.max-connections` | `8192` | Hard cap |
+| `server.tomcat.max-keep-alive-requests` | `100` | Keep‑alive recycling |
+| `server.compression.enabled` | `true` | Gzip responses |
+| `server.shutdown` | `graceful` | Drain on SIGTERM |
+
+When the SSL chain terminates, Tomcat hands the `HttpServletRequest` to the Spring filter chain ordered by `SecurityConfig#filterChain`.
+
+## Stage 2 — Spring Security filter chain
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java` declares the single `SecurityFilterChain` bean. It applies only to paths matching `/api/**`:
+
+```java
+@Bean
+public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+    http.securityMatcher(API_MATCHER.matcher("/api/**")).authorizeHttpRequests(auth -> {
+        // permitAll() for /api/*/authentication, /api/*/echo, OPTIONS, etc.
+        // hasAnyAuthority(...) per entity verb (READ_LOAN, CREATE_CLIENTNOTE, ...)
+    }).httpBasic(hb -> hb.authenticationEntryPoint(basicAuthenticationEntryPoint()))
+      .csrf(AbstractHttpConfigurer::disable)
+      .sessionManagement(smc -> smc.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+      .addFilterBefore(tenantAwareBasicAuthenticationFilter(), SecurityContextHolderFilter.class)
+      .addFilterAfter(requestResponseFilter(), ExceptionTranslationFilter.class)
+      .addFilterAfter(correlationHeaderFilter(), RequestResponseFilter.class)
+      .addFilterAfter(fineractInstanceModeApiFilter(), CorrelationHeaderFilter.class);
+    // ...
+}
+```
+
+The full effective order (with all toggles enabled) is:
+
+<Steps>
+  <Step title="TenantAwareBasicAuthenticationFilter">
+    `fineract-security/.../filter/TenantAwareBasicAuthenticationFilter.java`. Reads the **`Fineract-Platform-TenantId`** header (or `?tenantIdentifier=` query parameter), calls `AuthTenantDetailsService.loadTenantById(...)`, and stores the result in `ThreadLocalContextUtil`. Then runs Basic auth via `BasicAuthenticationFilter.doFilterInternal` to authenticate the AppUser. If 2FA is on, the user is given `TWOFACTOR_AUTHENTICATED` only after `TwoFactorAuthenticationFilter` validates the OTP token.
+  </Step>
+  <Step title="RequestResponseFilter">
+    Captures payload + headers for diagnostic logging — sits right after `ExceptionTranslationFilter` so it sees the resolved authentication.
+  </Step>
+  <Step title="CorrelationHeaderFilter">
+    Reads the configured correlation header (`fineract.correlation.header-name`, default `X-Correlation-ID`) and pushes it into MDC. Enabled only when `fineract.correlation.enabled=true`.
+  </Step>
+  <Step title="FineractInstanceModeApiFilter">
+    Enforces `fineract.mode.read-enabled` / `fineract.mode.write-enabled` / `batch-*` from `application.properties`. A read‑only replica returns 403 for non‑idempotent verbs.
+  </Step>
+  <Step title="LoanCOBApiFilter (conditional)">
+    `fineract-cob` filter. If the loan referenced by the URL is currently locked by CoB, this filter rejects the request with the standard out‑of‑date payload so callers can retry after CoB finishes. See [CoB pipeline](/cob/loan-cob-pipeline) and [`flows/cob-job-flow`](/flows/cob-job-flow).
+  </Step>
+  <Step title="ProgressiveLoanModelCheckerFilter">
+    Detects progressive‑loan flag drift; see [Progressive loan checker](/progressive-loan/loan-model-checker).
+  </Step>
+  <Step title="IdempotencyStoreFilter">
+    Reads `fineract.idempotency-key-header-name` (default `Idempotency-Key`) and decorates the response with the stored result when the same key was used previously. Pairs with `IdempotencyKeyResolver` inside the command bus.
+  </Step>
+  <Step title="CallerIpTrackingFilter (optional)">
+    Records the originating IP when `fineract.ip-tracking.enabled=true`.
+  </Step>
+  <Step title="TwoFactorAuthenticationFilter (optional)">
+    Validates the 2FA access token from the configured cache (see [2FA flow](/flows/authentication-flow)).
+  </Step>
+</Steps>
+
+If any filter rejects, control short‑circuits to `BasicAuthenticationEntryPoint` (realm `"Fineract Platform API"`) and a `401`/`403` is written without ever touching Jersey.
+
+## Stage 3 — Jersey dispatch
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/jersey/JerseyConfig.java` is the JAX‑RS application:
+
+```java
+@Configuration(proxyBeanMethods = false)
+@ApplicationPath("/api")
+public class JerseyConfig extends ResourceConfig {
+
+    JerseyConfig() {
+        register(org.glassfish.jersey.media.multipart.MultiPartFeature.class);
+        register(new AbstractBinder() {
+            @Override
+            protected void configure() {
+                bind(PageableParamProvider.class).to(ValueParamProvider.class).in(Singleton.class);
+            }
+        });
+        register(org.glassfish.jersey.server.validation.ValidationFeature.class);
+        property(ServerProperties.WADL_FEATURE_DISABLE, true);
+    }
+
+    @PostConstruct
+    public void setup() {
+        appCtx.getBeansWithAnnotation(Path.class).values().forEach(this::register);
+        appCtx.getBeansWithAnnotation(Provider.class).values().forEach(this::register);
+    }
+}
+```
+
+The `@PostConstruct` block scans the Spring `ApplicationContext` for every bean annotated `@Path` or `@Provider` and registers it dynamically. That's why a new API resource only needs `@Component @Path(...)` — Jersey discovers it without any explicit registration. See [Jersey resources](/core/api-platform-jersey).
+
+For our example call, Jersey matches `POST /v1/loans/{loanId}?command=disburse` to `LoanTransactionsApiResource.executeLoanTransaction(...)` (for `/transactions`) or to `LoansApiResource.stateTransitions(...)` (for the loan itself). See the corresponding sources for the full `@Operation` Swagger docs.
+
+## Stage 4 — Resource → CommandWrapperBuilder
+
+The resource never persists anything itself. It assembles a `CommandWrapper` and hands it to `PortfolioCommandSourceWritePlatformService`:
+
+```java
+final CommandWrapperBuilder builder = new CommandWrapperBuilder().withJson(apiRequestBodyAsJson);
+if (CommandParameterUtil.is(commandParam, "disburse")) {
+    commandRequest = builder.disburseLoanApplication(loanId).build();
+}
+// ...
+return this.toApiJsonSerializer.serialize(
+    this.commandsSourceWritePlatformService.logCommandSource(commandRequest));
+```
+
+The builder lives at `fineract-core/.../commands/service/CommandWrapperBuilder.java` and exposes one method per business action. Each one stamps the wrapper with the action name, entity name, resource id, and JSON body.
+
+See [Command Wrapper & Builder](/command/handlers-and-annotations) and [Command core](/command/command-core) for the data model.
+
+## Stage 5 — Command bus
+
+`PortfolioCommandSourceWritePlatformServiceImpl.logCommandSource(...)`:
+
+```java
+this.context.authenticatedUser(wrapper).validateHasPermissionTo(wrapper.getTaskPermissionName());
+validateIsUpdateAllowed();
+final String json = wrapper.getJson();
+final JsonElement parsedCommand = this.fromApiJsonHelper.parse(json);
+JsonCommand command = JsonCommand.from(json, parsedCommand, this.fromApiJsonHelper, ...);
+return this.processAndLogCommandService.executeCommand(wrapper, command, isApprovedByChecker);
+```
+
+The implementation calls `SynchronousCommandProcessingService.executeCommand(...)` which:
+
+1. Resolves an idempotency key (or generates one) via `IdempotencyKeyResolver`.
+2. Saves an initial `CommandSource` row in a new transaction (unless the call is inside a batch transaction).
+3. Wraps the actual call in `Retry` (`resilience4j` instance `executeCommand` configured via `fineract.retry.instances.executeCommand.*`).
+4. Resolves the handler with `CommandHandlerProvider.findHandler(entity, action)`.
+5. Persists the final result + status code back to `m_portfolio_command_source` and emits hook events (`HookEvent`).
+
+The dedicated page [Command execution](/flows/command-execution) walks this in detail.
+
+## Stage 6 — Handler → service → JPA
+
+Handlers are thin. For our example, `DisburseLoanCommandHandler` simply delegates:
+
+```java
+return this.writePlatformService.disburseLoan(command.entityId(), command, false);
+```
+
+The real work lives in `LoanWritePlatformServiceJpaRepositoryImpl.disburseLoan(...)` (see [`flows/loan-disbursal-flow`](/flows/loan-disbursal-flow)). All persistence goes through the `RoutingDataSource` bean (`fineract-core/.../service/database/RoutingDataSource.java`), which looks up the tenant‑specific `DataSource` from `ThreadLocalContextUtil` — populated by `TenantAwareBasicAuthenticationFilter` back in Stage 2. The route is described in [`flows/multi-tenant-routing`](/flows/multi-tenant-routing).
+
+## Stage 7 — Response assembly
+
+The handler returns a `CommandProcessingResult` (loan id, transaction id, changes map, office id, etc.). `SynchronousCommandProcessingService` updates the `CommandSource` row, runs `TransactionSynchronization` callbacks (idempotency store + outbox publishing — see [External event publishing](/flows/external-event-publishing)), and returns the result. The resource serialises it with `ToApiJsonSerializer<CommandProcessingResult>` and the JSON body flows back through Jersey → Tomcat.
+
+## Cross-cutting concerns
+
+### Idempotency
+
+The `IdempotencyStoreFilter` and `SynchronousCommandProcessingService` cooperate so that **repeating the same `Idempotency-Key` returns the original response without re-executing the command**:
+
+- header name: `fineract.idempotency-key-header-name` (default `Idempotency-Key`)
+- resolution priority: header → query param → generated UUID
+- the resolved key is persisted as a column on `m_portfolio_command_source`
+- on retry: `IdempotentCommandProcessSucceedException` / `IdempotentCommandProcessFailedException` / `IdempotentCommandProcessUnderProcessingException` are translated into the original HTTP status + body
+
+### Correlation IDs and tracing
+
+When `fineract.correlation.enabled=true`, the configured header (default `X-Correlation-ID`) is forwarded into the logging MDC. The console log pattern in `application.properties` includes `%X{correlationId}`:
+
+```
+logging.pattern.console=%clr(%d{yyyy-MM-dd HH:mm:ss.SSS}){faint} %clr(${LOG_LEVEL_PATTERN:-%5p}) ... %clr(%replace([%X{correlationId}]){'\\[\\]', ''}) [%15.15tenantId] ...
+```
+
+If `management.tracing.enabled=true`, Micrometer exposes `traceId`/`spanId` in the same log line via `logging.pattern.level`.
+
+### Maker–Checker side path
+
+If maker–checker is enabled for the entity+action pair (see [Global configuration flags](/config/global-configuration-flags)), `processAndLogCommandService.executeCommand(...)` short‑circuits before invoking the handler: it stores the command with `PENDING_APPROVAL` status and returns immediately. A separate `PUT /makercheckers/{id}` call invokes `PortfolioCommandSourceWritePlatformServiceImpl.approveEntry(...)` which replays the command with `isApprovedByChecker=true`. See [Maker–checker](/command/maker-checker).
+
+### Audit hooks
+
+When `fineract.command.audit.enabled=true`, the pre/post/error hooks (`fineract.command.hooks.audit-pre|audit-post|audit-error`) emit `HookEvent` records. They publish to the hook registry, where external Avro/REST/SES consumers can subscribe. See [Audit trail](/command/audit-trail).
+
+### Error path
+
+Any `RuntimeException` thrown by the handler is captured by `SynchronousCommandProcessingService.executeCommand(...)`:
+
+```java
+RuntimeException mappable = ErrorHandler.getMappable(t);
+ErrorInfo errorInfo = commandSourceService.generateErrorInfo(mappable);
+commandSource.setResultStatusCode(statusCode);
+commandSource.setResult(errorInfo.getMessage());
+if (statusCode != SC_OK) {
+    commandSource.setStatus(ERROR);
+}
+// persist in a *new* transaction since the current one is marked rollback-only
+commandSourceService.saveResultNewTransaction(commandSource);
+publishHookErrorEvent(wrapper, command, errorInfo);
+throw mappable;
+```
+
+The thrown `mappable` propagates back to Jersey, where the registered `ExceptionMapper` family (under `fineract-core/.../infrastructure/core/exception` and `fineract-security/.../exception`) converts it to the documented JSON error envelope. See [Exception handling](/core/exception-handling).
+
+## Performance properties to know
+
+| Property | Default | Affects |
+| --- | --- | --- |
+| `spring.task.scheduling.pool.size` | `4` | `@Scheduled` listener pool |
+| `fineract.task-executor.default-task-executor-core-pool-size` | `10` | Async listeners |
+| `fineract.task-executor.default-task-executor-max-pool-size` | `100` | Async listener max |
+| `spring.datasource.hikari.maximumPoolSize` | `10` | Tenant store pool (per JVM) |
+| `fineract.tenant.config.min-pool-size` / `max-pool-size` | `-1` | Per‑tenant Hikari pools created by `TomcatJdbcDataSourcePerTenantService` (when not -1) |
+| `fineract.query.in-clause-parameter-size-limit` | `1000` | Max IN-clause expansion before chunking |
+
+See [Application properties](/config/application-properties) and [Environment variables](/config/environment-variables) for the full matrix.
+
+## Related pages
+
+- [Architecture](/overview/architecture)
+- [Boot & Spring config](/core/boot-and-spring-config)
+- [Multi-tenancy](/core/multi-tenancy) + [`flows/multi-tenant-routing`](/flows/multi-tenant-routing)
+- [Command execution](/flows/command-execution)
+- [Loan disbursal flow](/flows/loan-disbursal-flow)
+- [Loan repayment flow](/flows/loan-repayment-flow)
+- [Savings deposit flow](/flows/savings-deposit-flow)
+- [Authentication flow](/flows/authentication-flow)
+- [Security overview](/security/overview)
+- [Filters & CORS](/security/filters-and-cors)

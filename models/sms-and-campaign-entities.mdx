@@ -1,0 +1,224 @@
+---
+title: "SmsMessage, SmsCampaign, EmailMessage, EmailCampaign, EmailConfiguration entities"
+sidebarTitle: "SMS, Email & Campaigns"
+description: "Persistent model for outbound SMS and email — individual messages in the outbound queue, campaign definitions that produce messages on a schedule or on a trigger, and the SMTP configuration store."
+---
+
+The SMS/email cluster is structured the same on both sides:
+
+- A **campaign** entity (`sms_campaign`, `scheduled_email_campaign`) describes a recurring or
+  one-shot notification: a name, a Stretchy report that selects recipients, a message template,
+  a recurrence rule, and lifecycle dates (submitted/approved/closed).
+- A **message** entity (`sms_messages_outbound`, `scheduled_email_messages_outbound`) is one row
+  per individual outbound, in a pending / sent / delivered / failed state.
+- Email also carries a small `scheduled_email_configuration` key/value table for SMTP credentials.
+
+The two halves do not share a base class — they evolved separately — but their schemas rhyme
+closely.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    sms_campaign ||--o{ sms_messages_outbound : "campaign_id"
+    sms_campaign }o..|| stretchy_report : "report_id"
+    m_client ||--o{ sms_messages_outbound : "client_id"
+    m_group ||--o{ sms_messages_outbound : "group_id"
+    m_staff ||--o{ sms_messages_outbound : "staff_id"
+
+    scheduled_email_campaign ||--o{ scheduled_email_messages_outbound : "email_campaign_id"
+    scheduled_email_campaign }o..|| stretchy_report : "business_rule_id"
+    m_client ||--o{ scheduled_email_messages_outbound : "client_id"
+    m_group ||--o{ scheduled_email_messages_outbound : "group_id"
+    m_staff ||--o{ scheduled_email_messages_outbound : "staff_id"
+```
+
+## `SmsCampaign` — `sms_campaign`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/campaigns/sms/domain/SmsCampaign.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint `campaign_name_UNIQUE` on `campaign_name`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `campaign_name` | `campaignName` | `VARCHAR` | NO | Unique |
+| `campaign_type` | `campaignType` | `INT` | NO | `CampaignType.value` (sms / email / notification) |
+| `campaign_trigger_type` | `triggerType` | `INT` | NO | `SmsCampaignTriggerType.value` — Direct, Schedule, Triggered |
+| `provider_id` | `providerId` | `BIGINT` | YES | SMS gateway provider id; null for in-app notifications |
+| `report_id` | `businessRuleId` → `Report` | `BIGINT` | NO | Stretchy report producing the recipient list and template values |
+| `param_value` | `paramValue` | `VARCHAR` | YES | JSON of parameter overrides for the report |
+| `status_enum` | `status` | `INT` | NO | `SmsCampaignStatus.value` — `PENDING/ACTIVE/CLOSED` |
+| `message` | `message` | `VARCHAR` | NO | The template body — supports `{{placeholder}}` from the report's columns |
+| `closedon_date` | `closureDate` | `DATE` | YES | |
+| `closedon_userid` | `closedBy` → `AppUser` | `BIGINT` | YES | |
+| `submittedon_date` | `submittedOnDate` | `DATE` | YES | |
+| `submittedon_userid` | `submittedBy` → `AppUser` | `BIGINT` | YES | |
+| `approvedon_date` | `approvedOnDate` | `DATE` | YES | |
+| `approvedon_userid` | `approvedBy` → `AppUser` | `BIGINT` | YES | |
+| `recurrence` | `recurrence` | `VARCHAR` | YES | iCal RRULE for `Schedule` trigger type |
+| `next_trigger_date` | `nextTriggerDate` | `TIMESTAMP` | YES | Computed by the scheduler |
+| `last_trigger_date` | `lastTriggerDate` | `TIMESTAMP` | YES | Set after each batch |
+| `recurrence_start_date` | `recurrenceStartDate` | `TIMESTAMP` | YES | |
+| `is_visible` | `isVisible` | `BOOLEAN` | YES | Soft hide from the UI without closing the campaign |
+| `is_notification` | `isNotification` | `BOOLEAN` | YES | When true, message goes to the in-app notification queue, not an SMS gateway |
+
+A campaign moves through `PENDING → ACTIVE → CLOSED`. The scheduler runs the report on each
+trigger window, multiplies the rows into individual `SmsMessage` rows, and writes those to
+`sms_messages_outbound`.
+
+## `SmsMessage` — `sms_messages_outbound`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/sms/domain/SmsMessage.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `external_id` | `externalId` | `VARCHAR` | YES | Provider-assigned id (set after the gateway accepts the message) |
+| `group_id` | `group` → `Group` | `BIGINT` | YES | Recipient group (if a group message) |
+| `client_id` | `client` → `Client` | `BIGINT` | YES | Recipient client |
+| `staff_id` | `staff` → `Staff` | `BIGINT` | YES | Recipient staff member |
+| `campaign_id` | `smsCampaign` → `SmsCampaign` | `BIGINT` | YES | Null for ad-hoc / direct sends |
+| `status_enum` | `statusType` | `INT` | NO | `SmsMessageStatusType.value` — `PENDING / SENT / WAITING_FOR_DELIVERY_REPORT / DELIVERED / FAILED / INVALID` |
+| `mobile_no` | `mobileNo` | `VARCHAR(50)` | YES | The dialled number (denormalised; not always equal to `client.mobile_no` at send time) |
+| `message` | `message` | `VARCHAR` | NO | Rendered text |
+| `submittedon_date` | `submittedOnDate` | `DATE` | YES | Business date the message entered the queue |
+| `delivered_on_date` | `deliveredOnDate` | `DATETIME` | YES | Set when the gateway confirms delivery |
+| `is_notification` | `isNotification` | `BOOLEAN` | — | Mirror of `SmsCampaign.isNotification` |
+
+### Factories
+
+```java
+SmsMessage.pendingSms(externalId, group, client, staff, message, mobileNo, smsCampaign, isNotification);
+// → statusType = PENDING
+
+SmsMessage.sentSms(externalId, group, client, staff, message, mobileNo, smsCampaign, isNotification);
+// → statusType = WAITING_FOR_DELIVERY_REPORT
+
+SmsMessage.instance(externalId, group, client, staff, statusType, message, mobileNo, smsCampaign, isNotification);
+// arbitrary status — used by import paths
+```
+
+All three set `submittedOnDate = DateUtils.getBusinessLocalDate()`.
+
+### `update(JsonCommand)`
+
+Tracks only the `message` field — operationally messages do not change after they enter the
+queue except in edge-case retries.
+
+### Driving jobs
+
+The three SMS-related entries in [JobName](/models/job-and-scheduler-entities) drive this table:
+
+| Job | What it does |
+| --- | --- |
+| `UPDATE_SMS_OUTBOUND_WITH_CAMPAIGN_MESSAGE` | Runs each scheduled campaign's report, multiplies rows, inserts `PENDING` messages |
+| `SEND_MESSAGES_TO_SMS_GATEWAY` | Picks up `PENDING` rows, posts them to the configured gateway, sets `WAITING_FOR_DELIVERY_REPORT` and `external_id` |
+| `GET_DELIVERY_REPORTS_FROM_SMS_GATEWAY` | Polls the gateway for `WAITING_FOR_DELIVERY_REPORT` rows, transitions to `DELIVERED` / `FAILED`, sets `delivered_on_date` |
+
+## `EmailCampaign` — `scheduled_email_campaign`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/campaigns/email/domain/EmailCampaign.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `campaign_name` | `campaignName` | `VARCHAR` | NO | |
+| `campaign_type` | `campaignType` | `INT` | NO | `CampaignType.value` |
+| `business_rule_id` | `businessRuleId` → `Report` | `BIGINT` | NO | Stretchy report driving the recipient list |
+| `param_value` | `paramValue` | `VARCHAR` | YES | JSON of report parameter overrides |
+| `status_enum` | `status` | `INT` | NO | Same lifecycle as `SmsCampaign` (`PENDING/ACTIVE/CLOSED`) |
+| `email_subject` | `emailSubject` | `VARCHAR` | NO | Template for the Subject header |
+| `email_message` | `emailMessage` | `VARCHAR` | NO | Template for the body |
+| `email_attachment_file_format` | `emailAttachmentFileFormat` | `VARCHAR` | YES | `pdf`, `xls`, etc.; null if no attachment |
+| `stretchy_report_id` | `stretchyReport` → `Report` | `BIGINT` | YES | Optional second report — its output becomes the email attachment |
+| `stretchy_report_param_map` | `stretchyReportParamMap` | `VARCHAR` | YES | JSON of attachment-report parameters |
+| `closedon_date` | `closureDate` | `DATE` | YES | |
+| `closedon_userid` | `closedBy` → `AppUser` | `BIGINT` | YES | |
+| `submittedon_date` | `submittedOnDate` | `DATE` | YES | |
+| `submittedon_userid` | `submittedBy` → `AppUser` | `BIGINT` | YES | |
+| `approvedon_date` | `approvedOnDate` | `DATE` | YES | |
+| `approvedon_userid` | `approvedBy` → `AppUser` | `BIGINT` | YES | |
+| `recurrence` | `recurrence` | `VARCHAR` | YES | |
+| `next_trigger_date` | `nextTriggerDate` | `TIMESTAMP` | YES | |
+| `last_trigger_date` | `lastTriggerDate` | `TIMESTAMP` | YES | |
+| `recurrence_start_date` | `recurrenceStartDate` | `TIMESTAMP` | YES | |
+| `is_visible` | `isVisible` | `BOOLEAN` | YES | |
+| `previous_run_status` | `previousRunStatus` | `VARCHAR` | YES | Free-string status from the last batch (success/fail) |
+| `previous_run_error_log` | `previousRunErrorLog` | `VARCHAR` | YES | |
+| `previous_run_error_message` | `previousRunErrorMessage` | `VARCHAR` | YES | |
+
+The "previous run" trio of columns is the email-specific way of surfacing the last batch's
+outcome inline. SMS surfaces the equivalent through `job_run_history`.
+
+## `EmailMessage` — `scheduled_email_messages_outbound`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/campaigns/email/domain/EmailMessage.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `group_id` | `group` → `Group` | `BIGINT` | YES | |
+| `client_id` | `client` → `Client` | `BIGINT` | YES | |
+| `staff_id` | `staff` → `Staff` | `BIGINT` | YES | |
+| `email_campaign_id` | `emailCampaign` → `EmailCampaign` | `BIGINT` | YES | Null for ad-hoc sends |
+| `status_enum` | `statusType` | `INT` | NO | `EmailMessageStatusType.value` — same `PENDING / SENT / DELIVERED / FAILED` shape as SMS |
+| `email_address` | `emailAddress` | `VARCHAR(50)` | NO | Destination |
+| `email_subject` | `emailSubject` | `VARCHAR(50)` | NO | Rendered subject |
+| `message` | `message` | `VARCHAR` | NO | Rendered body |
+| `campaign_name` | `campaignName` | `VARCHAR` | YES | Denormalised at send time so historic data survives campaign deletion |
+| `submittedon_date` | `submittedOnDate` | `DATE` | YES | |
+| `error_message` | `errorMessage` | `VARCHAR` | YES | Set by the SMTP send path on failure |
+
+### Driving jobs
+
+| Job | What it does |
+| --- | --- |
+| `UPDATE_EMAIL_OUTBOUND_WITH_CAMPAIGN_MESSAGE` | Runs scheduled email campaigns, multiplies report rows into `PENDING` messages |
+| `EXECUTE_EMAIL` | Picks up `PENDING` rows, sends via SMTP, transitions to `SENT` / `FAILED` |
+
+## `EmailConfiguration` — `scheduled_email_configuration`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/campaigns/email/domain/EmailConfiguration.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable |
+| --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR` | NO |
+| `value` | `value` | `VARCHAR` | NO |
+
+A small key/value table specifically for the email scheduler. The common keys are
+`SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USETLS`, `FROM_EMAIL`,
+`FROM_NAME`.
+
+This duplicates some of what lives in `c_external_service_properties` under the
+`SMTP_EMAIL_ACCOUNT` service — historically email-campaign config landed in its own table; the
+external-services version is the path taken by transactional emails. Operators should keep both
+consistent if both flows are in use. See [Configuration entities](/models/configuration-entities).
+
+## Lifecycle and cross-links
+
+- A campaign's overall flow: `PENDING → (approve) → ACTIVE → (scheduler runs) → (close) →
+  CLOSED`. Each scheduler run inserts a batch of message rows and updates `last_trigger_date`.
+- Direct (non-campaign) messages are inserted with `campaign_id = NULL` through ad-hoc
+  endpoints — the SMS notification helper in particular bypasses campaigns entirely.
+- Both message tables hold their recipient as a soft FK to `m_client`/`m_group`/`m_staff` —
+  there is no cascade on delete; orphan messages survive a client/group delete but lose their
+  navigational summary.
+- See the operational walkthroughs at [Infrastructure › SMS campaigns](/infrastructure/sms-campaigns)
+  and [Infrastructure › Email campaigns](/infrastructure/email-campaigns), plus the REST
+  surfaces at [SMS Campaigns API](/api/sms-campaigns) and [Email Campaigns API](/api/email-campaigns).
+- The driving jobs are listed under [Job & Scheduler entities](/models/job-and-scheduler-entities)
+  in the `JobName` enum.
+
+## Schema reminders
+
+- `SmsCampaign.providerId` is a free `BIGINT` — it points at a row in `c_external_service` or
+  in a provider-specific table depending on the SMS gateway integration. The schema does not
+  declare an FK.
+- `SmsMessage.mobileNo` is intentionally denormalised — it captures the number at the time of
+  send, so a phone-number change on the client does not retroactively rewrite the audit trail.
+- `scheduled_email_configuration` is a *flat* key/value table; there is no
+  `(name, value)` uniqueness constraint at the entity level. Operationally each name should
+  appear once.
+- Both campaign tables stamp `submittedon_userid` / `approvedon_userid` / `closedon_userid` as
+  manual audit columns rather than relying on `AbstractAuditableCustom`.

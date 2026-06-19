@@ -1,0 +1,132 @@
+---
+title: "Fixed deposit products API"
+sidebarTitle: "FD products"
+description: "Create, update and list Apache Fineract fixed deposit product templates including their attached interest rate charts and pre/post‑maturity behaviour."
+---
+
+A **fixed deposit product** is the template Apache Fineract uses to spawn FD applications. On top of the savings product attributes (currency, interest enums, accounting rule, GL accounts) it adds **term deposit specifics**: min/max deposit term, minimum deposit amount, pre‑closure penalty interest configuration, an attached **interest rate chart** (slabbed by deposit period) and the maturity instructions (transfer / re‑invest / withdraw). The API lives at `/v1/fixeddepositproducts` and is served by `FixedDepositProductsApiResource`.
+
+Permission resource name: `FIXEDDEPOSITPRODUCT` (`DepositsApiConstants.FIXED_DEPOSIT_PRODUCT_RESOURCE_NAME`). See [Savings overview / FD](/savings/fixed-deposit), [Interest rate charts](/api/interest-rate-charts) and [models/fixed‑deposit‑entities](/models/fixed-deposit-entities).
+
+## Create product
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as FixedDepositProductsApiResource
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant H as CreateFixedDepositProductCommandHandler
+    Client->>API: GET /v1/fixeddepositproducts/template
+    API-->>Client: defaults + chart slabs
+    Client->>API: POST /v1/fixeddepositproducts { name, currencyCode, charts: [...], … }
+    API->>Cmd: createFixedDepositProduct
+    Cmd->>H: dispatch
+    H-->>Client: { resourceId }
+```
+
+## Source
+
+| File | Notes |
+| :--- | :--- |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/FixedDepositProductsApiResource.java` | JAX‑RS resource. |
+| `FixedDepositProductsApiResourceSwagger.java` | DTOs. |
+| `DepositProductWritePlatformService` | Shared write side for FD + RD. |
+
+Tag: `Fixed Deposit Product`.
+
+## Endpoints
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/fixeddepositproducts/template` | `retrieveTemplateFixedDepositProduct` | `READ_FIXEDDEPOSITPRODUCT` | Empty product + allowed‑value lists, chart slab options. |
+| GET | `/v1/fixeddepositproducts` | `retrieveAllFixedDepositProducts` | `READ_FIXEDDEPOSITPRODUCT` | List. |
+| GET | `/v1/fixeddepositproducts/{productId}` | `retrieveOneFixedDepositProduct` | `READ_FIXEDDEPOSITPRODUCT` | One. `?template=true` merges defaults. |
+| POST | `/v1/fixeddepositproducts` | `createFixedDepositProduct` | `CREATE_FIXEDDEPOSITPRODUCT` | Create. |
+| PUT | `/v1/fixeddepositproducts/{productId}` | `updateFixedDepositProduct` | `UPDATE_FIXEDDEPOSITPRODUCT` | Update. |
+| DELETE | `/v1/fixeddepositproducts/{productId}` | `deleteFixedDepositProduct` | `DELETE_FIXEDDEPOSITPRODUCT` | 400 if in use. |
+
+## POST request
+
+```json
+{
+  "name": "12 Month FD",
+  "shortName": "12FD",
+  "description": "Standard 12 month fixed deposit",
+  "currencyCode": "USD",
+  "digitsAfterDecimal": 2,
+  "inMultiplesOf": 0,
+  "interestCompoundingPeriodType": 1,
+  "interestPostingPeriodType": 4,
+  "interestCalculationType": 1,
+  "interestCalculationDaysInYearType": 365,
+  "lockinPeriodFrequency": 0,
+  "lockinPeriodFrequencyType": 0,
+  "preClosurePenalApplicable": true,
+  "preClosurePenalInterest": 1.0,
+  "preClosurePenalInterestOnTypeId": 1,
+  "minDepositTerm": 6,
+  "minDepositTermTypeId": 2,
+  "maxDepositTerm": 12,
+  "maxDepositTermTypeId": 2,
+  "inMultiplesOfDepositTerm": 1,
+  "inMultiplesOfDepositTermTypeId": 2,
+  "minDepositAmount": 100,
+  "depositAmount": 1000,
+  "maxDepositAmount": 100000,
+  "accountingRule": 2,
+  "charges": [],
+  "charts": [
+    {
+      "fromDate": "01 January 2024",
+      "endDate": "31 December 2024",
+      "isPrimaryGroupingByAmount": false,
+      "chartSlabs": [
+        {
+          "description": "6m–12m",
+          "periodType": 2,
+          "fromPeriod": 6,
+          "toPeriod": 12,
+          "amountRangeFrom": null,
+          "amountRangeTo": null,
+          "annualInterestRate": 6.5
+        }
+      ]
+    }
+  ],
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+| Enum field | Values |
+| :--- | :--- |
+| `minDepositTermTypeId` / `maxDepositTermTypeId` / `inMultiplesOfDepositTermTypeId` / `periodType` | 0 = Days, 1 = Weeks, 2 = Months, 3 = Years. |
+| `preClosurePenalInterestOnTypeId` | 1 = Whole term, 2 = Till premature withdrawal date. |
+| `accountingRule` | 1 = None, 2 = Cash‑based, 3 = Accrual periodic, 4 = Accrual upfront. |
+
+Interest enums (`interestCompoundingPeriodType` etc.) match the [savings product](/api/savings-products) tables.
+
+Response: `{ "resourceId": 1 }`.
+
+## GET response
+
+`GetFixedDepositProductsResponse` carries the savings‑product fields plus the term deposit specifics: `preClosurePenalApplicable`, `preClosurePenalInterest`, `preClosurePenalInterestOnType`, `minDepositTerm` + type, `maxDepositTerm` + type, `inMultiplesOfDepositTerm` + type, `minDepositAmount`, `depositAmount`, `maxDepositAmount`, and the embedded `activeChart` (with its slabs).
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | Validation errors (overlapping chart slabs, invalid enums, missing mandatory fields). |
+| 401 | Not authenticated. |
+| 403 | Permission missing — `FIXEDDEPOSITPRODUCT`. |
+| 404 | Product not found. |
+| 409 | Delete attempted with active FD accounts referencing the product. |
+
+## Related
+
+- [FD accounts](/api/fixed-deposit-accounts)
+- [FD transactions](/api/fixed-deposit-transactions)
+- [Interest rate charts](/api/interest-rate-charts)
+- [Savings overview / FD](/savings/fixed-deposit)
+- [Entity model](/models/fixed-deposit-entities)

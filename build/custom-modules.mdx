@@ -1,0 +1,450 @@
+---
+title: "Custom Plugin Modules"
+sidebarTitle: "Custom Modules"
+description: "The custom/<company>/<category>/<module> Gradle pattern, Spring Boot auto-configuration starters, the bundled custom Docker image, and the shipped acme/ example end-to-end."
+---
+
+Fineract carries a deliberate extension point: anything under `custom/` is dynamically discovered by `settings.gradle` and built into the application without touching core code. Each custom module is a tiny Gradle sub-project under a four-segment path — `custom/<company>/<category>/<module>` — and exposes its functionality via a Spring Boot `@AutoConfiguration` class that becomes active only when a feature flag in `application.properties` is set. The shipped `custom/acme/` directory is a working reference implementation across COB business steps, batch jobs, transaction processors, external events, and read/write platform overrides.
+
+This page is a walkthrough: the convention, the build wiring, and the seven `acme` modules in detail.
+
+## The convention
+
+The pattern is defined in [`settings.gradle`](https://github.com/apache/fineract/blob/develop/settings.gradle) (see [Gradle Build](/build/gradle-build#dynamic-custom-module-scan)):
+
+```groovy settings.gradle
+include ':custom:docker'
+file("${rootDir}/custom").eachDir { companyDir ->
+    if('build' != companyDir.name && 'docker' != companyDir.name) {
+        file("${rootDir}/custom/${companyDir.name}").eachDir { categoryDir ->
+            if('build' != categoryDir.name) {
+                file("${rootDir}/custom/${companyDir.name}/${categoryDir.name}").eachDir { moduleDir ->
+                    if('build' != moduleDir.name) {
+                        include ":custom:${companyDir.name}:${categoryDir.name}:${moduleDir.name}"
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+Three levels of directory mapping to three colon-separated path segments:
+
+| Segment | Meaning | Example |
+| --- | --- | --- |
+| `company` | Top-level namespace, normally a corporate or fork identifier | `acme` |
+| `category` | Functional grouping inside that company | `loan`, `event`, `note` |
+| `module` | The actual Gradle project | `cob`, `processor`, `starter` |
+
+`settings.gradle` skips any directory named `build` (Gradle's output dir) and the dedicated `custom/docker` project (handled separately as the customs Docker image).
+
+<Note>
+The structure is identical to the [Camel project's extension layout](https://camel.apache.org/manual/component.html) — a deliberate choice so contributors familiar with Apache extension patterns can navigate Fineract's custom directories immediately.
+</Note>
+
+## Conventional module shape
+
+Every module is a standard Gradle Java project with two files at its root:
+
+* `build.gradle` — applies `description`, `group = 'com.acme.fineract'`, and `apply from: 'dependencies.gradle'`. Sets the artifact `archivesName`.
+* `dependencies.gradle` — declares dependencies on the relevant core projects (`:fineract-core`, `:fineract-loan`, `:fineract-provider`, etc.) and any extra libraries the module needs.
+
+Example from [`custom/acme/loan/cob/build.gradle`](https://github.com/apache/fineract/blob/develop/custom/acme/loan/cob/build.gradle):
+
+```groovy custom/acme/loan/cob/build.gradle
+description = 'ACME Fineract Loan COB'
+group = 'com.acme.fineract'
+
+base {
+    archivesName = 'acme-fineract-loan-cob'
+}
+
+apply from: 'dependencies.gradle'
+```
+
+And [`custom/acme/loan/cob/dependencies.gradle`](https://github.com/apache/fineract/blob/develop/custom/acme/loan/cob/dependencies.gradle):
+
+```groovy custom/acme/loan/cob/dependencies.gradle
+dependencies {
+    implementation(project(':fineract-core'))
+    implementation(project(':fineract-cob'))
+    implementation(project(':fineract-loan'))
+    implementation(project(':fineract-provider'))
+    implementation('org.springframework.boot:spring-boot-starter-data-jpa')
+}
+```
+
+Static-weaving wiring, Spotless, Errorprone, SpotBugs, the Apache license header check, Lombok — every cross-cutting plugin from the root [`build.gradle`](https://github.com/apache/fineract/blob/develop/build.gradle) automatically applies because the root build runs `subprojects { apply ... }` across the entire include set.
+
+### The starter / non-starter split
+
+The `acme` convention pairs each functional category with a `starter` module:
+
+| Functional module | Starter module |
+| --- | --- |
+| `custom/acme/loan/cob`, `custom/acme/loan/job`, `custom/acme/loan/processor` | `custom/acme/loan/starter` |
+| `custom/acme/note/service` | `custom/acme/note/starter` |
+| `custom/acme/event/externalevent` | `custom/acme/event/starter` |
+
+The non-starter modules contain `@Component`, `@Service`, or `@Configuration` classes; the starter contains:
+
+1. A single `@AutoConfiguration` class with `@ComponentScan` pointing at the sibling packages, optionally gated by `@ConditionalOnProperty`.
+2. A `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` file naming that class — Spring Boot 3's replacement for `META-INF/spring.factories`.
+
+This pattern follows the [Spring Boot auto-configuration contract](https://docs.spring.io/spring-boot/docs/current/reference/html/features.html#features.developing-auto-configuration): bundle the customs JAR on the classpath and Spring Boot discovers and applies the configuration without any user-side imports.
+
+## The custom:docker sub-project
+
+[`custom/docker/build.gradle`](https://github.com/apache/fineract/blob/develop/custom/docker/build.gradle) is what ties every custom module into a deployable image. It applies `com.google.cloud.tools.jib`, declares dependencies on `:fineract-core` and `:fineract-provider`, then dynamically pulls in every other custom module:
+
+```groovy custom/docker/build.gradle [expandable]
+description = 'Fineract Custom Docker Image'
+apply plugin: 'java'
+apply plugin: 'com.google.cloud.tools.jib'
+apply from: "${rootDir}/buildSrc/src/main/groovy/org.apache.fineract.dependencies.gradle"
+
+jib {
+    from {
+        image = 'azul/zulu-openjdk-alpine:21'
+        platforms { platform { architecture = ... ; os = 'linux' } }
+    }
+    to {
+        image = 'fineract-custom'
+        tags = [ "${project.version}", 'latest' ]
+    }
+    container {
+        creationTime = 'USE_CURRENT_TIMESTAMP'
+        mainClass = 'org.apache.fineract.ServerApplication'
+        args = [
+            '-Duser.home=/tmp',
+            '-Dfile.encoding=UTF-8',
+            '-Duser.timezone=UTC',
+            '-Djava.security.egd=file:/dev/./urandom'
+        ]
+        ports = ['8080/tcp', '8443/tcp']
+        labels = [maintainer: 'Aleksandar Vidakovic <aleks@apache.org>']
+        user = 'nobody:nogroup'
+    }
+    allowInsecureRegistries = true
+    dependencies {
+        implementation project(':fineract-core')
+        implementation project(':fineract-provider')
+        // dynamically load all custom modules
+        file("${rootDir}/custom").eachDir { companyDir ->
+            if('build' != companyDir.name && 'docker' != companyDir.name) {
+                file("${rootDir}/custom/${companyDir.name}").eachDir { categoryDir ->
+                    if('build' != categoryDir.name) {
+                        file("${rootDir}/custom/${companyDir.name}/${categoryDir.name}").eachDir { moduleDir ->
+                            if('build' != moduleDir.name) {
+                                implementation project(":custom:${companyDir.name}:${categoryDir.name}:${moduleDir.name}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        implementation 'org.mariadb.jdbc:mariadb-java-client'
+        implementation 'com.mysql:mysql-connector-j'
+        implementation 'org.postgresql:postgresql'
+        annotationProcessor('org.springframework.boot:spring-boot-autoconfigure-processor')
+        annotationProcessor('org.springframework.boot:spring-boot-configuration-processor')
+    }
+    pluginExtensions {
+        pluginExtension {
+            implementation = 'com.google.cloud.tools.jib.gradle.extension.layerfilter.JibLayerFilterExtension'
+            configuration {
+                filters {
+                    filter { glob = '/app/resources/**' }
+                }
+            }
+        }
+    }
+}
+```
+
+Two things stand out:
+
+1. **The same dynamic walk as `settings.gradle`** scans `custom/` and adds every discovered project as a JIB `implementation` dependency. Add a new module — get it in the image with no extra wiring.
+2. **The JIB layer-filter extension** removes `/app/resources/**` from the JIB-produced layer so the customs image doesn't double up on resources already present in the base `fineract` image's classpath.
+
+Build it with:
+
+```bash
+./gradlew :custom:docker:jibDockerBuild
+```
+
+The result is a `fineract-custom:latest` image consumed by [`docker-compose-custom.yml`](https://github.com/apache/fineract/blob/develop/docker-compose-custom.yml) — see [Docker & Compose](/build/docker-and-compose#docker-compose-custom-yml-bundled-custom-modules).
+
+<Tip>
+The image is *additive*. The base `fineract-provider` image already includes `extraClasspath = ['/app/plugins/*']` (see [Gradle Build](/build/gradle-build#jib-container-build)), so an alternate approach is to keep `fineract:latest` and mount your customs JARs into `/app/plugins/` at runtime. The customs Docker sub-project is convenient because it builds a single image with everything baked in.
+</Tip>
+
+## Walking the acme example
+
+The shipped `custom/acme/` directory exercises five extension points:
+
+| Module | What it overrides / adds |
+| --- | --- |
+| `custom/acme/loan/cob` | A new `LoanCOBBusinessStep` (`AcmeNoopBusinessStep`) inserted into the loan close-of-business pipeline |
+| `custom/acme/loan/job` | A standalone Spring Batch `Job` registered as `ACME_NOOP_JOB` |
+| `custom/acme/loan/processor` | A `LoanRepaymentScheduleTransactionProcessor` overriding the default money allocation algorithm |
+| `custom/acme/loan/starter` | Auto-config bundling all three loan modules behind `acme.loan.enabled=true` |
+| `custom/acme/note/service` | Overrides `NoteReadPlatformService` / `NoteWritePlatformService` |
+| `custom/acme/note/starter` | Auto-config behind `acme.note.enabled=true` |
+| `custom/acme/event/externalevent` | A new `ExternalEventSourceProvider` plus a `LoanBusinessEvent` subclass |
+| `custom/acme/event/starter` | Auto-config — no `@ConditionalOnProperty`, always on when JAR is present |
+
+### Module 1: custom/acme/loan/cob — adding a COB business step
+
+`AcmeNoopBusinessStep` is a `LoanCOBBusinessStep` (the SPI defined in `:fineract-cob`) annotated as a Spring bean:
+
+```java custom/acme/loan/cob/.../AcmeNoopBusinessStep.java
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class AcmeNoopBusinessStep implements LoanCOBBusinessStep, InitializingBean {
+
+    private static final String ENUM_STYLED_NAME = "ACME_LOAN_NOOP";
+    private static final String HUMAN_READABLE_NAME = "ACME Loan Noop";
+
+    // dependency injection demonstration
+    private final LoanAccountDomainService loanAccountDomainService;
+
+    @Override
+    public void afterPropertiesSet() throws Exception {
+        log.warn("Acme COB Loan: '{}'", getClass().getCanonicalName());
+    }
+
+    @Override
+    public Loan execute(Loan input) {
+        return input;
+    }
+
+    @Override
+    public String getEnumStyledName() { return ENUM_STYLED_NAME; }
+
+    @Override
+    public String getHumanReadableName() { return HUMAN_READABLE_NAME; }
+}
+```
+
+The component is wired into the actual pipeline via a Liquibase changelog at [`custom/acme/loan/cob/src/main/resources/db/custom-changelog/0001_acme_loan_cob.xml`](https://github.com/apache/fineract/blob/develop/custom/acme/loan/cob/src/main/resources/db/custom-changelog/0001_acme_loan_cob.xml):
+
+```xml custom/acme/loan/cob/.../0001_acme_loan_cob.xml
+<changeSet author="acme" id="1">
+    <insert tableName="m_batch_business_steps">
+        <column name="job_name" value="LOAN_CLOSE_OF_BUSINESS"/>
+        <column name="step_name" value="ACME_LOAN_NOOP"/>
+        <column name="step_order" value="5"/>
+    </insert>
+</changeSet>
+```
+
+So the database row, the Spring bean, and the SPI implementation together register a new step at position 5 in the COB loan pipeline.
+
+### Module 2: custom/acme/loan/job — adding a batch job
+
+`AcmeNoopJobConfiguration` registers a Spring Batch `Job` + `Step` pair using the core `JobRepository` and `PlatformTransactionManager` beans:
+
+```java custom/acme/loan/job/.../AcmeNoopJobConfiguration.java
+@Configuration
+@RequiredArgsConstructor
+public class AcmeNoopJobConfiguration {
+
+    private final JobRepository jobRepository;
+    private final PlatformTransactionManager transactionManager;
+    private final AcmeNoopJobTasklet tasklet;
+
+    @Bean
+    protected Step acmeNoopJobStep() {
+        return new StepBuilder(AcmeJobName.ACME_NOOP_JOB.name(), jobRepository)
+                .tasklet(tasklet, transactionManager).build();
+    }
+
+    @Bean
+    public Job acmeNoopJob() {
+        return new JobBuilder(AcmeJobName.ACME_NOOP_JOB.name(), jobRepository)
+                .start(acmeNoopJobStep())
+                .incrementer(new RunIdIncrementer())
+                .build();
+    }
+}
+```
+
+`AcmeJobName.ACME_NOOP_JOB` becomes a job the [Fineract scheduler](/infrastructure/jobs-and-scheduler) can run on the manager node.
+
+### Module 3: custom/acme/loan/processor — overriding a core algorithm
+
+`AcmeLoanRepaymentScheduleTransactionProcessor` extends Fineract's `LoanRepaymentScheduleTransactionProcessor` SPI — it is wired into the factory inside the loan-starter (see next module).
+
+### Module 4: custom/acme/loan/starter — auto-configuration glue
+
+The starter brings the three loan customs together behind a single feature flag:
+
+```java custom/acme/loan/starter/.../AcmeLoanAutoConfiguration.java
+@AutoConfiguration
+@ComponentScan(basePackages = {
+    "com.acme.fineract.loan.cob",
+    "com.acme.fineract.loan.processor",
+    "com.acme.fineract.loan.job"
+})
+@ConditionalOnProperty("acme.loan.enabled")
+public class AcmeLoanAutoConfiguration {
+
+    @Bean
+    public LoanRepaymentScheduleTransactionProcessorFactory loanRepaymentScheduleTransactionProcessorFactory(
+            AcmeLoanRepaymentScheduleTransactionProcessor defaultLoanRepaymentScheduleTransactionProcessor,
+            List<LoanRepaymentScheduleTransactionProcessor> processors) {
+        return new LoanRepaymentScheduleTransactionProcessorFactory(
+            defaultLoanRepaymentScheduleTransactionProcessor, processors);
+    }
+}
+```
+
+* `@ComponentScan` picks up `AcmeNoopBusinessStep`, the job classes, and `AcmeLoanRepaymentScheduleTransactionProcessor`.
+* `@ConditionalOnProperty("acme.loan.enabled")` keeps everything off until the operator sets the flag in `application.properties` (or `application-test.properties` for tests).
+* The factory `@Bean` overrides Fineract's default `LoanRepaymentScheduleTransactionProcessorFactory` so the acme processor becomes the *default* algorithm, with the other discovered processors as alternatives.
+
+The starter's `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` is a single line:
+
+```text META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports
+com.acme.fineract.loan.starter.AcmeLoanAutoConfiguration
+```
+
+That is the entire Spring Boot auto-discovery contract.
+
+### Module 5: custom/acme/note/service — overriding read/write services
+
+```java custom/acme/note/service/.../AcmeNoteReadPlatformService.java
+@Slf4j
+@Service
+@ConditionalOnProperty("acme.note.enabled")
+public class AcmeNoteReadPlatformService implements NoteReadPlatformService, InitializingBean {
+
+    @Override
+    public void afterPropertiesSet() throws Exception {
+        log.warn("Note Read Service: '{}'", getClass().getCanonicalName());
+    }
+
+    @Override
+    public NoteData retrieveNote(Long noteId, Long resourceId, Integer noteTypeId) {
+        return null;
+    }
+
+    @Override
+    public List<NoteData> retrieveNotesByResource(Long resourceId, Integer noteTypeId) {
+        return Collections.emptyList();
+    }
+}
+```
+
+The `@ConditionalOnProperty` is on the bean itself so Spring will only register the override when `acme.note.enabled=true`. The matching starter scans the package:
+
+```java custom/acme/note/starter/.../AcmeNoteAutoConfiguration.java
+@AutoConfiguration
+@ComponentScan("com.acme.fineract.portfolio.note")
+@ConditionalOnProperty("acme.note.enabled")
+public class AcmeNoteAutoConfiguration {}
+```
+
+### Module 6: custom/acme/event/externalevent — new external event source
+
+`AcmeExternalEventSourceProviderConfig` exposes a new `ExternalEventSourceProvider` bean:
+
+```java custom/acme/event/externalevent/.../AcmeExternalEventSourceProviderConfig.java
+@Configuration
+public class AcmeExternalEventSourceProviderConfig {
+
+    @Bean
+    public ExternalEventSourceProvider acmeEventSourceProvider() {
+        return new SimpleExternalEventSourceProvider(
+            List.of(new ExternalEventSourceData("com.acme.fineract.event.externalevent")));
+    }
+}
+```
+
+And a new event type extending `LoanBusinessEvent`:
+
+```java custom/acme/event/externalevent/.../AcmeLoanExternalEvent.java
+public class AcmeLoanExternalEvent extends LoanBusinessEvent {
+    private static final String TYPE = "AcmeLoanExternalEvent";
+    public AcmeLoanExternalEvent(Loan value) { super(value); }
+}
+```
+
+The matching starter is unconditional:
+
+```java custom/acme/event/starter/.../AcmeEventAutoConfiguration.java
+@AutoConfiguration
+@ComponentScan("com.acme.fineract.event.externalevent")
+public class AcmeEventAutoConfiguration {}
+```
+
+So merely having the `acme-fineract-event-*` JARs on the classpath enables them.
+
+## Cucumber tests inside custom modules
+
+Two of the acme starters ship Cucumber test suites — `custom/acme/loan/starter/src/test/resources/features/cob.feature` and `custom/acme/note/starter/src/test/resources/features/note.feature`. Each starter has a `TestSuite.java`, a `TestDefaultConfiguration.java`, an `application-test.properties` (which sets the corresponding `acme.*.enabled=true` flag), and step definition classes. These run as part of the standard `gradle :custom:acme:loan:starter:test` invocation — see [Testing Strategy](/build/testing-strategy).
+
+## Adding your own module
+
+<CardGroup cols={2}>
+<Card title="1. Create the directory">
+```text
+custom/
+  mybank/
+    loan/
+      pricing/
+        build.gradle
+        dependencies.gradle
+        src/main/java/...
+```
+</Card>
+
+<Card title="2. Write build.gradle">
+```groovy
+description = 'MyBank Loan Pricing'
+group = 'com.mybank.fineract'
+base { archivesName = 'mybank-fineract-loan-pricing' }
+apply from: 'dependencies.gradle'
+```
+</Card>
+
+<Card title="3. Declare dependencies">
+```groovy
+dependencies {
+    implementation(project(':fineract-core'))
+    implementation(project(':fineract-loan'))
+    implementation(project(':fineract-provider'))
+}
+```
+</Card>
+
+<Card title="4. Add a starter">
+```text
+custom/mybank/loan/starter/
+  src/main/java/.../MyBankLoanAutoConfiguration.java
+  src/main/resources/META-INF/spring/
+    org.springframework.boot.autoconfigure.AutoConfiguration.imports
+```
+</Card>
+</CardGroup>
+
+Then rebuild the image:
+
+```bash
+./gradlew :custom:docker:jibDockerBuild
+docker compose -f docker-compose-custom.yml up
+```
+
+The new module is in the image and active on next boot.
+
+## Where to next
+
+* [Gradle Build](/build/gradle-build) — the `settings.gradle` walk that discovers `custom/` directories.
+* [Docker & Compose](/build/docker-and-compose) — the `docker-compose-custom.yml` stack that runs `fineract-custom:latest`.
+* [Testing Strategy](/build/testing-strategy) — how the per-starter Cucumber suites fit the larger pyramid.
+* [Jobs & Scheduler](/infrastructure/jobs-and-scheduler) — where `ACME_NOOP_JOB` is scheduled.
+* [Request Lifecycle](/flows/request-lifecycle) — how `LoanCOBBusinessStep` implementations are invoked.
+* [Architecture](/overview/architecture) — the modules the acme example depends on.

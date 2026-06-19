@@ -1,0 +1,120 @@
+---
+title: "Batch API — Compose many requests in one transaction"
+sidebarTitle: "Batch API"
+description: "Apache Fineract /v1/batches — send a list of relative HTTP requests in a single round trip, optionally wrapped in an enclosing database transaction."
+---
+
+The Batch API lets a client send a JSON list of *inner requests* (each with its own
+method, relative URL, headers and body) in a single round trip. Each entry may
+reference the response of a previous one via `reference`, building a small DAG. When
+`enclosingTransaction=true` the platform wraps the whole batch in a single database
+transaction — if any entry fails, every entry rolls back and a 400 is returned with
+the first failure.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as BatchApiResource
+    participant Svc as BatchApiService
+    participant DB
+    Client->>API: POST /v1/batches?enclosingTransaction=true [ {requestId, method, relativeUrl, body}, ... ]
+    API->>Svc: handleBatchRequestsWithEnclosingTransaction(list, uriInfo)
+    loop For each BatchRequest
+        Svc->>DB: execute inner request
+    end
+    alt all succeed
+        Svc-->>Client: [BatchResponse{statusCode=200, body}, ...]
+    else any fail
+        DB-->>Svc: rollback
+        Svc-->>Client: [BatchResponse{statusCode=400, body}]
+    end
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-core/.../batch/api/BatchApiResource.java` | fineract-core |
+| `fineract-core/.../batch/domain/BatchRequest.java` | fineract-core |
+| `fineract-core/.../batch/domain/BatchResponse.java` | fineract-core |
+| `fineract-core/.../batch/service/BatchApiService.java` | fineract-core |
+
+Class: `org.apache.fineract.batch.api.BatchApiResource`, `@Path("/v1/batches")`,
+`@Tag(name = "Batch API")`.
+
+## Endpoint
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| POST | `/v1/batches` | `handleBatchRequests` | `?enclosingTransaction=false` by default |
+
+## Request payload
+
+```json
+[
+  {
+    "requestId":   1,
+    "relativeUrl": "clients",
+    "method":      "POST",
+    "headers":     [ { "name": "Idempotency-Key", "value": "abc-001" } ],
+    "body":        "{\"firstname\":\"Ada\",\"lastname\":\"Lovelace\",\"officeId\":1,\"active\":true,\"activationDate\":\"01 April 2024\",\"locale\":\"en\",\"dateFormat\":\"dd MMMM yyyy\"}"
+  },
+  {
+    "requestId":   2,
+    "reference":   1,
+    "relativeUrl": "loans",
+    "method":      "POST",
+    "body":        "{\"clientId\":\"$.resourceId\",\"productId\":3, ...}"
+  }
+]
+```
+
+Fields per entry (`BatchRequest`):
+
+| Field | Required | Notes |
+| --- | --- | --- |
+| `requestId` | yes | Unique within the batch |
+| `relativeUrl` | yes | URL relative to `/v1/` (no leading `/`) |
+| `method` | yes | `GET` / `POST` / `PUT` / `DELETE` |
+| `headers` | no | List of `{ name, value }` |
+| `reference` | no | `requestId` of a previous entry — the body may use JSONPath placeholders `$.field` against that response |
+| `body` | no | String-encoded JSON body |
+
+## Response payload
+
+```json
+[
+  { "requestId": 1, "statusCode": 200, "body": "{\"resourceId\":35}" },
+  { "requestId": 2, "statusCode": 200, "body": "{\"loanId\":107}" }
+]
+```
+
+Each entry (`BatchResponse`) carries the inner status code, headers and body the same
+inner endpoint would have returned outside a batch.
+
+## Atomic vs best-effort
+
+```
+POST /v1/batches?enclosingTransaction=true
+```
+
+- `false` (default): each entry runs in its own transaction; later entries see
+  earlier successful ones. A failure in one entry produces a 4xx/5xx `statusCode` for
+  that entry but does **not** roll back its siblings.
+- `true`: all entries share a single transaction. The first failure rolls back the
+  whole batch and a single `[{ statusCode: 400, body: ... }]` is returned with the
+  failure details of the failed entry.
+
+## Read-only instances
+
+If `fineract.mode.read-only-mode=true`, the resource validates that every entry's
+`method` is `GET`. Any non-GET entry triggers `InvalidInstanceTypeMethodException`
+(HTTP 405) before the batch is dispatched.
+
+## See also
+
+- [Batch overview](/batch/overview)
+- [Batch reference chaining](/batch/chaining)
+- [Idempotency](/core/idempotency)
+- [Conventions and pagination](/api/conventions-and-pagination)

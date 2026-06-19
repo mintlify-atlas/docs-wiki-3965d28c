@@ -1,0 +1,130 @@
+---
+title: "Recurring deposit accounts API"
+sidebarTitle: "RD accounts"
+description: "Submit, approve, activate, update recommended deposit amount, calculate / post interest and (premature) close Apache Fineract recurring deposit accounts."
+---
+
+Recurring Deposit (RD) accounts are term deposit accounts that take a **recommended deposit amount** every period (e.g. monthly) and pay interest per a configured chart on the parent recurring‑deposit product. Apart from the recommended deposit schedule the lifecycle mirrors fixed deposits. The API lives at `/v1/recurringdepositaccounts` and is served by `RecurringDepositAccountsApiResource`.
+
+The single `POST {accountId}?command=…` dispatcher adds one verb on top of the FD set: `updateDepositAmount`, which changes the recurring deposit amount mid‑term. See [Savings overview / RD](/savings/recurring-deposit), [Interest rate charts](/api/interest-rate-charts), [models/recurring‑deposit‑entities](/models/recurring-deposit-entities).
+
+## Submit + approve + activate
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as RecurringDepositAccountsApiResource
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant Svc as DepositAccountWritePlatformService
+    Client->>API: POST /v1/recurringdepositaccounts { productId, clientId, depositAmount, recurringFrequency, … }
+    API->>Cmd: createRecurringDepositAccount
+    Cmd-->>Client: { resourceId } status = SUBMITTED
+    Client->>API: POST /v1/recurringdepositaccounts/5?command=approve
+    Cmd-->>Client: APPROVED
+    Client->>API: POST /v1/recurringdepositaccounts/5?command=activate
+    Cmd->>Svc: generate recurring deposit schedule
+    Svc-->>Client: ACTIVE
+```
+
+## Source
+
+| File | Notes |
+| :--- | :--- |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/RecurringDepositAccountsApiResource.java` | JAX‑RS resource. |
+| `RecurringDepositAccountsApiResourceSwagger.java` | DTOs. |
+| `DepositsApiConstants.RECURRING_DEPOSIT_ACCOUNT_RESOURCE_NAME` | Permission resource name `RECURRINGDEPOSITACCOUNT`. |
+| `DepositsApiConstants.UPDATE_DEPOSIT_AMOUNT` | Command value for changing the recurring amount. |
+
+Tag: `Recurring Deposit Account`.
+
+## Endpoints
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/recurringdepositaccounts/template` | `retrieveTemplateRecurringDepositAccount` | `READ_RECURRINGDEPOSITACCOUNT` | Empty account + allowed‑value lists. Query: `clientId`, `groupId`, `productId`. |
+| GET | `/v1/recurringdepositaccounts` | `retrieveAllRecurringDepositAccounts` | `READ_RECURRINGDEPOSITACCOUNT` | Paged. `offset`, `limit`, `orderBy`, `sortOrder`. |
+| POST | `/v1/recurringdepositaccounts` | `submitApplicationRecurringDepositAccount` | `CREATE_RECURRINGDEPOSITACCOUNT` | Submit a new RD application. |
+| GET | `/v1/recurringdepositaccounts/{accountId}` | `retrieveOneRecurringDepositAccount` | `READ_RECURRINGDEPOSITACCOUNT` | One; `?associations=transactions,charges`. |
+| PUT | `/v1/recurringdepositaccounts/{accountId}` | `updateRecurringDepositAccount` | `UPDATE_RECURRINGDEPOSITACCOUNT` | Modify; only while pending approval. |
+| POST | `/v1/recurringdepositaccounts/{accountId}?command=…` | `handleCommandsRecurringDepositAccount` | varies | State transition + `updateDepositAmount` (verb table). |
+| DELETE | `/v1/recurringdepositaccounts/{accountId}` | `deleteRecurringDepositAccount` | `DELETE_RECURRINGDEPOSITACCOUNT` | Only while pending approval. |
+| GET | `/v1/recurringdepositaccounts/{accountId}/template?command=close` | `accountClosureTemplateRecurringDepositAccount` | `READ_RECURRINGDEPOSITACCOUNT` | Closure pre‑calculation. |
+| GET | `/v1/recurringdepositaccounts/downloadtemplate` | (CSV) | `READ_RECURRINGDEPOSITACCOUNT` | Account bulk import template. |
+| POST | `/v1/recurringdepositaccounts/uploadtemplate` | (CSV) | `CREATE_RECURRINGDEPOSITACCOUNT` | Bulk submit via CSV. |
+| GET | `/v1/recurringdepositaccounts/transactions/downloadtemplate` | (CSV) | `READ_RECURRINGDEPOSITACCOUNT` | Transactions bulk template. |
+| POST | `/v1/recurringdepositaccounts/transactions/uploadtemplate` | (CSV) | `CREATE_RECURRINGDEPOSITACCOUNT` | Bulk transactions. |
+
+## Command verb table
+
+| `command` value | CommandWrapperBuilder | Effect |
+| :--- | :--- | :--- |
+| `reject` | `rejectRecurringDepositAccountApplication` | Reject application. |
+| `withdrawnByApplicant` | `withdrawRecurringDepositAccountApplication` | Applicant withdraws. |
+| `approve` | `approveRecurringDepositAccountApplication` | Approve. |
+| `undoapproval` | `undoRecurringDepositAccountApplication` | Move back to pending. |
+| `activate` | `activateRecurringDepositAccount` | Activate — generates the recurring deposit schedule. |
+| `calculateInterest` | `calculateInterestRecurringDepositAccount` | Calculate accrued interest only. |
+| `updateDepositAmount` (`UPDATE_DEPOSIT_AMOUNT`) | `updateRecurringDepositAmount(accountId)` | Change the recurring deposit amount mid‑term. Body fields: `effectiveDate`, `mandatoryRecommendedDepositAmount`. |
+| `postInterest` | `postInterestRecurringDepositAccount` | Calculate + post interest. |
+| `close` | `closeRecurringDepositAccount` | Close at/after maturity. |
+| `prematureClose` | `prematureCloseRecurringDepositAccount` | Close before maturity (applies penalty). |
+| `calculatePrematureAmount` | `calculatePrematureAmountRecurringDepositAccount` | Preview the premature payout. |
+
+Unknown commands raise `UnrecognizedQueryParamException`.
+
+## POST request — submit application
+
+Mandatory: `productId`, `clientId` or `groupId`, `submittedOnDate`, `depositAmount` (recommended), `depositPeriod`, `depositPeriodFrequencyId`, `recurringFrequency`, `recurringFrequencyType`. Optional: `accountNo`, `externalId`, `mandatoryRecommendedDepositAmount`, `expectedFirstDepositOnDate`, `isCalendarInherited`, `linkAccountId`, `interestRate`, `lockinPeriodFrequency`, `lockinPeriodFrequencyType`, `charges[]`, locale + dateFormat.
+
+`recurringFrequencyType`: 0 = Days, 1 = Weeks, 2 = Months, 3 = Years.
+
+Response: `{ "resourceId": 1 }`.
+
+## POST `?command=updateDepositAmount` body
+
+```json
+{
+  "mandatoryRecommendedDepositAmount": 250,
+  "effectiveDate": "01 March 2025",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+This updates the per‑period recommended deposit on the account schedule from `effectiveDate` onwards.
+
+## POST `?command=close` body
+
+```json
+{
+  "closedOnDate": "01 January 2026",
+  "onAccountClosureId": 100,
+  "toSavingsAccountId": 21,
+  "transferDescription": "Sweep to linked savings",
+  "note": "Closure note",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+## GET response
+
+`GetRecurringDepositAccountsResponse` carries: lifecycle status, currency, deposit amount + recurring frequency, expected maturity amount + date, `mandatoryRecommendedDepositAmount`, `expectedFirstDepositOnDate`, link account, summary balances, optional `transactions[]`, optional `charges[]`, optional `recurringDepositInterestRateChart`.
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | Unknown command, validation errors. |
+| 401 | Not authenticated. |
+| 403 | Permission missing. |
+| 404 | Account not found. |
+
+## Related
+
+- [RD products](/api/recurring-deposit-products)
+- [RD transactions](/api/recurring-deposit-transactions)
+- [Interest rate charts](/api/interest-rate-charts)
+- [Savings overview / RD](/savings/recurring-deposit)
+- [Entity model](/models/recurring-deposit-entities)

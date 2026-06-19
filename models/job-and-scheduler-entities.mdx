@@ -1,0 +1,226 @@
+---
+title: "ScheduledJobDetail, ScheduledJobRunHistory, JobParameter entities + JobName"
+sidebarTitle: "Jobs & Scheduler"
+description: "Persistent model for Fineract's scheduler — the per-job configuration row, the run-history audit table, persisted job parameters, and the JobName registry that ties database rows to Java implementations."
+---
+
+The scheduler cluster is what powers Fineract's nightly batch — accrual posting, loan
+delinquency classification, SMS dispatch, dormancy sweeps, and many more.
+
+- `job` (`ScheduledJobDetail`) is one row per known job. The platform seeds these from `JobName`
+  on first boot.
+- `job_run_history` (`ScheduledJobRunHistory`) records every execution attempt: start time, end
+  time, status, trigger source.
+- `job_parameters` (`JobParameter`) holds named key/value parameter pairs for jobs that need to
+  be parameterised at trigger time (e.g. "post interest only for product id 42").
+- `batch_custom_job_parameters` (`CustomJobParameter`) holds a single JSON blob for Spring Batch
+  jobs that take a complex payload.
+- `FineractContext` is **not** a JPA entity — it is the in-memory request context that gets
+  attached to a job execution so the job sees the right tenant, business date, and auth token.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    job ||--o{ job_run_history : "job_id"
+    job ||--o{ job_parameters : "job_id (no FK)"
+    batch_custom_job_parameters {
+        bigint id PK
+        string parameter_json
+    }
+```
+
+`job_parameters.job_id` is a plain `BIGINT` column — not declared as a real FK in the entity.
+The repository looks parameters up by job id, and the scheduler injects them into the job context
+on trigger.
+
+## `ScheduledJobDetail` — `job`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/jobs/domain/ScheduledJobDetail.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint `job_short_name_key` on `short_name`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `jobName` | `VARCHAR` | YES | Human-readable name — matches `JobName.humanReadableName()` |
+| `display_name` | `jobDisplayName` | `VARCHAR` | YES | UI label (editable) |
+| `node_id` | `nodeId` | `INT` | YES | Cluster pinning — when non-zero, only that node may run the job |
+| `is_mismatched_job` | `isMismatchedJob` | `BOOLEAN` | — | True when the DB row no longer matches a known `JobName` (i.e. orphan after a rename) |
+| `cron_expression` | `cronExpression` | `VARCHAR` | YES | Quartz-style cron — editable |
+| `create_time` | `createTime` | `TIMESTAMP` | YES | First seen at boot |
+| `task_priority` | `taskPriority` | `SMALLINT` | YES | Scheduler priority |
+| `group_name` | `groupName` | `VARCHAR` | YES | Quartz group |
+| `previous_run_start_time` | `previousRunStartTime` | `TIMESTAMP` | YES | Maintained by the scheduler after each run |
+| `next_run_time` | `nextRunTime` | `TIMESTAMP` | YES | Next planned trigger |
+| `job_key` | `jobKey` | `VARCHAR` | YES | Quartz `JobKey` string |
+| `initializing_errorlog` | `errorLog` | `VARCHAR` | YES | Error captured at boot when the job failed to schedule |
+| `is_active` | `activeSchedular` | `BOOLEAN` | — | Master enable/disable; editable through the API |
+| `currently_running` | `currentlyRunning` | `BOOLEAN` | — | Set by the scheduler at trigger; cleared in `finally` |
+| `updates_allowed` | `updatesAllowed` | `BOOLEAN` | — | When `false`, the API rejects updates (used for jobs that cannot have their cron edited) |
+| `scheduler_group` | `schedulerGroup` | `SMALLINT` | YES | |
+| `is_misfired` | `triggerMisfired` | `BOOLEAN` | — | Marker that the last trigger missed its window |
+| `short_name` | `shortName` | `VARCHAR` | NO | Stable identifier — what URLs use |
+
+### Behaviour
+
+```java
+public Map<String, Object> update(final JsonCommand command) {
+    // tracks displayName, cronExpression, and active flag
+}
+```
+
+The update path is the only mutation hook — every other column is owned by the scheduler runtime.
+The API rejects updates if `updatesAllowed = false`.
+
+## `ScheduledJobRunHistory` — `job_run_history`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/jobs/domain/ScheduledJobRunHistory.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `job_id` | `scheduledJobDetail` → `ScheduledJobDetail` | `BIGINT` | YES | The job that produced this run |
+| `version` | `version` | `BIGINT` | YES | Monotonic run number, scoped to job_id |
+| `start_time` | `startTime` | `TIMESTAMP` | YES | Wall-clock start of the run |
+| `end_time` | `endTime` | `TIMESTAMP` | YES | Wall-clock end |
+| `status` | `status` | `VARCHAR` | YES | Free string — usually `success` or `fail` |
+| `error_message` | `errorMessage` | `VARCHAR` | YES | Short failure summary |
+| `trigger_type` | `triggerType` | `VARCHAR` | YES | `cron` for scheduled, `application` for manual |
+| `error_log` | `errorLog` | `VARCHAR` | YES | Full stack trace |
+
+The constructor takes all eight fields — there are no defaults; the scheduler builds a new
+history row for every run regardless of outcome.
+
+## `JobParameter` — `job_parameters`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/jobs/domain/JobParameter.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `job_id` | `jobId` | `BIGINT` | NO | Plain id, no FK declared on the entity |
+| `parameter_name` | `parameterName` | `VARCHAR` | YES | |
+| `parameter_value` | `parameterValue` | `VARCHAR` | YES | |
+
+`JobParameter.getInstance(jobId, name, value)` is the only factory. `equals`/`hashCode` use all
+three fields, so a job's parameter set is identity by `(jobId, name, value)` — not by id.
+
+## `CustomJobParameter` — `batch_custom_job_parameters`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/infrastructure/jobs/domain/CustomJobParameter.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `parameter_json` | `parameterJson` | `JSON` | NO | Free-form JSON payload, persisted as the DB's native JSON type |
+
+Used by Spring Batch jobs that take a complex payload (e.g. the Loan COB partitioner needs a list
+of loan ids). The job reads the row by id at trigger time and deserialises the JSON.
+
+## `JobName` enum
+
+Source: `fineract-core/src/main/java/org/apache/fineract/infrastructure/jobs/service/JobName.java`
+
+`JobName` is the canonical registry of jobs. Each constant carries a human-readable name; the
+scheduler matches `JobName.humanReadableName()` against `job.name` to bind a database row to
+a Java implementation. A non-exhaustive list (37 entries at time of writing):
+
+| Constant | Display |
+| --- | --- |
+| `UPDATE_LOAN_ARREARS_AGEING` | Update Loan Arrears Ageing |
+| `APPLY_ANNUAL_FEE_FOR_SAVINGS` | Apply Annual Fee For Savings |
+| `APPLY_HOLIDAYS_TO_LOANS` | Apply Holidays To Loans |
+| `POST_INTEREST_FOR_SAVINGS` | Post Interest For Savings |
+| `TRANSFER_FEE_CHARGE_FOR_LOANS` | Transfer Fee For Loans From Savings |
+| `ACCOUNTING_RUNNING_BALANCE_UPDATE` | Update Accounting Running Balances |
+| `PAY_DUE_SAVINGS_CHARGES` | Pay Due Savings Charges |
+| `APPLY_CHARGE_TO_OVERDUE_LOAN_INSTALLMENT` | Apply penalty to overdue loans |
+| `EXECUTE_STANDING_INSTRUCTIONS` | Execute Standing Instruction |
+| `ADD_ACCRUAL_ENTRIES` | Add Accrual Transactions |
+| `UPDATE_NPA` | Update Non Performing Assets |
+| `UPDATE_DEPOSITS_ACCOUNT_MATURITY_DETAILS` | Update Deposit Accounts Maturity details |
+| `TRANSFER_INTEREST_TO_SAVINGS` | Transfer Interest To Savings |
+| `ADD_PERIODIC_ACCRUAL_ENTRIES` | Add Periodic Accrual Transactions |
+| `RECALCULATE_INTEREST_FOR_LOAN` | Recalculate Interest For Loans |
+| `GENERATE_RD_SCEHDULE` | Generate Mandatory Savings Schedule |
+| `GENERATE_LOANLOSS_PROVISIONING` | Generate Loan Loss Provisioning |
+| `POST_DIVIDENTS_FOR_SHARES` | Post Dividends For Shares |
+| `UPDATE_SAVINGS_DORMANT_ACCOUNTS` | Update Savings Dormant Accounts |
+| `EXECUTE_REPORT_MAILING_JOBS` | Execute Report Mailing Jobs |
+| `UPDATE_SMS_OUTBOUND_WITH_CAMPAIGN_MESSAGE` | Update SMS Outbound with Campaign Message |
+| `SEND_MESSAGES_TO_SMS_GATEWAY` | Send Messages to SMS Gateway |
+| `GET_DELIVERY_REPORTS_FROM_SMS_GATEWAY` | Get Delivery Reports from SMS Gateway |
+| `GENERATE_ADHOC_CLIENT_SCHEDULE` | Generate AdhocClient Schedule |
+| `UPDATE_EMAIL_OUTBOUND_WITH_CAMPAIGN_MESSAGE` | Update Email Outbound with campaign message |
+| `EXECUTE_EMAIL` | Execute Email |
+| `UPDATE_TRIAL_BALANCE_DETAILS` | Update Trial Balance Details |
+| `EXECUTE_DIRTY_JOBS` | Execute All Dirty Jobs |
+| `LOAN_COB` | Loan COB |
+| `LOAN_DELINQUENCY_CLASSIFICATION` | Loan Delinquency Classification |
+| `SEND_ASYNCHRONOUS_EVENTS` | Send Asynchronous Events |
+| `PURGE_EXTERNAL_EVENTS` | Purge External Events |
+| `PURGE_PROCESSED_COMMANDS` | Purge Processed Commands |
+| `ACCRUAL_ACTIVITY_POSTING` | Accrual Activity Posting |
+| `ADD_PERIODIC_ACCRUAL_ENTRIES_FOR_SAVINGS_WITH_INCOME_POSTED_AS_TRANSACTIONS` | Add Accrual Transactions For Savings |
+| `JOURNAL_ENTRY_AGGREGATION` | Journal Entry Aggregation |
+| `WORKING_CAPITAL_LOAN_COB_JOB` | Working Capital Loan COB |
+
+Adding a new job is a three-step process: add a `JobName` constant, write the `Job` Spring bean,
+and the boot-time `JobRegisterServiceImpl` syncs the database row.
+
+## `FineractContext` (request context — not persisted)
+
+Source: `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/domain/FineractContext.java`
+
+```java
+@Builder
+public class FineractContext implements Serializable {
+    private final String contextHolder;
+    private final FineractPlatformTenant tenantContext;
+    private final String authTokenContext;
+    private final HashMap<BusinessDateType, LocalDate> businessDateContext;
+    private final ActionContext actionContext;
+}
+```
+
+`FineractContext` is the snapshot of request-scoped state that a job carries while it runs:
+
+- `tenantContext` — which tenant data source to talk to (essential for multi-tenant deployments).
+- `authTokenContext` — the auth token under which the job will run (typically a synthetic
+  scheduler user).
+- `businessDateContext` — the platform's idea of "today" (`COB_DATE`, `BUSINESS_DATE`).
+- `actionContext` — distinguishes interactive API calls from internal job triggers.
+
+The job worker copies the calling thread's context into a `FineractContext` and rehydrates it on
+the scheduler thread before running the job body. This is the only way the scheduler can run a
+job *as if* it were invoked by a real user in a specific tenant on a specific business date.
+
+## Lifecycle and cross-links
+
+- Jobs are seeded at boot by `JobRegisterServiceImpl` reading `JobName`. Any orphan rows whose
+  name no longer matches are flagged with `is_mismatched_job = true` so an operator can spot them.
+- Trigger paths:
+  - Scheduled — Quartz fires according to `cron_expression`.
+  - Manual — `POST /jobs/{id}?command=executeJob` from the API.
+  - Mistired — Quartz detected a missed trigger; the job is rescheduled with
+    `triggerMisfired = true`.
+- Each run inserts a `job_run_history` row regardless of outcome. The retention is *not*
+  pruned by the scheduler — the `PURGE_PROCESSED_COMMANDS` and `EXECUTE_DIRTY_JOBS` jobs do
+  housekeeping for the wider system but `job_run_history` accretes indefinitely. Manual cleanup
+  is the operator's responsibility.
+- See the operational view at [Infrastructure › Scheduler](/infrastructure/scheduler) and the
+  REST surface at [Jobs API reference](/api/jobs).
+- The [SMS & Campaign cluster](/models/sms-and-campaign-entities) is driven by the trio of
+  SMS-related jobs (`UPDATE_SMS_OUTBOUND_WITH_CAMPAIGN_MESSAGE`,
+  `SEND_MESSAGES_TO_SMS_GATEWAY`, `GET_DELIVERY_REPORTS_FROM_SMS_GATEWAY`); the email cluster
+  is driven by `UPDATE_EMAIL_OUTBOUND_WITH_CAMPAIGN_MESSAGE` + `EXECUTE_EMAIL`.
+
+## Schema reminders
+
+- `job.short_name` is the only column that *must* be unique. `name` (long form) is not
+  declared unique on the entity — the migration that creates the table adds the constraint at the
+  schema level.
+- `job_run_history.job_id` is `nullable = true` on the entity; in practice it is always set by
+  the runtime — the column is nullable on disk so legacy seed data does not break.
+- `batch_custom_job_parameters.parameter_json` uses `columnDefinition = "json"` — works on
+  MySQL/PostgreSQL with native JSON support but degrades to `TEXT` on other engines.

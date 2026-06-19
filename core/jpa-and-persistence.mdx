@@ -1,0 +1,311 @@
+---
+title: "JPA, EclipseLink, and Persistence Base Classes in fineract-core"
+sidebarTitle: "JPA & persistence"
+description: "AbstractPersistableCustom and AbstractAuditableCustom base classes, EclipseLink static weaving, persistence.xml per module, JPAConfig, and the Hikari pool configuration."
+---
+
+Fineract uses **JPA** as its persistence API but **EclipseLink** as the provider — not Hibernate. The decision is structural: EclipseLink supports *static weaving*, which Fineract uses to eliminate the runtime classpath scanning Spring Boot would normally do for entities scattered across a dozen Gradle modules. The base classes and persistence configuration live in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/domain/` (the entity superclasses), `fineract-core/.../infrastructure/core/persistence/` (transaction extensions), and `fineract-provider/.../infrastructure/core/config/jpa/JPAConfig.java` (the runtime setup).
+
+## Two mapped superclasses every entity extends
+
+### `AbstractPersistableCustom<T>`
+
+The base for everything is in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/domain/AbstractPersistableCustom.java`:
+
+```java
+@MappedSuperclass
+@Getter
+@Setter
+@NoArgsConstructor
+public abstract class AbstractPersistableCustom<T extends Serializable> implements Persistable<T>, Serializable {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @Getter
+    private T id;
+
+    @Transient
+    @Setter(value = AccessLevel.NONE)
+    @Getter
+    private boolean isNew = true;
+
+    @PrePersist
+    @PostLoad
+    void markNotNew() {
+        this.isNew = false;
+    }
+}
+```
+
+Three things to notice:
+
+- **`GenerationType.IDENTITY`.** All tables rely on the underlying database's auto-increment (MySQL `AUTO_INCREMENT`, PostgreSQL `SERIAL`).
+- **`isNew` flag.** Implements Spring Data's `Persistable.isNew()`. Initially `true` (so `JpaRepository.save()` performs an `INSERT`), flipped to `false` by `@PostLoad` (entity loaded from DB) or `@PrePersist` (just inserted).
+- **No `equals`/`hashCode`.** The class comment in the source explicitly calls this out: *"The `equals(Object)` and `hashCode()` methods are NOT implemented here, which is untypical for JPA … because 'we end up with issues on OpenJPA'."* Concrete entities must implement them when needed.
+
+### `AbstractAuditableCustom`
+
+The audit-enabled base extends `AbstractPersistableCustom<Long>` and implements Spring Data's `Auditable<Long, Long, LocalDateTime>`:
+
+```java
+@MappedSuperclass
+public abstract class AbstractAuditableCustom extends AbstractPersistableCustom<Long>
+        implements Auditable<Long, Long, LocalDateTime> {
+
+    @Column(name = "createdby_id")
+    private Long createdBy;
+
+    @Column(name = "created_date")
+    private LocalDateTime createdDate;
+
+    @Column(name = "lastmodifiedby_id")
+    private Long lastModifiedBy;
+
+    @Column(name = "lastmodified_date")
+    private LocalDateTime lastModifiedDate;
+
+    @Override public Optional<Long> getCreatedBy() { return Optional.ofNullable(this.createdBy); }
+    @Override public void setCreatedBy(final Long createdBy) { this.createdBy = createdBy; }
+    @Override public Optional<LocalDateTime> getCreatedDate() { return Optional.ofNullable(this.createdDate); }
+    @Override public void setCreatedDate(final LocalDateTime createdDate) { this.createdDate = createdDate; }
+    @Override public Optional<Long> getLastModifiedBy() { return Optional.ofNullable(this.lastModifiedBy); }
+    @Override public void setLastModifiedBy(final Long lastModifiedBy) { this.lastModifiedBy = lastModifiedBy; }
+    @Override public Optional<LocalDateTime> getLastModifiedDate() { return Optional.ofNullable(this.lastModifiedDate); }
+    @Override public void setLastModifiedDate(final LocalDateTime lastModifiedDate) { this.lastModifiedDate = lastModifiedDate; }
+}
+```
+
+Column names use the legacy `createdby_id` / `created_date` / `lastmodifiedby_id` / `lastmodified_date` naming (no camel case, no underscores between words) — that's why Fineract overrides Spring Data's `AbstractAuditable`. Field-level annotations are picked up by the `CustomAuditingHandler` registered in [Auditing](/core/auditing).
+
+### `AbstractAuditableWithUTCDateTimeCustom<T>`
+
+For newer entities the file `fineract-core/.../domain/AbstractAuditableWithUTCDateTimeCustom.java` provides a UTC-aware variant using `OffsetDateTime` rather than `LocalDateTime`. Its header documents the conversion:
+
+> "*A custom copy of `AbstractAuditable` to override the column names used on database. It also uses `OffsetDateTime` for created and modified. The datetimes will be converted from tenant TZ to UTC before storing (automatically happens) and converted from System TZ to tenant TZ after fetching from DB.*"
+
+Column names come from `AuditableFieldsConstants` in the same package.
+
+| Base class | When to extend | DateTime type | Spring Data `Auditable` typing |
+| --- | --- | --- | --- |
+| `AbstractPersistableCustom<T>` | Entity without audit columns. | n/a | n/a |
+| `AbstractAuditableCustom` | Legacy entities (most of the codebase). | `LocalDateTime` | `Auditable<Long, Long, LocalDateTime>` |
+| `AbstractAuditableWithUTCDateTimeCustom<T>` | New entities; UTC semantics required. | `OffsetDateTime` | `Auditable<Long, T, OffsetDateTime>` |
+
+## EclipseLink static weaving
+
+`STATIC_WEAVING.md` at the repository root explains the rationale:
+
+> *"Static weaving is a process that enhances JPA entities at build time to improve runtime performance. This is done using the `org.eclipse.persistence.tools.weaving.jpa.StaticWeave` which processes the compiled classes and applies the necessary bytecode transformations."*
+
+The Gradle script `static-weaving.gradle` runs `StaticWeave` as the last step of `compileJava`. Output overwrites the classes in `build/classes/java/main`. Each module ships a `persistence.xml` under `src/main/resources/jpa/static-weaving/module/<module-name>/persistence.xml` listing the classes to weave.
+
+For `fineract-core` the file is `fineract-core/src/main/resources/jpa/static-weaving/module/fineract-core/persistence.xml`:
+
+```xml
+<persistence-unit name="jpa-pu" transaction-type="RESOURCE_LOCAL">
+    <provider>org.eclipse.persistence.jpa.PersistenceProvider</provider>
+
+    <!-- fineract-core module: -->
+    <class>org.apache.fineract.accounting.glaccount.domain.GLAccount</class>
+    <class>org.apache.fineract.commands.domain.CommandSource</class>
+    <class>org.apache.fineract.infrastructure.businessdate.domain.BusinessDate</class>
+    <class>org.apache.fineract.infrastructure.cache.domain.PlatformCache</class>
+    <class>org.apache.fineract.infrastructure.codes.domain.Code</class>
+    <class>org.apache.fineract.infrastructure.codes.domain.CodeValue</class>
+    <class>org.apache.fineract.infrastructure.core.domain.AbstractAuditableCustom</class>
+    <class>org.apache.fineract.infrastructure.core.domain.AbstractAuditableWithUTCDateTimeCustom</class>
+    <class>org.apache.fineract.infrastructure.core.domain.AbstractPersistableCustom</class>
+    <class>org.apache.fineract.organisation.monetary.domain.ApplicationCurrency</class>
+    <class>org.apache.fineract.organisation.office.domain.Office</class>
+    <class>org.apache.fineract.portfolio.client.domain.Client</class>
+    <class>org.apache.fineract.useradministration.domain.AppUser</class>
+    <!-- ... -->
+
+    <exclude-unlisted-classes>false</exclude-unlisted-classes>
+    <properties>
+        <property name="eclipselink.weaving" value="static" />
+        <property name="eclipselink.weaving.internal" value="false"/>
+    </properties>
+</persistence-unit>
+```
+
+A header comment in that file warns: *"This file is only used for static weaving, nothing more. You can find the runtime configuration in the JPAConfig class."*
+
+Equivalent files exist for `fineract-loan`, `fineract-savings`, `fineract-accounting`, `fineract-cob`, `fineract-investor`, and more. The same persistence unit name `jpa-pu` is reused so they end up in one logical EntityManagerFactory at runtime.
+
+<Note>
+If you add a JPA entity and forget to list it in your module's `persistence.xml`, EclipseLink won't weave it. You'll get a `NullPointerException` deep inside EclipseLink the first time JPA dirty-tracking runs.
+</Note>
+
+### Why static weaving matters
+
+EclipseLink uses bytecode enhancement for:
+
+- **Lazy loading** of `@OneToOne` and `@ManyToOne` (which JPA can't lazy-load without weaving).
+- **Change tracking** (dirty fields skip redundant UPDATE columns).
+- **Fetch groups** for partial-entity loading.
+
+Without weaving these features silently degrade. Doing weaving at compile time avoids the runtime classpath scan that load-time weaving would need — which matters when the application classpath is dozens of jars produced by independent modules.
+
+## Runtime config: `JPAConfig`
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/jpa/JPAConfig.java` extends Spring Boot's `JpaBaseConfiguration`. Its core method builds the entity manager factory bound to the routing `DataSource`:
+
+```java
+@Configuration
+@EnableJpaAuditing
+@EnableJpaRepositories(basePackages = { "org.apache.fineract.**.domain", "org.apache.fineract.**.repository" })
+@EnableConfigurationProperties(JpaProperties.class)
+@Import(JpaAuditingHandlerRegistrar.class)
+public class JPAConfig extends JpaBaseConfiguration {
+
+    @Override
+    @Bean
+    @Primary
+    @DependsOn("tenantDatabaseUpgradeService")
+    public LocalContainerEntityManagerFactoryBean entityManagerFactory(EntityManagerFactoryBuilder factoryBuilder,
+            PersistenceManagedTypes persistenceManagedTypes) {
+        Map<String, Object> vendorProperties = getVendorProperties(getDataSource());
+        String[] packagesToScan = getPackagesToScan();
+        return factoryBuilder.dataSource(getDataSource())
+            .properties(vendorProperties)
+            .persistenceUnit("jpa-pu")
+            .packages(packagesToScan)
+            .jta(false)
+            .build();
+    }
+
+    @Override
+    protected Map<String, Object> getVendorProperties(DataSource dataSource) {
+        Map<String, Object> vendorProperties = new HashMap<>();
+        vendorProperties.put(PersistenceUnitProperties.WEAVING, "static");
+        vendorProperties.put(PersistenceUnitProperties.PERSISTENCE_CONTEXT_CLOSE_ON_COMMIT, "true");
+        vendorProperties.put(PersistenceUnitProperties.CACHE_SHARED_DEFAULT, "false");
+        emFactoryCustomizers.forEach(c -> vendorProperties.putAll(c.additionalVendorProperties()));
+        return vendorProperties;
+    }
+
+    @Override
+    protected AbstractJpaVendorAdapter createJpaVendorAdapter() {
+        return new EclipseLinkJpaVendorAdapter();
+    }
+
+    @Bean
+    public AuditorAware<Long> auditorAware() {
+        return new AuditorAwareImpl();
+    }
+
+    @Bean
+    public TransactionTemplate txTemplate(PlatformTransactionManager transactionManager) {
+        TransactionTemplate tt = new TransactionTemplate();
+        tt.setTransactionManager(transactionManager);
+        return tt;
+    }
+}
+```
+
+Key decisions baked in:
+
+| Property | Value | Why |
+| --- | --- | --- |
+| `eclipselink.weaving` | `static` | Tells EclipseLink the bytecode was already enhanced; do not attempt load-time weaving. |
+| `eclipselink.persistence-context.close-on-commit` | `true` | After every commit the persistence context is dumped, preventing stale entities leaking across HTTP requests in pooled threads. |
+| `eclipselink.cache.shared.default` | `false` | L2 shared cache disabled by default — important in multi-tenancy where one tenant's row mustn't be served to another. Modules can opt in per entity. |
+| `persistenceUnit("jpa-pu")` | matches `persistence.xml` | All modules contribute to one unit. |
+| `packages("org.apache.fineract")` | broad scan | Picks up entities that weren't listed in `persistence.xml` (since `<exclude-unlisted-classes>` is `false`). |
+| `jta(false)` | resource-local | No XA; one connection per transaction inside the routing DS. |
+| `@DependsOn("tenantDatabaseUpgradeService")` | startup order | Liquibase migrations complete before JPA introspection. |
+
+The `EntityManagerFactoryCustomizer` plug-in interface (in the same `jpa/` package) lets every module add packages, vendor properties, and persistence-unit post-processors without modifying `JPAConfig`. The `CompositeKeyAttributeConverter`s and similar declarative bits arrive that way.
+
+### `DatabaseSelectingPersistenceUnitPostProcessor`
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/persistence/DatabaseSelectingPersistenceUnitPostProcessor.java` is a `PersistenceUnitPostProcessor` that switches certain SQL fragments based on the underlying database (MySQL vs PostgreSQL). The decision flows from `DatabaseTypeResolver` in `infrastructure/core/service/database/` which detects the JDBC URL at startup. The post-processor is wired into the factory through `JPAConfig.getPersistenceUnitPostProcessors()`.
+
+## Transaction manager extensions
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/persistence/ExtendedJpaTransactionManager.java` extends Spring's `JpaTransactionManager` to add lifecycle callbacks:
+
+```java
+public class ExtendedJpaTransactionManager extends JpaTransactionManager {
+    private final List<TransactionLifecycleCallback> lifecycleCallbacks = new CopyOnWriteArrayList<>();
+    // hooks for begin/commit/rollback
+}
+```
+
+Companion interface `TransactionLifecycleCallback` lets observers wrap commit/rollback. Used today by `FlushModeHandler` to force `FlushModeType.COMMIT` on read-only paths, reducing unnecessary `SELECT FOR UPDATE` statements.
+
+## Hikari pool — for the master DB only
+
+`HikariCpConfig` in `fineract-provider/.../config/HikariCpConfig.java` defines exactly one pool — the master `tenants` database pool:
+
+```java
+@Configuration
+@ConditionalOnExpression("#{ systemEnvironment['fineract_tenants_driver'] == null }")
+public class HikariCpConfig {
+    @Bean(initMethod = "getConnection", destroyMethod = "close")
+    @ConfigurationProperties(prefix = "spring.datasource.hikari")
+    public HikariDataSource hikariTenantDataSource() {
+        return new HikariDataSource();
+    }
+}
+```
+
+Tunable via standard `spring.datasource.hikari.*` keys. Per-tenant pools are NOT built here — they are constructed dynamically by `DataSourcePerTenantServiceFactory` (in `infrastructure/core/service/database/`) when a tenant first issues a query. See [Multi-tenancy](/core/multi-tenancy).
+
+## Repository conventions
+
+`@EnableJpaRepositories(basePackages = { "org.apache.fineract.**.domain", "org.apache.fineract.**.repository" })` scans both naming conventions: legacy modules keep repositories alongside entities (`...domain.ClientRepository`), newer ones use a `repository/` subpackage. Both work. `JdbcConfig` adds Spring Data JDBC repositories under the same root, so you'll occasionally see `@JdbcRepository` next to a JPA one.
+
+## End-to-end flow when you save an entity
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Service as @Service
+    participant Repo as JpaRepository
+    participant EM as EntityManager (EclipseLink)
+    participant Audit as CustomAuditingHandler
+    participant TX as ExtendedJpaTransactionManager
+    participant Routing as RoutingDataSource
+    participant Pool as Tenant Hikari pool
+
+    Service->>Repo: clientRepo.save(client)
+    Repo->>EM: persist(client) — entity isNew=true
+    EM->>Audit: pre-persist (Auditable detected)
+    Audit->>Audit: AuditorAwareImpl.getCurrentAuditor() ← SecurityContext
+    Audit->>EM: set createdBy, createdDate
+    EM->>EM: @PrePersist on AbstractPersistableCustom → isNew=false
+    Service->>TX: @Transactional commit
+    TX->>EM: flush
+    EM->>Routing: getConnection()
+    Routing->>Pool: routed by ThreadLocal tenant
+    Pool->>Pool: INSERT INTO m_client (...) VALUES (...)
+    TX->>EM: close persistence context (close-on-commit=true)
+```
+
+## Common gotchas
+
+<Accordion title="`LazyInitializationException` on serialization">
+Because the persistence context closes on commit (`PERSISTENCE_CONTEXT_CLOSE_ON_COMMIT=true`), accessing an unloaded lazy association in the API layer after the service returns throws. Either fetch eagerly in the query, use Spring Data projections, or wrap the read in `OpenEntityManagerInViewFilter` (Fineract does not enable it by default).
+</Accordion>
+
+<Accordion title="Equality bugs across detached entities">
+`AbstractPersistableCustom` does not implement `equals`/`hashCode`. If you put detached entities into a `Set`, two reads of the same row will *not* equal. Override these in your entity, or use `Map<Long, Entity>` keyed by id.
+</Accordion>
+
+<Accordion title="Static weaving silently broken after IDE refresh">
+IntelliJ's "Build Project" may not run `static-weaving.gradle`. If your unit tests start failing with EclipseLink internal NPEs after a refresh, run `./gradlew compileJava` from CLI.
+</Accordion>
+
+<Accordion title="Adding an entity outside the listed packages">
+The `persistence.xml` lists entities explicitly. Anything not on the list and not in a scanned `**.domain` package will not get woven. Either list it or move it.
+</Accordion>
+
+## Cross-links
+
+- [Auditing](/core/auditing) — `JpaAuditingHandlerRegistrar`, `CustomAuditingHandler`, `AuditorAwareImpl`.
+- [Multi-tenancy](/core/multi-tenancy) — `RoutingDataSource` is what `EntityManager` actually opens connections against.
+- [Boot and Spring configuration](/core/boot-and-spring-config) — `HibernateJpaAutoConfiguration` exclusion explanation.
+- [Database overview](/db/overview) — schema documentation.
+- [Jobs and scheduler](/infrastructure/jobs-and-scheduler) — Spring Batch reuses the same EntityManagerFactory.

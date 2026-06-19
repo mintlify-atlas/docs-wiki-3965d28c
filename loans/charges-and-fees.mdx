@@ -1,0 +1,221 @@
+---
+title: "Charges & fees"
+description: "LoanCharge, installment charges, overdue charges, capitalized income, buy-down fees and the charges API."
+---
+
+Charges on a loan are tracked at three levels:
+1. **`LoanCharge`** — the per-loan charge record (one row in `m_loan_charge` per charge).
+2. **`LoanInstallmentCharge`** — installment-level allocation of a single `LoanCharge` (only when the
+   charge is installment-based, e.g. `INSTALMENT_FEE`).
+3. **`LoanChargePaidBy`** — the linkage row between a `LoanTransaction` and a `LoanCharge`, showing how
+   much of the transaction went to that charge.
+
+## `LoanCharge`
+
+`fineract-loan/.../loanaccount/domain/LoanCharge.java`, mapped to `m_loan_charge`.
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `loan_id` | `loan` | `@ManyToOne(nullable = false)` |
+| `charge_id` | `charge` | `@ManyToOne(nullable = false)` — the product / template `Charge` |
+| `charge_time_enum` | `chargeTime` | When the charge fires (see below) |
+| `submitted_on_date` | `submittedOnDate` | When the charge was added |
+| `due_for_collection_as_of_date` | `dueDate` | Required for `SPECIFIED_DUE_DATE` |
+| `charge_calculation_enum` | `chargeCalculation` | Flat / pct of principal / pct of installment / pct of interest / etc. |
+| `charge_payment_mode_enum` | `chargePaymentMode` | `REGULAR` or `ACCOUNT_TRANSFER` |
+| `calculation_percentage` | `percentage` | Percentage when calculation is %-based |
+| `calculation_on_amount` | `amountPercentageAppliedTo` | Base amount for the % calculation |
+| `charge_amount_or_percentage` | `amountOrPercentage` | Stored input value |
+| `amount` | `amount` | Effective charge amount |
+| `amount_paid_derived` | `amountPaid` |  |
+| `amount_waived_derived` | `amountWaived` |  |
+| `amount_writtenoff_derived` | `amountWrittenOff` |  |
+| `amount_outstanding_derived` | `amountOutstanding` |  |
+| `is_penalty` | `penaltyCharge` | Flag (separates fees from penalties) |
+| `is_paid_derived` | `paid` |  |
+| `waived` | `waived` |  |
+| `min_cap` / `max_cap` | `minCap`, `maxCap` |  |
+| `is_active` | `active` |  |
+| `external_id` | `externalId` |  |
+
+Children:
+
+```java
+@OneToMany(cascade = ALL, orphanRemoval = true, fetch = LAZY, mappedBy = "loancharge")
+private Set<LoanInstallmentCharge> loanInstallmentCharge = new HashSet<>();
+
+@OneToMany(mappedBy = "loanCharge", cascade = ALL, orphanRemoval = true, fetch = LAZY)
+private List<LoanOverdueInstallmentCharge> overdueInstallmentCharges = new ArrayList<>();
+
+@OneToMany(mappedBy = "loanCharge", fetch = LAZY)
+private List<LoanTrancheDisbursementCharge> loanTrancheDisbursementCharge;
+```
+
+## `LoanInstallmentCharge`
+
+`fineract-loan/.../loanaccount/domain/LoanInstallmentCharge.java`, mapped to `m_loan_installment_charge`.
+
+```java
+@ManyToOne(optional = false)
+@JoinColumn(name = "loan_charge_id", referencedColumnName = "id", nullable = false)
+private LoanCharge loancharge;
+
+@ManyToOne
+@JoinColumn(name = "loan_schedule_id", nullable = false)
+private LoanRepaymentScheduleInstallment installment;
+```
+
+| Column | Field |
+| --- | --- |
+| `loan_charge_id` | `loancharge` |
+| `loan_schedule_id` | `installment` |
+| `amount` | `amount` |
+| `amount_paid_derived` | `amountPaid` |
+| `amount_waived_derived` | `amountWaived` |
+| `amount_writtenoff_derived` | `amountWrittenOff` |
+| `amount_outstanding_derived` | `amountOutstanding` |
+| `amount_through_charge_payment` | `amountThroughChargePayment` |
+| `is_paid_derived` | `paid` |
+| `waived` | `waived` |
+
+Installment charges are produced by `LoanRepaymentScheduleProcessingWrapper` when the charge has
+`ChargeTimeType.INSTALMENT_FEE` (or overdue, see below) — the parent `LoanCharge` carries the total and
+each `LoanInstallmentCharge` row carries one installment's slice.
+
+## `LoanOverdueInstallmentCharge`
+
+`fineract-loan/.../loanaccount/domain/LoanOverdueInstallmentCharge.java`, mapped to
+`m_loan_overdue_installment_charge`.
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `loan_charge_id` | `loanCharge` | The overdue-style `LoanCharge` |
+| `loan_schedule_id` | `installment` | The overdue installment |
+| `frequency_number` | `frequencyNumber` | How many "overdue periods" (e.g. weeks) since due date |
+
+These rows are produced by `ApplyChargeToOverdueLoansBusinessStep` (CoB) — for every overdue installment
+that hasn't yet been hit by the overdue charge, it creates a `LoanCharge` of type `OVERDUE_INSTALLMENT` and
+an `LoanOverdueInstallmentCharge` linking the two.
+
+## `LoanChargePaidBy`
+
+`fineract-loan/.../loanaccount/domain/LoanChargePaidBy.java`, mapped to `m_loan_charge_paid_by`.
+
+| Column | Field |
+| --- | --- |
+| `loan_transaction_id` | `loanTransaction` |
+| `loan_charge_id` | `loanCharge` |
+| `amount` | `amount` |
+| `installment_number` | `installmentNumber` (nullable) |
+
+Created whenever a `LoanTransaction` (a `REPAYMENT`, `CHARGE_PAYMENT`, `REPAYMENT_AT_DISBURSEMENT`,
+`WAIVE_CHARGES`, etc.) pays some part of a charge. The processor uses these rows when reversing a
+transaction to refund the charge correctly.
+
+## Enumerations consumed
+
+| Enum | Where defined | Values |
+| --- | --- | --- |
+| `ChargeTimeType` | `charges` module | `DISBURSEMENT`, `SPECIFIED_DUE_DATE`, `INSTALMENT_FEE`, `OVERDUE_INSTALLMENT`, `TRANCHE_DISBURSEMENT`, `UPFRONT_FEE`, `LOAN_REJECT`, `LOAN_CHARGE_OFF`, `INTEREST_REFUND`, … |
+| `ChargeCalculationType` | `charges` module | `FLAT`, `PERCENT_OF_AMOUNT`, `PERCENT_OF_AMOUNT_AND_INTEREST`, `PERCENT_OF_INTEREST`, `PERCENT_OF_DISBURSEMENT_AMOUNT`, … |
+| `ChargePaymentMode` | `charges` module | `REGULAR`, `ACCOUNT_TRANSFER` |
+| `LoanBuyDownFeeCalculationType` | `loanaccount.domain` | `FLAT`, `PERCENTAGE` |
+| `LoanBuyDownFeeIncomeType` | `loanaccount.domain` | `FEE`, `INTEREST` |
+| `LoanBuyDownFeeStrategy` | `loanaccount.domain` | `EQUAL_AMORTIZATION` |
+| `LoanCapitalizedIncomeCalculationType` | `loanaccount.domain` | `FLAT`, `DISBURSED_AMOUNT_PERCENTAGE` |
+| `LoanCapitalizedIncomeStrategy` | `loanaccount.domain` | `EQUAL_AMORTIZATION` |
+| `LoanCapitalizedIncomeType` | `loanaccount.domain` | `FEE`, `INTEREST` |
+
+## Services
+
+### `LoanChargeAssembler` (fineract-provider)
+
+Builds the initial set of `LoanCharge` rows when a loan is submitted:
+
+1. Reads `LoanProduct.charges` and the JSON `charges[]` overlay.
+2. Resolves each `Charge` and creates a `LoanCharge` via `LoanCharge.createNewFromJson(...)`.
+3. Skips `TRANCHE_DISBURSEMENT` charges — those become `LoanTrancheCharge` on the loan plus
+   `LoanTrancheDisbursementCharge` per scheduled tranche.
+4. Validates calculation type vs charge time (e.g. percent-of-interest only allowed for installment fees).
+
+### `LoanChargeWritePlatformServiceImpl`
+
+Powers the charge-mutation endpoints. The major operations:
+
+| Method | Maps to API |
+| --- | --- |
+| `addLoanCharge(Long, JsonCommand)` | POST `/v1/loans/{loanId}/charges` |
+| `updateLoanCharge(Long, Long, JsonCommand)` | PUT `/v1/loans/{loanId}/charges/{loanChargeId}` |
+| `deleteLoanCharge(Long, Long, JsonCommand)` | DELETE `/v1/loans/{loanId}/charges/{loanChargeId}` |
+| `payLoanCharge(...)` | POST `/v1/loans/{loanId}/charges/{loanChargeId}?command=pay` |
+| `waiveLoanCharge(...)` | POST `/v1/loans/{loanId}/charges/{loanChargeId}?command=waive` |
+| `adjustmentForLoanCharge(...)` | POST `/v1/loans/{loanId}/charges/{loanChargeId}?command=adjustment` |
+
+Adding a charge fires `LOAN_CHARGE_ADDED` (state machine moves a `CLOSED_OBLIGATIONS_MET` loan back to
+`ACTIVE`). Paying a charge produces a `CHARGE_PAYMENT` `LoanTransaction`, an `LoanChargePaidBy` row, and
+re-runs the processor to allocate.
+
+### `LoanChargeReadPlatformServiceImpl`
+
+Read APIs — paged list, retrieve-by-id, retrieve-by-external-id. Returns
+`LoanChargeData` / `LoanInstallmentChargeData` / `LoanChargePaidByData` DTOs.
+
+### `LoanChargePaidByReadService`
+
+Used internally and by the transactions API to resolve which charges were paid by a given transaction.
+
+## Capitalized income & buy-down fee strategies
+
+Both share the `EQUAL_AMORTIZATION` strategy shape today:
+
+```java
+public enum LoanCapitalizedIncomeStrategy implements ApiFacingEnum<LoanCapitalizedIncomeStrategy> {
+    EQUAL_AMORTIZATION("capitalizedIncome.strategy.equalAmortization", "Equal amortization");
+}
+
+public enum LoanBuyDownFeeStrategy implements ApiFacingEnum<LoanBuyDownFeeStrategy> {
+    EQUAL_AMORTIZATION("buyDownFee.strategy.equalAmortization", "Equal amortization");
+}
+```
+
+When the product enables `enableIncomeCapitalization`, a `CAPITALIZED_INCOME` `LoanTransaction` is posted at
+disbursement; `LoanCapitalizedIncomeAmortizationProcessingServiceImpl` then amortizes that amount across
+installments by emitting `CAPITALIZED_INCOME_AMORTIZATION` transactions in CoB. Adjustments produce
+`CAPITALIZED_INCOME_ADJUSTMENT` / `CAPITALIZED_INCOME_AMORTIZATION_ADJUSTMENT` transactions.
+
+`LoanBuyDownFeeAmortizationProcessingServiceImpl` is the analog for buy-down fees — `BUY_DOWN_FEE` and
+`BUY_DOWN_FEE_AMORTIZATION` transaction types.
+
+## REST API — `LoanChargesApiResource`
+
+```
+@Path("/v1/loans")
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/{loanId}/charges` | List charges on a loan |
+| GET | `/{loanId}/charges/template` | Add-charge template |
+| GET | `/{loanId}/charges/{loanChargeId}` | Retrieve one charge |
+| GET | `/{loanId}/charges/external-id/{loanChargeExternalId}` | by ext id |
+| POST | `/{loanId}/charges` | Add a charge |
+| POST | `/{loanId}/charges/{loanChargeId}` | Execute (`?command=pay`, `waive`, `adjustment`) |
+| PUT | `/{loanId}/charges/{loanChargeId}` | Update due date / amount |
+| DELETE | `/{loanId}/charges/{loanChargeId}` | Delete (only when unpaid) |
+
+Each method has an `external-id/{loanExternalId}` and / or `external-id/{loanChargeExternalId}` variant.
+
+## Repositories
+
+| Repository | Used for |
+| --- | --- |
+| `LoanChargeRepository` | `LoanCharge` CRUD |
+| `LoanChargePaidByRepository` | `LoanChargePaidBy` rows |
+
+## Cross references
+
+- [Charges overview](/charges/overview) — the underlying `Charge` entity used by products.
+- [Repayment schedule](/loans/repayment-schedule) — installment processor allocates fees.
+- [Transactions & processors](/loans/transactions-and-processors) — `CHARGE_PAYMENT`, `WAIVE_CHARGES`, `CHARGE_ADJUSTMENT`, `CHARGE_REFUND`, `CAPITALIZED_INCOME*`, `BUY_DOWN_FEE*`.
+- [Delinquency](/loans/delinquency-and-arrears) — overdue charges are produced by the overdue CoB step.
+- [Disbursement](/loans/disbursement) — up-front and tranche-disbursement charges.

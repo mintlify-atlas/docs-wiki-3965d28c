@@ -1,0 +1,260 @@
+---
+title: "Notifications — Overview"
+description: "Internal user notification fan-out: business events → notification publisher → listener → per-user mappers, with ActiveMQ or Spring transport."
+---
+
+The `fineract-provider/notification` module implements **in-app, per-user notifications** for things like "new client created", "loan approved", "deposit made", or "interest posted". It is *internal* to the platform — not SMS, not e-mail, not push. It is the small data-plane that the web/mobile UI polls to surface a badge with unread items, plus the queue-based fan-out behind it.
+
+The flow is event-driven and reuses the [business event bus](/core/messaging-and-events): when a domain action fires a `BusinessEvent`, a registered listener in `NotificationDomainServiceImpl` constructs a `NotificationData`, the [`NotificationEventPublisher`](#publishers) broadcasts it (either through ActiveMQ or via in-process Spring events), and a `NotificationEventListener` resolves it into rows in `notification_generator` plus one `notification_mapper` per recipient user.
+
+<Info>
+The notification module is only active when `fineract.notification.user-notification-system.enabled=true`. When disabled, `UserNotificationServiceImpl.notifyUsers(...)` short-circuits and no rows are written. The `NotificationApiResource` still mounts but always returns empty pages.
+</Info>
+
+## Architecture at a glance
+
+```mermaid
+flowchart LR
+  subgraph DomainTx["Business transaction"]
+    LA[LoanWritePlatformService<br/>approve / disburse / repay]
+    BE[BusinessEventNotifierService<br/>postBusinessEvent]
+    LA -->|fires| BE
+  end
+
+  subgraph NotifSvc["NotificationDomainServiceImpl"]
+    L1[ClientCreatedListener]
+    L2[LoanApprovedListener]
+    L3[SavingsDepositListener]
+    Ln[... 21 listeners ...]
+  end
+  BE --> L1 & L2 & L3 & Ln
+
+  subgraph Pub["UserNotificationService.notifyUsers"]
+    GU[getNotifiableUserIds<br/>permission filter]
+    ND[NotificationData<br/>tenantId, officeId, userIds]
+    GU --> ND
+  end
+  L1 & L2 & L3 & Ln --> Pub
+
+  Pub --> PUB{NotificationEventPublisher}
+  PUB -->|profile = activeMqEnabled| AMQ[ActiveMQ Queue<br/>NotificationQueue]
+  PUB -->|default| SPR[Spring ApplicationEventPublisher]
+
+  AMQ --> AML[ActiveMQNotificationEventListener]
+  SPR --> SPL[SpringNotificationEventListener]
+
+  AML --> NEL[NotificationEventListener.receive]
+  SPL --> NEL
+  NEL --> UNS[UserNotificationService.notifyUsers]
+  UNS --> WPS[NotificationWritePlatformService.notify]
+  WPS --> N[(notification_generator)]
+  WPS --> M[(notification_mapper<br/>one row per recipient)]
+
+  N -.-> API[GET /v1/notifications]
+  M -.-> API
+```
+
+Two transport modes share the same `NotificationData` payload and the same write-side resolution. The split is purely a deployment choice — a single-node dev box uses Spring; a clustered production install uses ActiveMQ so listeners on any node can consume.
+
+## Why two tables?
+
+Notifications are conceptually a fan-out: one *event* (a loan was approved) maps to *many* recipients (every user in the loan's office who holds `DISBURSE_LOAN` or `ALL_FUNCTIONS`). The schema separates the **what** from the **who**:
+
+| Table | Purpose | Key columns |
+| --- | --- | --- |
+| `notification_generator` | The event payload — one row per business event fan-out | `object_type`, `object_identifier`, `action`, `actor`, `notification_content`, `created_at` |
+| `notification_mapper` | The recipient list with per-user read status | `notification_id`, `user_id`, `is_read`, `created_at` |
+
+A read API hit is just a join filtered by `user_id`, paginated by `created_at`.
+
+### `Notification` (notification_generator)
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/notification/domain/Notification.java
+@Entity
+@Table(name = "notification_generator")
+public class Notification extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "object_type")          private String objectType;       // "loan", "client", ...
+    @Column(name = "object_identifier")    private Long objectIdentifier;   // loan.id, client.id
+    @Column(name = "action")               private String action;           // "approved", "created", "depositMade"
+    @Column(name = "actor")                private Long actorId;            // authenticated user who triggered
+    @Column(name = "is_system_generated")  private boolean isSystemGenerated;
+    @Column(name = "notification_content") private String notificationContent;
+    @Column(name = "created_at")           private LocalDateTime createdAt;
+}
+```
+
+### `NotificationMapper` (notification_mapper)
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/notification/domain/NotificationMapper.java
+@Entity
+@Table(name = "notification_mapper")
+public class NotificationMapper extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne @JoinColumn(name = "notification_id") private Notification notification;
+    @ManyToOne @JoinColumn(name = "user_id")         private AppUser userId;
+    @Column(name = "is_read")                        private boolean isRead;
+    @Column(name = "created_at")                     private LocalDateTime createdAt;
+}
+```
+
+`is_read` is per `(notification, user)` so two recipients of the same event can mark it read independently.
+
+## Who gets notified?
+
+The recipient selection lives in `UserNotificationServiceImpl.getNotifiableUserIds`:
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/notification/service/UserNotificationServiceImpl.java
+private Set<Long> getNotifiableUserIds(Long officeId, String permission) {
+    Collection<AppUser> users = appUserRepository.findByOfficeId(officeId);
+    Collection<AppUser> usersWithPermission = users.stream()
+        .filter(aU -> aU.hasAnyPermission(permission, "ALL_FUNCTIONS"))
+        .toList();
+    return usersWithPermission.stream().map(AppUser::getId).collect(toSet());
+}
+```
+
+Three rules in one short method:
+
+<Steps>
+  <Step title="Office scoping">
+    Only users attached to the same office as the affected entity (the loan's office, the client's office, the savings account's office) are candidates. Head-office staff are not notified about every branch event.
+  </Step>
+  <Step title="Permission filter">
+    A user must hold the action permission (`APPROVE_LOAN`, `ACTIVATE_CLIENT`, etc.) or the wildcard `ALL_FUNCTIONS`. The permission is what the listener emits — see the per-event table below.
+  </Step>
+  <Step title="Self-exclusion (post-receive)">
+    Inside `notifyUsers(NotificationData)`, the actor's own id is removed: `if (userIds.contains(appUserId)) { userIds.remove(appUserId); }`. Triggering an action does not notify yourself.
+  </Step>
+</Steps>
+
+## Listener catalogue
+
+`NotificationDomainServiceImpl.addListeners()` registers post-business-event listeners at `@PostConstruct`. Each listener picks the event, decides the notification action string, and the permission used for recipient filtering.
+
+| Business event | Permission (recipient filter) | Action | Content |
+| --- | --- | --- | --- |
+| `ClientCreateBusinessEvent` | `ACTIVATE_CLIENT` | `created` | "New client created" |
+| `CentersCreateBusinessEvent` | `ACTIVATE_CENTER` | `created` | "New center created" |
+| `GroupsCreateBusinessEvent` | `ACTIVATE_GROUP` | `created` | "New group created" |
+| `SavingsCreateBusinessEvent` | `APPROVE_SAVINGSACCOUNT` | `created` | "New savings account created" |
+| `SavingsApproveBusinessEvent` (SAVINGS_DEPOSIT) | `ACTIVATE_SAVINGSACCOUNT` | `approved` | "Savings account approved" |
+| `SavingsApproveBusinessEvent` (FIXED_DEPOSIT) | `ACTIVATE_FIXEDDEPOSITACCOUNT` | `approved` | "Fixed deposit account approved" |
+| `SavingsApproveBusinessEvent` (RECURRING_DEPOSIT) | `ACTIVATE_RECURRINGDEPOSITACCOUNT` | `approved` | "Recurring deposit account approved" |
+| `SavingsDepositBusinessEvent` | `READ_SAVINGSACCOUNT` | `depositMade` | "Deposit made" |
+| `SavingsPostInterestBusinessEvent` | `READ_SAVINGSACCOUNT` | `interestPosted` | "Interest posted to account" |
+| `SavingsCloseBusinessEvent` | `READ_SAVINGSACCOUNT` | `closed` | "Savings has gone into dormant" |
+| `FixedDepositAccountCreateBusinessEvent` | `APPROVE_FIXEDDEPOSITACCOUNT` | `created` | "New fixed deposit account created" |
+| `RecurringDepositAccountCreateBusinessEvent` | `APPROVE_RECURRINGDEPOSITACCOUNT` | `created` | "New recurring deposit account created" |
+| `LoanCreatedBusinessEvent` | `APPROVE_LOAN` | `created` | "New loan created" |
+| `LoanApprovedBusinessEvent` | `DISBURSE_LOAN` | `approved` | "New loan approved" |
+| `LoanCloseBusinessEvent` | `READ_LOAN` | `loanClosed` | "Loan closed" |
+| `LoanCloseAsRescheduleBusinessEvent` | `READ_Rescheduled Loans` | `loanRescheduled` | "Loan has been rescheduled" |
+| `LoanTransactionMakeRepaymentPostBusinessEvent` | `READ_LOAN` | `repaymentMade` | "Repayment made" |
+| `LoanChargebackTransactionBusinessEvent` | (constants on event) | (constant) | (constant) |
+| `LoanProductCreateBusinessEvent` | `READ_LOANPRODUCT` | `created` | "New loan product created" |
+| `ShareProductDividentsCreateBusinessEvent` | `READ_DIVIDEND_SHAREPRODUCT` | `dividendPosted` | "Dividend posted to account" |
+| `ShareAccountCreateBusinessEvent` | `APPROVE_SHAREACCOUNT` | `created` | "New share account created" |
+| `ShareAccountApproveBusinessEvent` | `ACTIVATE_SHAREACCOUNT` | `approved` | "Share account approved" |
+
+<Note>
+The permission strings are reused as *both* recipient filters (who sees this) *and* navigation hints (the UI uses them to deep-link). The "next action" semantic — e.g. a newly created loan notifies users with `APPROVE_LOAN` because approval is the natural next step — is the convention.
+</Note>
+
+## End-to-end example: client created
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant H as CreateClientHandler
+  participant CW as ClientWriteService
+  participant BE as BusinessEventNotifierService
+  participant DL as ClientCreatedListener
+  participant UNS as UserNotificationService
+  participant PUB as NotificationEventPublisher
+  participant LST as NotificationEventListener
+  participant WPS as NotificationWritePlatformService
+  participant DB as DB
+
+  H->>CW: createClient(json)
+  CW->>BE: postBusinessEvent(ClientCreateBusinessEvent)
+  BE->>DL: onBusinessEvent(event)
+  DL->>UNS: notifyUsers("ACTIVATE_CLIENT","client",id,"New client created","created",actorId,officeId)
+  UNS->>UNS: getNotifiableUserIds(officeId,"ACTIVATE_CLIENT")
+  UNS->>PUB: broadcastNotification(NotificationData)
+  PUB-->>LST: ActiveMQ ObjectMessage / Spring event
+  LST->>UNS: notifyUsers(notificationData)
+  UNS->>WPS: notify(userIds, objectType, ...)
+  WPS->>DB: INSERT notification_generator
+  WPS->>DB: INSERT notification_mapper × N
+```
+
+The whole right half runs *after* the business transaction has fired its post-event. Failures in the listener are swallowed:
+
+```java
+// UserNotificationServiceImpl.notifyUsers(...)
+try {
+    notificationEventPublisher.broadcastNotification(notificationData);
+} catch (Exception e) {
+    // We want to avoid rethrowing the exception to stop the business transaction from rolling back
+    log.error("Error while broadcasting notification event", e);
+}
+```
+
+A broken broker never rolls back a loan approval.
+
+## NotificationData payload
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/notification/data/NotificationData.java (shape)
+class NotificationData implements Serializable {
+    private String objectType;       // "loan"
+    private Long objectId;           // 4711
+    private String action;           // "approved"
+    private Long actorId;            // user who triggered
+    private String content;          // human-readable
+    private boolean read;            // unused on publish; recipients track their own
+    private boolean systemGenerated;
+    private String tenantIdentifier; // multi-tenancy key
+    private Long officeId;           // for recipient filtering
+    private Set<Long> userIds;       // pre-resolved recipient set
+}
+```
+
+It is `Serializable` because it is sent over JMS as an `ObjectMessage` when the ActiveMQ profile is active.
+
+## Publishers
+
+The transport choice is keyed off the `activeMqEnabled` Spring profile:
+
+| Class | Profile | Transport |
+| --- | --- | --- |
+| `SpringNotificationEventPublisher` | `!activeMqEnabled` | `ApplicationEventPublisher` — in-process, synchronous to the publisher |
+| `ActiveMQNotificationEventPublisher` | `activeMqEnabled` | `JmsTemplate.send(NotificationQueue, ObjectMessage)` |
+
+Each has a sibling listener (`SpringNotificationEventListener`, `ActiveMQNotificationEventListener`) that converts back into `NotificationData` and calls the shared `NotificationEventListener.receive`. See [Events & listeners](/notifications/event-and-listener) for the full source of both.
+
+## Cross-cluster considerations
+
+When ActiveMQ is enabled the broker becomes a single point of fan-out across cluster nodes — a loan approved on node A may have its `notification_mapper` rows written on node B. That's fine because:
+
+- `NotificationData.tenantIdentifier` is restored by `ThreadLocalContextUtil.init(event.getContext())` inside `SpringNotificationEventListener` (Spring path) or by the JMS converter (ActiveMQ path).
+- `NotificationWritePlatformServiceImpl` writes through the regular routing data source, which honours that tenant id.
+
+Without ActiveMQ, every node sees only its own events. A user logged into node A who triggers an action on node A still gets their (well — gets *other people's*) notification rows because the listener runs in-process on the same node.
+
+## What the API surfaces
+
+`NotificationApiResource` at `/v1/notifications` is intentionally tiny: list unread or all, mark all as read. There is no notion of deleting, archiving, or targeting a specific notification. See [Notification API](/notifications/notification-api).
+
+## See also
+
+- [Events & listeners](/notifications/event-and-listener) — JMS vs Spring transport, message converters
+- [Notification API](/notifications/notification-api) — endpoint reference
+- [Messaging & events](/core/messaging-and-events) — the underlying `BusinessEventNotifierService`
+- [External event producers](/events/overview) — separate subsystem for *outbound* (Kafka/JMS) events
+- [Users, roles & permissions](/security/users-roles-permissions) — what the recipient-permission filter consults
+- [Cache & metrics](/core/cache-and-metrics) — `CacheNotificationResponseHeader` lives here for poll optimisation

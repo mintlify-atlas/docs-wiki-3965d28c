@@ -1,0 +1,176 @@
+---
+title: "Credit Bureau Integration API"
+sidebarTitle: "Credit Bureau Integration"
+description: "CreditBureauIntegrationApiResource — fetch a live report from the configured bureau, save it to m_creditreport, list/delete saved reports, and bulk-upload loan files at /v1/creditBureauIntegration."
+---
+
+`CreditBureauIntegrationApiResource` (`fineract-provider/.../infrastructure/creditbureau/api/CreditBureauIntegrationApiResource.java`) is the **runtime** counterpart of the configuration resource. Where `/v1/CreditBureauConfiguration` wires the bureau in, this resource actually talks to it.
+
+```java
+@Path("/v1/creditBureauIntegration")
+@Component
+@Tag(name = "Credit Bureau Integration", description = "")
+@RequiredArgsConstructor
+public class CreditBureauIntegrationApiResource {
+
+    private static final Set<String> RESPONSE_DATA_PARAMETERS = new HashSet<>(Arrays.asList("id", "creditBureauId", "nrc", "creditReport"));
+
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    private final CreditReportWritePlatformService creditReportWritePlatformService;
+    private final CreditReportReadPlatformService creditReportReadPlatformService;
+```
+
+Live fetch and "save" are command-source operations (`getCreditReport`, `saveCreditReport`, `deleteCreditReport`) so they flow through maker-checker. The bulk loan-file upload (`addCreditReport`) is multipart and bypasses the command source.
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant API as CreditBureauIntegrationApiResource
+    participant CMD as PortfolioCommandSourceWritePlatformService
+    participant Bureau as Bureau adapter (ThitsaWorks)
+    participant DB as m_creditreport
+
+    U->>API: POST /v1/creditBureauIntegration/creditReport { nrc, creditBureauId, … }
+    API->>CMD: logCommandSource(GET_CREDIT_REPORT)
+    CMD->>Bureau: HTTP GET /report?nrc=…
+    Bureau-->>CMD: report JSON
+    CMD-->>API: { resourceId, creditReport:{…} }
+    API-->>U: report JSON
+
+    U->>API: POST /saveCreditReport?creditBureauId=1&nationalId=NRC123 body=<report>
+    API->>CMD: logCommandSource(SAVE_CREDIT_REPORT)
+    CMD->>DB: INSERT INTO m_creditreport
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../creditbureau/api/CreditBureauIntegrationApiResource.java` | JAX-RS resource. |
+| `.../creditbureau/data/CreditReportData.java` | `{ id, creditBureauId, nationalId }`. |
+| `.../creditbureau/data/CreditBureauReportData.java` | Parsed bureau payload. |
+| `.../creditbureau/data/CreditReportReadPlatformServiceImpl.java` | JDBC reader. |
+| `.../creditbureau/service/CreditReportWritePlatformService.java` | Upload / save / delete. |
+| `.../creditbureau/domain/CreditReport.java` | JPA entity for `m_creditreport`. |
+| `.../creditbureau/domain/CreditBureauToken.java` | Cached OAuth tokens per bureau. |
+
+## Endpoint summary
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/v1/creditBureauIntegration/creditReport` | Fetch a live report from the bureau. |
+| `POST` | `/v1/creditBureauIntegration/saveCreditReport?creditBureauId=&nationalId=` | Persist a fetched report. |
+| `GET` | `/v1/creditBureauIntegration/creditReport/{creditBureauId}` | List saved reports for a bureau. |
+| `DELETE` | `/v1/creditBureauIntegration/deleteCreditReport/{creditBureauId}` | Delete a saved report (body carries the `nationalId`). |
+| `POST` | `/v1/creditBureauIntegration/addCreditReport?creditBureauId=` | Multipart upload of a CSV/loan-file to push to the bureau. |
+
+## `POST /v1/creditBureauIntegration/creditReport`
+
+The body is a free-form JSON map — the bureau adapter decides which keys it needs. Typical keys are `creditBureauId`, `nationalId` (or `nrc`), and the bureau-specific identifiers.
+
+```json
+{
+  "creditBureauId": 1,
+  "nationalId":     "NRC123456",
+  "loanProductId":  7
+}
+```
+
+### Response
+
+```json
+{
+  "resourceId": 0,
+  "changes": {},
+  "creditReport": {
+    "name": "Jane Doe",
+    "gender": "F",
+    "address": "Yangon",
+    "creditScore": "720",
+    "borrowerInfo": "active borrower",
+    "openAccounts":   [ "ACME-1234", "ACME-5678" ],
+    "closedAccounts": [ "ACME-0001" ]
+  }
+}
+```
+
+When the bureau is **stale or unreachable**, the dispatcher checks `mappings.skipCrediCheckInFailure` — if `true`, returns an empty `creditReport`; if `false`, surfaces a `400 error.msg.creditbureau.fetch.failed`.
+
+## `POST /v1/creditBureauIntegration/saveCreditReport`
+
+Query params: `creditBureauId`, `nationalId`. Body is the report payload to persist (any JSON).
+
+```json
+{
+  "name": "Jane Doe",
+  "creditScore": "720",
+  "openAccounts": [ "ACME-1234" ]
+}
+```
+
+```json
+{ "resourceId": 17 }
+```
+
+## `GET /v1/creditBureauIntegration/creditReport/{creditBureauId}`
+
+Lists every saved report for the bureau (the actual report is stored as a BLOB and is **not** serialised here — only metadata).
+
+```json
+[
+  { "id": 17, "creditBureauId": 1, "nrc": "NRC123456" },
+  { "id": 18, "creditBureauId": 1, "nrc": "NRC987654" }
+]
+```
+
+`?fields=id,creditBureauId,nrc,creditReport` triggers the resource to include the deserialised report blob.
+
+## `DELETE /v1/creditBureauIntegration/deleteCreditReport/{creditBureauId}`
+
+The body carries the `nationalId` of the report to delete:
+
+```json
+{ "nationalId": "NRC123456" }
+```
+
+```json
+{ "resourceId": 17 }
+```
+
+## `POST /v1/creditBureauIntegration/addCreditReport`
+
+Multipart upload — Fineract acts as a **client** to the bureau, pushing a loan file. Form field `file` carries the CSV/XLSX. Query param `creditBureauId` selects the destination bureau.
+
+```
+POST /v1/creditBureauIntegration/addCreditReport?creditBureauId=1
+Content-Type: multipart/form-data; boundary=...
+
+--...
+Content-Disposition: form-data; name="file"; filename="loans.csv"
+Content-Type: text/csv
+
+client_id,national_id,outstanding,arrears_days
+42,NRC123456,1500.00,0
+43,NRC987654,2200.00,12
+--...--
+```
+
+```json
+"OK - Successfully uploaded"
+```
+
+The literal response string is whatever the bureau adapter returns.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.creditbureau.fetch.failed` | Bureau unreachable or returned an error; mapping has `skipCrediCheckInFailure=false`. |
+| 400 | `error.msg.creditbureau.token.expired` | OAuth token expired and refresh failed. |
+| 404 | `error.msg.creditreport.not.found` | `deleteCreditReport` with an unknown `nationalId`. |
+
+## See also
+
+- [Credit Bureau Configuration API](/api/credit-bureau-configuration) — registers the bureau and the loan-product mapping.
+- [Loans API](/api/loans) — loan creation/disbursal triggers `creditReport` automatically when the mapping marks it mandatory.
+- [Maker-Checker](/command/maker-checker) — `GET_CREDIT_REPORT`, `SAVE_CREDIT_REPORT`, `DELETE_CREDIT_REPORT` all flow through the command source.

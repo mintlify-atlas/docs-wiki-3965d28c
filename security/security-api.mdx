@@ -1,0 +1,349 @@
+---
+title: "Security REST API Reference and Resource Catalogue"
+sidebarTitle: "Security API"
+description: "Every JAX-RS resource declared under security/api/: authentication, OAuth2 user details, two-factor management and the embedded login controller."
+---
+
+The `fineract-security` module exposes five top-level web endpoints. They are JAX‑RS resources packaged in `fineract-security/.../security/api/` and registered automatically through `@Component` plus `@ConditionalOnProperty` toggles. This page tabulates every method on every class so you can map an HTTP call back to its handler in seconds.
+
+## Resource inventory
+
+| Class | Path prefix | Activated by |
+| --- | --- | --- |
+| `AuthenticationApiResource` | `/v1/authentication` | `fineract.security.basicauth.enabled=true` |
+| `UserDetailsApiResource` | `/v1/userdetails` | `fineract.security.oauth2.enabled=true` |
+| `TwoFactorApiResource` | `/v1/twofactor` | `fineract.security.2fa.enabled=true` |
+| `TwoFactorConfigurationApiResource` | `/v1/twofactor/configure` | `fineract.security.2fa.enabled=true` |
+| `LoginController` | `/login` | OAuth2 mode (Spring MVC view) |
+
+Every resource lives in `org.apache.fineract.infrastructure.security.api`.
+
+## `AuthenticationApiResource` — `/v1/authentication`
+
+The single endpoint that turns a username + password into a Base64 token (and validates 2FA / reset state). Source:
+
+```java AuthenticationApiResource.java
+@Component
+@ConditionalOnProperty("fineract.security.basicauth.enabled")
+@Path("/v1/authentication")
+@Tag(name = "Authentication HTTP Basic", description = "An API capability that allows client applications to verify authentication details using HTTP Basic Authentication.")
+public class AuthenticationApiResource {
+
+    @Value("${fineract.security.2fa.enabled}")
+    private boolean twoFactorEnabled;
+
+    @Qualifier("customAuthenticationProvider")
+    private final DaoAuthenticationProvider customAuthenticationProvider;
+    private final ToApiJsonSerializer<AuthenticatedUserData> apiJsonSerializerService;
+    private final SpringSecurityPlatformSecurityContext springSecurityPlatformSecurityContext;
+}
+```
+
+| Method | Path | Handler | Request body | Response | Status codes |
+| --- | --- | --- | --- | --- | --- |
+| `POST` | `/v1/authentication` | `authenticate(String)` | `{ "username": "...", "password": "..." }` | `AuthenticatedUserData` JSON | `200` OK, `400` invalid payload, `403` password reset required |
+
+### Behaviour
+
+1. Parses the body with Gson into `AuthenticateRequest` (workaround for FINERACT‑819).
+2. Calls `customAuthenticationProvider.authenticate(new UsernamePasswordAuthenticationToken(...))`.
+3. Builds the Base64 echo key from the original credentials:
+   ```java
+   final byte[] base64EncodedAuthenticationKey = Base64.getEncoder()
+       .encode((request.username + ":" + request.password).getBytes(StandardCharsets.UTF_8));
+   ```
+4. Flattens the user's `GrantedAuthority` list into `permissions: [...]`.
+5. Detects 2FA requirement:
+   ```java
+   boolean isTwoFactorRequired = this.twoFactorEnabled
+           && !principal.hasSpecificPermissionTo(TwoFactorConstants.BYPASS_TWO_FACTOR_PERMISSION);
+   ```
+6. Detects a forced reset via `springSecurityPlatformSecurityContext.doesPasswordHasToBeRenewed(principal)` and throws `PasswordResetRequiredException` (mapped to HTTP 403 by `PasswordResetRequiredExceptionMapper`).
+
+### Response payload
+
+`AuthenticatedUserData` (excerpt):
+
+```java AuthenticatedUserData.java
+public class AuthenticatedUserData {
+    private String username;
+    private Long userId;
+    private String base64EncodedAuthenticationKey;
+    private boolean authenticated;
+    private Long officeId;
+    private String officeName;
+    private Long staffId;
+    private String staffDisplayName;
+    private EnumOptionData organisationalRole;
+    private Collection<RoleData> roles;
+    private Collection<String> permissions;
+    private boolean shouldRenewPassword;
+    private boolean isTwoFactorAuthenticationRequired;
+}
+```
+
+### Example
+
+```http
+POST /fineract-provider/api/v1/authentication?tenantIdentifier=default
+Content-Type: application/json
+
+{ "username": "mifos", "password": "password" }
+```
+
+```json
+{
+  "username": "mifos",
+  "userId": 1,
+  "base64EncodedAuthenticationKey": "bWlmb3M6cGFzc3dvcmQ=",
+  "authenticated": true,
+  "officeId": 1,
+  "officeName": "Head Office",
+  "roles": [{ "id": 1, "name": "Super user", "description": "...", "disabled": false }],
+  "permissions": ["ALL_FUNCTIONS"],
+  "isTwoFactorAuthenticationRequired": false
+}
+```
+
+## `UserDetailsApiResource` — `/v1/userdetails`
+
+The OAuth2 counterpart of `AuthenticationApiResource`. Source:
+
+```java UserDetailsApiResource.java
+@Component
+@ConditionalOnProperty("fineract.security.oauth2.enabled")
+@Path("/v1/userdetails")
+@Tag(name = "Fetch authenticated user details", description = "")
+public class UserDetailsApiResource {
+    @Value("${fineract.security.2fa.enabled}")
+    private boolean twoFactorEnabled;
+}
+```
+
+| Method | Path | Handler | Auth | Response |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/userdetails` | `fetchAuthenticatedUserData()` | JWT bearer | `AuthenticatedOauthUserData` |
+
+The handler pulls the current `FineractJwtAuthenticationToken` from `SecurityContextHolder`, casts the principal to `AppUser`, and returns the same shape as the basic-auth endpoint with one swap — `accessToken` (the JWT) replaces `base64EncodedAuthenticationKey`:
+
+```java UserDetailsApiResource.java
+final FineractJwtAuthenticationToken authentication = (FineractJwtAuthenticationToken) context.getAuthentication();
+final AppUser principal = (AppUser) authentication.getPrincipal();
+...
+authenticatedUserData = new AuthenticatedOauthUserData().setUsername(principal.getUsername())
+        .setOfficeId(officeId).setOfficeName(officeName).setStaffId(staffId).setStaffDisplayName(staffDisplayName)
+        .setOrganisationalRole(organisationalRole).setRoles(roles).setPermissions(permissions).setUserId(principal.getId())
+        .setAccessToken(authentication.getToken().getTokenValue()).setAuthenticated(true)
+        .setTwoFactorAuthenticationRequired(isTwoFactorRequired);
+```
+
+Same `doesPasswordHasToBeRenewed` short-circuit applies — the response drops everything except `userId`, `username`, `accessToken`, `authenticated:true` and `shouldRenewPassword:true`.
+
+## `TwoFactorApiResource` — `/v1/twofactor`
+
+The OTP workflow.
+
+```java TwoFactorApiResource.java
+@Path("/v1/twofactor")
+@Component
+@ConditionalOnProperty("fineract.security.2fa.enabled")
+public class TwoFactorApiResource {
+    private final TwoFactorService twoFactorService;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+}
+```
+
+| Method | Path | Handler | Description |
+| --- | --- | --- | --- |
+| `GET` | `/v1/twofactor` | `getOTPDeliveryMethods(UriInfo)` | Lists `OTPDeliveryMethod` objects available to the current user |
+| `POST` | `/v1/twofactor?deliveryMethod=email|sms&extendedToken=true|false` | `requestToken(...)` | Generates an OTP and dispatches it via the chosen channel |
+| `POST` | `/v1/twofactor/validate?token=XYZ12` | `validate(token)` | Exchanges the OTP for a `TFAccessToken` |
+| `POST` | `/v1/twofactor/invalidate` | `updateConfiguration(json)` | Revokes a `TFAccessToken` via the maker-checker command framework |
+
+<Note>
+The `updateConfiguration` Java method on this resource is mis-named — it actually invalidates a token because it builds `CommandWrapperBuilder.invalidateTwoFactorAccessToken().withJson(json)`. The exposed URL is `/v1/twofactor/invalidate`.
+</Note>
+
+### Query parameters
+
+| Param | Endpoint | Type | Default | Notes |
+| --- | --- | --- | --- | --- |
+| `deliveryMethod` | `POST /v1/twofactor` | `String` | (none) | `email` or `sms`; passes to `TwoFactorService.createNewOTPToken` |
+| `extendedToken` | `POST /v1/twofactor` | `boolean` | `false` | When true, resulting `TFAccessToken` uses `access-token-live-time-extended` |
+| `token` | `POST /v1/twofactor/validate` | `String` | (none) | OTP value sent to the user |
+
+### Response shapes
+
+| Endpoint | Body |
+| --- | --- |
+| `GET /v1/twofactor` | `List<OTPDeliveryMethod>` — `[{ "name": "email", "target": "user@example.com" }]` |
+| `POST /v1/twofactor` | `OTPMetadata` — `{ "requestTime": "...", "tokenLiveTimeInSec": 300, "extendedAccessToken": false, "deliveryMethod": {...} }` |
+| `POST /v1/twofactor/validate` | `AccessTokenData` — `{ "token": "...", "validFrom": "...", "validTo": "..." }` |
+| `POST /v1/twofactor/invalidate` | `CommandProcessingResult` |
+
+## `TwoFactorConfigurationApiResource` — `/v1/twofactor/configure`
+
+Lets administrators tune the OTP and access-token settings.
+
+```java TwoFactorConfigurationApiResource.java
+@Path("/v1/twofactor/configure")
+@Produces({ MediaType.APPLICATION_JSON })
+@Component
+@ConditionalOnProperty("fineract.security.2fa.enabled")
+public class TwoFactorConfigurationApiResource {
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "TWOFACTOR_CONFIG";
+}
+```
+
+| Method | Path | Handler | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/twofactor/configure` | `retrieveAll()` | `READ_TWOFACTOR_CONFIG` | Cached via `@Cacheable("tfConfig")` |
+| `PUT` | `/v1/twofactor/configure` | `updateConfiguration(json)` | maker-checker | Goes through `UpdateTwoFactorConfigCommandHandler` |
+
+The PUT body accepts any subset of the parameters declared in `TwoFactorConfigurationConstants`:
+
+```java TwoFactorConfigurationConstants.java
+public static final Set<String> REQUEST_DATA_PARAMETERS = Collections.unmodifiableSet(
+        new HashSet<>(Arrays.asList(ENABLE_EMAIL_DELIVERY, EMAIL_SUBJECT, EMAIL_BODY, ENABLE_SMS_DELIVERY, SMS_PROVIDER_ID,
+                SMS_MESSAGE_TEXT, OTP_TOKEN_LIVE_TIME, OTP_TOKEN_LENGTH, ACCESS_TOKEN_LIVE_TIME, ACCESS_TOKEN_LIVE_TIME_EXTENDED)));
+```
+
+Each parameter is type-checked by `TwoFactorConfigurationValidator.validateForUpdate`. See [/security/two-factor-auth](/security/two-factor-auth) for the full parameter table.
+
+### Example — enable email and lengthen the OTP
+
+```http
+PUT /fineract-provider/api/v1/twofactor/configure
+Content-Type: application/json
+Fineract-Platform-TenantId: default
+Authorization: Basic <base64>
+
+{
+  "otp-delivery-email-enable": true,
+  "otp-delivery-email-subject": "Your Fineract OTP",
+  "otp-delivery-email-body": "Hello {{username}}, your token is {{token}}.",
+  "otp-token-length": 8,
+  "otp-token-live-time": 600
+}
+```
+
+The response is a `CommandProcessingResult` with `changes` listing only the keys that actually differ from the stored configuration.
+
+## `LoginController` — `/login`
+
+Tiny Spring MVC controller used only in OAuth2 mode to serve the form-login page:
+
+```java LoginController.java
+@Controller
+public class LoginController {
+
+    @GetMapping("/login")
+    public String login() {
+        return "login"; // resolves to src/main/resources/templates/login.html
+    }
+}
+```
+
+The Thymeleaf template at `src/main/resources/templates/login.html` collects `username`, `password` and `tenantId`. Those form fields feed `tenantAuthDetailsSource()` in `AuthorizationServerConfig`:
+
+```java AuthorizationServerConfig.java
+public AuthenticationDetailsSource<HttpServletRequest, TenantAuthenticationDetails> tenantAuthDetailsSource() {
+    return request -> {
+        String tenantId = request.getParameter(TENANT_ID);
+        String username = request.getParameter(UsernamePasswordAuthenticationFilter.SPRING_SECURITY_FORM_USERNAME_KEY);
+        String password = request.getParameter(UsernamePasswordAuthenticationFilter.SPRING_SECURITY_FORM_PASSWORD_KEY);
+        return new TenantAuthenticationDetails(username, tenantId, password);
+    };
+}
+```
+
+The resulting `TenantAuthenticationDetails` is what the `tokenCustomizer()` reads to embed `tenant` into every minted JWT.
+
+## OAuth2 Authorization Server endpoints (declared by Spring)
+
+`AuthorizationServerConfig.authorizationServerSecurityFilterChain` applies `OAuth2AuthorizationServerConfigurer` which, in turn, registers the standard Spring Authorization Server endpoints:
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /oauth2/authorize` | Authorization endpoint (Authorization Code flow) |
+| `POST /oauth2/token` | Token endpoint (code → JWT, refresh) |
+| `POST /oauth2/revoke` | Token revocation |
+| `POST /oauth2/introspect` | Token introspection |
+| `GET /oauth2/jwks` | Public JWK Set (RSA public key for verification) |
+| `GET /.well-known/oauth-authorization-server` | Server metadata |
+| `GET /.well-known/openid-configuration` | OIDC discovery (when OIDC is layered on) |
+
+These paths are *not* declared by code in `fineract-security`; they come from the `spring-security-oauth2-authorization-server` artifact. The custom claims (`scope`, `role`, `tenant`) are added by Fineract's `tokenCustomizer()` bean (see [/security/basic-and-oauth2](/security/basic-and-oauth2)).
+
+## Public (unauthenticated) endpoints
+
+`SecurityConfig` permits a few endpoints inside the secured matcher:
+
+| Method | Path | Reason |
+| --- | --- | --- |
+| `OPTIONS /api/**` | CORS preflight (browsers) |
+| `POST /api/*/echo` | Diagnostic ping |
+| `POST /api/*/authentication` | The login endpoint itself |
+| `PUT /api/*/instance-mode` | Bootstrap instance-mode flipping |
+
+`AuthorizationServerConfig.publicEndpoints` additionally exposes:
+
+| Path | Reason |
+| --- | --- |
+| `/swagger-ui/**` | OpenAPI explorer |
+| `/fineract.json` | OpenAPI spec |
+| `/actuator/**` | Spring Boot health/info probes |
+| `/legacy-docs/apiLive.htm` | Legacy doc UI |
+
+<Warning>
+The actuator probes are `permitAll`. In production you should either disable them entirely (`management.endpoints.enabled-by-default=false`) or front them with a reverse proxy that restricts source IPs.
+</Warning>
+
+## Cross-cutting behaviour
+
+### Mandatory headers
+
+| Header | When | Source filter |
+| --- | --- | --- |
+| `Fineract-Platform-TenantId` | Basic mode, every request to `/api/**` | `TenantAwareBasicAuthenticationFilter` |
+| `Authorization: Basic <key>` | Basic mode | `TenantAwareBasicAuthenticationFilter` |
+| `Authorization: Bearer <jwt>` | OAuth2 mode | `BearerTokenAuthenticationFilter` |
+| `Fineract-Platform-TFA-Token` | Whenever 2FA is enforced | `TwoFactorAuthenticationFilter` |
+| `Idempotency-Key` | Optional, write endpoints | `IdempotencyStoreFilter` |
+
+### Response headers
+
+| Header | Set by |
+| --- | --- |
+| `X-Notification-Refresh: true|false` | `TenantAwareBasicAuthenticationFilter.onSuccessfulAuthentication` |
+| `WWW-Authenticate: Basic realm="Fineract Platform API"` | `BasicAuthenticationEntryPoint` |
+| `WWW-Authenticate: Basic realm="Fineract Platform API Two Factor"` | `TwoFactorAuthenticationFilter` on invalid TFA |
+| `Strict-Transport-Security` | HSTS configurer (when enabled) |
+
+## Quick end-to-end recipe
+
+<Steps>
+  <Step title="Basic Auth login">
+    `POST /v1/authentication?tenantIdentifier=default` → receive `base64EncodedAuthenticationKey`.
+  </Step>
+  <Step title="Make the first authenticated call">
+    Send `Authorization: Basic <key>` plus `Fineract-Platform-TenantId: default` to any other resource (e.g. `/v1/users`).
+  </Step>
+  <Step title="If isTwoFactorAuthenticationRequired = true">
+    `GET /v1/twofactor` to list channels → `POST /v1/twofactor?deliveryMethod=email` → fetch OTP from email/SMS → `POST /v1/twofactor/validate?token=...` to obtain the `TFAccessToken`.
+  </Step>
+  <Step title="Subsequent requests">
+    Add `Fineract-Platform-TFA-Token: <token>` until the token expires. Use `POST /v1/twofactor/invalidate` to revoke it manually.
+  </Step>
+</Steps>
+
+## Related pages
+
+<CardGroup cols={3}>
+  <Card title="Overview" icon="circle-info" href="/security/overview">Module map.</Card>
+  <Card title="Basic & OAuth2" icon="key" href="/security/basic-and-oauth2">Filter chain details.</Card>
+  <Card title="Two-Factor" icon="shield-halved" href="/security/two-factor-auth">OTP and access token internals.</Card>
+  <Card title="Filters & CORS" icon="filter" href="/security/filters-and-cors">Request lifecycle.</Card>
+  <Card title="Users & Roles" icon="user-shield" href="/security/users-roles-permissions">`AppUser` model and authority codes.</Card>
+  <Card title="Authentication API" icon="globe" href="/api/authentication-endpoints">Public REST documentation.</Card>
+</CardGroup>

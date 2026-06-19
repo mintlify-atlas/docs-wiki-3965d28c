@@ -1,0 +1,262 @@
+---
+title: "Share Dividend API"
+sidebarTitle: "Share dividend"
+description: "ShareDividendApiResource — create, list, approve and delete dividend pay-outs for a share product and inspect per-account dividend allocations."
+---
+
+`ShareDividendApiResource` (`fineract-provider/.../portfolio/shareproducts/api/ShareDividendApiResource.java`) drives **dividend pay-outs** on a share product. A pay-out is a pro-rata distribution of profit to all active share accounts of the product, calculated for a `dividendPeriodStartDate … dividendPeriodEndDate` window and posted to each holder's linked savings account on `approve`.
+
+```java
+@Path("/v1/shareproduct/{productId}/dividend")
+@Component
+@Tag(name = "Self Dividend", description = "")
+@RequiredArgsConstructor
+public class ShareDividendApiResource {
+
+    public static final String APPROVE = "approve";
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "DIVIDEND_SHAREPRODUCT";
+```
+
+Every read endpoint calls `platformSecurityContext.authenticatedUser().validateHasReadPermission("DIVIDEND_SHAREPRODUCT")` before executing. Writes flow through the command bus, which gates on the matching `*_DIVIDEND_SHAREPRODUCT` action.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as ShareDividendApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as ApproveShareProductDividendPayoutHandler
+    participant SA as SavingsAccount
+
+    Client->>API: PUT /v1/shareproduct/1/dividend/42?command=approve
+    API->>API: authenticatedUser()
+    API->>CB: approveShareProductDividendPayoutCommand(1, 42)
+    CB-->>API: CommandWrapper(APPROVE_DIVIDEND_SHAREPRODUCT)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>SA: deposit(dividendAmount) per share holder
+    H-->>Bus: CommandProcessingResult(resourceId=42)
+    Bus-->>API: result
+    API-->>Client: 200 OK { "resourceId": 42 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-provider/.../portfolio/shareproducts/api/ShareDividendApiResource.java` | JAX-RS resource. |
+| `fineract-provider/.../portfolio/shareproducts/service/ShareProductDividendReadPlatformService.java` | Reads `m_share_product_dividend_pay_out`. |
+| `fineract-provider/.../portfolio/shareaccounts/service/ShareAccountDividendReadPlatformService.java` | Reads `m_share_account_dividend_details`. |
+| `fineract-provider/.../portfolio/shareproducts/data/ShareProductDividendPayOutData.java` | Aggregate payout DTO. |
+| `fineract-provider/.../portfolio/shareaccounts/data/ShareAccountDividendData.java` | Per-account dividend share DTO. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/shareproduct/{productId}/dividend` | `retrieveAllShareDividends` | `READ_DIVIDEND_SHAREPRODUCT` | Paged. Optional `status` filter. |
+| `GET` | `/v1/shareproduct/{productId}/dividend/{dividendId}` | `retrieveOneShareDividend` | `READ_DIVIDEND_SHAREPRODUCT` | Returns per-account allocation rows. |
+| `POST` | `/v1/shareproduct/{productId}/dividend` | `createShareDividend` | `CREATE_DIVIDEND_SHAREPRODUCT` | Schedules a new pay-out (status = Initiated). |
+| `PUT` | `/v1/shareproduct/{productId}/dividend/{dividendId}?command=approve` | `updateShareDividend` | `APPROVE_DIVIDEND_SHAREPRODUCT` | Only `approve` is accepted. |
+| `DELETE` | `/v1/shareproduct/{productId}/dividend/{dividendId}` | `deleteShareDividend` | `DELETE_DIVIDEND_SHAREPRODUCT` | Removes a non-approved pay-out. |
+
+The `command` query parameter on `PUT` is required. Anything other than `approve` throws `UnrecognizedQueryParamException`.
+
+## `GET /v1/shareproduct/{productId}/dividend`
+
+```java
+@GET
+@Operation(summary = "List all share dividends", operationId = "retrieveAllShareDividends")
+public String retrieveAll(@PathParam("productId") final Long productId,
+        @QueryParam("offset") final Integer offset,
+        @QueryParam("limit") final Integer limit,
+        @QueryParam("orderBy") final String orderBy,
+        @QueryParam("sortOrder") final String sortOrder,
+        @QueryParam("status") final Integer status) {
+
+    this.platformSecurityContext.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+    sqlValidator.validate(orderBy);
+    sqlValidator.validate(sortOrder);
+    final SearchParameters searchParameters = SearchParameters.builder()
+        .limit(limit).offset(offset).orderBy(orderBy).sortOrder(sortOrder).build();
+    Page<ShareProductDividendPayOutData> dividendPayoutDetails =
+        this.shareProductDividendReadPlatformService.retriveAll(productId, status, searchParameters);
+    return this.toApiJsonSerializer.serialize(dividendPayoutDetails);
+}
+```
+
+`orderBy` and `sortOrder` are passed through `SqlValidator` so callers cannot inject arbitrary SQL fragments.
+
+### Query parameters
+
+| Name | Type | Notes |
+| --- | --- | --- |
+| `offset` | integer | Skipped rows. |
+| `limit` | integer | Page size. |
+| `orderBy` | string | Column name (whitelisted). |
+| `sortOrder` | `ASC` / `DESC` | |
+| `status` | integer | 100 = Initiated, 200 = Approved, 300 = Rejected (see `ShareAccountDividendStatusType`). |
+
+### Response
+
+```json
+{
+  "totalFilteredRecords": 1,
+  "pageItems": [
+    {
+      "id": 42,
+      "productId": 1,
+      "dividendPeriodStartDate": [2024, 1, 1],
+      "dividendPeriodEndDate": [2024, 6, 30],
+      "amount": 2500.00,
+      "status": { "id": 100, "code": "shareAccountDividendStatusType.initiated", "value": "Initiated" }
+    }
+  ]
+}
+```
+
+## `GET /v1/shareproduct/{productId}/dividend/{dividendId}`
+
+```java
+@GET
+@Path("{dividendId}")
+@Operation(summary = "Retrieve a share dividend", operationId = "retrieveOneShareDividend")
+public String retrieveDividendDetails(@PathParam("dividendId") final Long dividendId,
+        @QueryParam("offset") final Integer offset,
+        @QueryParam("limit") final Integer limit,
+        @QueryParam("orderBy") final String orderBy,
+        @QueryParam("sortOrder") final String sortOrder,
+        @QueryParam("accountNo") final String accountNo,
+        @PathParam("productId") final Long productId) { … }
+```
+
+Lists every **per-account** dividend slice for a single pay-out. `accountNo` is a substring filter against the share account number.
+
+### Response
+
+```json
+{
+  "totalFilteredRecords": 2,
+  "pageItems": [
+    { "id": 1, "accountId": 11, "accountNumber": "000000011", "shares": 100, "amount": 12.50,
+      "status": { "id": 100, "code": "shareAccountDividendStatusType.initiated", "value": "Initiated" } },
+    { "id": 2, "accountId": 12, "accountNumber": "000000012", "shares": 50, "amount": 6.25,
+      "status": { "id": 100, "code": "shareAccountDividendStatusType.initiated", "value": "Initiated" } }
+  ]
+}
+```
+
+## `POST /v1/shareproduct/{productId}/dividend`
+
+```java
+@POST
+@Operation(summary = "Create a share dividend", operationId = "createShareDividend")
+public String createDividendDetail(@PathParam("productId") final Long productId,
+        final String apiRequestBodyAsJson) {
+    this.platformSecurityContext.authenticatedUser();
+    CommandWrapper commandWrapper = new CommandWrapperBuilder()
+        .createShareProductDividendPayoutCommand(productId)
+        .withJson(apiRequestBodyAsJson).build();
+    final CommandProcessingResult commandProcessingResult =
+        this.commandsSourceWritePlatformService.logCommandSource(commandWrapper);
+    return this.toApiJsonSerializer.serialize(commandProcessingResult);
+}
+```
+
+### Request body
+
+```json
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "dividendPeriodStartDate": "01 January 2024",
+  "dividendPeriodEndDate": "30 June 2024",
+  "dividendAmount": 2500
+}
+```
+
+The handler reads every active share account snapshot, prorates `dividendAmount` by `shares × days held` and writes one row per account in `m_share_account_dividend_details` with status `INITIATED` (100). Nothing is posted to savings yet.
+
+### Response
+
+```json
+{ "resourceId": 42 }
+```
+
+## `PUT /v1/shareproduct/{productId}/dividend/{dividendId}?command=approve`
+
+```java
+@PUT
+@Path("{dividendId}")
+@Operation(summary = "Update a share dividend", operationId = "updateShareDividend")
+public String updateDividendDetail(@PathParam("productId") final Long productId,
+        @PathParam("dividendId") final Long dividendId,
+        @QueryParam("command") final String commandParam,
+        final String apiRequestBodyAsJson) {
+    CommandWrapper commandWrapper;
+    this.platformSecurityContext.authenticatedUser();
+    if (is(commandParam, APPROVE)) {
+        commandWrapper = new CommandWrapperBuilder()
+            .approveShareProductDividendPayoutCommand(productId, dividendId)
+            .withJson(apiRequestBodyAsJson).build();
+    } else {
+        throw new UnrecognizedQueryParamException("command", commandParam);
+    }
+    final CommandProcessingResult commandProcessingResult =
+        this.commandsSourceWritePlatformService.logCommandSource(commandWrapper);
+    return this.toApiJsonSerializer.serialize(commandProcessingResult);
+}
+```
+
+Approval posts a deposit to each holder's linked savings account, updates `m_share_account_dividend_details.status` to `APPROVED` (200) and stamps `savings_transaction_id`. Once approved a pay-out cannot be deleted.
+
+### Request body
+
+The approve handler accepts an empty body — pass `{}`. Date overrides such as `processingDate` may be honoured by certain extensions; consult the deployed `ApproveShareProductDividendPayoutCommandHandler` for the contract you are running.
+
+### Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.invalid.queryParam` | `command` missing or not `approve`. |
+| 400 | `validation.msg.dividend.amount.cannot.be.greater.than.surplus` | Pay-out amount exceeds product surplus. |
+| 403 | `error.msg.no.permission` | Missing `APPROVE_DIVIDEND_SHAREPRODUCT`. |
+
+## `DELETE /v1/shareproduct/{productId}/dividend/{dividendId}`
+
+```java
+@DELETE
+@Path("{dividendId}")
+@Operation(summary = "Delete a share dividend", operationId = "deleteShareDividend")
+public String deleteDividendDetail(@PathParam("productId") final Long productId,
+        @PathParam("dividendId") final Long dividendId) {
+    this.platformSecurityContext.authenticatedUser();
+    final CommandWrapper commandWrapper = new CommandWrapperBuilder()
+        .deleteShareProductDividendPayoutCommand(productId, dividendId).build();
+    final CommandProcessingResult commandProcessingResult =
+        this.commandsSourceWritePlatformService.logCommandSource(commandWrapper);
+    return this.toApiJsonSerializer.serialize(commandProcessingResult);
+}
+```
+
+Only Initiated pay-outs may be deleted. The handler removes both the parent `m_share_product_dividend_pay_out` row and every child `m_share_account_dividend_details` row in one transaction.
+
+### Response
+
+```json
+{ "resourceId": 42 }
+```
+
+## Status lifecycle
+
+| Code | Name | Set by | Reversible? |
+| --- | --- | --- | --- |
+| 100 | `Initiated` | `POST` create | Yes — delete returns the product to its previous surplus. |
+| 200 | `Approved` | `PUT ?command=approve` | No. |
+| 300 | `Rejected` | manual handlers / deletion of unapproved | No once Approved. |
+
+## See also
+
+- [Share products API](/api/share-products) for `/v1/products/share` and creation of the product itself.
+- [Portfolio → Share products & accounts](/portfolio/share-products-and-accounts) for the `m_share_product_dividend_pay_out` and `m_share_account_dividend_details` tables.
+- [Savings overview](/savings/overview) for the savings deposits posted on approval.

@@ -1,0 +1,168 @@
+---
+title: "Repayment with post-dated checks"
+description: "The PostDatedChecks entity attached to a loan's repayment schedule, the three lifecycle handlers (edit / bounce / delete) and the resource that wires them under /v1/loans/{loanId}/postdatedchecks."
+---
+
+In some markets (notably India), a loan borrower hands over a stack of **post-dated checks** at
+disbursement — one per repayment installment. Fineract models that as a `PostDatedChecks` row
+linked to a *specific* repayment-schedule installment, with three lifecycle states (`PENDING`,
+`PAID`, `BOUNCED`).
+
+## Entity
+
+```java
+// fineract-loan/.../portfolio/repaymentwithpostdatedchecks/domain/PostDatedChecks.java
+@Entity
+@Table(name = "m_repayment_with_post_dated_checks")
+public class PostDatedChecks extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "loan_id")
+    private Loan loan;
+
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "repayment_id")
+    private LoanRepaymentScheduleInstallment loanRepaymentScheduleInstallment;
+
+    @Column(name = "account_no",    length = 10,  nullable = false) private String accountNo;
+    @Column(name = "bank_name",     length = 100, nullable = false) private String bankName;
+    @Column(name = "amount",        scale = 6, precision = 19)      private BigDecimal amount;
+    @Column(name = "repayment_date", nullable = false)               private LocalDate repaymentDate;
+    @Column(name = "status",   columnDefinition = "0")               private Integer status;
+    @Column(name = "check_no", unique = true, nullable = false)      private Long checkNo;
+}
+```
+
+`PostDatedChecksStatus`:
+
+| Code | State |
+| ---- | ----- |
+| `0` | `POST_DATED_CHECKS_PENDING` |
+| `1` | `POST_DATED_CHECKS_BOUNCED` |
+| `2` | `POST_DATED_CHECKS_PAID` |
+
+The `repayment_id` FK is what makes this *installment-aware*: deleting a repayment schedule entry
+cascades to the matching check; reversing a loan repayment can flip the check back from `PAID`.
+
+```mermaid
+graph LR
+    L[Loan] -->|N| LRS[LoanRepaymentScheduleInstallment]
+    L -->|N| PDC[PostDatedChecks]
+    PDC -->|repayment_id| LRS
+```
+
+## REST resource
+
+`RepaymentWithPostDatedChecksApiResource` is mounted under the loan:
+
+```java
+@Path("/v1/loans/{loanId}/postdatedchecks")
+@Tag(name = "repayment with post dated checks")
+public class RepaymentWithPostDatedChecksApiResource { … }
+```
+
+### Endpoints
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `` | List all post-dated checks for the loan |
+| `GET`    | `/{installmentId}` | Get the check for a specific installment |
+| `PUT`    | `/{postDatedCheckId}?editType=update` | Update check metadata (bank, account-no, check-no) |
+| `PUT`    | `/{postDatedCheckId}?editType=bounced` | Mark as bounced |
+| `DELETE` | `/{postDatedCheckId}` | Delete a check |
+
+The same `PUT` endpoint dispatches to **two different handlers** depending on the
+`?editType=` query parameter:
+
+```java
+if ("update".equals(type)) {
+    commandRequest = new CommandWrapperBuilder().updatePostDatedCheck(id, loanId)
+                                                .withJson(apiRequestBodyAsJson).build();
+} else if ("bounced".equals(type)) {
+    commandRequest = new CommandWrapperBuilder().bouncedCheck(id, loanId)
+                                                .withJson(apiRequestBodyAsJson).build();
+}
+```
+
+### Handlers
+
+| Handler | Trigger | Effect |
+| ------- | ------- | ------ |
+| `EditPostDatedChecksHandler` | `?editType=update` | Update bank / accountNo / checkNo / repaymentDate |
+| `BouncePostDatedCheckHandler` | `?editType=bounced` | `status = 1`, optional fee charge |
+| `DeletePostDatedChecksHandler` | `DELETE` | Hard-delete the row |
+
+There is **no** "create" handler here — checks are attached at *disbursement* time through the
+loan disbursement payload:
+
+```jsonc
+POST /v1/loans/41?command=disburse
+{
+  "actualDisbursementDate": "01 Jan 2025",
+  "postDatedChecks": [
+    { "name": "ACME Bank", "amount": 250.00, "accountNo": "1234567",
+      "checkNo": 1001, "repaymentDate": "01 Feb 2025" },
+    { "name": "ACME Bank", "amount": 250.00, "accountNo": "1234567",
+      "checkNo": 1002, "repaymentDate": "01 Mar 2025" }
+  ]
+}
+```
+
+`RepaymentWithPostDatedChecksAssembler` is what reads that array and inserts the matching
+`m_repayment_with_post_dated_checks` rows during the disbursement transaction.
+
+## Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : POST /loans/{id}?command=disburse {postDatedChecks:[…]}
+    PENDING --> PAID : loan repayment cleared
+    PENDING --> BOUNCED : PUT ?editType=bounced
+    BOUNCED --> PENDING : (re-presented — admin edits via ?editType=update)
+    PENDING --> [*] : DELETE
+```
+
+The transition from `PENDING → PAID` is **not** a direct API call — it is performed by the loan
+write service whenever a loan repayment is posted that covers the installment the check is bound
+to. The reverse (un-pay on transaction reversal) is symmetric.
+
+## Read service
+
+`RepaymentWithPostDatedChecksReadPlatformServiceImpl` has just two query methods:
+
+```java
+public interface RepaymentWithPostDatedChecksReadPlatformService {
+    List<PostDatedChecksData> getPostDatedChecks(final Long loanId);
+    PostDatedChecksData getPostDatedCheckByInstallmentId(final Long installmentId, final Long loanId);
+}
+```
+
+`PostDatedChecksData` projects `{id, accountNo, checkNo, amount, status, bankName, repaymentDate,
+installmentId}` — useful for treasury reconciliation reports.
+
+## Write service
+
+`RepaymentWithPostDatedChecksWritePlatformServiceImpl` implements:
+
+- `addPostDatedChecks(loan, postDatedChecksJson)` — called by the disbursement path.
+- `updatePostDatedChecks(checkId, loanId, command)` — bank/account update.
+- `bouncePostDatedCheck(checkId, loanId, command)` — sets `status = 1`, optionally raises a
+  bounced-check fee `Charge` against the loan.
+- `deletePostDatedCheck(checkId, loanId)`.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Loan disbursement" icon="hand-holding-dollar" href="/loans/disbursement">
+    Where the create path lives.
+  </Card>
+  <Card title="Loan repayment schedule" icon="calendar-days" href="/loans/repayment-schedule">
+    `repayment_id` FK target.
+  </Card>
+  <Card title="Loan transactions" icon="receipt" href="/loans/transactions-and-processors">
+    PENDING → PAID transition driven by repayment posting.
+  </Card>
+  <Card title="Charges & fees" icon="percent" href="/loans/charges-and-fees">
+    Optional bounced-check fee charged on `?editType=bounced`.
+  </Card>
+</CardGroup>

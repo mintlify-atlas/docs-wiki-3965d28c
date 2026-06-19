@@ -1,0 +1,362 @@
+---
+title: "Docker Images & Compose Stacks"
+sidebarTitle: "Docker & Compose"
+description: "Every docker-compose-*.yml at the repo root, the underlying config/docker/compose/*.yml fragments, the JIB-produced fineract image, and the topologies each compose file boots."
+---
+
+Fineract is distributed as a JIB-built container (`fineract:latest`) sized at ~250 MB on `azul/zulu-openjdk-alpine:21`. Eleven `docker-compose-*.yml` files at the repo root combine that image with different databases (MariaDB, MySQL, PostgreSQL), messaging substrates (ActiveMQ, Kafka, Kafka-MSK), observability tooling (Loki, Prometheus, Grafana, Tempo), and front-ends (community-app, web-app). Each compose file is a thin wrapper that `extends:` shared service fragments under [`config/docker/compose/`](https://github.com/apache/fineract/tree/develop/config/docker/compose) and merges environment files under [`config/docker/env/`](https://github.com/apache/fineract/tree/develop/config/docker/env).
+
+This page catalogs every compose file, what services it brings up, and what topology it represents.
+
+## The fineract image
+
+The build artifact at the center of every compose stack is the JIB-built image defined in [`fineract-provider/build.gradle`](https://github.com/apache/fineract/blob/develop/fineract-provider/build.gradle) — see [Gradle Build](/build/gradle-build#jib-container-build) for the full block. Built with:
+
+```bash
+./gradlew :fineract-provider:jibDockerBuild
+```
+
+The image:
+
+* Runs as `nobody:nogroup`.
+* Has `org.apache.fineract.ServerApplication` as `mainClass`.
+* Exposes `8080/tcp` (HTTP, disabled by default) and `8443/tcp` (HTTPS).
+* Sets `extraClasspath = ['/app/plugins/*']` so [custom modules](/build/custom-modules) can be dropped in at runtime.
+* Includes both MariaDB and PostgreSQL JDBC drivers so it can connect to either database family.
+
+The shared service fragment [`config/docker/compose/fineract.yml`](https://github.com/apache/fineract/blob/develop/config/docker/compose/fineract.yml) defines the canonical `fineract` service everyone `extends:`:
+
+```yaml config/docker/compose/fineract.yml
+services:
+  fineract:
+    image: fineract:latest
+    user: "${FINERACT_USER}:${FINERACT_GROUP}"
+    volumes:
+      - ${PWD}/config/docker/logback/logback-override.xml:/app/logback-override.xml
+      - ${PWD}/config/docker/aws/etc/credentials:/etc/aws/credentials:ro
+      - ${PWD}/build/fineract/logs:/var/logs/fineract:rw
+    healthcheck:
+      test: ["CMD", 'sh', '-c', 'echo -e "Checking..."; while ! nc -z "localhost" 8443; do sleep 1; printf "-"; done;' ]
+      timeout: 1s
+      retries: 60
+```
+
+A second fragment, `fineract-custom.yml`, points at `fineract-custom:latest` for the bundled-custom-modules image — used only by `docker-compose-custom.yml`.
+
+## Compose file catalog
+
+Eleven compose files live at the repo root. The table below maps each to the services it boots, the database / messaging / UI it includes, and the typical use case.
+
+| Compose file | Services | Use case |
+| --- | --- | --- |
+| [`docker-compose.yml`](https://github.com/apache/fineract/blob/develop/docker-compose.yml) | `db` (MariaDB 12.2), `fineract` | Default single-node stack on MariaDB. Mirrors the developer default. |
+| [`docker-compose-mariadb.yml`](https://github.com/apache/fineract/blob/develop/docker-compose-mariadb.yml) | `mariadb` | Standalone MariaDB 12.2 with `/docker-entrypoint-initdb.d` mounted from `config/docker/mysql/docker-entrypoint-initdb.d` — bootstraps `fineract_tenants` and `fineract_default`. |
+| [`docker-compose-mysql.yml`](https://github.com/apache/fineract/blob/develop/docker-compose-mysql.yml) | `mysql` (MySQL 8) | Standalone MySQL 8 with the same init scripts and `server_collation.cnf`. |
+| [`docker-compose-postgresql.yml`](https://github.com/apache/fineract/blob/develop/docker-compose-postgresql.yml) | `db` (PostgreSQL), `fineract` | Single-node stack on PostgreSQL. Loads `fineract-postgresql.env`. |
+| [`docker-compose-postgresql-activemq.yml`](https://github.com/apache/fineract/blob/develop/docker-compose-postgresql-activemq.yml) | `activemq`, `db`, `fineract-manager`, `fineract-worker` (×2) | Manager + 2 workers on PostgreSQL, ActiveMQ for [jobs](/infrastructure/jobs-and-scheduler). |
+| [`docker-compose-postgresql-kafka.yml`](https://github.com/apache/fineract/blob/develop/docker-compose-postgresql-kafka.yml) | `kafka` (Apache Kafka 4.1.1-rc2), `db`, `fineract-manager`, `fineract-worker` (×2) | Same manager/worker topology but using Kafka for external events / jobs. |
+| [`docker-compose-postgresql-kafka-msk.yml`](https://github.com/apache/fineract/blob/develop/docker-compose-postgresql-kafka-msk.yml) | `db`, `fineract-manager`, `fineract-worker` (×2) | No embedded broker — `kafka-client-msk.env` points at AWS MSK. Adds `aws.env` for IAM SASL. |
+| [`docker-compose-postgresql-test-activemq.yml`](https://github.com/apache/fineract/blob/develop/docker-compose-postgresql-test-activemq.yml) | `activemq`, `db`, `fineract` | Single fineract instance + ActiveMQ — used by the integration test harness, not for production. |
+| [`docker-compose-custom.yml`](https://github.com/apache/fineract/blob/develop/docker-compose-custom.yml) | `db` (MariaDB), `fineract` (image `fineract-custom:latest`) | Stack that runs the [bundled custom modules image](/build/custom-modules#the-custom-docker-sub-project) produced by `:custom:docker:jib`. |
+| [`docker-compose-development.yml`](https://github.com/apache/fineract/blob/develop/docker-compose-development.yml) | `loki`, `prometheus`, `grafana`, `tempo`, `db` (MariaDB), `fineract` | Full observability stack — Loki for logs, Prometheus for metrics, Tempo for traces, Grafana to view them. Also exposes JVM debug on `5000`. |
+| [`docker-compose-community-app.yml`](https://github.com/apache/fineract/blob/develop/docker-compose-community-app.yml) | `community-app` (`openmf/community-app:latest`) on port 9090 | Mifos legacy AngularJS UI. Run alongside one of the back-end stacks. |
+| [`docker-compose-web-app.yml`](https://github.com/apache/fineract/blob/develop/docker-compose-web-app.yml) | `community-app` (`openmf/web-app:master`) on port 4200 | Newer Angular Mifos Web UI. Same pattern — run alongside a back-end. |
+
+<Note>
+The `fineract-manager` / `fineract-worker` split is purely an environment-variable toggle on the same image — `config/docker/env/fineract-manager.env` sets `FINERACT_MODE_BATCH_MANAGER_ENABLED=true` while `fineract-worker.env` sets `FINERACT_MODE_BATCH_WORKER_ENABLED=true`. See [Jobs & Scheduler](/infrastructure/jobs-and-scheduler) for what manager vs worker actually do.
+</Note>
+
+## Shared compose fragments
+
+`config/docker/compose/` holds the reusable service definitions every root compose file `extends:` into:
+
+| Fragment | Defines | Notable settings |
+| --- | --- | --- |
+| `fineract.yml` | `fineract` service | `azul/zulu-openjdk-alpine:21` base, healthcheck on port 8443, log volume mount |
+| `fineract-custom.yml` | `fineract` (image `fineract-custom:latest`) | Same shape as `fineract.yml` but the custom image |
+| `mariadb.yml` | `mariadb` service | mariadb:12.2, init scripts, `server_collation.cnf` |
+| `postgresql.yml` | `postgresql` service | Postgres 16, init scripts for tenant DB + default tenant DB |
+| `activemq.yml` | `activemq` service | Apache ActiveMQ classic, port 61616 |
+| `observability.yml` | `loki`, `prometheus`, `grafana`, `tempo` | Used by `docker-compose-development.yml` |
+| `logging-loki.yml` | `x-logging` anchor | Loki driver block for log shipping |
+
+## Environment files
+
+`config/docker/env/` is the source of truth for runtime configuration. Each compose file lists a stack of `.env` files; later files override earlier ones in Docker Compose env merge semantics.
+
+| Env file | Typical contents |
+| --- | --- |
+| `fineract.env` | Standalone-node defaults: `FINERACT_NODE_ID`, JVM heap, JDK module opens |
+| `fineract-manager.env` | Activates the manager role (batch manager, scheduler, REST UI) |
+| `fineract-worker.env` | Activates the worker role (consumes ActiveMQ / Kafka jobs) |
+| `fineract-common.env` | Shared between manager and worker: timezone, log level, server config |
+| `fineract-mariadb.env` | Hikari URL + driver for MariaDB |
+| `fineract-postgresql.env` | Hikari URL + driver for PostgreSQL |
+| `mariadb.env` | `MARIADB_ROOT_PASSWORD` etc. for the MariaDB container |
+| `mysql.env` | `MYSQL_ROOT_PASSWORD` etc. for the MySQL container |
+| `postgresql.env` | `POSTGRES_PASSWORD` etc. for the Postgres container |
+| `activemq.env` | Broker URL and queue prefixes |
+| `kafka-server.env` | Broker config for embedded Kafka |
+| `kafka-client.env` | Bootstrap servers, topic config for the application |
+| `kafka-client-msk.env` | IAM SASL config for AWS MSK |
+| `aws.env` | AWS region, credentials profile (mounted from `config/docker/aws/etc/credentials`) |
+| `cloudwatch.env` | CloudWatch logs appender config (commented in compose by default) |
+| `oltp.env` | OpenTelemetry OTLP exporter settings |
+| `prometheus.env` | Prometheus scrape-target hints |
+| `tracing.env` | Distributed tracing config (sampling rates) |
+| `debug.env` | `JAVA_TOOL_OPTIONS=-agentlib:jdwp=...` for IDE attach on port 5000 |
+
+## Selected compose files in detail
+
+### docker-compose.yml — the default stack
+
+```yaml docker-compose.yml
+services:
+  db:
+    extends:
+      file: ./config/docker/compose/mariadb.yml
+      service: mariadb
+
+  fineract:
+    extends:
+      file: ./config/docker/compose/fineract.yml
+      service: fineract
+    ports:
+      - "8443:8443"
+      - "5000:5000"
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - ./config/docker/env/fineract.env
+      - ./config/docker/env/fineract-common.env
+      - ./config/docker/env/fineract-mariadb.env
+```
+
+Running `docker compose up` from the repo root brings up MariaDB, waits for its healthcheck, then starts a single fineract node listening on 8443. The 5000 port maps for JDWP debug if `debug.env` is also added.
+
+### docker-compose-postgresql-activemq.yml — manager + workers
+
+The reference distributed topology. One manager schedules and dispatches batch jobs; two workers run them.
+
+```yaml docker-compose-postgresql-activemq.yml [expandable]
+services:
+  activemq:
+    extends:
+      file: ./config/docker/compose/activemq.yml
+      service: activemq
+
+  db:
+    extends:
+      file: ./config/docker/compose/postgresql.yml
+      service: postgresql
+
+  fineract-manager:
+    extends:
+      file: ./config/docker/compose/fineract.yml
+      service: fineract
+    ports:
+      - "8443:8443"
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - ./config/docker/env/fineract-manager.env
+      - ./config/docker/env/fineract-common.env
+      - ./config/docker/env/fineract-postgresql.env
+      - ./config/docker/env/activemq.env
+
+  fineract-worker:
+    extends:
+      file: ./config/docker/compose/fineract.yml
+      service: fineract
+    deploy:
+      mode: replicated
+      replicas: 2
+    ports:
+      - "8444-8445:8443"
+    depends_on:
+      fineract-manager:
+        condition: service_healthy
+    env_file:
+      - ./config/docker/env/fineract-worker.env
+      - ./config/docker/env/fineract-common.env
+      - ./config/docker/env/fineract-postgresql.env
+      - ./config/docker/env/activemq.env
+```
+
+The worker port range `8444-8445:8443` lets Docker assign each replica its own host port. Workers depend on the manager being healthy because they pull job definitions from the database the manager bootstraps.
+
+### docker-compose-postgresql-kafka.yml — embedded Kafka
+
+```yaml docker-compose-postgresql-kafka.yml
+services:
+  kafka:
+    image: "apache/kafka:4.1.1-rc2"
+    ports:
+      - "9092:9092"
+    env_file:
+      - ./config/docker/env/kafka-server.env
+  # ... db, fineract-manager, fineract-worker identical to activemq variant
+```
+
+The Apache Kafka image runs in KRaft mode (no ZooKeeper). The application stacks consume `kafka-client.env` to point at `kafka:9092` and Fineract publishes [external events](/flows/request-lifecycle) onto the configured topic.
+
+### docker-compose-development.yml — full observability
+
+The development stack uses a Loki logging driver via an `x-logging` YAML anchor so every container's stdout is shipped to Loki, and Grafana dashboards display logs / metrics / traces together.
+
+```yaml docker-compose-development.yml
+x-logging: &default-logging
+  driver: loki
+  options:
+    loki-url: 'http://localhost:3100/api/prom/push'
+    loki-pipeline-stages: |
+      - multiline:
+          firstline: '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}.\d{3}'
+          max_wait_time: 3s
+      - regex:
+          expression: '^(?P<date>\d{4}-\d{2}-\d{2}) (?P<time>\d{2}:\d{2}:\d{2}.\d{3}) (?P<message>(?s:.*))$$'
+```
+
+The fineract container loads seven env files:
+
+```yaml docker-compose-development.yml
+env_file:
+  - ./config/docker/env/aws.env
+  - ./config/docker/env/fineract.env
+  - ./config/docker/env/fineract-common.env
+  - ./config/docker/env/fineract-mariadb.env
+  - ./config/docker/env/tracing.env
+  - ./config/docker/env/oltp.env
+  - ./config/docker/env/prometheus.env
+  - ./config/docker/env/debug.env
+```
+
+It also declares `networks: default: aliases: [fineract-server]` so the front-end stacks can reach it under the same hostname Kubernetes uses (`fineract-server`) — see [Kubernetes](/build/kubernetes).
+
+### docker-compose-mariadb.yml / docker-compose-mysql.yml — DB-only
+
+These two compose files bring up only the database container with init scripts mounted in. They are typically combined with a locally-run `gradle bootRun` so the developer iterates on Java code without rebuilding the image.
+
+```yaml docker-compose-mariadb.yml
+services:
+  mariadb:
+    container_name: mariadb
+    image: mariadb:12.2
+    volumes:
+      - ./config/docker/mysql/conf.d/server_collation.cnf:/etc/mysql/conf.d/server_collation.cnf:ro
+      - ./config/docker/mariadb/conf.d/mariadb_compat.cnf:/etc/mysql/conf.d/mariadb_compat.cnf:ro
+      - ./config/docker/mysql/docker-entrypoint-initdb.d:/docker-entrypoint-initdb.d:Z,ro
+    restart: always
+    env_file:
+      - ./config/docker/env/mariadb.env
+    healthcheck:
+      test: [ "CMD", "healthcheck.sh", "--su-mysql", "--connect", "--innodb_initialized" ]
+      timeout: 10s
+      retries: 10
+    ports:
+      - "3306:3306"
+```
+
+The same `mysql/docker-entrypoint-initdb.d` directory is reused so MariaDB and MySQL boot with the same `fineract_tenants` / `fineract_default` schemas — see [Database Overview](/db/overview).
+
+### docker-compose-custom.yml — bundled custom modules
+
+```yaml docker-compose-custom.yml
+services:
+  db:
+    extends:
+      file: ./config/docker/compose/mariadb.yml
+      service: mariadb
+
+  fineract:
+    extends:
+      file: ./config/docker/compose/fineract-custom.yml
+      service: fineract
+    ports:
+      - "8443:8443"
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - ./config/docker/env/fineract.env
+      - ./config/docker/env/fineract-common.env
+      - ./config/docker/env/fineract-mariadb.env
+```
+
+The only difference vs `docker-compose.yml` is that it `extends: fineract-custom.yml`, which points at `image: fineract-custom:latest` — the image built by `:custom:docker:jibDockerBuild`. See [Custom Modules](/build/custom-modules) for what gets baked in.
+
+### docker-compose-community-app.yml / docker-compose-web-app.yml — front-ends
+
+Both are tiny — just the UI container. Run them alongside a back-end:
+
+```yaml docker-compose-community-app.yml
+services:
+  community-app:
+    image: openmf/community-app:latest
+    container_name: mifos-ui
+    restart: always
+    ports:
+      - 9090:80
+```
+
+| Image | Port | UI |
+| --- | --- | --- |
+| `openmf/community-app:latest` | 9090 | Legacy AngularJS UI |
+| `openmf/web-app:master` | 4200 | Modern Angular Web UI |
+
+Combine them with the back-end:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose-community-app.yml up
+```
+
+## Custom Docker entrypoint config
+
+[`docker/server.xml`](https://github.com/apache/fineract/blob/develop/docker/server.xml) is a Tomcat 10 server descriptor used only when running the WAR (`fineract-provider.war` from `:fineract-war`) inside an external Tomcat — the Gradle `integration-tests` cargo plugin uses it, not the JIB image. See [Integration Tests](/build/integration-tests) for how that pathway works.
+
+## Typical workflows
+
+<CardGroup cols={2}>
+<Card title="Single-node MariaDB dev" icon="circle-play">
+```bash
+./gradlew :fineract-provider:jibDockerBuild
+docker compose up
+```
+Brings up `docker-compose.yml` (MariaDB + fineract).
+</Card>
+
+<Card title="Manager + workers" icon="network-wired">
+```bash
+./gradlew :fineract-provider:jibDockerBuild
+docker compose -f docker-compose-postgresql-activemq.yml up
+```
+Postgres + ActiveMQ + 1 manager + 2 workers.
+</Card>
+
+<Card title="With UI" icon="display">
+```bash
+docker compose \
+  -f docker-compose.yml \
+  -f docker-compose-web-app.yml up
+```
+Back-end on 8443, Mifos Web UI on 4200.
+</Card>
+
+<Card title="Full observability" icon="chart-line">
+```bash
+docker compose -f docker-compose-development.yml up
+```
+Loki + Prometheus + Grafana + Tempo + MariaDB + fineract with JDWP on 5000.
+</Card>
+</CardGroup>
+
+## Where to next
+
+* [Gradle Build](/build/gradle-build) — how the `fineract:latest` and `fineract-custom:latest` images are produced.
+* [Kubernetes](/build/kubernetes) — minikube manifests that mirror `docker-compose.yml` and `docker-compose-web-app.yml`.
+* [Custom Modules](/build/custom-modules) — the bundled-customs image consumed by `docker-compose-custom.yml`.
+* [Jobs & Scheduler](/infrastructure/jobs-and-scheduler) — why the manager / worker split exists.
+* [Multi-tenancy](/core/multi-tenancy) — what the `fineract_tenants` / `fineract_default` init scripts inside MariaDB / MySQL / PostgreSQL containers actually create.
+* [Database Overview](/db/overview) — the Liquibase changelogs that run on first startup against those databases.

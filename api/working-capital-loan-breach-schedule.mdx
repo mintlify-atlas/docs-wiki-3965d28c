@@ -1,0 +1,77 @@
+---
+title: "WCL breach schedule API"
+sidebarTitle: "Breach schedule"
+description: "Retrieve the breach‑schedule periods (per‑period breach triggers and amounts) computed for an Apache Fineract Working Capital Loan."
+---
+
+The breach schedule is Apache Fineract's record of when a Working Capital Loan trips its assigned breach definition (held on the product and optionally overridden on the loan) — one row per period, capturing the period dates, the breach value (count of days or percentage of principal as configured on the catalogue), and whether the period has been triggered. It is computed by `WorkingCapitalLoanBreachScheduleService` during approval/disbursement and refreshed by the WCL COB business step. The read endpoint lives at `GET /v1/working-capital-loans/{loanId}/breach-schedule` and is served by `WorkingCapitalLoanBreachScheduleApiResource`.
+
+For the breach catalogue itself see [WCL Product API](/api/working-capital-loan-product). For the per‑range delinquency schedule see [WCL delinquency](/api/working-capital-loan-delinquency).
+
+## Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as WorkingCapitalLoanBreachScheduleApiResource
+    participant Sec as PlatformSecurityContext
+    participant Svc as WorkingCapitalLoanBreachScheduleService
+    Client->>API: GET /v1/working-capital-loans/1/breach-schedule
+    API->>Sec: validateHasReadPermission("WORKINGCAPITALLOAN")
+    API->>Svc: retrieveBreachSchedule(1)
+    Svc-->>Client: WorkingCapitalLoanBreachScheduleData[]
+```
+
+## Source
+
+| File | Lines | Notes |
+| :--- | :---: | :--- |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloan/api/WorkingCapitalLoanBreachScheduleApiResource.java` | 58 | Single GET endpoint. |
+| `WorkingCapitalLoanBreachScheduleService` | n/a | Read service. |
+| `WorkingCapitalLoanBreachScheduleData` | n/a | Period row DTO. |
+
+Tag: `Working Capital Loan Breach Schedule`. Resource name for permissions: `WORKINGCAPITALLOAN`.
+
+## Endpoint
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/working-capital-loans/{loanId}/breach-schedule` | (none — `retrieveBreachSchedule`) | `READ_WORKINGCAPITALLOAN` | Returns `List<WorkingCapitalLoanBreachScheduleData>`. |
+
+## Response shape
+
+Each `WorkingCapitalLoanBreachScheduleData` row contains:
+
+| Field | Type | Notes |
+| :--- | :--- | :--- |
+| `periodNumber` | Integer | 1‑indexed period. |
+| `fromDate` | LocalDate | Period start. |
+| `toDate` | LocalDate | Period end. |
+| `breachId` | Long | Catalogue reference. |
+| `breachName` | String | Friendly name. |
+| `breachFrequencyType` | String | `DAY`, `MONTH`, etc. — copied from catalogue. |
+| `breachLength` | Integer | E.g. `30`. |
+| `breachAmountCalculationType` | String | `PERCENTAGE` or absolute. |
+| `breachAmount` | BigDecimal | Effective amount at this period. |
+| `triggered` | boolean | Set by COB when the period is breached. |
+| `triggeredOnDate` | LocalDate | Date COB set it. |
+| `liftedOnDate` | LocalDate | Date a subsequent COB lifted it (if applicable). |
+
+Field set follows `WorkingCapitalLoanBreachScheduleData`; the precise field list is the source of truth.
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 401 | Not authenticated. |
+| 403 | Caller missing `READ_WORKINGCAPITALLOAN`. |
+| 404 | Loan not found (no schedule exists). |
+
+## Related
+
+- [WCL accounts](/api/working-capital-loan) — `breachId` on the loan body
+- [WCL product / breach catalogue](/api/working-capital-loan-product)
+- [WCL delinquency](/api/working-capital-loan-delinquency)
+- [WCL breach + delinquency narrative](/wcl/breach-and-delinquency)
+- [Entity model](/models/working-capital-loan-entities)

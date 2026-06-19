@@ -1,0 +1,204 @@
+---
+title: "Working Capital Loan Avro Schemas"
+sidebarTitle: "Working capital loan events"
+description: "The single .avsc under workingcapitalloan/v1/ — WorkingCapitalLoanTransactionDataV1 — and how it reuses LoanTransactionEnumDataV1, PaymentDetailDataV1 and CodeValueDataV1 to describe transactions on the fineract-working-capital-loan aggregate."
+---
+
+The **working-capital-loan** module (`fineract-working-capital-loan`) is the smallest "first-class
+loan-like" aggregate in Fineract — a short-term revolving facility for SME merchants, modelled
+separately from the regular `Loan` aggregate because its lifecycle, schedule and posting rules
+diverge in ways that would be ugly to retrofit into the standard loan code.
+
+On the Avro side, that translates to a single record:
+
+| `.avsc` file                                       | Record                                       | Fields | Notes                                                                |
+|----------------------------------------------------|----------------------------------------------|-------:|----------------------------------------------------------------------|
+| `WorkingCapitalLoanTransactionDataV1.avsc`         | `WorkingCapitalLoanTransactionDataV1`        | 15     | Payload for every working-capital-loan transaction event             |
+
+Yes — one schema in the directory. The product-level and account-level state of a WC loan is not
+yet emitted as Avro; only the per-transaction events are. The Liquibase changelog tree under
+`fineract-working-capital-loan/src/main/resources/db/changelog/tenant/module/workingcapitalloan/parts/`
+still has 27 parts up to
+`0027_wc_loan_repayment_transaction_external_events.xml` — see
+[Liquibase changelogs](/db/liquibase-changelogs) — and only the transaction-side payloads have
+been promoted to the event bus so far.
+
+## `WorkingCapitalLoanTransactionDataV1` (15 fields)
+
+```json
+{
+    "name": "WorkingCapitalLoanTransactionDataV1",
+    "namespace": "org.apache.fineract.avro.workingcapitalloan.v1",
+    "type": "record",
+    "fields": [
+        { "name": "id",                   "type": ["null", "long"] },
+        { "name": "wcLoanId",             "type": ["null", "long"] },
+        { "name": "type",                 "type": ["null", "org.apache.fineract.avro.loan.v1.LoanTransactionEnumDataV1"] },
+        { "name": "transactionDate",      "type": ["null", "string"] },
+        { "name": "submittedOnDate",      "type": ["null", "string"] },
+        { "name": "transactionAmount",    "type": ["null", "bigdecimal"] },
+        { "name": "paymentDetailData",    "type": ["null", "org.apache.fineract.avro.payment.v1.PaymentDetailDataV1"] },
+        { "name": "classification",       "type": ["null", "org.apache.fineract.avro.generic.v1.CodeValueDataV1"] },
+        { "name": "externalId",           "type": ["null", "string"] },
+        { "name": "reversed",             "type": ["null", "boolean"] },
+        { "name": "reversalExternalId",   "type": ["null", "string"] },
+        { "name": "reversedOnDate",       "type": ["null", "string"] },
+        { "name": "principalPortion",     "type": ["null", "bigdecimal"] },
+        { "name": "feeChargesPortion",    "type": ["null", "bigdecimal"] },
+        { "name": "penaltyChargesPortion","type": ["null", "bigdecimal"] }
+    ]
+}
+```
+
+| Field                    | Type                                                                  | Meaning                                                                   |
+|--------------------------|-----------------------------------------------------------------------|---------------------------------------------------------------------------|
+| `id`                     | `long?`                                                               | The PK in the WC-loan transaction table                                   |
+| `wcLoanId`               | `long?`                                                               | FK to the working-capital-loan aggregate                                  |
+| `type`                   | `LoanTransactionEnumDataV1?`                                          | **Reuses the regular loan transaction enum** — see notes below            |
+| `transactionDate`        | `string?` (ISO local date)                                            | Business date of the transaction                                          |
+| `submittedOnDate`        | `string?`                                                             | Date the command was submitted (can differ from `transactionDate`)        |
+| `transactionAmount`      | `BigDecimal?`                                                         | Gross amount; `bigdecimal` is the preprocessed `decimal` logical type     |
+| `paymentDetailData`      | `PaymentDetailDataV1?`                                                | Cheque / receipt / wire reference                                         |
+| `classification`         | `CodeValueDataV1?`                                                    | Tenant-defined classification (e.g. *trade*, *settlement*, *fee*)        |
+| `externalId`             | `string?`                                                             | Caller-provided idempotency / cross-system key                            |
+| `reversed`               | `boolean?`                                                            | `true` once the transaction has been reversed                             |
+| `reversalExternalId`     | `string?`                                                             | The external ID of the reversing transaction                              |
+| `reversedOnDate`         | `string?`                                                             | When the reversal happened                                                |
+| `principalPortion`       | `BigDecimal?`                                                         | Allocation: how much of `transactionAmount` was principal                 |
+| `feeChargesPortion`      | `BigDecimal?`                                                         | Allocation: fee portion                                                   |
+| `penaltyChargesPortion`  | `BigDecimal?`                                                         | Allocation: penalty portion                                               |
+
+Notice the **interest portion is missing**. WC-loan accruals don't separate interest from
+principal at the transaction level — the entire periodic charge is treated as a fee, which keeps
+the allocation table small.
+
+## Cross-domain reuse
+
+The record references **three** other namespaces:
+
+```text
+org.apache.fineract.avro.loan.v1.LoanTransactionEnumDataV1
+org.apache.fineract.avro.payment.v1.PaymentDetailDataV1
+org.apache.fineract.avro.generic.v1.CodeValueDataV1
+```
+
+The first one is interesting: rather than defining a parallel
+`WorkingCapitalLoanTransactionEnumDataV1`, the schema deliberately reuses
+`LoanTransactionEnumDataV1` (the 25-field enum from [Loan events](/avro/loan-events#loan-transaction-enumdatav1)).
+This means a working-capital-loan event will tag a `disbursement` or `repayment` or
+`merchantIssuedRefund` exactly the same way a regular-loan event does — handy for downstream
+consumers that want to treat both loan types uniformly in dashboards.
+
+The trade-off is that WC-loan-specific transaction types would have to be added to the regular
+`LoanTransactionEnumDataV1`. That's not a problem in practice today because the WC-loan
+transaction taxonomy is a subset of the regular-loan one.
+
+## Which events use it
+
+`fineract-working-capital-loan` emits events such as:
+
+- `WorkingCapitalLoanDisbursementBusinessEvent`
+- `WorkingCapitalLoanRepaymentBusinessEvent`
+- `WorkingCapitalLoanTransactionReversalBusinessEvent`
+
+…and each one carries a `WorkingCapitalLoanTransactionDataV1` payload inside the standard
+`MessageV1` envelope (see [Avro overview](/avro/overview)).
+
+```mermaid
+sequenceDiagram
+    participant Domain as WC-loan aggregate
+    participant Bus as BusinessEventNotifier
+    participant Mapper as Avro mapper
+    participant Env as MessageV1 envelope
+    participant Out as m_external_event outbox
+
+    Domain->>Bus: notifyPostBusinessEvent(WorkingCapitalLoanRepaymentBusinessEvent(txn))
+    Bus->>Mapper: map(txn) -> WorkingCapitalLoanTransactionDataV1
+    Mapper->>Env: MessageV1 { type=WorkingCapitalLoanRepaymentBusinessEvent,<br/>dataschema=...WorkingCapitalLoanTransactionDataV1,<br/>data=Avro bytes }
+    Env->>Out: persist row
+```
+
+## What's not (yet) here
+
+| Future schema                                       | When it would land                                                                          |
+|-----------------------------------------------------|----------------------------------------------------------------------------------------------|
+| `WorkingCapitalLoanAccountDataV1`                   | If account-level events (`WCL*Approved`, `WCL*Closed`) start being emitted                  |
+| `WorkingCapitalLoanProductDataV1`                   | If product-management business events are added                                              |
+| `WorkingCapitalLoanScheduleDataV1`                  | If the schedule needs to be transported per event rather than computed downstream            |
+| `WorkingCapitalLoanDelinquencyDataV1`               | When WC-loan delinquency processing emits external events (the Liquibase parts are there: `0008_delinquency_for_working_capital_loans.xml`, `0014_delinquency_range_schedule.xml`, `0015_wc_loan_delinquency_action.xml`, `0017_wc_loan_breach_management.xml`) |
+
+If your downstream pipeline needs any of these, the typical path is:
+
+1. Submit the schema as a `.avsc` under `workingcapitalloan/v1/` (or a new `v2/`).
+2. Add the matching Avro mapper in `fineract-working-capital-loan`.
+3. Add the producing `*BusinessEvent` and wire it into `BusinessEventNotifierService`.
+
+The schemas-first approach guarantees forward-compatibility because consumers can be onboarded
+as soon as the schema is published, before the producer side ships.
+
+## A worked example
+
+Suppose merchant *Acme Bakery* makes a partial repayment of \$1,234.56 against
+WC loan 707:
+
+```http
+POST /fineract-provider/api/v1/working-capital-loans/707/transactions?command=repayment
+Content-Type: application/json
+Fineract-Platform-TenantId: default
+
+{
+  "transactionDate": "2024-09-12",
+  "transactionAmount": 1234.56,
+  "paymentTypeId": 3,
+  "receiptNumber": "RX-901-2024",
+  "classification": "TRADE_REPAYMENT",
+  "externalId": "acme-2024-09-12-001"
+}
+```
+
+The aggregate processes the repayment, allocates `1000.00` to principal and `234.56` to fees,
+and `BusinessEventNotifierService` raises
+`WorkingCapitalLoanRepaymentBusinessEvent`. The Avro mapper produces:
+
+```json
+{
+  "id":         98765,
+  "wcLoanId":   707,
+  "type":       { "id": 2, "code": "repayment", "value": "Repayment", "repayment": true, ... },
+  "transactionDate":   "2024-09-12",
+  "submittedOnDate":   "2024-09-12",
+  "transactionAmount": 1234.56,
+  "paymentDetailData": {
+    "id": 4321,
+    "paymentType": { "id": 3, "name": "Bank wire", ... },
+    "receiptNumber": "RX-901-2024"
+  },
+  "classification": { "id": 17, "name": "TRADE_REPAYMENT", ... },
+  "externalId":     "acme-2024-09-12-001",
+  "reversed":       false,
+  "principalPortion": 1000.00,
+  "feeChargesPortion": 234.56,
+  "penaltyChargesPortion": 0.00
+}
+```
+
+Wrapped in `MessageV1` and dropped into `m_external_event`, the row is then picked up by the
+`SendAsynchronousEvents` job and delivered to whichever channel the tenant has configured
+(Kafka, JMS, HTTP).
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Avro overview" icon="circle-info" href="/avro/overview">
+    The envelope, the `bigdecimal` preprocessing pipeline, namespace conventions.
+  </Card>
+  <Card title="Loan events" icon="hand-holding-dollar" href="/avro/loan-events">
+    Where `LoanTransactionEnumDataV1` (reused above) is defined.
+  </Card>
+  <Card title="Payment / document / share events" icon="receipt" href="/avro/payment-document-share-events">
+    `PaymentDetailDataV1` lives there.
+  </Card>
+  <Card title="Events overview" icon="bolt" href="/events/overview">
+    The publishing pipeline that delivers WC-loan messages to the wire.
+  </Card>
+</CardGroup>

@@ -1,0 +1,299 @@
+---
+title: "Loan Avro Schemas"
+sidebarTitle: "Loan events"
+description: "Every .avsc under fineract-avro-schemas/src/main/avro/loan/v1/: 37 records covering the loan aggregate, transactions, charges, schedule, delinquency, interest recalculation, ownership transfer, and the working-capital-loan-shared LoanTransactionEnumDataV1."
+---
+
+The `loan/v1/` directory is the largest cluster of Avro schemas in Fineract — **37 records** that
+together describe every public payload emitted by `fineract-loan`. Most of them are aggregates of
+generic building blocks (`CurrencyDataV1`, `EnumOptionDataV1`, `PaymentDetailDataV1`,
+`CodeValueDataV1`) so a single business event can carry the full state needed to reconstruct or
+display a loan downstream without further API calls.
+
+This page enumerates every file, the record it generates, and (for the big ones) the field
+clusters. All records sit in the Avro namespace `org.apache.fineract.avro.loan.v1`.
+
+## Top-level inventory
+
+| `.avsc` file                                       | Record (`Long → Java`)                          | Fields | Purpose                                                                |
+|---------------------------------------------------|-------------------------------------------------|-------:|------------------------------------------------------------------------|
+| `LoanAccountDataV1.avsc`                          | `LoanAccountDataV1`                             | **104**| Whole-loan snapshot — payload for `LoanCreatedBusinessEvent`, `LoanApprovedBusinessEvent`, etc. |
+| `LoanProductDataV1.avsc`                          | `LoanProductDataV1`                             | **81** | Loan product configuration                                              |
+| `LoanSummaryDataV1.avsc`                          | `LoanSummaryDataV1`                             | 60     | Aggregated outstanding/paid/written-off totals per loan                |
+| `LoanSchedulePeriodDataV1.avsc`                   | `LoanSchedulePeriodDataV1`                      | 42     | One installment row in the amortisation schedule                       |
+| `LoanApplicationTimelineDataV1.avsc`              | `LoanApplicationTimelineDataV1`                 | 34     | submit/approve/disburse/close timestamps + actor identity              |
+| `LoanTransactionDataV1.avsc`                      | `LoanTransactionDataV1`                         | 34     | Payload for every loan transaction event                                |
+| `LoanChargeDataV1.avsc`                           | `LoanChargeDataV1`                              | 33     | Loan-level fee / penalty / charge                                       |
+| `LoanTransactionEnumDataV1.avsc`                  | `LoanTransactionEnumDataV1`                     | 25     | Transaction-type discriminator with 22 boolean flags                    |
+| `LoanOwnershipTransferDataV1.avsc`                | `LoanOwnershipTransferDataV1`                   | 22     | External-asset-owner transfer record                                    |
+| `LoanInterestRecalculationDataV1.avsc`            | `LoanInterestRecalculationDataV1`               | 19     | Live interest-recalc state on a loan                                    |
+| `LoanProductInterestRecalculationDataV1.avsc`     | `LoanProductInterestRecalculationDataV1`        | 19     | Product-level interest-recalc config                                    |
+| `CollectionDataV1.avsc`                           | `CollectionDataV1`                              | 19     | Collection-officer view: arrears, next payment due                      |
+| `LoanScheduleDataV1.avsc`                         | `LoanScheduleDataV1`                            | 17     | Schedule header + array of `LoanSchedulePeriodDataV1`                   |
+| `LoanAccountSummaryDataV1.avsc`                   | `LoanAccountSummaryDataV1`                      | 15     | Lightweight loan reference                                              |
+| `LoanStatusEnumDataV1.avsc`                       | `LoanStatusEnumDataV1`                          | 11     | Loan-status enum + 8 boolean predicates                                 |
+| `LoanAccountDelinquencyRangeDataV1.avsc`          | `LoanAccountDelinquencyRangeDataV1`             | 10     | Payload for `LoanAccountDelinquencyRangeChangedBusinessEvent`           |
+| `LoanInstallmentChargeDataV1.avsc`                | `LoanInstallmentChargeDataV1`                   | 9      | Charge applied to a single installment                                  |
+| `DisbursementDataV1.avsc`                         | `DisbursementDataV1`                            | 8      | One tranche of a multi-disbursement loan                                |
+| `LoanProductBorrowerCycleVariationDataV1.avsc`    | `LoanProductBorrowerCycleVariationDataV1`       | 7      | Product borrower-cycle variation                                        |
+| `LoanRepaymentDueDataV1.avsc`                     | `LoanRepaymentDueDataV1`                        | 7      | Per-loan past-due rollup used by reminder events                        |
+| `LoanTermVariationsDataV1.avsc`                   | `LoanTermVariationsDataV1`                      | 7      | Schedule term-variation row                                             |
+| `RepaymentDueDataV1.avsc`                         | `RepaymentDueDataV1`                            | 7      | Per-installment due payload                                             |
+| `LoanChargePaidByDataV1.avsc`                     | `LoanChargePaidByDataV1`                        | 6      | Allocation: how much of a transaction paid a specific charge            |
+| `LoanTransactionRelationDataV1.avsc`              | `LoanTransactionRelationDataV1`                 | 6      | `(fromTxn, toTxn|toCharge)` relationship row                            |
+| `OriginatorDetailsV1.avsc`                        | `OriginatorDetailsV1`                           | 6      | Loan-origination revenue-sharing details                                |
+| `LoanAmountDataV1.avsc`                           | `LoanAmountDataV1`                              | 5      | `{principal, interest, fee, penalty, total}` rollup                     |
+| `LoanProductGuaranteeDataV1.avsc`                 | `LoanProductGuaranteeDataV1`                    | 5      | Guarantee parameters                                                    |
+| `RepaymentPastDueDataV1.avsc`                     | `RepaymentPastDueDataV1`                        | 5      | Past-due breakdown                                                      |
+| `DelinquencyRangeDataV1.avsc`                     | `DelinquencyRangeDataV1`                        | 4      | A delinquency range / bucket                                            |
+| `LoanChargeDataRangeViewV1.avsc`                  | `LoanChargeDataRangeViewV1`                     | 4      | Range-view (id/name/currency/amount) for delinquency-bucket charges     |
+| `LoanInstallmentDelinquencyBucketDataV1.avsc`     | `LoanInstallmentDelinquencyBucketDataV1`        | 4      | Per-installment delinquency bucket                                      |
+| `DelinquencyBucketDataV1.avsc`                    | `DelinquencyBucketDataV1`                       | 3      | A named delinquency bucket with its ranges                              |
+| `DelinquencyPausePeriodV1.avsc`                   | `DelinquencyPausePeriodV1`                      | 3      | Pause-period record                                                     |
+| `LoanAccountStayedLockedDataV1.avsc`              | `LoanAccountStayedLockedDataV1`                 | 3      | One locked loan account                                                 |
+| `LoanTransactionAdjustmentDataV1.avsc`            | `LoanTransactionAdjustmentDataV1`               | 3      | Adjustment pair                                                         |
+| `UnpaidChargeDataV1.avsc`                         | `UnpaidChargeDataV1`                            | 3      | Charge that has not been paid                                           |
+| `LoanChargeDeletedV1.avsc`                        | `LoanChargeDeletedV1`                           | 2      | Payload for `LoanChargeDeletedBusinessEvent`                            |
+| `LoanAccountsStayedLockedDataV1.avsc`             | `LoanAccountsStayedLockedDataV1`                | 1      | Wrapper around `array<LoanAccountStayedLockedDataV1>`                   |
+| `LoanTransactionFlagsDataV1.avsc`                 | `LoanTransactionFlagsDataV1`                    | 1      | Doc: "Optional flags associated with a loan transaction event"          |
+
+## The big aggregates
+
+### `LoanAccountDataV1` — the loan snapshot
+
+The fattest record in the catalogue at **104 fields**. It is the canonical payload for any
+event that needs to convey the entire current state of a loan; consumers can decode the message
+and immediately have everything needed to mirror the loan in their own model.
+
+Field clusters (first 8 + key groups):
+
+```text
+id, accountNo, externalId, externalOwnerId,
+settlementDate, purchasePriceRatio, status, subStatus,
+clientId, clientName, clientOfficeId, ...               ← borrower identity (≈15 fields)
+loanProductId, loanProductName, loanProductDescription, ... ← product reference
+disbursementDetails: array<DisbursementDataV1>,
+loanCharges: array<LoanChargeDataV1>,
+collateral: array<...>,
+guarantorAccounts: array<...>,
+delinquencyRange: LoanAccountDelinquencyRangeDataV1,
+delinquent: CollectionDataV1,
+summary: LoanSummaryDataV1,
+timeline: LoanApplicationTimelineDataV1,
+repaymentSchedule: LoanScheduleDataV1,
+transactions: array<LoanTransactionDataV1>,
+charges: array<LoanChargeDataV1>,
+...                                                    ← amortisation + status + audit
+```
+
+A consumer who only needs the loan ID and product can ignore the rest — Avro decoding is
+field-by-field and unrequested optional fields fall through quickly.
+
+### `LoanProductDataV1` — product configuration (81 fields)
+
+Mirrors `m_product_loan` and its many companion tables. Field groups include identity
+(`id`, `name`, `shortName`, `description`), fund link (`fundId`, `fundName`), repayment terms
+(`numberOfRepayments`, `minNumberOfRepayments`, …), interest configuration
+(`interestRatePerPeriod`, `interestRateFrequencyType`, …), amortisation strategy,
+arrears/grace periods, charge / penalty caps, fee/penalty receivables, accounting rule, and
+delinquency-bucket reference.
+
+### `LoanSummaryDataV1` — outstanding totals (60 fields)
+
+The classic 5×6 grid of `(principal | interest | fee | penalty | total)` × `(charged | paid |
+written-off | outstanding | overdue | adjustments)` plus a few extras (`totalRecovered`,
+`totalUnpaidPayableDueInterest`, `totalUnpaidPayableNotDueInterest`, etc.). Used inside
+`LoanAccountDataV1` and emitted directly by some aggregation events.
+
+### `LoanSchedulePeriodDataV1` — one installment (42 fields)
+
+```text
+period, fromDate, dueDate, obligationsMetOnDate, complete,
+daysInPeriod,
+principalDisbursed, principalOriginalDue, principalDue,
+principalPaid, principalWrittenOff, principalOutstanding,
+principalLoanBalanceOutstanding,
+interestOriginalDue, interestDue, interestPaid, interestWaived,
+interestWrittenOff, interestOutstanding,
+feeChargesDue, feeChargesPaid, feeChargesWaived, feeChargesWrittenOff, feeChargesOutstanding,
+penaltyChargesDue, penaltyChargesPaid, penaltyChargesWaived, penaltyChargesWrittenOff, penaltyChargesOutstanding,
+totalOriginalDueForPeriod, totalDueForPeriod,
+totalPaidForPeriod, totalPaidInAdvanceForPeriod, totalPaidLateForPeriod,
+totalWaivedForPeriod, totalWrittenOffForPeriod, totalOutstandingForPeriod,
+totalActualCostOfLoanForPeriod, totalInstallmentAmountForPeriod,
+totalCredits,
+fromDateAsTimestamp, dueDateAsTimestamp
+```
+
+### `LoanApplicationTimelineDataV1` — actor + timestamp pairs (34 fields)
+
+For each lifecycle event (submit, reject, withdraw, approve, disburse, close, write-off) it
+captures `<event>OnDate`, `<event>ByUsername`, `<event>ByFirstname`, `<event>ByLastname` — eight
+event types × four fields each + two `expected*` dates. Excellent for downstream audit
+dashboards.
+
+### `LoanTransactionDataV1` (34 fields)
+
+The payload for `LoanTransactionMadeBusinessEvent`, `LoanRepaymentMadeBusinessEvent`,
+`LoanInterestPostedBusinessEvent`, etc. Fields:
+
+```text
+id, loanId, externalLoanId, officeId, officeName,
+type: LoanTransactionEnumDataV1, date, currency,
+amount, principalPortion, interestPortion,
+feeChargesPortion, penaltyChargesPortion,
+overpaymentPortion, unrecognizedIncomePortion,
+externalId, reversedOnDate, reversed, manuallyReversed,
+submittedOnDate, paymentDetailData: PaymentDetailDataV1,
+loanChargePaidByList: array<LoanChargePaidByDataV1>,
+transactionRelations: array<LoanTransactionRelationDataV1>,
+classification: CodeValueDataV1,
+flags: LoanTransactionFlagsDataV1,
+... (cob, business-step, audit additions)
+```
+
+### `LoanChargeDataV1` (33 fields)
+
+Full state of a charge attached to a loan, including
+`amountOrPercentage`, `amount`, `amountOutstanding`, `amountPaid`, `amountWaived`,
+`amountWrittenOff`, `amountAccrued`, `paid`, `waived`,
+`chargeTimeType: EnumOptionDataV1`, `chargeCalculationType`, `chargePaymentMode`, `dueDate`,
+`installmentChargeData: array<LoanInstallmentChargeDataV1>` and the
+`paidBy: array<LoanChargePaidByDataV1>` allocation.
+
+### `LoanTransactionEnumDataV1` — the transaction type catalogue
+
+25 fields: `id`, `code`, `value`, then 22 boolean predicates so consumers can pattern-match the
+event without consulting a separate enum table:
+
+```text
+disbursement, repaymentAtDisbursement, repayment,
+merchantIssuedRefund, payoutRefund, goodwillCredit,
+chargeRefund, chargeAdjustment, chargeback,
+contra, waiveInterest, waiveCharges, accrual,
+writeOff, recoveryRepayment,
+initiateTransfer, approveTransfer, withdrawTransfer, rejectTransfer,
+refund, charge_payment, refundForActiveLoans,
+incomePosting, creditBalanceRefund, capitalizedIncome
+```
+
+### `LoanStatusEnumDataV1` (11 fields)
+
+`id`, `code`, `value`, then 8 status booleans:
+
+```text
+pendingApproval, waitingForDisbursal, active,
+closedObligationsMet, closedWrittenOff, closedRescheduled,
+closed, overpaid
+```
+
+## Delinquency cluster
+
+| Schema                                          | Use                                                                                          |
+|-------------------------------------------------|----------------------------------------------------------------------------------------------|
+| `DelinquencyBucketDataV1`                       | Named bucket + `ranges: array<DelinquencyRangeDataV1>`                                       |
+| `DelinquencyRangeDataV1`                        | `id`, `classification`, `minimumAgeDays`, `maximumAgeDays`                                   |
+| `DelinquencyPausePeriodV1`                      | `active`, `pausePeriodStart`, `pausePeriodEnd`                                                |
+| `LoanAccountDelinquencyRangeDataV1`             | Payload for `LoanAccountDelinquencyRangeChangedBusinessEvent`                                 |
+| `LoanInstallmentDelinquencyBucketDataV1`        | Per-installment current bucket                                                                |
+| `LoanChargeDataRangeViewV1`                     | Lightweight charge view embedded in delinquency reports                                       |
+
+## Past-due / reminder cluster
+
+| Schema                       | Use                                                                                          |
+|------------------------------|----------------------------------------------------------------------------------------------|
+| `LoanRepaymentDueDataV1`     | Payload for the daily "loan repayment due" reminder event                                    |
+| `RepaymentDueDataV1`         | One installment in the per-installment due array                                              |
+| `RepaymentPastDueDataV1`     | `{total, principal, interest, fee, penalty}` past-due breakdown                              |
+| `UnpaidChargeDataV1`         | `{chargeId, chargeName, outstandingAmount}` for unpaid-charge reminders                       |
+
+## Schedule cluster
+
+| Schema                          | Use                                                                                          |
+|---------------------------------|----------------------------------------------------------------------------------------------|
+| `LoanScheduleDataV1`            | Schedule header + `periods: array<LoanSchedulePeriodDataV1>`                                  |
+| `LoanSchedulePeriodDataV1`      | The 42-field installment row                                                                  |
+| `LoanTermVariationsDataV1`      | A scheduled term variation (e.g. payment-holiday)                                              |
+| `DisbursementDataV1`            | One tranche                                                                                   |
+
+## Charge cluster
+
+| Schema                          | Use                                                                                          |
+|---------------------------------|----------------------------------------------------------------------------------------------|
+| `LoanChargeDataV1`              | Full charge state                                                                             |
+| `LoanInstallmentChargeDataV1`   | Charge incidence on a specific installment                                                    |
+| `LoanChargePaidByDataV1`        | Allocation row: this `transactionId` paid `amount` against this `chargeId`                    |
+| `LoanChargeDeletedV1`           | Two-field deletion payload                                                                    |
+
+## Interest-recalculation
+
+`LoanInterestRecalculationDataV1` (19 fields) and `LoanProductInterestRecalculationDataV1`
+(19 fields) — first is the live state, second is the product-level configuration. Both reference
+`CalendarDataV1` for the recurrence definition.
+
+## Ownership / originator
+
+`LoanOwnershipTransferDataV1` (22 fields) — payload for the
+`LoanOwnershipTransferBusinessEvent` from `fineract-investor`. Records the previous owner, the new
+owner, transfer dates, settlement details and an `originatorDetails: OriginatorDetailsV1` link.
+
+`OriginatorDetailsV1` (6 fields, with `doc = "Loan originator details for revenue sharing and
+reporting"`) is also embedded directly in `LoanAccountDataV1`.
+
+## Locking / COB
+
+`LoanAccountStayedLockedDataV1` (3 fields) and `LoanAccountsStayedLockedDataV1`
+(1 field — `loanAccounts: array<LoanAccountStayedLockedDataV1>`) — payload for the
+**stayed-locked** events the COB pipeline raises when a loan account fails to release its
+business-date lock by the end of close-of-business processing. See
+[COB loan pipeline](/cob/loan-cob-pipeline).
+
+## Common embedded types
+
+Almost every schema above references one or more of these:
+
+```text
+org.apache.fineract.avro.generic.v1.CurrencyDataV1
+org.apache.fineract.avro.generic.v1.EnumOptionDataV1
+org.apache.fineract.avro.generic.v1.CodeValueDataV1
+org.apache.fineract.avro.generic.v1.CalendarDataV1
+org.apache.fineract.avro.generic.v1.CommandProcessingResultV1
+org.apache.fineract.avro.portfolio.v1.PortfolioAccountDataV1
+org.apache.fineract.avro.payment.v1.PaymentDetailDataV1
+```
+
+## How a loan event is wired
+
+```mermaid
+sequenceDiagram
+    participant Aggr as Loan aggregate
+    participant Bus as BusinessEventNotifier
+    participant Mapper as LoanAccountDataMapper
+    participant Avro as Avro serialiser
+    participant Env as MessageV1 envelope
+
+    Aggr->>Bus: notifyPostBusinessEvent(LoanApprovedBusinessEvent(loan))
+    Bus->>Mapper: map(loan) -> LoanAccountDataV1
+    Mapper->>Avro: write(LoanAccountDataV1) -> bytes
+    Avro->>Env: MessageV1 { type=LoanApprovedBusinessEvent, dataschema=...LoanAccountDataV1, data=bytes }
+```
+
+The mapper translates JPA entities into the Avro `SpecificRecord` instances; the envelope is
+written last so that `data` ends up holding the payload bytes.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Avro overview" icon="circle-info" href="/avro/overview">
+    The envelope, the `bigdecimal` preprocessing trick, namespace conventions.
+  </Card>
+  <Card title="Loans subsystem" icon="hand-holding-dollar" href="/loans/overview">
+    The Java side — `Loan`, `LoanTransaction`, `LoanCharge` aggregates.
+  </Card>
+  <Card title="Events overview" icon="bolt" href="/events/overview">
+    `BusinessEventNotifierService`, the `m_external_event` outbox, the `SendAsynchronousEvents` job.
+  </Card>
+  <Card title="Working capital loan events" icon="briefcase" href="/avro/working-capital-loan-events">
+    Reuses `LoanTransactionEnumDataV1` from this page.
+  </Card>
+</CardGroup>

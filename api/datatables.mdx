@@ -1,0 +1,250 @@
+---
+title: "Datatables API"
+sidebarTitle: "Datatables"
+description: "DatatablesApiResource — register, define, query and mutate user-defined extension tables (one-to-one or one-to-many) attached to core entities at /v1/datatables."
+---
+
+`DatatablesApiResource` (`fineract-provider/.../infrastructure/dataqueries/api/DatatablesApiResource.java`) is the **extension table** surface of Fineract. A datatable is an ordinary SQL table that the system administrator registers against a core "application table" (`m_client`, `m_loan`, `m_savings_account`, `m_office`, …). Once registered, the table is reachable through this generic CRUD surface — no Java code change required.
+
+```java
+@Path("/v1/datatables")
+@Component
+@Tag(name = "Data Tables", description = "Apache Fineract supports the ability for end users to extend the core data model. ...")
+@RequiredArgsConstructor
+public class DatatablesApiResource {
+
+    private final ReadWriteNonCoreDataService dataTableReadWriteService;
+    private final ReadOnlyNonCoreDataService datatableReadService;
+    private final ...
+```
+
+Datatables come in two cardinalities chosen by `multiRow` at creation time:
+
+- **One-to-one** — at most one row per `apptableId`. Queried as `/v1/datatables/{name}/{apptableId}`.
+- **One-to-many** — multiple rows per `apptableId`, each with its own surrogate id. Queried as `/v1/datatables/{name}/{apptableId}/{datatableId}`.
+
+```mermaid
+flowchart TB
+    Admin -->|POST /datatables| Reg[Register definition]
+    Reg --> R1[(x_registered_table)]
+    Reg --> R2[create SQL table ext_*]
+
+    User -->|POST /datatables/ext_kyc/42| Insert[insert into ext_kyc]
+    Insert --> R2
+    User -->|GET /datatables/ext_kyc/42| Read
+    Read --> R2
+
+    R1 -.feeds.-> EDC[Entity Datatable Checks]
+    R1 -.feeds.-> CFG[Hooks event templates]
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../dataqueries/api/DatatablesApiResource.java` | JAX-RS resource. |
+| `.../dataqueries/api/DataTableApiConstant.java` | Param names + system column names (`id`, `created_at`, `updated_at`, `created_by_id`, …). |
+| `.../dataqueries/data/GenericResultsetData.java` | `{ columnHeaders, data: [ { row: [...] } ] }`. |
+| `.../dataqueries/data/DatatableData.java` | Definition descriptor. |
+| `.../dataqueries/data/ResultsetColumnHeaderData.java` | Column meta — name, type, length, nullable, code lookup. |
+| `.../dataqueries/data/AdvancedQueryData.java` | POST-query body for filtering, sorting, projections. |
+| `.../dataqueries/service/ReadOnlyNonCoreDataService.java` | Catalog + read paths. |
+| `.../dataqueries/service/ReadWriteNonCoreDataService.java` | Definition + row writes (also DDL). |
+
+## Endpoint summary
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/v1/datatables` | `getDatatables` | Filter by `apptable`. |
+| `GET` | `/v1/datatables/{datatable}` | `getDatatable` | Full column definition. |
+| `POST` | `/v1/datatables` | `createDatatable` | Creates a new datatable **and** the underlying SQL table. |
+| `PUT` | `/v1/datatables/{datatable}` | `updateDatatable` | Adds / drops / renames columns. |
+| `DELETE` | `/v1/datatables/{datatable}` | `deleteDatatable` | Drops the SQL table. |
+| `POST` | `/v1/datatables/register/{datatable}/{apptable}` | `registerDatatable` | Register an existing SQL table. `category=200` flags a PPI survey. |
+| `POST` | `/v1/datatables/deregister/{datatable}` | `deregisterDatatable` | Inverse — keeps the SQL table. |
+| `GET` | `/v1/datatables/{datatable}/query` | `queryValues` | Server-side `columnFilter` / `valueFilter` / `resultColumns`. |
+| `POST` | `/v1/datatables/{datatable}/query` | `advancedQuery` | Filter/sort/page via `PagedLocalRequest<AdvancedQueryData>`. |
+| `GET` | `/v1/datatables/{datatable}/{apptableId}` | `getDatatable` | Row(s) for an entity. |
+| `GET` | `/v1/datatables/{datatable}/{apptableId}/{datatableId}` | `getDatatableManyEntry` | Single row of a one-to-many table. |
+| `POST` | `/v1/datatables/{datatable}/{apptableId}` | `createDatatableEntry` | Insert a row. |
+| `PUT` | `/v1/datatables/{datatable}/{apptableId}` | `updateDatatableEntryOnetoOne` | Update the single row. |
+| `PUT` | `/v1/datatables/{datatable}/{apptableId}/{datatableId}` | `updateDatatableEntryOneToMany` | Update a specific row. |
+| `DELETE` | `/v1/datatables/{datatable}/{apptableId}` | `deleteDatatableEntries` | Delete all rows for an entity. |
+| `DELETE` | `/v1/datatables/{datatable}/{apptableId}/{datatableId}` | `deleteDatatableEntry` | Delete one row. |
+
+## `GET /v1/datatables`
+
+`?apptable=m_client` restricts to client datatables.
+
+```json
+[
+  {
+    "applicationTableName": "m_client",
+    "registeredTableName": "ext_client_kyc",
+    "entitySubType": null
+  }
+]
+```
+
+## `GET /v1/datatables/{datatable}`
+
+```json
+{
+  "applicationTableName": "m_client",
+  "registeredTableName":  "ext_client_kyc",
+  "columnHeaderData": [
+    { "columnName": "id",          "columnType": "BIGINT",  "columnLength": 20, "isColumnNullable": false, "isColumnPrimaryKey": true,  "isColumnUnique": true,  "isColumnIndexed": true,  "columnCode": null },
+    { "columnName": "client_id",   "columnType": "BIGINT",  "columnLength": 20, "isColumnNullable": false, "isColumnPrimaryKey": false, "isColumnUnique": true,  "isColumnIndexed": true,  "columnCode": null },
+    { "columnName": "national_id", "columnType": "VARCHAR", "columnLength": 32, "isColumnNullable": true,  "isColumnPrimaryKey": false, "isColumnUnique": false, "isColumnIndexed": true,  "columnCode": null },
+    { "columnName": "country_cd",  "columnType": "INT",     "columnLength": 11, "isColumnNullable": true,  "isColumnPrimaryKey": false, "isColumnUnique": false, "isColumnIndexed": false, "columnCode": "Country" }
+  ]
+}
+```
+
+`columnCode` non-null means the column is bound to a `m_code` lookup; values are then code-value ids.
+
+## `POST /v1/datatables`
+
+Creates the SQL table and registers it. `apptableName` must be an allowed core table (those known to `EntityTables`); `multiRow=true` switches to one-to-many cardinality.
+
+```json
+{
+  "datatableName": "ext_client_kyc",
+  "apptableName":  "m_client",
+  "multiRow":      false,
+  "columns": [
+    { "name": "national_id", "type": "string",   "length": 32, "mandatory": true },
+    { "name": "country_cd",  "type": "dropdown", "code": "Country", "mandatory": true },
+    { "name": "kyc_date",    "type": "date",     "mandatory": true }
+  ]
+}
+```
+
+Supported `type` values: `string`, `text`, `number`, `decimal`, `boolean`, `date`, `datetime`, `dropdown` (requires `code`).
+
+### Response
+
+```json
+{ "resourceIdentifier": "ext_client_kyc", "officeId": null, "rollbackTransaction": false }
+```
+
+## `PUT /v1/datatables/{datatable}`
+
+```json
+{
+  "apptableName": "m_client",
+  "addColumns": [
+    { "name": "tax_id", "type": "string", "length": 24, "mandatory": false }
+  ],
+  "changeColumns": [
+    { "name": "national_id", "newName": "national_id_v2", "length": 64 }
+  ],
+  "dropColumns": [
+    { "name": "country_cd" }
+  ]
+}
+```
+
+## `DELETE /v1/datatables/{datatable}`
+
+Drops the SQL table after deregistering. Irreversible.
+
+## `POST /v1/datatables/register/{datatable}/{apptable}`
+
+For a SQL table created out-of-band:
+
+```
+POST /v1/datatables/register/ext_legacy_kyc/m_client?category=200
+```
+
+`category=200` is the PPI survey marker (`CategoryEnumType.PPI`).
+
+## `GET /v1/datatables/{datatable}/query`
+
+Server-side equality / list filter. Multiple values are pipe-delimited.
+
+```
+GET /v1/datatables/ext_client_kyc/query?columnFilter=country_cd&valueFilter=1|2|3&resultColumns=id,national_id
+```
+
+## `POST /v1/datatables/{datatable}/query`
+
+Structured query with paging.
+
+```json
+{
+  "request": {
+    "columns": [ "id", "client_id", "national_id" ],
+    "filters": [
+      { "column": "country_cd", "operator": "EQ", "values": [ 1 ] }
+    ],
+    "sorts":   [ { "column": "kyc_date", "direction": "DESC" } ]
+  },
+  "pagination": { "pageSize": 50, "pageNumber": 0 }
+}
+```
+
+```json
+{
+  "totalFilteredRecords": 12,
+  "pageItems": [
+    { "id": 17, "client_id": 42, "national_id": "A123456789" }
+  ]
+}
+```
+
+## Row CRUD
+
+`POST /v1/datatables/ext_client_kyc/42`
+
+```json
+{
+  "national_id": "A123456789",
+  "country_cd":  1,
+  "kyc_date":    "01 January 2024",
+  "locale":      "en",
+  "dateFormat":  "dd MMMM yyyy"
+}
+```
+
+```json
+{ "resourceId": 42, "officeId": null, "loanId": null }
+```
+
+`GET /v1/datatables/ext_client_kyc/42` → returns a `GenericResultsetData` with `columnHeaders` and `data[].row[]`:
+
+```json
+{
+  "columnHeaders": [
+    { "columnName": "client_id",   "columnType": "BIGINT",  "isColumnNullable": false },
+    { "columnName": "national_id", "columnType": "VARCHAR", "isColumnNullable": true,  "columnLength": 32 },
+    { "columnName": "country_cd",  "columnType": "INT",     "isColumnNullable": true,  "columnCode": "Country", "columnValues": [ { "id": 1, "value": "USA" }, { "id": 2, "value": "GBR" } ] },
+    { "columnName": "kyc_date",    "columnType": "DATE",    "isColumnNullable": false }
+  ],
+  "data": [
+    { "row": [ 42, "A123456789", 1, "2024-01-01" ] }
+  ]
+}
+```
+
+`PUT /v1/datatables/ext_client_kyc/42` → for one-to-one, identifies the row by `apptableId`; for one-to-many, you also pass the surrogate id segment.
+
+`DELETE` follows the same path pattern.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.datatable.column.invalid.type` | Unsupported `type`. |
+| 400 | `error.msg.datatable.column.code.not.found` | Dropdown column refers to an unknown `m_code`. |
+| 400 | `error.msg.datatable.entry.duplicate` | One-to-one insert with a row already present. |
+| 404 | `error.msg.datatable.notfound` | Unknown datatable name. |
+| 404 | `error.msg.datatable.entry.not.found` | Unknown `apptableId` / `datatableId`. |
+| 409 | `error.msg.datatable.registered.duplicate` | Datatable name already registered. |
+
+## See also
+
+- [Entity Datatable Checks API](/api/entity-datatable-checks) — gate lifecycle commands on datatable rows.
+- [Clients API](/api/clients) / [Loans API](/api/loans) / [Savings Accounts API](/api/savings-accounts) — the `apptable` side.
+- [Hooks API](/api/hooks) — datatable changes can be observed via hooks.
+- [Search API](/api/search) — adhoc reporting includes datatable joins.

@@ -1,0 +1,555 @@
+---
+title: "Command Audit Trail Reference"
+sidebarTitle: "Audit trail"
+description: "How every state-changing command becomes an audit row: the m_portfolio_command_source schema, the audit-pre/post/error hooks in fineract-command-audit, the AuditsApiResource endpoints, and the SQL DSL behind audit search."
+---
+
+The audit trail is Fineract’s tamper-evident record of *who did what, when, against which resource, with what payload, and with what result*. Every non-read API call writes one row to `m_portfolio_command_source` (legacy stack) and — when the new pluggable stack is enabled — one mirror row to `m_command`. This page covers both: the persistence shape, the hook layer in `fineract-command-audit` that keeps the new table populated, the `AuditsApiResource` REST surface that lets operators query the trail, and the data-scoping and SQL-DSL machinery underneath.
+
+## Two tables, one story
+
+| Aspect | Legacy: `m_portfolio_command_source` | New: `m_command` |
+| --- | --- | --- |
+| Module | `fineract-core` (`CommandSource`) | `fineract-command-jdbc` (`CommandEntity`) |
+| Written by | `CommandSourceService` (called from `SynchronousCommandProcessingService`) | `AuditCommandHookBefore/After/Error` (hooks) calling `CommandStore.store(...)` |
+| Read by | `AuditsApiResource` + `MakercheckersApiResource` (via JDBC) | Future REST surface (not yet exposed) |
+| Status column | `status` int → `CommandProcessingResultType` | `state` enum string → `CommandState` |
+| Payload column | `command_as_json` (text) | `request`, `response` (`JsonNode` → JSON column) |
+| Maker-checker support | Yes — `AWAITING_APPROVAL` rows are the queue | Same semantics via `CommandState.AWAITING_APPROVAL` |
+
+This page focuses on the **legacy table and REST surface** (because that is what is wired into the existing API today) and the **new audit hooks** (because that is the migration target).
+
+## The legacy schema: `m_portfolio_command_source`
+
+```java title="fineract-core/.../commands/domain/CommandSource.java (excerpt)"
+@Table(name = "m_portfolio_command_source")
+public class CommandSource extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "action_name", length = 100)    private String actionName;
+    @Column(name = "entity_name", length = 100)    private String entityName;
+    @Column(name = "office_id")                    private Long officeId;
+    @Column(name = "group_id")                     private Long groupId;
+    @Column(name = "client_id")                    private Long clientId;
+    @Column(name = "loan_id")                      private Long loanId;
+    @Column(name = "savings_account_id")           private Long savingsId;
+    @Column(name = "api_get_url", length = 100)    private String resourceGetUrl;
+    @Column(name = "resource_id")                  private Long resourceId;
+    @Column(name = "subresource_id")               private Long subResourceId;
+    @Column(name = "command_as_json", length=1000) private String commandAsJson;
+
+    @ManyToOne @JoinColumn(name = "maker_id", nullable = false)
+    private AppUser maker;
+    @Column(name = "made_on_date_utc", nullable = false)
+    private OffsetDateTime madeOnDate;
+    @Column(name = "checked_on_date_utc")
+    private OffsetDateTime checkedOnDate;
+    @ManyToOne @JoinColumn(name = "checker_id")
+    private AppUser checker;
+
+    @Column(name = "status", nullable = false)     private Integer status;     // CommandProcessingResultType
+    @Column(name = "product_id")                   private Long productId;
+    @Column(name = "transaction_id", length = 100) private String transactionId;
+    @Column(name = "creditbureau_id")              private Long creditBureauId;
+    @Column(name = "organisation_creditbureau_id") private Long organisationCreditBureauId;
+    @Column(name = "job_name")                     private String jobName;
+    @Column(name = "idempotency_key", length = 50) private String idempotencyKey;
+    @Column(name = "resource_external_id")         private ExternalId resourceExternalId;
+    @Column(name = "subresource_external_id")      private ExternalId subResourceExternalId;
+    @Column(name = "result")                       private String result;
+    @Column(name = "result_status_code")           private Integer resultStatusCode;
+    @Column(name = "loan_external_id", length=100) private ExternalId loanExternalId;
+    @Column(name = "client_ip")                    private String clientIp;
+    @Column(name = "is_sanitized", nullable=false) private boolean sanitized;
+}
+```
+
+<CardGroup cols={2}>
+<Card title="One row per command attempt" icon="table">
+Inserted by `CommandSourceService.saveInitial(...)` with `status = UNDER_PROCESSING` before the handler runs. Updated by `saveResult(...)` to `PROCESSED` or `ERROR` afterwards. Maker-checker commands stay at `AWAITING_APPROVAL` until a checker calls `approveEntry`/`rejectEntry`.
+</Card>
+<Card title="Resource breadcrumbs" icon="link">
+`office_id`, `group_id`, `client_id`, `loan_id`, `savings_account_id`, `product_id`, `resource_id`, `subresource_id`, plus their `ExternalId` siblings, are populated **post-handler** via `CommandSource.updateForAudit(result)`. They let the audit search filter "all commands against client 42".
+</Card>
+<Card title="Maker and checker" icon="user-check">
+`maker_id` is the authenticated user that initiated the request. `checker_id` is the user that approved or rejected. The same row holds both — there is no separate "approvals" table.
+</Card>
+<Card title="Sanitisable JSON" icon="shield-halved">
+`command_as_json` carries the raw request body. `is_sanitized` is the flag set when `CommandSourceService.COMMAND_SANITIZE_ALL` (or wrapper-level `sanitizeJsonKeys`) replaced sensitive fields with `***`. PII washing is per-wrapper, not per-table — wrappers declare the keys.
+</Card>
+</CardGroup>
+
+### Status enum
+
+```java title="fineract-core/.../commands/domain/CommandProcessingResultType.java"
+public enum CommandProcessingResultType {
+    INVALID(0,            "commandProcessingResultType.invalid"),
+    PROCESSED(1,          "commandProcessingResultType.processed"),
+    AWAITING_APPROVAL(2,  "commandProcessingResultType.awaiting.approval"),
+    REJECTED(3,           "commandProcessingResultType.rejected"),
+    UNDER_PROCESSING(4,   "commandProcessingResultType.underProcessing"),
+    ERROR(5,              "commandProcessingResultType.error");
+    // ...
+}
+```
+
+The integer code is what `m_portfolio_command_source.status` stores; the message-property string is what the i18n layer translates for the REST response. The `r_enum_value` reference table (`enum_name = 'status'`) is what the audit SQL joins against to produce the `processingResult` column.
+
+## How the row gets written: the lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> UNDER_PROCESSING : saveInitial(wrapper, json, maker, idempotencyKey)
+    UNDER_PROCESSING --> PROCESSED : handler returns + saveResult(result)
+    UNDER_PROCESSING --> ERROR : handler throws + saveResultNewTransaction
+    UNDER_PROCESSING --> AWAITING_APPROVAL : RollbackTransactionNotApprovedException<br/>(maker-checker path)
+    AWAITING_APPROVAL --> PROCESSED : MakercheckersApiResource.approveEntry
+    AWAITING_APPROVAL --> REJECTED : MakercheckersApiResource.rejectEntry
+    AWAITING_APPROVAL --> [*] : delete (DELETE /v1/makercheckers/{auditId})
+    PROCESSED --> [*] : PurgeProcessedCommandsTasklet (scheduled)
+```
+
+Two key invariants:
+
+1. **The audit row is written in `REQUIRES_NEW` / `REPEATABLE_READ`.** Even if the handler’s outer transaction rolls back, the audit row persists. That’s what makes the trail tamper-evident across error paths.
+2. **`PurgeProcessedCommandsTasklet` only deletes `PROCESSED` rows.** Errors and `AWAITING_APPROVAL` rows stick around indefinitely. The retention horizon comes from `ConfigurationDomainService.retrieveProcessedCommandsPurgeDaysCriteria()`.
+
+```java title="fineract-core/.../commands/jobs/PurgeProcessedCommandsTasklet.java"
+@Component
+public class PurgeProcessedCommandsTasklet implements Tasklet {
+
+    private final CommandSourceRepository repository;
+    private final ConfigurationDomainService configurationDomainService;
+
+    @Override
+    public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) {
+        try {
+            Long numberOfDaysForPurgeCriteria =
+                configurationDomainService.retrieveProcessedCommandsPurgeDaysCriteria();
+            OffsetDateTime dateForPurgeCriteria =
+                DateUtils.getAuditOffsetDateTime().minusDays(numberOfDaysForPurgeCriteria);
+            repository.deleteOlderEventsWithStatus(
+                CommandProcessingResultType.PROCESSED.getValue(), dateForPurgeCriteria);
+        } catch (Exception e) {
+            log.error("Error occurred while purging processed commands: ", e);
+        }
+        return RepeatStatus.FINISHED;
+    }
+}
+```
+
+## The new audit hooks (`fineract-command-audit`)
+
+The new modular stack records the same lifecycle through three Spring-managed hooks, each gated by a property and ordered at `20`:
+
+```java title="fineract-command-audit/.../AuditCommandConstants.java"
+public static final int COMMAND_HOOK_AUDIT_BEFORE = 20;
+public static final int COMMAND_HOOK_AUDIT_AFTER  = 20;
+public static final int COMMAND_HOOK_AUDIT_ERROR  = 20;
+```
+
+```java title="fineract-command-audit/.../hook/AuditCommandHookBefore.java"
+@Component
+@Order(COMMAND_HOOK_AUDIT_BEFORE)
+@ConditionalOnProperty(value = "fineract.command.hooks.audit-pre", havingValue = "true")
+final class AuditCommandHookBefore implements CommandHookBefore<Object> {
+
+    private final CommandStore store;
+
+    @Override
+    public void onBefore(Command<Object> command) {
+        final var now = Instant.now();
+        command.setExecutedByUsername(command.getInitiatedByUsername());
+        command.setUpdatedAt(now);
+        command.setExecutedAt(now);
+        store.store(command, null, UNDER_PROCESSING);
+    }
+}
+```
+
+```java title="fineract-command-audit/.../hook/AuditCommandHookAfter.java"
+@Component
+@Order(COMMAND_HOOK_AUDIT_AFTER)
+@ConditionalOnProperty(value = "fineract.command.hooks.audit-post", havingValue = "true")
+final class AuditCommandHookAfter implements CommandHookAfter<Object, Object> {
+
+    private final CommandStore store;
+
+    @Override
+    public void onAfter(Command<Object> command, Object response) {
+        final var now = Instant.now();
+        command.setExecutedByUsername(command.getInitiatedByUsername());
+        command.setUpdatedAt(now);
+        command.setExecutedAt(now);
+        store.store(command, response, PROCESSED);
+    }
+}
+```
+
+```java title="fineract-command-audit/.../hook/AuditCommandHookError.java"
+@Component
+@Order(COMMAND_HOOK_AUDIT_ERROR)
+@ConditionalOnProperty(value = "fineract.command.hooks.audit-error", havingValue = "true")
+final class AuditCommandHookError implements CommandHookError<Object> {
+
+    private final CommandStore store;
+
+    @Override
+    public void onError(Command<Object> command, Throwable error) {
+        final var now = Instant.now();
+        command.setError(error.getMessage());
+        command.setUpdatedAt(now);
+        command.setExecutedAt(now);
+        store.store(command, null, ERROR);
+    }
+}
+```
+
+Three observations:
+
+1. **All three hooks run at order 20.** That puts them after the built-in `ServletHeadersCommandHook (10)`, `TimestampCommandHook (11)`, and `UsernameCommandHook (12)`. So by the time the audit-pre hook fires, the envelope already has IP, idempotency key, timestamp, and username.
+2. **All three accept `Object`-typed `Command`.** No type filtering — every command becomes an audit row.
+3. **`store(command, response, state)` is the single mutator.** State is the only thing the hooks change between before, after, and error — see [JDBC backend](/command/jdbc-backend) for what `JdbcCommandStore.store(...)` actually does (mapper, retry, DLQ fallback).
+
+### Boot wiring
+
+```java title="fineract-command-audit/.../starter/AuditCommandAutoConfiguration.java"
+@AutoConfiguration
+@EnableConfigurationProperties({ CommandProperties.class, AuditCommandProperties.class })
+@ComponentScan("org.apache.fineract.command.audit.hook")
+@ConditionalOnProperty(value = "fineract.command.audit.enabled", havingValue = "true")
+public class AuditCommandAutoConfiguration {}
+```
+
+```java title="fineract-command-audit/.../AuditCommandProperties.java"
+@ConfigurationProperties(prefix = "fineract.command.audit")
+public final class AuditCommandProperties implements Serializable {
+
+    @Builder.Default
+    private Boolean enabled = false;
+}
+```
+
+A minimal configuration to turn on auditing through the new pipeline:
+
+```yaml
+fineract:
+  command:
+    enabled: true
+    hooks:
+      servlet-header-pre: true
+      timestamp-pre: true
+      username-pre: true
+      audit-pre: true
+      audit-post: true
+      audit-error: true
+    jdbc:
+      enabled: true
+    audit:
+      enabled: true
+```
+
+## The legacy REST surface: `AuditsApiResource`
+
+```java title="fineract-provider/.../commands/api/AuditsApiResource.java"
+@Path("/v1/audits")
+@Component
+@Tag(name = "Audits", description = "Every non-read Mifos API request is audited...")
+@RequiredArgsConstructor
+public class AuditsApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "AUDIT";
+
+    private final PlatformSecurityContext context;
+    private final AuditReadPlatformService auditReadPlatformService;
+    private final ApiRequestParameterHelper apiRequestParameterHelper;
+    private final ToApiJsonSerializer<String> toApiJsonSerializer;
+
+    @GET
+    public String retrieveAuditEntries(@Context UriInfo uriInfo, @BeanParam AuditRequest auditRequest,
+            @QueryParam("offset") Integer offset, @QueryParam("limit") Integer limit,
+            @QueryParam("orderBy") String orderBy, @QueryParam("sortOrder") String sortOrder,
+            @QueryParam("paged") Boolean paged) {
+
+        context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+        final PaginationParameters parameters = PaginationParameters.builder()
+            .paged(Boolean.TRUE.equals(paged)).limit(limit).offset(offset)
+            .orderBy(orderBy).sortOrder(sortOrder).build();
+        final SQLBuilder extraCriteria = getExtraCriteria(auditRequest);
+        final ApiRequestJsonSerializationSettings settings =
+            apiRequestParameterHelper.process(uriInfo.getQueryParameters());
+
+        return toApiJsonSerializer.serialize(parameters.isPaged()
+            ? auditReadPlatformService.retrievePaginatedAuditEntries(
+                  extraCriteria, settings.isIncludeJson(), parameters)
+            : auditReadPlatformService.retrieveAuditEntries(
+                  extraCriteria, settings.isIncludeJson()));
+    }
+
+    @GET @Path("{auditId}")
+    public AuditData retrieveAuditEntry(@PathParam("auditId") Long auditId) {
+        context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+        return auditReadPlatformService.retrieveAuditEntry(auditId);
+    }
+
+    @GET @Path("/searchtemplate")
+    public AuditSearchData retrieveAuditSearchTemplate() {
+        this.context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+        return this.auditReadPlatformService.retrieveSearchTemplate("audit");
+    }
+    // ... getExtraCriteria(...)
+}
+```
+
+Three endpoints:
+
+| Verb | Path | Returns | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/v1/audits` | `List<AuditData>` or `Page<AuditData>` | List audit entries with filters + pagination. |
+| `GET` | `/v1/audits/{auditId}` | `AuditData` | Single audit entry. |
+| `GET` | `/v1/audits/searchtemplate` | `AuditSearchData` | Dropdown values: app users, offices, action names, entity names, processing results — built once per request, scoped to the caller’s office hierarchy. |
+
+### Permission model
+
+The constant `RESOURCE_NAME_FOR_PERMISSIONS = "AUDIT"` plus `validateHasReadPermission(...)` boils down to "user must have `READ_AUDIT` permission *or* `ALL_FUNCTIONS_READ` *or* `ALL_FUNCTIONS`". See [Users, roles, permissions](/security/users-roles-permissions) for how these chains resolve.
+
+### Query parameters → SQL DSL
+
+The Jersey resource turns the `AuditRequest` bean into an `extraCriteria: SQLBuilder` and passes it down to `AuditReadPlatformService`:
+
+```java title="fineract-provider/.../commands/api/AuditsApiResource.java (excerpt)"
+private SQLBuilder getExtraCriteria(AuditRequest auditRequest) {
+    SQLBuilder extraCriteria = new SQLBuilder();
+    extraCriteria.addNonNullCriteria("aud.action_name = ", auditRequest.getActionName());
+    if (auditRequest.getEntityName() != null) {
+        extraCriteria.addCriteria("aud.entity_name like", auditRequest.getEntityName() + "%");
+    }
+    extraCriteria.addNonNullCriteria("aud.resource_id = ", auditRequest.getResourceId());
+    extraCriteria.addNonNullCriteria("aud.maker_id   = ",  auditRequest.getMakerId());
+    extraCriteria.addNonNullCriteria("aud.checker_id = ",  auditRequest.getCheckerId());
+
+    if (auditRequest.getMakerDateTimeFrom() != null) {
+        extraCriteria.addSubOperation((SQLBuilder c) -> {
+            c.addNonNullCriteria("aud.made_on_date     >= ",
+                auditRequest.getMakerDateTimeFrom(), WhereLogicalOperator.NONE);
+            c.addNonNullCriteria("aud.made_on_date_utc >= ",
+                auditRequest.getMakerDateTimeFrom(), WhereLogicalOperator.OR);
+        });
+    }
+    // ... makerDateTimeTo, checkerDateTimeFrom, checkerDateTimeTo
+    extraCriteria.addNonNullCriteria("aud.status = ", auditRequest.getStatus());
+    // ... office_id / group_id / client_id / loan_id / savings_account_id
+    return extraCriteria;
+}
+```
+
+Two design points:
+
+- **`addSubOperation(...)`** wraps an OR-pair so the same audit search works whether your DB has been migrated to the UTC timestamp columns (`made_on_date_utc`) or still uses the legacy local timestamp columns (`made_on_date`).
+- **`SQLBuilder`** is Fineract’s parameterised SQL builder (in `org.apache.fineract.infrastructure.security.utils`). It produces a parameterised WHERE clause and a parameter list, so the criteria are not interpolated and SQL injection is avoided.
+
+### The pre-built SELECT
+
+`AuditReadPlatformServiceImpl.AuditMapper.schema(...)` defines the canonical SELECT:
+
+```sql title="AuditReadPlatformServiceImpl#AuditMapper (assembled at runtime)"
+select aud.id as id, aud.action_name as actionName, aud.entity_name as entityName,
+       aud.resource_id as resourceId, aud.subresource_id as subresourceId,
+       aud.client_id as clientId, aud.loan_id as loanId,
+       mk.username as maker, aud.made_on_date as madeOnDate,
+       aud.made_on_date_utc as madeOnDateUTC, aud.api_get_url as resourceGetUrl,
+       ck.username as checker, aud.checked_on_date as checkedOnDate,
+       aud.checked_on_date_utc as checkedOnDateUTC,
+       ev.enum_message_property as processingResult
+       /* , aud.command_as_json as commandAsJson  -- only if includeJson=true */,
+       o.name as officeName, gl.level_name as groupLevelName,
+       g.display_name as groupName, c.display_name as clientName,
+       l.account_no as loanAccountNo, s.account_no as savingsAccountNo,
+       aud.client_ip as ip
+  from m_portfolio_command_source aud
+  left join m_appuser     mk on mk.id = aud.maker_id
+  left join m_appuser     ck on ck.id = aud.checker_id
+  left join m_office      o  on o.id  = aud.office_id
+  left join m_group       g  on g.id  = aud.group_id
+  left join m_group_level gl on gl.id = g.level_id
+  left join m_client      c  on c.id  = aud.client_id
+  left join m_loan        l  on l.id  = aud.loan_id
+  left join m_savings_account s on s.id = aud.savings_account_id
+  left join r_enum_value  ev on ev.enum_name = 'status'
+                            and ev.enum_id   = aud.status
+  /* hierarchy guard appended dynamically — see Data scoping below */
+```
+
+### Data scoping by office hierarchy
+
+```java title="AuditReadPlatformServiceImpl#AuditMapper.schema(...)"
+// data scoping: head office (hierarchy = ".") can see all audit entries
+if (!hierarchy.equals(".")) {
+    partSql += " join m_office o2 on o2.id = aud.office_id "
+            + "and o2.hierarchy like '" + hierarchy + "%' ";
+}
+```
+
+The caller’s office hierarchy is a dot-separated path (e.g. `.1.4.`). Head-office users (hierarchy `.`) see everything; everyone else only sees audits where `m_office.hierarchy` starts with their own hierarchy. Audits that have no `office_id` (e.g. global loan product changes) are invisible to branch users — only head office sees them.
+
+This is the same `office.hierarchy` mechanism used by the loans / savings / clients read services. See [Users, roles, permissions](/security/users-roles-permissions) for how the hierarchy is assigned.
+
+### Sortable columns
+
+```java title="AuditReadPlatformServiceImpl"
+private static final Set<String> supportedOrderByValues = new HashSet<>(Arrays.asList(
+    "id", "actionName", "entityName", "resourceId", "subresourceId",
+    "madeOnDate", "checkedOnDate", "officeName", "groupName", "clientName",
+    "loanAccountNo", "savingsAccountNo", "clientId", "loanId",
+    "maker", "checker", "processingResult"));
+```
+
+`PaginationParametersDataValidator` and the `columnValidator` both run against this whitelist to prevent SQL injection via `orderBy`. `sqlValidator.validate(orderBy)` adds a second pass.
+
+### `AuditData` shape
+
+```java title="fineract-provider/.../commands/data/AuditData.java"
+public final class AuditData implements Serializable {
+
+    private final Long id;
+    private final String actionName;
+    private final String entityName;
+    private final Long resourceId;
+    private final Long subresourceId;
+    private final String maker;
+    private final ZonedDateTime madeOnDate;
+    private final String checker;
+    private final ZonedDateTime checkedOnDate;
+    private final String processingResult;
+    @Setter private String commandAsJson;
+    private final String officeName;
+    private final String groupLevelName;
+    private final String groupName;
+    private final String clientName;
+    private final String loanAccountNo;
+    private final String savingsAccountNo;
+    private final Long clientId;
+    private final Long loanId;
+    private final String url;
+    private final String ip;
+}
+```
+
+Note `commandAsJson` is the only mutable field — the row mapper sets it lazily only if `includeJson=true` is on the query.
+
+## Sample REST round trip
+
+<CodeGroup>
+
+```bash title="curl — list with filters"
+curl -sS \
+  -H "Fineract-Platform-TenantId: default" \
+  -u mifos:password \
+  "https://my.fineract.example/fineract-provider/api/v1/audits?\
+officeId=1&actionName=DISBURSE&entityName=LOAN&\
+makerDateTimeFrom=2024-01-01%2000:00:00&\
+makerDateTimeTo=2024-01-31%2023:59:59&\
+includeJson=true&paged=true&offset=0&limit=20&\
+orderBy=madeOnDate&sortOrder=DESC"
+```
+
+```json title="response (truncated)"
+{
+  "totalFilteredRecords": 4,
+  "pageItems": [{
+    "id": 90142,
+    "actionName": "DISBURSE",
+    "entityName": "LOAN",
+    "resourceId": 318,
+    "subresourceId": null,
+    "maker": "loanofficer.jane",
+    "madeOnDate": "2024-01-30T11:42:55+00:00",
+    "checker": "branchmanager.akin",
+    "checkedOnDate": "2024-01-30T11:44:11+00:00",
+    "processingResult": "Processed",
+    "commandAsJson": "{\"actualDisbursementDate\":\"30 Jan 2024\",\"transactionAmount\":\"50000\"}",
+    "officeName": "Lagos Branch",
+    "clientId": 5512,
+    "loanId": 318,
+    "url": "/loans/318",
+    "ip": "10.10.4.27"
+  }]
+}
+```
+
+</CodeGroup>
+
+For the full endpoint reference and Swagger schema see [Audits API](/api/audits).
+
+## Search template
+
+`/v1/audits/searchtemplate` returns the dropdowns that a UI can use to build the search form:
+
+```java title="AuditSearchData (fields)"
+appUsers          : List<AppUserData>           // data-scoped to caller's office
+actionNames       : List<String>                // distinct action_name values from m_portfolio_command_source
+entityNames       : List<String>                // distinct entity_name values
+processingResults : List<ProcessingResultLookup>// PROCESSED, AWAITING_APPROVAL, REJECTED, UNDER_PROCESSING, ERROR
+offices           : List<OfficeData>            // data-scoped
+loanProducts      : List<LoanProductData>       // data-scoped
+savingsProducts   : List<SavingsProductData>
+depositProducts   : List<DepositProductData>
+clients           : List<ClientData>            // data-scoped
+staff             : List<StaffData>             // data-scoped
+```
+
+The template behaviour differs by use:
+
+- `useType = "audit"` → returns *all* action names and entity names from the audit table.
+- `useType = "makerchecker"` → returns only the action/entity pairs that the caller has *checker* permission for. That makes the "Maker-Checker Inbox" UI render only what the user can actually approve. See [Maker-checker](/command/maker-checker).
+
+## Retention
+
+```java title="fineract-core/.../commands/jobs/PurgeProcessedCommandsConfig.java"
+@Configuration
+public class PurgeProcessedCommandsConfig {
+
+    @Bean
+    Job purgeProcessedCommandsJob(JobRepository jobRepository, Step step) {
+        return new JobBuilder(JobName.PURGE_PROCESSED_COMMANDS.name(), jobRepository)
+            .start(step).build();
+    }
+    // ... step bean wires PurgeProcessedCommandsTasklet
+}
+```
+
+The job is registered as `PURGE_PROCESSED_COMMANDS` in the Fineract job scheduler. Operators schedule it (typically daily, off-hours). It deletes only rows with `status = 1 (PROCESSED)` and `made_on_date_utc < now - configurationDomainService.retrieveProcessedCommandsPurgeDaysCriteria()`. The retention horizon comes from `c_configuration.processed_commands_purge_days`. Error rows and `AWAITING_APPROVAL` rows persist indefinitely and must be deleted manually if needed.
+
+## Operator runbook
+
+<Steps>
+<Step title="Find a failed command">
+`GET /v1/audits?status=5&orderBy=madeOnDate&sortOrder=DESC&limit=20` returns the most recent `ERROR` rows. The `result` column on the underlying table carries the localised message; `commandAsJson` carries the request body.
+</Step>
+<Step title="Inspect maker-checker queue">
+`GET /v1/makercheckers` returns rows with `status=2 (AWAITING_APPROVAL)` filtered to those the caller can act on (via the data-scope join). See [Maker-checker](/command/maker-checker) for the approve/reject endpoints.
+</Step>
+<Step title="Reconstruct an attack timeline">
+Filter by `clientIp` and time range:
+`GET /v1/audits?makerDateTimeFrom=...&makerDateTimeTo=...&paged=true` and grep the response for the suspect IP. The `client_ip` column is populated by `ServletHeadersCommandHook` for the new stack and by `IpAddressUtils.getClientIp(...)` for the legacy stack.
+</Step>
+<Step title="Tune retention">
+Update `c_configuration.processed_commands_purge_days` (via Configurations API) and re-run the `PURGE_PROCESSED_COMMANDS` job. Coordinate with your DBA on table fragmentation — for `m_portfolio_command_source` it is worth a periodic `OPTIMIZE TABLE` (MySQL) or `VACUUM (FULL)` (PostgreSQL) after a large purge.
+</Step>
+</Steps>
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Maker-checker" href="/command/maker-checker" icon="user-check">
+The companion `MakercheckersApiResource` that operates on `AWAITING_APPROVAL` rows.
+</Card>
+<Card title="JDBC backend" href="/command/jdbc-backend" icon="database">
+The `m_command` table and `JdbcCommandStore` that the new audit hooks drive.
+</Card>
+<Card title="Auditing (core)" href="/core/auditing" icon="user-clock">
+The lower-level `AbstractAuditableCustom` / `createdBy` / `updatedBy` columns that complement command-level audit.
+</Card>
+<Card title="Audits API" href="/api/audits" icon="list">
+The REST contract reference for the `/v1/audits` endpoints.
+</Card>
+</CardGroup>

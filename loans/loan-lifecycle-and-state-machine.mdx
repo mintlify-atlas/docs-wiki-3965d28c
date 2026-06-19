@@ -1,0 +1,237 @@
+---
+title: "Loan lifecycle & state machine"
+description: "LoanStatus, LoanEvent, DefaultLoanLifecycleStateMachine and status change history."
+---
+
+The loan lifecycle is enforced by a single class — `DefaultLoanLifecycleStateMachine` — implementing the
+`LoanLifecycleStateMachine` interface. Every status mutation on a loan goes through it. The state machine
+both **answers** what the next state would be (`dryTransition`) and **applies** the transition while emitting
+a `LoanStatusChangedBusinessEvent` and clearing/initialising any status-dependent fields.
+
+## `LoanStatus`
+
+Defined in `fineract-core/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanStatus.java`.
+
+```java
+public enum LoanStatus {
+    INVALID(0, "loanStatusType.invalid"),
+    SUBMITTED_AND_PENDING_APPROVAL(100, "loanStatusType.submitted.and.pending.approval"),
+    APPROVED(200, "loanStatusType.approved"),
+    ACTIVE(300, "loanStatusType.active"),
+    TRANSFER_IN_PROGRESS(303, "loanStatusType.transfer.in.progress"),
+    TRANSFER_ON_HOLD(304, "loanStatusType.transfer.on.hold"),
+    WITHDRAWN_BY_CLIENT(400, "loanStatusType.withdrawn.by.client"),
+    REJECTED(500, "loanStatusType.rejected"),
+    CLOSED_OBLIGATIONS_MET(600, "loanStatusType.closed.obligations.met"),
+    CLOSED_WRITTEN_OFF(601, "loanStatusType.closed.written.off"),
+    CLOSED_RESCHEDULE_OUTSTANDING_AMOUNT(602, "loanStatusType.closed.reschedule.outstanding.amount"),
+    OVERPAID(700, "loanStatusType.overpaid");
+}
+```
+
+Persisted via `LoanStatusConverter`. Helpers like `isSubmittedAndPendingApproval()`, `isActive()`,
+`isClosedObligationsMet()`, `isClosedWrittenOff()`, `isOverpaid()`, `isClosed()` are used heavily throughout
+the service layer.
+
+## `LoanEvent`
+
+```java
+public enum LoanEvent {
+    LOAN_CREATED, LOAN_REJECTED, LOAN_WITHDRAWN,
+    LOAN_APPROVED, LOAN_APPROVAL_UNDO,
+    LOAN_RECOVERY_PAYMENT,
+    LOAN_DISBURSED, LOAN_DISBURSAL_UNDO, LOAN_DISBURSAL_UNDO_LAST,
+    LOAN_REPAYMENT_OR_WAIVER, REPAID_IN_FULL,
+    WRITE_OFF_OUTSTANDING, WRITE_OFF_OUTSTANDING_UNDO,
+    LOAN_RESCHEDULE, INTERST_REBATE_OWED, LOAN_OVERPAYMENT,
+    LOAN_CHARGE_PAYMENT, LOAN_CLOSED,
+    LOAN_EDIT_MULTI_DISBURSE_DATE,
+    LOAN_REFUND, LOAN_FORECLOSURE,
+    LOAN_ADJUST_TRANSACTION,
+    LOAN_INITIATE_TRANSFER, LOAN_REJECT_TRANSFER, LOAN_WITHDRAW_TRANSFER, LOAN_COMPLETE_TRANSFER,
+    LOAN_CREDIT_BALANCE_REFUND, LOAN_CHARGEBACK,
+    LOAN_CHARGE_ADDED, LOAN_CHARGE_ADJUSTMENT,
+    LOAN_CONTRACT_TERMINATION;
+}
+```
+
+Only `LoanEvent`s drive the state machine — every business action in the loan service layer maps to one of
+these events before persistence.
+
+## Transition matrix
+
+The matrix below is exactly what `getNextStatus(LoanEvent, Loan)` accepts. A blank cell means "stay on
+current status".
+
+| Event | From | To |
+| --- | --- | --- |
+| `LOAN_CREATED` | (null) | `SUBMITTED_AND_PENDING_APPROVAL` |
+| `LOAN_REJECTED` | `SUBMITTED_AND_PENDING_APPROVAL` | `REJECTED` |
+| `LOAN_WITHDRAWN` | `SUBMITTED_AND_PENDING_APPROVAL` | `WITHDRAWN_BY_CLIENT` |
+| `LOAN_APPROVED` | `SUBMITTED_AND_PENDING_APPROVAL` | `APPROVED` |
+| `LOAN_APPROVAL_UNDO` | `APPROVED` | `SUBMITTED_AND_PENDING_APPROVAL` |
+| `LOAN_DISBURSED` | `APPROVED`, `CLOSED_OBLIGATIONS_MET` | `ACTIVE` |
+| `LOAN_DISBURSED` | `OVERPAID` and `totalOverpaid == 0` and outstanding == 0 | `CLOSED_OBLIGATIONS_MET` |
+| `LOAN_DISBURSED` | `OVERPAID` and `totalOverpaid == 0` and outstanding > 0 | `ACTIVE` |
+| `LOAN_DISBURSAL_UNDO` | `ACTIVE` | `APPROVED` |
+| `LOAN_REPAYMENT_OR_WAIVER` / `LOAN_CHARGE_PAYMENT` / `LOAN_CHARGEBACK` | `CLOSED_OBLIGATIONS_MET`, `OVERPAID` | `ACTIVE` |
+| `REPAID_IN_FULL` | `ACTIVE`, `OVERPAID` | `CLOSED_OBLIGATIONS_MET` |
+| `WRITE_OFF_OUTSTANDING` | `ACTIVE` | `CLOSED_WRITTEN_OFF` |
+| `WRITE_OFF_OUTSTANDING_UNDO` | `CLOSED_WRITTEN_OFF` | `ACTIVE` |
+| `LOAN_RESCHEDULE` | `ACTIVE` | `CLOSED_RESCHEDULE_OUTSTANDING_AMOUNT` |
+| `LOAN_OVERPAYMENT` | `CLOSED_OBLIGATIONS_MET`, `ACTIVE` | `OVERPAID` |
+| `LOAN_ADJUST_TRANSACTION` | `CLOSED_OBLIGATIONS_MET`, `CLOSED_WRITTEN_OFF`, `CLOSED_RESCHEDULE_OUTSTANDING_AMOUNT` and overpaid | `OVERPAID` |
+| `LOAN_ADJUST_TRANSACTION` | same set, not overpaid | `ACTIVE` |
+| `LOAN_INITIATE_TRANSFER` | _any_ | `TRANSFER_IN_PROGRESS` |
+| `LOAN_REJECT_TRANSFER` | `TRANSFER_IN_PROGRESS` | `TRANSFER_ON_HOLD` |
+| `LOAN_WITHDRAW_TRANSFER` | `TRANSFER_IN_PROGRESS` | `ACTIVE` |
+| `LOAN_COMPLETE_TRANSFER` | `TRANSFER_IN_PROGRESS` and overpaid | `OVERPAID` |
+| `LOAN_COMPLETE_TRANSFER` | `TRANSFER_IN_PROGRESS` and repaid in full | `CLOSED_OBLIGATIONS_MET` |
+| `LOAN_COMPLETE_TRANSFER` | `TRANSFER_IN_PROGRESS` otherwise | `ACTIVE` |
+| `LOAN_CREDIT_BALANCE_REFUND` | `OVERPAID` | `CLOSED_OBLIGATIONS_MET` |
+| `LOAN_CHARGE_ADDED` | `CLOSED_OBLIGATIONS_MET` | `ACTIVE` |
+| `LOAN_CHARGE_ADJUSTMENT` | `CLOSED_OBLIGATIONS_MET` | `OVERPAID` |
+
+> Any event/state combination not in this table is a no-op — `getNextStatus` returns `null` and the loan
+> keeps its current status.
+
+```mermaid
+stateDiagram-v2
+    [*] --> SUBMITTED: LOAN_CREATED
+    SUBMITTED --> APPROVED: LOAN_APPROVED
+    SUBMITTED --> REJECTED: LOAN_REJECTED
+    SUBMITTED --> WITHDRAWN: LOAN_WITHDRAWN
+    APPROVED --> SUBMITTED: LOAN_APPROVAL_UNDO
+    APPROVED --> ACTIVE: LOAN_DISBURSED
+    ACTIVE --> APPROVED: LOAN_DISBURSAL_UNDO
+    ACTIVE --> CLOSED_OBLIGATIONS_MET: REPAID_IN_FULL
+    ACTIVE --> CLOSED_WRITTEN_OFF: WRITE_OFF_OUTSTANDING
+    ACTIVE --> CLOSED_RESCHEDULE: LOAN_RESCHEDULE
+    ACTIVE --> OVERPAID: LOAN_OVERPAYMENT
+    OVERPAID --> ACTIVE: LOAN_REPAYMENT_OR_WAIVER
+    OVERPAID --> CLOSED_OBLIGATIONS_MET: REPAID_IN_FULL / LOAN_CREDIT_BALANCE_REFUND
+    CLOSED_OBLIGATIONS_MET --> ACTIVE: LOAN_REPAYMENT_OR_WAIVER / LOAN_CHARGE_ADDED
+    CLOSED_OBLIGATIONS_MET --> OVERPAID: LOAN_OVERPAYMENT / LOAN_CHARGE_ADJUSTMENT
+    CLOSED_WRITTEN_OFF --> ACTIVE: WRITE_OFF_OUTSTANDING_UNDO
+    ACTIVE --> TRANSFER_IN_PROGRESS: LOAN_INITIATE_TRANSFER
+    TRANSFER_IN_PROGRESS --> ACTIVE: LOAN_WITHDRAW_TRANSFER / LOAN_COMPLETE_TRANSFER
+    TRANSFER_IN_PROGRESS --> TRANSFER_ON_HOLD: LOAN_REJECT_TRANSFER
+```
+
+## Internals — `internalTransition`
+
+```java
+private void internalTransition(final LoanEvent loanEvent, final Loan loan) {
+    LoanStatus oldStatus = loan.getStatus();
+    LoanStatus newStatus = getNextStatus(loanEvent, loan);
+    if (newStatus != null) {
+        loan.setLoanStatus(newStatus);
+        if (isNotLoanCreation(loanEvent)) {
+            businessEventNotifierService.notifyPostBusinessEvent(
+                new LoanStatusChangedBusinessEvent(loan, oldStatus));
+        }
+        switch (newStatus) {
+            case SUBMITTED_AND_PENDING_APPROVAL -> {
+                loan.setApprovedOnDate(null);
+                loan.setApprovedBy(null);
+            }
+            case APPROVED -> {
+                loan.setDisbursedBy(null);
+                loan.setActualDisbursementDate(null);
+            }
+            case ACTIVE -> {
+                loan.setClosedBy(null);
+                loan.setClosedOnDate(null);
+                loan.setOverpaidOnDate(null);
+            }
+            default -> {}
+        }
+    }
+}
+```
+
+Key invariants enforced after transition:
+- A loan rolled back to `SUBMITTED_AND_PENDING_APPROVAL` loses its approval audit fields.
+- A loan rolled back to `APPROVED` loses its disbursal audit fields.
+- A loan returning to `ACTIVE` clears any prior close / overpaid timestamps.
+
+`transition(LoanEvent, Loan)` always calls `loanBalanceService.updateLoanSummaryDerivedFields(loan)` first
+to make sure the inputs used by `getNextStatus` (outstanding, overpaid, repaid-in-full) are fresh.
+
+## `determineAndTransition`
+
+After every transaction-mutating operation, the write service calls
+`stateMachine.determineAndTransition(loan, transactionDate)`. This is the **reconciler** — it inspects the
+loan's current numbers and re-derives whether the loan should now be ACTIVE / OVERPAID /
+CLOSED_OBLIGATIONS_MET.
+
+```java
+public void determineAndTransition(Loan loan, LocalDate transactionDate) {
+    loanBalanceService.updateLoanSummaryDerivedFields(loan);
+    final LoanStatusTransition transition = determineTransition(loan, loan.getStatus(), transactionDate);
+    if (MathUtil.isEmpty(loan.getTotalOverpaid())) {
+        loan.setOverpaidOnDate(null);
+    }
+    if (transition.transitionNeeded()) {
+        internalTransition(transition.event(), loan);
+    }
+}
+```
+
+Internally the four branches are:
+
+| Current status | Calls | What it decides |
+| --- | --- | --- |
+| `OVERPAID` | `determineTransitionFromOverpaid(...)` | → `CLOSED_OBLIGATIONS_MET` if not overpaid anymore and no outstanding; → `ACTIVE` if outstanding > 0 |
+| `CLOSED_OBLIGATIONS_MET` | `determineTransitionFromClosedObligationsMet(...)` | → `ACTIVE` if outstanding appears; → `OVERPAID` if overpaid > 0 |
+| `ACTIVE` | `determineTransitionFromActive(...)` | → `CLOSED_OBLIGATIONS_MET` if `isRepaidInFull && isAllChargesPaid`; → `OVERPAID` if overpaid > 0 |
+| `CLOSED_WRITTEN_OFF` / `CLOSED_RESCHEDULE_OUTSTANDING_AMOUNT` | `determineTransitionFromClosedWrittenOffOrRescheduled(...)` | → `ACTIVE` if outstanding appears |
+
+This is what makes adjustments and chargebacks "just work" — the state machine reconciles the loan to the
+right status after a transaction is added or reversed.
+
+## Status change history
+
+Every applied transition is captured in the `m_loan_status_change_history` table via
+`LoanStatusChangeHistoryListener` (a Spring-side listener). The entity is
+`LoanStatusChangeHistory` with `LoanStatusChangeHistoryRepository`:
+
+| Column | Field |
+| --- | --- |
+| `loan_id` | `loan` |
+| `from_status_enum` | `fromStatus` |
+| `to_status_enum` | `toStatus` |
+| `change_date` | `changeDate` |
+| `changed_by_user_id` | `changedByUserId` |
+
+`LoanStatusChangePlatformServiceImpl` is the service that listens for `LoanStatusChangedBusinessEvent` and
+writes the history row.
+
+## Wiring
+
+```java
+@Component
+public class DefaultLoanLifecycleStateMachine implements LoanLifecycleStateMachine {
+    private final BusinessEventNotifierService businessEventNotifierService;
+    private final LoanBalanceService loanBalanceService;
+    ...
+}
+```
+
+There's only one Spring bean implementing the interface — every service that needs a transition is
+constructor-injected with `LoanLifecycleStateMachine`. The interface offers exactly three methods:
+
+| Method | Purpose |
+| --- | --- |
+| `LoanStatus dryTransition(LoanEvent, Loan)` | Compute the target status without mutating the loan. Used by validators and previews. |
+| `void transition(LoanEvent, Loan)` | Mutate the loan, raise `LoanStatusChangedBusinessEvent`, clear status-specific fields. |
+| `void determineAndTransition(Loan, LocalDate)` | Inspect outstanding/overpaid numbers and apply the auto-reconciliation transition (see above). |
+
+## Cross references
+
+- [Loan domain model](/loans/loan-domain-model)
+- [Loan application & approval](/loans/loan-application-and-approval) — uses `LOAN_APPROVED`, `LOAN_REJECTED`, `LOAN_WITHDRAWN`.
+- [Disbursement](/loans/disbursement) — uses `LOAN_DISBURSED`, `LOAN_DISBURSAL_UNDO`.
+- [Transactions & processors](/loans/transactions-and-processors) — uses `LOAN_REPAYMENT_OR_WAIVER`, `LOAN_OVERPAYMENT`, `LOAN_ADJUST_TRANSACTION`, `LOAN_CHARGEBACK`.
+- [Reschedule](/loans/reschedule-and-modifications) — uses `LOAN_RESCHEDULE`.
+- [CoB pipeline](/cob/loan-cob-pipeline) — many CoB steps trigger `determineAndTransition`.

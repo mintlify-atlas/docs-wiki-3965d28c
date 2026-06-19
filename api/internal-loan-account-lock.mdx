@@ -1,0 +1,78 @@
+---
+title: "Internal loan account lock — Place test locks on loans"
+sidebarTitle: "Internal loan account lock"
+description: "Apache Fineract /v1/internal/loans/{loanId}/place-lock/{lockOwner} — TEST-PROFILE-ONLY endpoint to insert a synthetic loan-account-lock row for COB testing."
+---
+
+<Warning>
+`@Profile(FineractProfiles.TEST)` only. The startup banner reads
+`DO NOT USE THIS IN PRODUCTION!`. The endpoint manipulates `m_loan_account_locks`
+directly — bypassing the normal COB locking path — so integration tests can simulate
+stuck locks, errored locks, or contention scenarios.
+</Warning>
+
+```mermaid
+sequenceDiagram
+    participant Test
+    participant API as InternalLoanAccountLockApiResource
+    participant Repo as LoanAccountLockRepository
+    participant DB as m_loan_account_locks
+    Test->>API: POST /v1/internal/loans/14/place-lock/INLINE_COB_PROCESSING { error: "..." }
+    API->>Repo: save(new LoanAccountLock(...))
+    Repo->>DB: INSERT m_loan_account_locks
+    API-->>Test: 202 ACCEPTED
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../cob/api/InternalLoanAccountLockApiResource.java` | fineract-provider |
+| `fineract-provider/.../cob/domain/LoanAccountLock.java` | fineract-provider |
+| `fineract-provider/.../cob/domain/LockOwner.java` | fineract-provider |
+
+Class: `org.apache.fineract.cob.api.InternalLoanAccountLockApiResource`,
+`@Path("/v1/internal/loans")`, `@Profile(FineractProfiles.TEST)`.
+
+## Endpoint
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| POST | `/v1/internal/loans/{loanId}/place-lock/{lockOwner}` | `placeLockOnLoanAccount` | Returns `202 ACCEPTED` |
+
+`{lockOwner}` must match a `LockOwner` enum value:
+
+| LockOwner | Used by |
+| --- | --- |
+| `INLINE_COB_PROCESSING` | Inline COB catch-up for a single loan |
+| `LOAN_COB_PARTITIONING` | Partition planning step |
+| `LOAN_COB_CHUNK_PROCESSING` | A COB chunk runner |
+| `LOAN_INLINE_COB_PROCESSING` | Inline single-loan COB |
+
+## Place a lock
+
+```
+POST /v1/internal/loans/14/place-lock/INLINE_COB_PROCESSING
+Content-Type: application/json
+
+{ "error": "simulated lock chunk failure" }
+```
+
+Body is optional. When `error` is non-blank the platform writes the same string into
+both the `error` and `stack_trace` columns, simulating a failed chunk that left the
+loan stuck.
+
+Response: HTTP **202 Accepted** with empty body.
+
+After the call, the row is visible through the read-only [Loan account lock API](/api/loan-account-lock):
+
+```
+GET /v1/loans/locked
+```
+
+## See also
+
+- [Loan account lock (read API)](/api/loan-account-lock)
+- [Internal COB API](/api/internal-cob)
+- [Loan COB pipeline](/cob/loan-cob-pipeline)
+- [COB business steps](/cob/business-steps)

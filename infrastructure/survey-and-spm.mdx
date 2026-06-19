@@ -1,0 +1,348 @@
+---
+title: "Survey & SPM infrastructure (PPI, Likelihood, Poverty Line)"
+sidebarTitle: "Survey & SPM"
+description: "infrastructure/survey/ wires datatable-backed PPI surveys plus likelihood and poverty-line lookups; org.apache.fineract.spm owns the Survey, Scorecard and LookupTable entities."
+---
+
+Fineract ships **two** survey-related code paths that often get confused:
+
+1. **`infrastructure/survey/`** — the *PPI / Likelihood / Poverty Line* feature. Surveys here are **registered datatables** (`infrastructure/dataqueries/`) backed by a Progress out of Poverty Index (PPI) questionnaire. A single `Likelihood` JPA entity in `ppi_likelihoods_ppi` toggles which PPI variants are enabled per `ppi_name`. Poverty-line lookups read static `ppi_*` tables (one per country/version) via plain JDBC.
+2. **`org.apache.fineract.spm`** (the "Social Performance Management" module) — a **fully separate** subsystem with its own `Survey`, `Question`, `Response`, `Scorecard`, `Component`, and `LookupTable` JPA entities under `m_surveys`, `m_survey_questions`, `m_survey_responses`, `m_survey_scorecards`, `m_survey_components`, `m_survey_lookup_tables`. The SPM module is documented end-to-end at [SPM overview](/spm/overview); this page only covers the provider-level wiring shared with `infrastructure/survey/`.
+
+The two paths coexist because they emerged at different times: `infrastructure/survey/` predates SPM and is kept for compatibility with PPI datatable migrations; SPM is the modern, properly-modelled approach.
+
+## `infrastructure/survey/` file inventory
+
+```
+infrastructure/survey/
+├── api/
+│   ├── SurveyApiResource.java                /v1/survey
+│   ├── SurveyApiConstants.java               SURVEY_RESOURCE_NAME = "Survey"
+│   ├── SurveyApiResourceSwagger.java
+│   ├── LikelihoodApiResource.java            /v1/likelihood
+│   ├── LikelihoodApiConstants.java           ACTIVE / LIKELIHOOD_RESOURCE_NAME / valid status set
+│   ├── PovertyLineApiResource.java           /v1/povertyLine
+│   └── PovertyLineApiConstants.java          POVERTY_LINE_RESOURCE_NAME
+├── data/
+│   ├── SurveyData.java                       (survey datatable metadata)
+│   ├── SurveyDataTableData.java
+│   ├── ClientScoresOverview.java
+│   ├── LikelihoodData.java
+│   ├── LikelihoodDataValidator.java
+│   ├── LikelihoodStatus.java                 enum: DISABLED=100, ENABLED=200
+│   ├── LikeliHoodPovertyLineData.java
+│   ├── PovertyLineData.java
+│   └── PpiPovertyLineData.java
+├── domain/
+│   ├── Likelihood.java                       ppi_likelihoods_ppi
+│   └── LikelihoodRepository.java
+├── handler/
+│   ├── FullFilSurveyCommandHandler.java
+│   ├── RegisterSurveyCommandHandler.java
+│   └── UpdateLikelihoodCommandHandler.java
+└── service/
+    ├── ReadSurveyService(Impl)               JDBC over the survey datatable + ppi_score
+    ├── WriteSurveyService(Impl)              delegates to DatatableWriteService
+    ├── ReadLikelihoodService(Impl)
+    ├── WriteLikelihoodService(Impl)
+    └── PovertyLineService(Impl)              raw JDBC over static ppi_poverty_lines_*
+```
+
+## How "surveys" actually work here
+
+A PPI survey is just a registered datatable whose name starts with `ppi_`. `WriteSurveyServiceImpl.registerSurvey(...)` is a thin pass-through to `DatatableWriteService.registerDatatable(command)` — the heavy lifting lives in [Data queries & datatables](/infrastructure/data-queries-and-datatables).
+
+```java
+// survey/service/WriteSurveyServiceImpl.java
+@Service
+@RequiredArgsConstructor
+public class WriteSurveyServiceImpl implements WriteSurveyService {
+
+    private final DatatableWriteService datatableWriteService;
+
+    @Override
+    @Transactional
+    public CommandProcessingResult registerSurvey(JsonCommand command) {
+        datatableWriteService.registerDatatable(command);
+        return CommandProcessingResult.commandOnlyResult(command.commandId());
+    }
+
+    @Transactional
+    @Override
+    public CommandProcessingResult fullFillSurvey(final String dataTableName, final Long appTableId, final JsonCommand command) {
+        return datatableWriteService.createPPIEntry(dataTableName, appTableId, command);
+    }
+}
+```
+
+`createPPIEntry` is the only PPI-aware path on `DatatableWriteService`: it inserts a row into the survey datatable **and** writes a derived `ppi_score` value computed from the answers + the active likelihood weights.
+
+### `SurveyApiResource`
+
+```java
+// survey/api/SurveyApiResource.java
+@Path("/v1/survey")
+@Tag(name = "Survey")
+public class SurveyApiResource {
+    // ...
+}
+```
+
+| Verb | Path | Action | Permission resource |
+|---|---|---|---|
+| `GET` | `/v1/survey` | List all registered surveys (`SurveyDataTableData[]`) | `Survey` |
+| `GET` | `/v1/survey/{surveyName}` | Survey metadata + datatable schema | `Survey` |
+| `POST` | `/v1/survey/{surveyName}/{apptableId}` | "Fulfil" the survey — insert a row keyed to the app-table id, dispatched via `FullFilSurveyCommandHandler` | `Survey` |
+| `GET` | `/v1/survey/{surveyName}/{clientId}` | List `ClientScoresOverview` (every PPI score the client has) | `Survey` |
+| `GET` | `/v1/survey/{surveyName}/{clientId}/{entryId}` | Retrieve one survey entry as a `GenericResultsetData` | `Survey` |
+| `PUT` | `/v1/survey/register/{surveyName}/{apptable}` | Register an existing datatable as a survey (`RegisterSurveyCommandHandler`) | `Survey` |
+| `DELETE` | `/v1/survey/register/{surveyName}` | Deregister (deletes the datatable) | `Survey` |
+
+Permission name is the string `"Survey"` — the constant lives in `SurveyApiConstants.SURVEY_RESOURCE_NAME`.
+
+## `Likelihood` entity
+
+```java
+// survey/domain/Likelihood.java
+@Entity
+@Table(name = "ppi_likelihoods_ppi")
+public final class Likelihood extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "ppi_name", nullable = false)
+    private String ppiName;
+
+    @Column(name = "likelihood_id", nullable = false)
+    private Long likelihoodId;
+
+    @Column(name = "enabled", nullable = false)
+    private Long enabled;        // 100 = DISABLED, 200 = ENABLED
+    // ...
+}
+```
+
+Each row associates a `ppi_name` (e.g. `ppi_kenya_2009`) with a `likelihood_id` (a row in the static `ppi_likelihoods` reference table). The `enabled` flag uses the same `100/200` convention found across Fineract enums:
+
+```java
+// survey/data/LikelihoodStatus.java
+public final class LikelihoodStatus {
+    public static final long ENABLED  = 200;
+    public static final long DISABLED = 100;
+}
+```
+
+### `LikelihoodApiResource`
+
+```java
+// survey/api/LikelihoodApiResource.java
+@Path("/v1/likelihood")
+@Tag(name = "Likelihood")
+public class LikelihoodApiResource { ... }
+```
+
+| Verb | Path | Action |
+|---|---|---|
+| `GET` | `/v1/likelihood/{ppiName}` | List all `LikelihoodData` for the PPI variant |
+| `GET` | `/v1/likelihood/{ppiName}/{likelihoodId}` | One entry |
+| `PUT` | `/v1/likelihood/{ppiName}/{likelihoodId}` | Toggle `enabled` — `UpdateLikelihoodCommandHandler` |
+
+Permission resource is `"likelihood"` from `LikelihoodApiConstants`. Body for `PUT`:
+
+```json
+{ "enabled": "active" }
+```
+
+`LikelihoodDataValidator` checks that `enabled` ∈ `{100, 200}`.
+
+## Poverty-line lookups
+
+```java
+// survey/service/PovertyLineServiceImpl.java
+@Service
+public class PovertyLineServiceImpl implements PovertyLineService {
+
+    private final JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    PovertyLineServiceImpl(final JdbcTemplate jdbcTemplate) {
+        this.jdbcTemplate = jdbcTemplate;
+    }
+    // ...
+}
+```
+
+`PovertyLineService` is a pure JDBC reader over the static `ppi_poverty_lines_*` reference tables. There is no JPA entity — the data is so static (it ships in the Liquibase reference-data changelog) that adding JPA overhead is pointless.
+
+### `PovertyLineApiResource`
+
+```java
+@Path("/v1/povertyLine")
+@Tag(name = "Poverty Line")
+public class PovertyLineApiResource { ... }
+```
+
+| Verb | Path | Action |
+|---|---|---|
+| `GET` | `/v1/povertyLine/{ppiName}` | All `PpiPovertyLineData` rows for the PPI variant |
+| `GET` | `/v1/povertyLine/{ppiName}/{likelihoodId}` | `LikeliHoodPovertyLineData` for a specific likelihood |
+
+Permission resource is `"PovertyLine"` from `PovertyLineApiConstants`.
+
+## End-to-end PPI flow
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant Survey as SurveyApiResource
+    participant DT as DatatableWriteService
+    participant DB
+
+    Admin->>Survey: PUT /v1/survey/register/{name}/{apptable}
+    Survey->>DT: registerDatatable(command)
+    DT->>DB: CREATE TABLE ppi_<country>_<year> (...)
+    Note over DB: schema includes ppi_score column
+
+    Admin->>Survey: POST /v1/survey/{name}/{apptableId}<br/>(JSON answers)
+    Survey->>DT: createPPIEntry(name, apptableId, command)
+    DT->>DT: compute ppi_score from answers + Likelihood weights
+    DT->>DB: INSERT INTO ppi_<country>_<year> VALUES (..., ppi_score)
+
+    Admin->>Survey: GET /v1/survey/{name}/{clientId}
+    Survey->>DB: SELECT FROM ppi_<country>_<year> WHERE client_id=...
+    Survey-->>Admin: ClientScoresOverview[]
+
+    Admin->>Survey: GET /v1/povertyLine/{ppiName}/{likelihoodId}
+    Survey->>DB: SELECT FROM ppi_poverty_lines_<country>_<year>
+    Survey-->>Admin: LikeliHoodPovertyLineData
+```
+
+## The `org.apache.fineract.spm` module
+
+The provider-level inventory:
+
+```
+org.apache.fineract.spm/
+├── api/
+│   ├── SpmApiResource.java           /v1/surveys
+│   ├── ScorecardApiResource.java     /v1/surveys/scorecards
+│   └── LookupTableApiResource.java   /v1/surveys/{surveyId}/lookuptables
+├── data/                              SurveyData, QuestionData, ResponseData, ComponentData,
+│                                       ScorecardData, ScorecardValue,
+│                                       LookupTableData, LookupTableEntry
+├── domain/
+│   ├── Survey.java                   m_surveys
+│   ├── Component.java                m_survey_components
+│   ├── Question.java                 m_survey_questions
+│   ├── Response.java                 m_survey_responses
+│   ├── Scorecard.java                m_survey_scorecards
+│   ├── ScorecardRepository.java
+│   ├── SurveyRepository.java
+│   ├── LookupTable.java              m_survey_lookup_tables
+│   ├── LookupTableRepository.java
+│   └── SurveyValidator.java
+├── exception/
+├── service/                           SpmService, ScorecardService,
+│                                       ScorecardReadPlatformService(Impl),
+│                                       (CRUD over the JPA entities)
+├── starter/                           Spring Boot autoconfiguration
+└── util/                              SurveyMapper, ScorecardMapper
+```
+
+### Why it's "infrastructure" plumbing
+
+The SPM module is in `org.apache.fineract.spm` rather than `org.apache.fineract.infrastructure.spm` because it is conceptually a *product feature* rather than infrastructure. It still depends on the same infrastructure plumbing as everything else in the provider:
+
+- `PlatformSecurityContext` for auth.
+- `AbstractPersistableCustom<Long>` for IDs.
+- `Client` from `portfolio/client` as the scoring subject.
+- The same Liquibase changelog stream.
+
+### `Survey` entity
+
+```java
+// spm/domain/Survey.java
+@Entity
+@Table(name = "m_surveys")
+public class Survey extends AbstractPersistableCustom<Long> {
+
+    @OneToMany(mappedBy = "survey", fetch = FetchType.EAGER, cascade = CascadeType.ALL, orphanRemoval = true)
+    @OrderBy("sequenceNo")
+    private List<Component> components;
+
+    @OneToMany(mappedBy = "survey", fetch = FetchType.EAGER, cascade = CascadeType.ALL, orphanRemoval = true)
+    @OrderBy("sequenceNo")
+    private List<Question> questions;
+
+    @Column(name = "a_key", length = 32)      private String key;
+    @Column(name = "a_name", length = 255)    private String name;
+    @Column(name = "description", length = 4096) private String description;
+    @Column(name = "country_code", length = 2)   private String countryCode;
+    @Column(name = "valid_from")              private LocalDate validFrom;
+    @Column(name = "valid_to")                private LocalDate validTo;
+    // ...
+}
+```
+
+Compared to `infrastructure/survey/`, this is a *modelled* survey: explicit `Component` (section) and `Question` aggregates with their own ids and ordering. Responses are stored separately as JPA rows rather than as datatable columns.
+
+### `Scorecard` entity
+
+```java
+// spm/domain/Scorecard.java
+@Entity
+@Table(name = "m_survey_scorecards")
+public class Scorecard extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "survey_id")   private Survey survey;
+    @ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "question_id") private Question question;
+    @ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "response_id") private Response response;
+    @ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "user_id")     private AppUser createdBy;
+    @ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "client_id")   private Client client;
+    @Column(name = "created_on") private LocalDateTime createdOn;
+    @Column(name = "a_value")    private Integer value;
+    // ...
+}
+```
+
+One `Scorecard` row per `(client, survey, question)` answer. Aggregating scorecards across all questions for a client yields the survey's total score.
+
+### REST surfaces
+
+| Resource | Path | Notes |
+|---|---|---|
+| `SpmApiResource` | `/v1/surveys` | CRUD over the modern `Survey` entity; `GET /v1/surveys`, `GET /v1/surveys/{id}`, `POST /v1/surveys`, `PUT /v1/surveys/{id}`, `PUT /v1/surveys/{id}?command=activate&#124;deactivate` |
+| `ScorecardApiResource` | `/v1/surveys/scorecards` | `GET /v1/surveys/scorecards/{surveyId}`, `POST /v1/surveys/scorecards/{surveyId}`, `GET /v1/surveys/scorecards/{surveyId}/clients/{clientId}`, `GET /v1/surveys/scorecards/clients/{clientId}` |
+| `LookupTableApiResource` | `/v1/surveys/{surveyId}/lookuptables` | CRUD for the per-survey scoring lookup table |
+
+All three are conventional JAX-RS components going through the [command bus](/command/handlers-and-annotations); none of them mirror the datatable-backed approach of `infrastructure/survey/`.
+
+## Comparison
+
+| Concern | `infrastructure/survey/` (PPI) | `org.apache.fineract.spm` (Modern) |
+|---|---|---|
+| Survey storage | Registered datatable (`ppi_*`) | JPA entity `m_surveys` |
+| Question model | Datatable columns | `m_survey_questions` rows |
+| Response storage | Datatable cell values | `m_survey_responses` rows + `Scorecard` |
+| Scoring | Single `ppi_score` column computed at insert | Aggregated from `m_survey_scorecards` |
+| API base path | `/v1/survey` | `/v1/surveys` |
+| Likelihood / poverty line | Yes (`/v1/likelihood`, `/v1/povertyLine`) | No — out of scope |
+| Permission resource names | `Survey`, `likelihood`, `PovertyLine` | Conventional `READ_SURVEY`, etc. |
+
+For new deployments, prefer the SPM module. The legacy PPI surface remains because PPI questionnaires and their static reference tables are still the canonical poverty-measurement instrument in many microfinance contexts.
+
+## Shared dependencies
+
+Both paths rely on:
+
+- **[Data queries & datatables](/infrastructure/data-queries-and-datatables)** — `DatatableWriteService` for PPI; nothing for SPM.
+- **`portfolio/client`** — both link survey entries / scorecards to `Client`.
+- **`useradministration`** — both store `createdBy = AppUser` for audit.
+- **[Command bus](/command/handlers-and-annotations)** — `RegisterSurveyCommandHandler`, `FullFilSurveyCommandHandler`, `UpdateLikelihoodCommandHandler`, plus SPM's command handlers.
+- **[Auditing](/core/auditing)** — `AbstractAuditableCustom` (SPM) and `AbstractPersistableCustom` (PPI) drive the standard audit columns.
+
+## See also
+
+- [SPM overview](/spm/overview) — full feature documentation for the modern survey module.
+- [Data queries & datatables](/infrastructure/data-queries-and-datatables) — the registered-datatable plumbing PPI is built on.
+- [Command bus](/command/handlers-and-annotations) — `Create/Update/Delete` flow for SPM and PPI.
+- [Portfolio / Clients](/portfolio/clients) — `Client` as the scoring subject.
+- [Reports overview](/reports/overview) — `ppi_*` datatables are first-class data sources for stretchy reports.

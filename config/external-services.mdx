@@ -1,0 +1,296 @@
+---
+title: "External Services"
+description: "S3, SMTP, SMS gateway and Notification (FCM/GCM) settings stored in c_external_service_properties — viewed and edited through ExternalServicesConfigurationApiResource."
+---
+
+External-service credentials in Fineract are **per tenant** and **stored encrypted in the database**, never in `application.properties`. The schema is a key/value table (`c_external_service_properties`) keyed by service name. Four services ship out of the box:
+
+| Service | Key (constant) | Used by |
+| --- | --- | --- |
+| Amazon S3 | `S3` | Content store, report export |
+| SMTP email | `SMTP_Email_Account` | `EmailService` for notifications, password reset, OTP delivery |
+| SMS gateway | `MESSAGE_GATEWAY` | `SmsCampaignWritePlatformService` for outbound SMS / OTP delivery |
+| Notification (FCM/GCM) | `NOTIFICATION` | Push notification dispatcher to mobile apps |
+
+This page maps each property name to the configuration key (constants in `ExternalServicesConstants`) and the API endpoints that read/write them.
+
+## Source of truth
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/configuration/service/ExternalServicesConstants.java`:
+
+```java
+public static final String S3_SERVICE_NAME = "S3";
+public static final String S3_BUCKET_NAME = "s3_bucket_name";
+public static final String S3_ACCESS_KEY = "s3_access_key";
+public static final String S3_SECRET_KEY = "s3_secret_key";
+
+public static final String SMTP_SERVICE_NAME = "SMTP_Email_Account";
+public static final String SMTP_USERNAME = "username";
+public static final String SMTP_PASSWORD = "password";
+public static final String SMTP_HOST = "host";
+public static final String SMTP_PORT = "port";
+public static final String SMTP_USE_TLS = "useTLS";
+public static final String SMTP_FROM_EMAIL = "fromEmail";
+public static final String SMTP_FROM_NAME = "fromName";
+
+public static final String SMS_SERVICE_NAME = "MESSAGE_GATEWAY";
+public static final String SMS_HOST = "host_name";
+public static final String SMS_PORT = "port_number";
+public static final String SMS_END_POINT = "end_point";
+public static final String SMS_TENANT_APP_KEY = "tenant_app_key";
+
+public static final String NOTIFICATION_SERVICE_NAME = "NOTIFICATION";
+public static final String NOTIFICATION_SERVER_KEY = "server_key";
+public static final String NOTIFICATION_GCM_END_POINT = "gcm_end_point";
+public static final String NOTIFICATION_FCM_END_POINT = "fcm_end_point";
+```
+
+Each row in `c_external_service_properties` has `external_service_id` (FK to `c_external_service.id`), `name` (one of the constants above), and `value`.
+
+## API surface
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/configuration/api/ExternalServicesConfigurationApiResource.java`:
+
+```java
+@Path("/v1/externalservice")
+@Component
+public class ExternalServicesConfigurationApiResource {
+
+    @GET
+    @Path("{servicename}")
+    @Produces({ MediaType.APPLICATION_JSON })
+    public String retrieveOne(@PathParam("servicename") final String serviceName, @Context final UriInfo uriInfo) {
+        this.context.authenticatedUser().validateHasReadPermission(
+            ExternalServiceConfigurationApiConstant.EXTERNAL_SERVICE_RESOURCE_NAME);
+        ApiRequestJsonSerializationSettings settings = apiRequestParameterHelper.process(uriInfo.getQueryParameters());
+        Collection<ExternalServicesPropertiesData> externalServiceNVPs =
+            externalServicePropertiesReadPlatformService.retrieveOne(serviceName);
+        return toApiJsonSerializer.serialize(settings, externalServiceNVPs,
+            ExternalServiceConfigurationApiConstant.EXTERNAL_SERVICE_CONFIGURATION_DATA_PARAMETERS);
+    }
+
+    @PUT
+    @Path("{servicename}")
+    @Consumes({ MediaType.APPLICATION_JSON })
+    @Produces({ MediaType.APPLICATION_JSON })
+    public String updateExternalServiceProperties(@PathParam("servicename") final String serviceName,
+                                                  final String apiRequestBodyAsJson) {
+        final CommandWrapper commandRequest = new CommandWrapperBuilder()
+            .updateExternalServiceProperties(serviceName).withJson(apiRequestBodyAsJson).build();
+        final CommandProcessingResult result = this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+        return this.toApiJsonSerializer.serialize(result);
+    }
+}
+```
+
+The PUT call goes through the **command bus** (`UpdateExternalServiceConfigurationCommandHandler`) so it is audit-logged, idempotent, and maker-checker eligible.
+
+| Operation | Permission |
+| --- | --- |
+| `GET /api/v1/externalservice/{name}` | `READ_EXTERNALSERVICESCONFIGURATION` |
+| `PUT /api/v1/externalservice/{name}` | `UPDATE_EXTERNALSERVICESCONFIGURATION` |
+
+## S3 (Amazon S3 / S3-compatible storage)
+
+Service name: **`S3`**.
+
+| Property | Constant | Purpose |
+| --- | --- | --- |
+| `s3_bucket_name` | `S3_BUCKET_NAME` | Bucket name |
+| `s3_access_key` | `S3_ACCESS_KEY` | Access key |
+| `s3_secret_key` | `S3_SECRET_KEY` | Secret key |
+
+### Activation
+
+Two flags must align:
+
+1. The JVM-level `fineract.content.s3.enabled=true` (env `FINERACT_CONTENT_S3_ENABLED`) — see [Application properties](/config/application-properties).
+2. The per-tenant `c_configuration.amazon-S3.enabled=true` global flag — see [Global configuration flags](/config/global-configuration-flags).
+
+When both are on, `ContentRepositoryFactory` returns an `S3ContentRepository` that uses the credentials from `c_external_service_properties` for the **current tenant**. Files end up at `s3://<bucket>/<tenant>/<entity-type>/<entity-id>/<file>`.
+
+Sample PUT body:
+
+```json
+{
+  "s3_bucket_name": "fineract-prod-docs",
+  "s3_access_key": "AKIA...",
+  "s3_secret_key": "..."
+}
+```
+
+### Region + endpoint
+
+The region and optional endpoint are set globally:
+
+| Property | Env | Use |
+| --- | --- | --- |
+| `fineract.content.s3.region` | `FINERACT_CONTENT_S3_REGION` | e.g. `eu-west-1` |
+| `fineract.content.s3.endpoint` | `FINERACT_CONTENT_S3_ENDPOINT` | Optional (MinIO, Wasabi, ...) |
+| `fineract.content.s3.path-style-addressing-enabled` | `FINERACT_CONTENT_S3_PATH_STYLE_ADDRESSING_ENABLED` | Required for S3-compatible providers |
+
+The matching read-only export bucket for reports is `fineract.report.export.s3.bucket` (env `FINERACT_REPORT_EXPORT_S3_BUCKET_NAME`).
+
+## SMTP (Email)
+
+Service name: **`SMTP_Email_Account`**.
+
+| Property | Constant | Purpose |
+| --- | --- | --- |
+| `username` | `SMTP_USERNAME` | SMTP auth username |
+| `password` | `SMTP_PASSWORD` | SMTP auth password |
+| `host` | `SMTP_HOST` | SMTP host (e.g. `smtp.gmail.com`) |
+| `port` | `SMTP_PORT` | SMTP port (`587` for STARTTLS, `465` for SMTPS) |
+| `useTLS` | `SMTP_USE_TLS` | Boolean — STARTTLS on/off |
+| `fromEmail` | `SMTP_FROM_EMAIL` | "From" address |
+| `fromName` | `SMTP_FROM_NAME` | "From" display name |
+
+Consumed by `EmailService` (notifications, password reset, force-reset, OTP delivery for [2FA](/security/two-factor-auth)).
+
+The PUT request validates inputs via `SMTPJSONinputParams`:
+
+```java
+public enum SMTPJSONinputParams {
+    USERNAME("username"), PASSWORD("password"), HOST("host"), PORT("port"),
+    USETLS("useTLS"), FROM_EMAIL("fromEmail"), FROM_NAME("fromName");
+}
+```
+
+Sample PUT body:
+
+```json
+{
+  "username": "alerts@example.com",
+  "password": "smtp-app-password",
+  "host": "smtp.sendgrid.net",
+  "port": "587",
+  "useTLS": "true",
+  "fromEmail": "alerts@example.com",
+  "fromName": "Fineract Alerts"
+}
+```
+
+## SMS gateway (Message Gateway)
+
+Service name: **`MESSAGE_GATEWAY`**.
+
+| Property | Constant | Purpose |
+| --- | --- | --- |
+| `host_name` | `SMS_HOST` | Hostname of the SMS gateway (e.g. `messagegateway.mifos.io`) |
+| `port_number` | `SMS_PORT` | Port |
+| `end_point` | `SMS_END_POINT` | Path / API base (e.g. `/api/v1/sms`) |
+| `tenant_app_key` | `SMS_TENANT_APP_KEY` | Per-tenant authentication token issued by the gateway |
+
+Consumed by `SmsCampaignWritePlatformService` (outbound campaigns) and by the **2FA OTP delivery** path when the configured method is SMS.
+
+The gateway is typically the Apache Fineract **Message Gateway** companion service or a third-party provider (Twilio, Plivo, ...). The HTTPS path is `https://{host_name}:{port_number}{end_point}`.
+
+Sample PUT body:
+
+```json
+{
+  "host_name": "messagegateway.example.com",
+  "port_number": "443",
+  "end_point": "/api/v1/sms",
+  "tenant_app_key": "..."
+}
+```
+
+## Notification (FCM/GCM)
+
+Service name: **`NOTIFICATION`**.
+
+| Property | Constant | Purpose |
+| --- | --- | --- |
+| `server_key` | `NOTIFICATION_SERVER_KEY` | Firebase Cloud Messaging server key |
+| `gcm_end_point` | `NOTIFICATION_GCM_END_POINT` | Legacy GCM endpoint (kept for back-compat) |
+| `fcm_end_point` | `NOTIFICATION_FCM_END_POINT` | FCM HTTP v1 endpoint |
+
+Consumed by the mobile-app push notification path (when the consumer app subscribes). The user-notification system itself (in-app feed) is toggled by `fineract.notification.user-notification-system.enabled` and is independent of this service.
+
+Sample PUT body:
+
+```json
+{
+  "server_key": "AAAA...",
+  "fcm_end_point": "https://fcm.googleapis.com/v1/projects/PROJECT/messages:send"
+}
+```
+
+## Read flow
+
+```mermaid
+sequenceDiagram
+    participant C as Caller
+    participant R as ExternalServicesConfigurationApiResource
+    participant S as ExternalServicesPropertiesReadPlatformService
+    participant DB as c_external_service_properties
+
+    C->>R: GET /api/v1/externalservice/SMTP_Email_Account
+    R->>R: validateHasReadPermission("EXTERNALSERVICESCONFIGURATION")
+    R->>S: retrieveOne("SMTP_Email_Account")
+    S->>DB: SELECT name, value FROM c_external_service_properties\nJOIN c_external_service ON ... WHERE c_external_service.name=?
+    DB-->>S: rows
+    S-->>R: List<ExternalServicesPropertiesData>
+    R-->>C: JSON list
+```
+
+The shipping read service deliberately **does not return** the `password` / `secret_key` values verbatim in the GET response (they're masked). To update, the PUT call replaces values atomically through the command bus.
+
+## Update flow
+
+```mermaid
+sequenceDiagram
+    participant C as Caller
+    participant R as ExternalServicesConfigurationApiResource
+    participant CB as CommandWrapperBuilder
+    participant P as PortfolioCommandSourceWritePlatformService
+    participant S as SynchronousCommandProcessingService
+    participant H as UpdateExternalServiceConfigurationCommandHandler
+    participant DB as c_external_service_properties
+
+    C->>R: PUT /api/v1/externalservice/SMTP_Email_Account body
+    R->>CB: builder.updateExternalServiceProperties("SMTP_Email_Account").withJson(...).build()
+    R->>P: logCommandSource(wrapper)
+    P->>S: executeCommand(wrapper, json, isApprovedByChecker)
+    S->>H: handler.processCommand(command)
+    H->>DB: UPDATE c_external_service_properties SET value=? WHERE name=? AND external_service_id=?
+    H-->>S: CommandProcessingResult (changes map)
+    S-->>R: result
+    R-->>C: { "resourceId": <serviceId>, "changes": {...} }
+```
+
+The handler validates the input against the per-service enum (`SMTPJSONinputParams`, `S3JSONinputParams`, `SMSJSONinputParams`, `NotificationJSONinputParams`), then writes one row per name into `c_external_service_properties`. Rows not in the PUT body are left untouched.
+
+## Caching
+
+Read access goes through a cached service. After a PUT, the cache is invalidated for the affected service name so subsequent reads see the new credentials within milliseconds. The cache is also bypassed when the email/SMS service obtains credentials at send-time.
+
+## Per-tenant isolation
+
+Because `c_external_service_properties` lives in **each tenant schema**, tenants don't share credentials. Tenant A's SMTP credentials are physically separate from tenant B's. The lookup follows the same `RoutingDataSource` indirection described in [Multi-tenant routing](/flows/multi-tenant-routing).
+
+## Operational notes
+
+- **Rotation** — to rotate AWS access keys, PUT the new keys; the next file write uses them. Rotate the gateway tenant_app_key similarly.
+- **Test connectivity** — call the linked feature (e.g. `POST /api/v1/externalservice/test_smtp` if exposed) or trigger a notification that uses the service.
+- **Secrets at rest** — values are stored in plain text by default in `c_external_service_properties`. The Fineract docker images encrypt the database volume at the OS level; rely on TDE / encrypted EBS volumes for production.
+- **Backups** — when exporting a tenant DB, **scrub** these tables before sharing. Re-populate after restore.
+
+## Related entities
+
+- `c_external_service` — defines the service names (`S3`, `SMTP_Email_Account`, `MESSAGE_GATEWAY`, `NOTIFICATION`).
+- `c_external_service_properties` — key/value pairs per service.
+- `c_configuration` — global toggles like `amazon-S3` that say *whether* a configured service is active.
+
+See the schema in [Configuration entities](/models/configuration-entities).
+
+## Related pages
+
+- [External services config API](/api/external-services-config)
+- [Global configuration flags](/config/global-configuration-flags) — `amazon-S3` toggle
+- [Application properties](/config/application-properties) — `fineract.content.s3.*`, `fineract.report.export.s3.*`
+- [Environment variables](/config/environment-variables) — corresponding `FINERACT_CONTENT_S3_*` overrides
+- [Two-factor auth](/security/two-factor-auth) — uses SMTP and SMS for OTP delivery
+- [Email configuration](/api/email-configuration)
+- [Documents](/api/documents) — content backend

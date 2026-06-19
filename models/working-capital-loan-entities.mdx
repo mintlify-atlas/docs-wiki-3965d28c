@@ -1,0 +1,245 @@
+---
+title: "Working Capital Loan entity cluster"
+sidebarTitle: "WCL"
+description: "Persistent model for working capital loans, balances, disbursements, transactions, allocations, breaches and delinquency-range schedules in m_wc_*."
+---
+
+The Working Capital Loan (WCL) module is an alternative loan product family in its own Gradle module
+(`fineract-working-capital-loan`) and its own database namespace (`m_wc_*`). WCL replaces the classic
+amortisation schedule with a *period-payment-rate* model, supports merchant cash-advance style discount
+factors, and replaces installment-by-installment delinquency with two parallel schedules: a *breach
+schedule* (cumulative minimum-payment targets) and a *delinquency range schedule* (per-period required
+amounts).
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_client ||--o{ m_wc_loan : "client_id"
+    m_fund ||--o{ m_wc_loan : "fund_id"
+    m_wc_product ||--o{ m_wc_loan : "product_id"
+    m_wc_loan ||--o| m_wc_loan_balance : "wc_loan_id"
+    m_wc_loan ||--o{ m_wc_loan_disbursement_detail : "wc_loan_id"
+    m_wc_loan ||--o{ m_wc_loan_transaction : "wc_loan_id"
+    m_wc_loan_transaction ||--o| m_wc_loan_transaction_allocation : "wc_loan_transaction_id"
+    m_wc_loan ||--o{ m_wc_loan_breach_schedule : "wc_loan_id"
+    m_wc_loan ||--o{ m_wc_loan_delinquency_range_schedule : "wc_loan_id"
+    m_wc_breach ||--o{ m_wc_loan : "breach_id (via embedded details)"
+    m_delinquency_bucket ||--o{ m_wc_loan : "delinquency_bucket_classification_id"
+```
+
+## `WorkingCapitalLoan` — `m_wc_loan`
+
+- Source: `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloan/domain/WorkingCapitalLoan.java`
+- Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`
+- Optimistic locking via `@Version int version`
+- Unique constraints: `wc_loan_account_no_UNIQUE`, `wc_loan_externalid_UNIQUE`
+
+### Identity & references
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `account_no` | `accountNumber` | `VARCHAR(20)` | NO (unique) |
+| `external_id` | `externalId` | `VARCHAR` | YES (unique) |
+| `client_id` | `client` → `Client` | `BIGINT` | YES |
+| `fund_id` | `fund` → `Fund` | `BIGINT` | YES |
+| `product_id` | `loanProduct` → `WorkingCapitalLoanProduct` | `BIGINT` | NO |
+| `loan_status_id` | `loanStatus` | `INT` | NO (`LoanStatusConverter`) |
+| `last_closed_business_date` | `lastClosedBusinessDate` | `DATE` | YES |
+
+### Counters & dates
+
+| Column | Field |
+| --- | --- |
+| `loan_counter` | `loanCounter` |
+| `loan_product_counter` | `loanProductCounter` |
+| `submittedon_date` | `submittedOnDate` |
+| `rejectedon_date` / `rejectedon_userid` | `rejectedOnDate`, `rejectedBy` |
+| `approvedon_date` / `approvedon_userid` | `approvedOnDate`, `approvedBy` |
+| `closedon_date` / `closedon_userid` | `closedOnDate`, `closedBy` |
+| `expected_maturedon_date` | `expectedMaturityDate` |
+| `maturedon_date` | `maturedOnDate` |
+
+### Amounts
+
+| Column | Field |
+| --- | --- |
+| `principal_amount_proposed` | `proposedPrincipal` |
+| `approved_principal` | `approvedPrincipal` |
+
+### Embedded & collections
+
+| Mapping | Target | Cascade | Fetch |
+| --- | --- | --- | --- |
+| `@Embedded` | `WorkingCapitalLoanProductRelatedDetails` | — | — |
+| `@OneToOne(mappedBy="wcLoan", orphanRemoval=true)` | `WorkingCapitalLoanBalance` | ALL | default |
+| `@OneToMany(mappedBy="wcLoan", orphanRemoval=true)` | `List<WorkingCapitalLoanPaymentAllocationRule>` | ALL | LAZY |
+| `@OneToMany(mappedBy="wcLoan", orphanRemoval=true)` | `List<WorkingCapitalLoanDisbursementDetails>` | ALL | LAZY |
+| `@OneToMany(mappedBy="wcLoan", orphanRemoval=true)` `@OrderBy("transactionDate, createdDate, id")` | `List<WorkingCapitalLoanTransaction>` | ALL | LAZY |
+
+## `WorkingCapitalLoanProductRelatedDetails` — embedded
+
+- Source: `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloanproduct/domain/WorkingCapitalLoanProductRelatedDetails.java`
+- `@Embeddable`
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `currency_code` / `currency_digits` / `currency_multiplesof` | `currency` (`MonetaryCurrency`) | — | Embedded |
+| `principal_amount` | `principal` | `DECIMAL(19,6)` | |
+| `period_payment_rate` | `periodPaymentRate` | `DECIMAL(19,6)` | Required |
+| `repayment_every` | `repaymentEvery` | `INT` | |
+| `repayment_frequency_enum` | `repaymentFrequencyType` | `VARCHAR` | `WorkingCapitalLoanPeriodFrequencyType` (string-enum) |
+| `amortization_type` | `amortizationType` | `VARCHAR` | `WorkingCapitalAmortizationType` (string-enum) |
+| `npv_day_count` | `npvDayCount` | `INT` | |
+| `discount` | `discount` | `DECIMAL(19,6)` | |
+| `delinquency_bucket_classification_id` | `delinquencyBucket` → `DelinquencyBucket` | `BIGINT` | |
+| `breach_id` | `breach` → `WorkingCapitalBreach` | `BIGINT` | |
+| `delinquency_grace_days` | `delinquencyGraceDays` | `INT` | default 0 |
+| `delinquency_start_type` | `delinquencyStartType` | `VARCHAR` | `WorkingCapitalLoanDelinquencyStartType` |
+
+## `WorkingCapitalLoanBalance` — `m_wc_loan_balance`
+
+- Source: `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloan/domain/WorkingCapitalLoanBalance.java`
+- Unique constraint: `(wc_loan_id)` → `uq_m_wc_loan_balance_loan_id`
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `wc_loan_id` | `wcLoan` → `WorkingCapitalLoan` | `BIGINT` | NO (unique) |
+| `principal_outstanding` | `principalOutstanding` | `DECIMAL(19,6)` | NO |
+| `total_paid_principal` | `totalPaidPrincipal` | `DECIMAL(19,6)` | NO |
+| `total_payment` | `totalPayment` | `DECIMAL(19,6)` | NO |
+| `realized_income` | `realizedIncome` | `DECIMAL(19,6)` | NO |
+| `unrealized_income` | `unrealizedIncome` | `DECIMAL(19,6)` | NO |
+| `version` | `version` | `INT` | YES (`@Version`) |
+
+## `WorkingCapitalLoanDisbursementDetails` — `m_wc_loan_disbursement_detail`
+
+- Source: `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloan/domain/WorkingCapitalLoanDisbursementDetails.java`
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `wc_loan_id` | `wcLoan` → `WorkingCapitalLoan` | `BIGINT` | NO |
+| `expected_disburse_date` | `expectedDisburseDate` | `DATE` | YES |
+| `expected_amount` | `expectedAmount` | `DECIMAL(19,6)` | YES |
+| `expected_maturity_date` | `expectedMaturityDate` | `DATE` | YES |
+| `actual_disburse_date` | `actualDisburseDate` | `DATE` | YES |
+| `actual_amount` | `actualAmount` | `DECIMAL(19,6)` | YES |
+| `disbursedon_userid` | `disbursedBy` → `AppUser` | `BIGINT` | YES |
+
+## `WorkingCapitalLoanTransaction` — `m_wc_loan_transaction`
+
+- Source: `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloan/domain/WorkingCapitalLoanTransaction.java`
+- Unique constraint: `external_id` → `wc_loan_transaction_external_id_UNIQUE`
+- `@Version Integer version`
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `wc_loan_id` | `wcLoan` → `WorkingCapitalLoan` | `BIGINT` | NO |
+| `transaction_type_id` | `typeOf` | `INT` | NO |
+| `transaction_date` | `transactionDate` | `DATE` | NO |
+| `submitted_on_date` | `submittedOnDate` | `DATE` | NO |
+| `transaction_amount` | `transactionAmount` | `DECIMAL(19,6)` | NO |
+| `payment_detail_id` | `paymentDetail` → `PaymentDetail` | `BIGINT` | YES (cascade ALL, orphanRemoval) |
+| `classification_cv_id` | `classification` → `CodeValue` | `BIGINT` | YES |
+| `external_id` | `externalId` | `VARCHAR(100)` | YES (unique) |
+| `is_reversed` | `reversed` | `BOOLEAN` | NO |
+| `reversal_external_id` | `reversalExternalId` | `VARCHAR(100)` | YES (unique) |
+| `reversed_on_date` | `reversedOnDate` | `DATE` | YES |
+
+### Children
+
+| Mapping | Target |
+| --- | --- |
+| `@OneToOne(mappedBy="wcLoanTransaction")` | `WorkingCapitalLoanTransactionAllocation` |
+
+## `WorkingCapitalLoanTransactionAllocation` — `m_wc_loan_transaction_allocation`
+
+- Source: `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloan/domain/WorkingCapitalLoanTransactionAllocation.java`
+- Unique constraint: `(wc_loan_transaction_id)` → `uq_m_wc_loan_transaction_allocation_transaction_id`
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `wc_loan_transaction_id` | `wcLoanTransaction` → `WorkingCapitalLoanTransaction` | `BIGINT` | NO (unique) |
+| `principal_portion` | `principalPortion` | `DECIMAL(19,6)` | YES |
+| `fee_charges_portion` | `feeChargesPortion` | `DECIMAL(19,6)` | YES |
+| `penalty_charges_portion` | `penaltyChargesPortion` | `DECIMAL(19,6)` | YES |
+| `version` | `version` | `INT` | YES |
+
+## `WorkingCapitalBreach` — `m_wc_breach`
+
+- Source: `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloanbreach/domain/WorkingCapitalBreach.java`
+- Unique constraint: `(name)` → `uq_m_wc_breach_name`
+
+Defines a breach rule that the WCL product attaches to its embedded
+`WorkingCapitalLoanProductRelatedDetails.breach`.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR(100)` | NO (unique) | |
+| `breach_frequency` | `breachFrequency` | `INT` | YES | |
+| `breach_frequency_type` | `breachFrequencyType` | `VARCHAR` | YES | `WorkingCapitalLoanPeriodFrequencyType` |
+| `breach_amount_calculation_type` | `breachAmountCalculationType` | `VARCHAR` | YES | `WorkingCapitalBreachAmountCalculationType` |
+| `breach_amount` | `breachAmount` | `DECIMAL(19,6)` | YES | |
+
+## `WorkingCapitalLoanBreachSchedule` — `m_wc_loan_breach_schedule`
+
+- Source: `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloan/domain/WorkingCapitalLoanBreachSchedule.java`
+- Unique constraint: `(wc_loan_id, period_number)` → `uc_wc_breach_schedule_loan_period`
+
+Per-period cumulative minimum-payment target for the breach rule.
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `wc_loan_id` | `wcLoan` → `WorkingCapitalLoan` | `BIGINT` | NO |
+| `period_number` | `periodNumber` | `INT` | NO |
+| `from_date` | `fromDate` | `DATE` | NO |
+| `to_date` | `toDate` | `DATE` | NO |
+| `number_of_days` | `numberOfDays` | `INT` | YES |
+| `min_payment_amount` | `minPaymentAmount` | `DECIMAL(19,6)` | YES |
+| `paid_amount` | `paidAmount` | `DECIMAL(19,6)` | YES |
+| `outstanding_amount` | `outstandingAmount` | `DECIMAL(19,6)` | YES |
+| `near_breach` | `nearBreach` | `BOOLEAN` | YES |
+| `breach` | `breach` | `BOOLEAN` | YES |
+
+## `WorkingCapitalLoanDelinquencyRangeSchedule` — `m_wc_loan_delinquency_range_schedule`
+
+- Source: `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloan/domain/WorkingCapitalLoanDelinquencyRangeSchedule.java`
+- Unique constraint: `(wc_loan_id, period_number)` → `uc_wc_delinquency_range_schedule_loan_period`
+- `@Version`
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `wc_loan_id` | `wcLoan` → `WorkingCapitalLoan` | `BIGINT` | NO |
+| `period_number` | `periodNumber` | `INT` | NO |
+| `from_date` | `fromDate` | `DATE` | NO |
+| `to_date` | `toDate` | `DATE` | NO |
+| `expected_amount` | `expectedAmount` | `DECIMAL(19,6)` | YES |
+| `paid_amount` | `paidAmount` | `DECIMAL(19,6)` | YES |
+| `outstanding_amount` | `outstandingAmount` | `DECIMAL(19,6)` | YES |
+| `min_payment_criteria_met` | `minPaymentCriteriaMet` | `BOOLEAN` | YES |
+| `delinquent_days` | `delinquentDays` | `INT` | YES |
+| `delinquent_amount` | `delinquentAmount` | `DECIMAL(19,6)` | YES |
+| `version` | `version` | `INT` | YES |
+
+## Indexes and constraints
+
+| Table | Constraint | Columns |
+| --- | --- | --- |
+| `m_wc_loan` | `wc_loan_account_no_UNIQUE` | `account_no` |
+| `m_wc_loan` | `wc_loan_externalid_UNIQUE` | `external_id` |
+| `m_wc_loan_balance` | `uq_m_wc_loan_balance_loan_id` | `wc_loan_id` |
+| `m_wc_loan_transaction` | `wc_loan_transaction_external_id_UNIQUE` | `external_id` |
+| `m_wc_loan_transaction_allocation` | `uq_m_wc_loan_transaction_allocation_transaction_id` | `wc_loan_transaction_id` |
+| `m_wc_breach` | `uq_m_wc_breach_name` | `name` |
+| `m_wc_loan_breach_schedule` | `uc_wc_breach_schedule_loan_period` | `(wc_loan_id, period_number)` |
+| `m_wc_loan_delinquency_range_schedule` | `uc_wc_delinquency_range_schedule_loan_period` | `(wc_loan_id, period_number)` |
+
+## Cross-references
+
+- Account lock used by the COB pipeline: `WorkingCapitalLoanAccountLock` in
+  `fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/domain/`
+- Standard loan family (for comparison): [Loan entities](/models/loan-entities)
+- Domain narrative: [Working capital loans](/wcl/overview),
+  [WCL schedule and breach](/wcl/schedule-and-breach)
+- REST API: see `WorkingCapitalLoanApiResource` and friends under
+  `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloan/api/`

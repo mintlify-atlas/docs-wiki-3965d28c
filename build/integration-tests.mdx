@@ -1,0 +1,458 @@
+---
+title: "Integration Tests"
+sidebarTitle: "Integration Tests"
+description: "The integration-tests sub-project — Cargo + Tomcat 10 harness, ~292 IntegrationTest classes, common helpers, RestAssured-to-Feign migration, BACKEND_* environment overrides, and the cargo task graph."
+---
+
+[`integration-tests`](https://github.com/apache/fineract/tree/develop/integration-tests) is the layer-2 test suite of the [Fineract pyramid](/build/testing-strategy). It runs roughly **292 `*Test.java` classes** against a real `fineract-provider.war` deployed into an embedded Tomcat 10 instance, with the WAR communicating with MariaDB / MySQL / PostgreSQL exactly the way it does in production. RestAssured is the legacy HTTP client; a migration to Feign (`fineract-client-feign`) is in progress.
+
+This page walks the build, the Cargo orchestration, the common helpers, and a sampling of the IntegrationTest classes themselves.
+
+## What it tests
+
+* **REST API contracts** — the JAX-RS resources exposed under `/fineract-provider/api/v1/**`.
+* **Authentication and authorization** — basic-auth + tenant header on every request.
+* **End-to-end loan lifecycles** — application, approval, disbursal, repayment, write-off.
+* **Savings, accounts, accounting, batch API, COB, external events, audit, idempotency** — every major subsystem has a parallel `IntegrationTest` class.
+* **Actuator** — `/actuator/health`, `/actuator/info`, `/actuator/prometheus`.
+
+This is the layer that catches regressions in the wire format and in the assembled Spring context. The unit tests inside each module catch logic regressions; these tests catch *integration* regressions.
+
+## build.gradle walkthrough
+
+[`integration-tests/build.gradle`](https://github.com/apache/fineract/blob/develop/integration-tests/build.gradle) has three concerns: declare dependencies, configure Cargo, and orchestrate the test task graph.
+
+### Cargo configuration
+
+```groovy integration-tests/build.gradle
+apply plugin: 'com.bmuschko.cargo'
+
+configurations { tomcat }
+configurations { driver }
+
+dependencies {
+    driver 'com.mysql:mysql-connector-j'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testImplementation 'org.junit.jupiter:junit-jupiter-api'
+}
+
+cargo {
+    containerId "tomcat10x"
+    deployable {
+        file = file("$rootDir/fineract-war/build/libs/fineract-provider.war")
+        context = 'fineract-provider'
+    }
+    local {
+        logLevel = 'low'
+        outputFile = file("$buildDir/cargo/integration-tests-output.log")
+        installer {
+            installConfiguration = configurations.tomcat
+            downloadDir = file("$buildDir/download")
+            extractDir = file("$buildDir/tomcat-integration-tests")
+        }
+        startStopTimeout = 1200000  // 20 minutes
+        sharedClasspath = configurations.driver
+        // ...
+    }
+}
+```
+
+The `tomcat` configuration is satisfied by `org.apache.tomcat:tomcat:10.1.49@zip` (declared in `dependencies.gradle`); Cargo downloads and extracts it into `build/tomcat-integration-tests/` on first run. The `driver` configuration (`mysql-connector-j`) is added to Tomcat's `sharedClasspath` so the WAR can use either MariaDB's bundled driver or MySQL's at runtime.
+
+### Database flavor selection
+
+```groovy integration-tests/build.gradle
+if (project.hasProperty('dbType')) {
+    if ('postgresql'.equalsIgnoreCase(dbType)) {
+        jvmArgs += '-Dspring.datasource.hikari.driverClassName=org.postgresql.Driver ...'
+    } else if ('mysql'.equalsIgnoreCase(dbType)) {
+        jvmArgs += '-Dspring.datasource.hikari.driverClassName=com.mysql.cj.jdbc.Driver ...'
+    } else {
+        throw new GradleException('Provided dbType is not supported')
+    }
+} else {
+    jvmArgs += '-Dspring.datasource.hikari.driverClassName=org.mariadb.jdbc.Driver ...'
+}
+jvmArgs += ' -Dspring.profiles.active=test -Dfineract.events.external.enabled=true'
+```
+
+| Invocation | DB driver | Tenant DB URL |
+| --- | --- | --- |
+| `./gradlew :integration-tests:test` (default) | MariaDB | `jdbc:mariadb://localhost:3306/fineract_tenants` |
+| `... -PdbType=postgresql` | PostgreSQL | `jdbc:postgresql://localhost:5432/fineract_tenants` |
+| `... -PdbType=mysql` | MySQL | `jdbc:mysql://localhost:3306/fineract_tenants` |
+
+Either `mifos/mysql` (MariaDB / MySQL) or `root/postgres` (PostgreSQL) is used.
+
+### HTTPS and keystore
+
+```groovy integration-tests/build.gradle
+property 'cargo.tomcat.connector.keystoreFile', file("$rootDir/fineract-provider/src/main/resources/keystore.jks")
+property 'cargo.tomcat.connector.keystorePass', 'openmf'
+property 'cargo.tomcat.connector.keystoreType', 'JKS'
+property 'cargo.tomcat.httpSecure', true
+property 'cargo.tomcat.connector.sslProtocol', 'TLS'
+property 'cargo.tomcat.connector.clientAuth', false
+property 'cargo.protocol', 'https'
+property 'cargo.servlet.port', 8443
+```
+
+Tomcat is started with the same self-signed keystore the production image carries — `fineract-provider/src/main/resources/keystore.jks` (password `openmf`). The tests connect over `https://localhost:8443/fineract-provider/` and `Utils.initializeRESTAssured()` disables certificate validation.
+
+### Debug attach
+
+```groovy integration-tests/build.gradle
+if (project.hasProperty('localDebug')) {
+    jvmArgs += ' -agentlib:jdwp=transport=dt_socket,server=y,address=*:9000,suspend=n -Xmx2G -Duser.timezone=Asia/Kolkata '
+}
+```
+
+Run `./gradlew :integration-tests:test -PlocalDebug` to attach a debugger on port 9000.
+
+### waitForFineract
+
+A custom Groovy task polls the actuator with a timeout:
+
+```groovy integration-tests/build.gradle
+tasks.register('waitForFineract') {
+    doLast {
+        int timeoutSeconds = (project.findProperty('waitForFineractTimeoutSeconds') ?: '600') as int
+        // ... installs an all-trusting TrustManager ...
+        URL url = new URL("https://localhost:8443/fineract-provider/actuator/health")
+        while (waited < timeoutSeconds) {
+            try {
+                HttpURLConnection connection = (HttpURLConnection) url.openConnection()
+                if (connection.getResponseCode() == 200) {
+                    println "Fineract is up!"
+                    return
+                }
+            } catch (Exception ignored) { }
+            sleep(interval * 1000)
+            waited += interval
+        }
+        throw new GradleException("Fineract did not start within ${timeoutSeconds} seconds")
+    }
+}
+```
+
+Default timeout is 10 minutes — long enough for Liquibase migrations on the very first boot of a fresh database. Override with `-PwaitForFineractTimeoutSeconds=300`.
+
+### Task graph
+
+```groovy integration-tests/build.gradle
+cargoRunLocal.dependsOn ':fineract-war:war'
+cargoStartLocal.dependsOn ':fineract-war:war'
+
+tasks.named('test').configure {
+    if (!project.hasProperty('cargoDisabled')) {
+        dependsOn cargoStartLocal, waitForFineract
+        finalizedBy cargoStopLocal
+    }
+}
+
+if (!project.hasProperty('cargoDisabled')) {
+    cargoStartLocal.mustRunAfter testClasses
+    waitForFineract.mustRunAfter cargoStartLocal
+}
+```
+
+The lifecycle for `./gradlew :integration-tests:test`:
+
+1. Build `:fineract-war:war` → `fineract-provider.war`.
+2. Compile `integration-tests/src/test/java`.
+3. `cargoStartLocal` — download Tomcat if needed, deploy the WAR, start the container.
+4. `waitForFineract` — poll `actuator/health` until `200`.
+5. `test` — run all JUnit 5 classes.
+6. `cargoStopLocal` (always, via `finalizedBy`) — shutdown.
+
+<Tip>
+Pass `-PcargoDisabled` when you already have Fineract running locally (e.g. via `gradle bootRun` for fast debugging). The test task then expects you to manage the lifecycle yourself.
+</Tip>
+
+## dependencies.gradle
+
+The integration-tests classpath pulls together the entire runtime so test helpers can re-use domain DTOs and the generated client:
+
+```groovy integration-tests/dependencies.gradle
+tomcat 'org.apache.tomcat:tomcat:10.1.49@zip'
+
+def providerMainOutput = project(':fineract-provider')
+    .extensions.getByType(SourceSetContainer).named('main').get().output
+
+testImplementation( providerMainOutput,
+    project(path: ':fineract-core', configuration: 'runtimeElements'),
+    project(path: ':fineract-accounting', configuration: 'runtimeElements'),
+    project(path: ':fineract-investor', configuration: 'runtimeElements'),
+    project(path: ':fineract-charge', configuration: 'runtimeElements'),
+    project(path: ':fineract-rates', configuration: 'runtimeElements'),
+    project(path: ':fineract-tax', configuration: 'runtimeElements'),
+    project(path: ':fineract-loan', configuration: 'runtimeElements'),
+    project(path: ':fineract-savings', configuration: 'runtimeElements'),
+    project(path: ':fineract-provider', configuration: 'runtimeElements'),
+    project(path: ':fineract-avro-schemas', configuration: 'runtimeElements'),
+    project(path: ':fineract-progressive-loan', configuration: 'runtimeElements')
+)
+
+testImplementation project(path: ':fineract-client', configuration: 'runtimeElements')
+```
+
+The `fineract-client` dependency is the generated OpenAPI Retrofit client; tests construct typed request bodies (`PostLoansLoanIdRequest`, `PostLoansLoanIdTransactionsRequest`, …) instead of building JSON by hand.
+
+## Source layout
+
+```text
+integration-tests/src/test/java/org/apache/fineract/integrationtests/
+├── AccountingScenarioIntegrationTest.java     # ~292 IntegrationTest classes at this level
+├── ActuatorIntegrationTest.java
+├── AuthenticationIntegrationTest.java
+├── BatchApiTest.java
+├── ClientLoanIntegrationTest.java
+├── ConfigProperties.java                      # BACKEND_* env-var overrides
+├── ...
+├── accounting/                                # subsystem-grouped folders
+├── bulkimport/
+├── client/feign/                              # the in-progress Feign migration
+│   ├── FeignLoanTestBase.java
+│   ├── helpers/
+│   ├── modules/
+│   └── tests/
+├── cob/
+└── common/                                    # ~40 helpers shared across tests
+    ├── BatchHelper.java
+    ├── ClientHelper.java
+    ├── LoanTransactionHelper.java
+    ├── Utils.java
+    ├── loans/LoanTestLifecycleExtension.java
+    ├── ...
+```
+
+### ConfigProperties.Backend — environment overrides
+
+[`ConfigProperties`](https://github.com/apache/fineract/blob/develop/integration-tests/src/test/java/org/apache/fineract/integrationtests/ConfigProperties.java) reads six environment variables with defaults:
+
+| Env var | Default | Used by |
+| --- | --- | --- |
+| `BACKEND_PROTOCOL` | `https` | URL construction in `Utils` |
+| `BACKEND_HOST` | `localhost` | URL construction |
+| `BACKEND_PORT` | `8443` | URL construction |
+| `BACKEND_USERNAME` | `mifos` | Basic-auth header |
+| `BACKEND_PASSWORD` | `password` | Basic-auth header |
+| `BACKEND_TENANT` | `default` | `Fineract-Platform-TenantId` header |
+
+Override any of these and the same test classes can run against a remote Fineract instance — see [`integration-tests/README.md`](https://github.com/apache/fineract/blob/develop/integration-tests/README.md):
+
+```text integration-tests/README.md
+# Run integration tests
+## Prerequisites
+- A running Fineract instance is required
+## Default configuration
+- BACKEND_PROTOCOL=https
+- BACKEND_HOST=localhost
+- BACKEND_PORT=8443
+- BACKEND_USERNAME=mifos
+- BACKEND_PASSWORD=password
+- BACKEND_TENANT=default
+```
+
+### Common helpers
+
+The [`common/`](https://github.com/apache/fineract/tree/develop/integration-tests/src/test/java/org/apache/fineract/integrationtests/common) package contains the shared infrastructure every test uses. Highlights:
+
+| Helper | Purpose |
+| --- | --- |
+| `Utils.java` | RestAssured initialization, JSON parsing, random-name generation, date helpers — the swiss-army knife |
+| `FineractClientHelper.java` | Lazy singleton over the generated `fineract-client` Retrofit client |
+| `FineractFeignClientHelper.java` | Lazy singleton over the new `fineract-client-feign` client |
+| `ClientHelper.java` | CRUD on `/clients`, activation, closure |
+| `OfficeHelper.java` | CRUD on `/offices`, staff |
+| `LoanTransactionHelper.java` | Loan products, applications, approvals, disbursals, repayments |
+| `LoanProductTestBuilder.java` | Fluent builder for loan-product JSON |
+| `LoanApplicationTestBuilder.java` | Fluent builder for loan application JSON |
+| `LoanTestLifecycleExtension.java` | JUnit 5 `@ExtendWith` that closes out open loans after each test |
+| `BatchHelper.java` | Batch API request packaging |
+| `BusinessDateHelper.java` | Override `COB Business Date` for time-travel tests |
+| `BusinessStepConfigurationHelper.java` | Toggle COB business steps on/off |
+| `IdempotencyHelper.java` | Generate idempotency keys for retry tests |
+| `GlobalConfigurationHelper.java` | Toggle `c_configuration` rows |
+| `NotificationHelper.java` | Read user notifications |
+| `HookHelper.java` | Create / verify webhook subscriptions |
+| `ExternalEventConfigurationHelper.java` | Toggle external events per subsystem |
+| `CalendarHelper.java`, `HolidayHelper.java` | Recurrence and holiday setup |
+| `GroupHelper.java`, `CenterHelper.java`, `StaffHelper.java` | Group lending hierarchy |
+| `FixedDepositHelper`, `RecurringDepositHelper`, `SavingsAccountHelper` | Savings products |
+| `AuditHelper.java` | Verify `m_portfolio_command_source` audit trail rows |
+| `PaymentTypeHelper.java`, `CollateralManagementHelper.java`, … | One per minor subsystem |
+
+`Utils.initializeRESTAssured()` is the bootstrap call inside every `@BeforeEach`:
+
+```java integration-tests/.../AuthenticationIntegrationTest.java
+@BeforeEach
+public void setup() {
+    Utils.initializeRESTAssured();
+    setupAuthenticatedRequestSpec();
+    // ...
+}
+```
+
+It sets the base URI (`https://localhost:8443/fineract-provider`), trusts all SSL certificates, and registers a JSON serialization filter.
+
+### LoanTestLifecycleExtension
+
+`integration-tests/src/test/java/org/apache/fineract/integrationtests/common/loans/LoanTestLifecycleExtension.java` implements both `BeforeEachCallback` and `AfterEachCallback`. Its `afterEach` method closes any open loan accounts the test created so the next test starts from a clean slate:
+
+```java integration-tests/.../LoanTestLifecycleExtension.java
+public class LoanTestLifecycleExtension implements AfterEachCallback, BeforeEachCallback {
+
+    private LoanTransactionHelper loanTransactionHelper;
+    public static final String DATE_FORMAT = "dd MMMM yyyy";
+    // ...
+
+    @Override
+    public void afterEach(ExtensionContext context) {
+        closeOpenLoans();
+    }
+}
+```
+
+Loan tests opt in with `@ExtendWith(LoanTestLifecycleExtension.class)` (visible at the top of `AuthenticationIntegrationTest`, `BaseLoanIntegrationTest`, and many more).
+
+## A typical test
+
+`ActuatorIntegrationTest` shows the minimum pattern — initialize RestAssured, hit an endpoint, assert:
+
+```java integration-tests/.../ActuatorIntegrationTest.java
+@Slf4j
+public class ActuatorIntegrationTest {
+
+    private static final String INFO_URL = "/fineract-provider/actuator/info";
+
+    @BeforeEach
+    public void setup() {
+        Utils.initializeRESTAssured();
+    }
+
+    @Test
+    public void testActuatorGitBuildInfo() {
+        log.info(INFO_URL);
+        Response response = RestAssured.given()
+            .headers("Content-Type", ContentType.JSON, "Accept", ContentType.JSON)
+            .when().get(INFO_URL)
+            .then().contentType(ContentType.JSON).extract().response();
+
+        Map<String, String> gitBuildInfo = response.jsonPath().getMap("git");
+        // ... assertions on commit / branch
+    }
+}
+```
+
+A loan-lifecycle test is dramatically heavier — it builds a loan product via `LoanProductTestBuilder`, creates a client, submits an application, approves, disburses, makes repayments — but the entry point is the same: `Utils.initializeRESTAssured()`, then RestAssured.
+
+## The Feign migration
+
+[`integration-tests/src/test/java/org/apache/fineract/integrationtests/client/feign/`](https://github.com/apache/fineract/tree/develop/integration-tests/src/test/java/org/apache/fineract/integrationtests/client/feign) is the in-progress migration to the Feign-based [`fineract-client-feign`](https://github.com/apache/fineract/tree/develop/fineract-client-feign) module. The README points at a `TEST_MIGRATION_GUIDE.md` describing the pattern:
+
+```text integration-tests/README.md
+## Migration to fineract-client-feign
+We are currently migrating integration tests from RestAssured to the Feign-based Fineract
+client. For detailed instructions and patterns, see the Test Migration Guide.
+```
+
+Files under `client/feign/`:
+
+* `FeignLoanTestBase.java` — base class with Feign client setup.
+* `helpers/` — typed-API wrappers analogous to `LoanTransactionHelper`.
+* `modules/` — module-specific helpers.
+* `tests/` — actual test classes already migrated to Feign.
+
+New tests should follow the Feign pattern; existing RestAssured tests are migrated opportunistically.
+
+## Sample of IntegrationTest classes
+
+The 292 classes cover essentially every domain. A non-exhaustive map:
+
+| Domain | Representative class |
+| --- | --- |
+| Authentication | `AuthenticationIntegrationTest` |
+| Actuator / health | `ActuatorIntegrationTest`, `ApiDocsTest` |
+| Audit trail | `AuditIntegrationTest`, `ClientAuditingIntegrationTest` |
+| Batch API | `BatchApiTest`, `BatchRequestsIntegrationTest`, `BatchLoanIntegrationTest` |
+| Loans (cumulative) | `ClientLoanIntegrationTest`, `BaseLoanIntegrationTest`, `GroupLoanIntegrationTest`, `FixedLengthLoanProductIntegrationTest` |
+| Loan disbursements | `DisbursalAndRepaymentScheduleTest`, `ClientLoanMultipleDisbursementsIntegrationTest` |
+| Loan charges | `ChargesTest`, `ClientLoanChargeExternalIntegrationTest`, `AdvancedPaymentAllocationWaiveLoanCharges` |
+| Loan delinquency | `DelinquencyBucketsIntegrationTest`, `DelinquencyActionIntegrationTests`, `DelinquencyAndChargebackIntegrationTest` |
+| Loan accruals | `AccrualsOnLoanClosureTest`, `DaysInYearCustomStrategyTest` |
+| Savings | `ClientSavingsIntegrationTest`, `GroupSavingsIntegrationTest`, `FlexibleSavingsInterestPostingIntegrationTest` |
+| Fixed / recurring deposit | `FixedDepositTest` |
+| Accounting | `AccountingScenarioIntegrationTest`, `FinancialActivityAccountsTest` |
+| External events | `ExternalBusinessEventTest`, `ExternalEventConfigurationIntegrationTest`, `CustomSnapshotEventIntegrationTest` |
+| Configuration | `BusinessConfigurationApiTest`, `ConfigPropertyManagementIntegrationTest`, `GlobalConfigurationTest` |
+| Account number rules | `AccountNumberPreferencesTest` |
+| Concurrency | `ConcurrencyIntegrationTest` |
+| Credit bureau | `CreditBureauTest`, `CreditBureauConfigurationTest`, `CreditBureauConfigurationValidationTest` |
+| Date / business date | `BusinessDate*`, `DateValidationTest` |
+| External services / S3 / SMS | `ExternalServicesConfigurationTest` |
+| Investor / external asset owner | (under `accounting/` and standalone files) |
+| Bulk import | files under `bulkimport/` |
+| COB | files under `cob/` plus `BlockTransactionsOnClosedOverpaidLoansTest` |
+| Floating rates | `FloatingRateInterestRecalculationTest` |
+
+## Workflows
+
+<CardGroup cols={2}>
+<Card title="Default run">
+```bash
+./gradlew :integration-tests:test
+```
+MariaDB, Tomcat 10, all 292 classes.
+</Card>
+
+<Card title="PostgreSQL">
+```bash
+./gradlew :integration-tests:test -PdbType=postgresql
+```
+Same suite against PostgreSQL on `localhost:5432`.
+</Card>
+
+<Card title="Against running instance">
+```bash
+./gradlew :fineract-provider:bootRun &
+./gradlew :integration-tests:test -PcargoDisabled
+```
+Skip Cargo and reuse a `bootRun` instance for fast iteration.
+</Card>
+
+<Card title="One class only">
+```bash
+./gradlew :integration-tests:test -PcargoDisabled \
+  --tests "org.apache.fineract.integrationtests.AuthenticationIntegrationTest"
+```
+JUnit 5 `--tests` filter, no full suite, no Cargo restart.
+</Card>
+
+<Card title="Debug attach">
+```bash
+./gradlew :integration-tests:test -PlocalDebug
+```
+Tomcat listens for JDWP on `localhost:9000`.
+</Card>
+
+<Card title="Remote target">
+```bash
+BACKEND_HOST=fineract.example.com \
+BACKEND_PORT=443 \
+BACKEND_USERNAME=alice \
+BACKEND_PASSWORD=... \
+./gradlew :integration-tests:test -PcargoDisabled
+```
+Same Java code, different target.
+</Card>
+</CardGroup>
+
+## Where to next
+
+* [Testing Strategy](/build/testing-strategy) — where this layer sits in the pyramid.
+* [E2E Tests](/build/e2e-tests) — the next layer up, Cucumber-driven.
+* [2FA & OAuth2 Tests](/build/twofactor-and-oauth2-tests) — sister suites with security flags flipped.
+* [Gradle Build](/build/gradle-build) — `:fineract-war` and the Cargo plugin classpath registration.
+* [Request Lifecycle](/flows/request-lifecycle) — what these tests ultimately drive.
+* [Multi-tenancy](/core/multi-tenancy) — why the tests always send `Fineract-Platform-TenantId`.

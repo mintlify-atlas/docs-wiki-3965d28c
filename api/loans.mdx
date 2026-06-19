@@ -1,0 +1,330 @@
+---
+title: "Loans — Loan accounts, state transitions, and bulk actions"
+sidebarTitle: "Loans"
+description: "Apache Fineract /v1/loans endpoints — create, modify, approve, disburse, reject, withdraw, assign officer, recover guarantees, and read templates."
+---
+
+The `/v1/loans` resource is the front door for every loan account in Fineract. It exposes
+loan-application CRUD, the rich `?command=` verb set that drives the loan state machine
+(approve, disburse, reject, withdraw, assign officer, recover guarantees…), GLIM bulk
+operations, delinquency-action history, approved-amount and available-disbursement
+adjustments, and Excel template upload/download for bulk loan application or repayment
+ingestion.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Officer
+    participant API as LoansApiResource
+    participant CmdSvc as PortfolioCommandSourceWritePlatformService
+    participant Domain as Loan
+    Officer->>API: POST /v1/loans { clientId, productId, principal, ... }
+    API->>CmdSvc: createLoanApplication CommandWrapper
+    CmdSvc->>Domain: submitLoanApplication()
+    Domain-->>API: CommandProcessingResult { loanId, resourceId }
+    Officer->>API: POST /v1/loans/{loanId}?command=approve
+    API->>CmdSvc: approveLoanApplication
+    CmdSvc->>Domain: approve(approvedOnDate, approvedLoanAmount)
+    Domain-->>Officer: 200 OK { changes: { status: Approved } }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/loanaccount/api/LoansApiResource.java` | fineract-provider |
+| `fineract-provider/.../portfolio/loanaccount/api/LoansApiResourceSwagger.java` | fineract-provider |
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.LoansApiResource` — annotated
+`@Path("/v1/loans")` and `@Tag(name = "Loans")`. All endpoints sit under the
+`/fineract-provider/api` deployment prefix.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/loans/template` | `retrieveAllTemplate` | `READ_LOAN` | Dropdown data for new loan UI |
+| GET | `/v1/loans/{loanId}/template` | `retrieveApprovalTemplate` | `READ_LOAN` | `?templateType=approval/disbursement/close/foreclosure` |
+| GET | `/v1/loans` | `retrieveAll` | `READ_LOAN` | Paged; `?sqlSearch=&officeId=&externalId=&accountNo=&status=` |
+| GET | `/v1/loans/{loanId}` | `retrieveLoan` | `READ_LOAN` | `?associations=all,repaymentSchedule,transactions,charges,...` |
+| POST | `/v1/loans` | `calculateLoanScheduleOrSubmitLoanApplication` | `CREATE_LOAN` | `?command=calculateLoanSchedule` previews; no command = submit |
+| PUT | `/v1/loans/{loanId}` | `modifyLoanApplication` | `UPDATE_LOAN` | `?command=markAsFraud` flips fraud flag; default = update fields |
+| DELETE | `/v1/loans/{loanId}` | `deleteLoanApplication` | `DELETE_LOAN` | Only when status = "Submitted and awaiting approval" |
+| POST | `/v1/loans/{loanId}` | `stateTransitions` | per command | Loan state machine — see [command verbs](#command-verbs) |
+| GET | `/v1/loans/downloadtemplate` | XLSX template | `READ_LOAN` | `?officeId=&staffId=&dateFormat=` |
+| POST | `/v1/loans/uploadtemplate` | Bulk apply | `CREATE_LOAN` | Multipart upload; returns `importDocumentId` |
+| GET | `/v1/loans/repayments/downloadtemplate` | XLSX template | `READ_LOAN` | |
+| POST | `/v1/loans/repayments/uploadtemplate` | Bulk repay | `CREATE_LOAN` | Multipart upload |
+| GET | `/v1/loans/glimAccount/{glimId}` | `getGlimRepaymentTemplate` | `READ_LOAN` | GLIM group repayment template |
+| POST | `/v1/loans/glimAccount/{glimId}` | `glimStateTransitions` | per command | GLIM verbs: `approve`, `undoapproval`, `reject`, `disburse`, `undodisbursal`, `glimrepayment` |
+| GET | `/v1/loans/{loanId}/delinquencytags` | `getDelinquencyTagHistory` | `READ_LOAN` | |
+| GET | `/v1/loans/{loanId}/delinquency-actions` | `getLoanDelinquencyActions` | `READ_LOAN` | |
+| POST | `/v1/loans/{loanId}/delinquency-actions` | `createLoanDelinquencyAction` | `CREATE_DELINQUENCY_ACTION` | Pause / resume delinquency calculation |
+| PUT | `/v1/loans/{loanId}/approved-amount` | `modifyApprovedAmount` | `UPDATE_LOAN` | |
+| GET | `/v1/loans/{loanId}/approved-amount` | `getApprovedAmount` | `READ_LOAN` | History of approved-amount changes |
+| PUT | `/v1/loans/{loanId}/available-disbursement-amount` | `modifyAvailableDisbursementAmount` | `UPDATE_LOAN` | |
+| GET / PUT / DELETE / POST | `/v1/loans/external-id/{loanExternalId}/...` | by external id | per operation | Same surface mirrored over UUID/external IDs |
+
+## Create a loan application
+
+`POST /v1/loans` (with no `command` query param) creates a new loan application.
+
+Request body (`LoansApiResourceSwagger.PostLoansRequest`):
+
+```json
+{
+  "clientId": 1,
+  "productId": 1,
+  "principal": 1000.00,
+  "loanTermFrequency": 12,
+  "loanTermFrequencyType": 2,
+  "numberOfRepayments": 12,
+  "repaymentEvery": 1,
+  "repaymentFrequencyType": 2,
+  "interestRatePerPeriod": 2,
+  "interestRateFrequencyType": 3,
+  "amortizationType": 1,
+  "interestType": 0,
+  "interestCalculationPeriodType": 1,
+  "transactionProcessingStrategyCode": "mifos-standard-strategy",
+  "expectedDisbursementDate": "20 September 2011",
+  "submittedOnDate": "20 September 2011",
+  "loanType": "individual",
+  "locale": "en_GB",
+  "dateFormat": "dd MMMM yyyy",
+  "externalId": "786444UUUYYH7"
+}
+```
+
+Mandatory fields (from the Swagger description on the resource):
+`clientId, productId, principal, loanTermFrequency, loanTermFrequencyType, loanType,
+numberOfRepayments, repaymentEvery, repaymentFrequencyType, interestRatePerPeriod,
+amortizationType, interestType, interestCalculationPeriodType,
+transactionProcessingStrategyCode, expectedDisbursementDate, submittedOnDate`.
+
+Optional bundles include `disbursementData[]` (tranches), `charges[]`, `datatables[]`,
+`originators[]`, plus all the recalculation, down-payment, EMI-fixed and capitalised-income
+toggles. The full list is enumerated in
+[`LoansApiResourceSwagger.PostLoansRequest`](https://github.com/apache/fineract/blob/develop/fineract-provider/src/main/java/org/apache/fineract/portfolio/loanaccount/api/LoansApiResourceSwagger.java).
+
+Response (`PostLoansResponse`):
+
+```json
+{
+  "officeId": 2,
+  "clientId": 1,
+  "loanId": 1,
+  "resourceId": 1,
+  "resourceExternalId": "95174ff9-1a75-4d72-a413-6f9b1cb988b7"
+}
+```
+
+When `?command=calculateLoanSchedule` is supplied the resource calls
+`LoanScheduleCalculationPlatformService.calculateLoanSchedule(...)` and serialises the
+returned `LoanScheduleModel` directly — no command is logged.
+
+## Read a loan
+
+```
+GET /v1/loans/{loanId}?associations=all
+```
+
+Returns `GetLoansLoanIdResponse` containing status, timeline, summary, repayment schedule,
+transactions, charges, collateral, delinquency snapshot, and (when requested) every
+related entity. The `?associations` query parameter accepts a comma-separated list of:
+`repaymentSchedule`, `transactions`, `charges`, `collateral`, `meeting`, `guarantors`,
+`linkedAccount`, `multiDisburseDetails`, `notes`, `originalSchedule`, `feeChargesPaidByCharges`,
+`delinquencyPausePeriods` — and `all` for everything.
+
+The external-id variant is `GET /v1/loans/external-id/{loanExternalId}`.
+
+## Modify or delete
+
+```
+PUT /v1/loans/{loanId}
+```
+
+Body is `PutLoansLoanIdRequest` — the same shape as the POST request but every field is
+optional. Loans can only be modified while in "Submitted and pending approval"; once
+approved, schedule-affecting fields must be changed through a reschedule request.
+
+`?command=markAsFraud` switches the boolean fraud flag (the only modify-time verb).
+
+```
+DELETE /v1/loans/{loanId}
+```
+
+Deletes a loan still in "Submitted and pending approval" status. Returns
+`DeleteLoansLoanIdResponse` — `{ "officeId", "clientId", "resourceId" }`.
+
+## State transitions
+
+```
+POST /v1/loans/{loanId}?command=<verb>
+```
+
+Request body is `PostLoansLoanIdRequest`. Example — approve:
+
+```json
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "approvedOnDate": "28 June 2022",
+  "approvedLoanAmount": 1000,
+  "expectedDisbursementDate": "28 June 2022",
+  "note": "Loan approval note"
+}
+```
+
+Disburse:
+
+```json
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "actualDisbursementDate": "28 June 2022",
+  "transactionAmount": 5000.33,
+  "paymentTypeId": 3,
+  "fixedEmiAmount": 500.00,
+  "externalId": "3e7791ce-aa10-11ec-b909-0242ac120002",
+  "note": "Description of disbursement details."
+}
+```
+
+Reject:
+
+```json
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "rejectedOnDate": "28 June 2022",
+  "note": "Affordability check failed"
+}
+```
+
+Assign loan officer:
+
+```json
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "toLoanOfficerId": 2,
+  "assignmentDate": "02 September 2014"
+}
+```
+
+Response (`PostLoansLoanIdResponse`):
+
+```json
+{
+  "officeId": 2,
+  "clientId": 6,
+  "loanId": 3,
+  "resourceId": 3,
+  "resourceExternalId": "95174ff9-1a75-4d72-a413-6f9b1cb988b7",
+  "changes": {
+    "locale": "en",
+    "dateFormat": "dd MMMM yyyy",
+    "approvedOnDate": "28 June 2022",
+    "note": "Loan approval note",
+    "status": {
+      "id": 300,
+      "code": "loanStatusType.approved",
+      "value": "Approved",
+      "pendingApproval": false,
+      "waitingForDisbursal": false,
+      "active": true
+    }
+  }
+}
+```
+
+### Command verbs
+
+The full set of verbs accepted by `POST /v1/loans/{loanId}?command=…` is enumerated in
+`LoansApiResource.stateTransitions`:
+
+| `command` value | CommandWrapperBuilder method | Required body fields |
+| --- | --- | --- |
+| `approve` | `approveLoanApplication` | `approvedOnDate` (+ optional `approvedLoanAmount`, `expectedDisbursementDate`, `note`) |
+| `undoapproval` | `undoLoanApplicationApproval` | `note` |
+| `reject` | `rejectLoanApplication` | `rejectedOnDate`, `note` |
+| `withdrawnByApplicant` | `withdrawLoanApplication` | `withdrawnOnDate`, `note` |
+| `disburse` | `disburseLoanApplication` | `actualDisbursementDate`, optional `transactionAmount`, `fixedEmiAmount`, `paymentTypeId`, `externalId` |
+| `disburseToSavings` | `disburseLoanToSavingsApplication` | `actualDisbursementDate`, optional `transactionAmount` |
+| `disburseWithoutAutoDownPayment` | `disburseWithoutAutoDownPayment` | as `disburse` |
+| `undodisbursal` | `undoLoanApplicationDisbursal` | `note` |
+| `undolastdisbursal` | `undoLastDisbursalLoanApplication` | `note` |
+| `assignloanofficer` | `assignLoanOfficer` | `toLoanOfficerId`, `assignmentDate` |
+| `unassignloanofficer` | `unassignLoanOfficer` | `unassignedDate` |
+| `recoverGuarantees` | `recoverFromGuarantor` | — (call only) |
+| `assigndelinquency` | `assignDelinquency` | — (drives the bucket re-calc) |
+| `contractTermination` | `applyContractTermination` | uses transaction body |
+| `undoContractTermination` | `undoContractTermination` | — |
+| `markAsFraud` (PUT) | `markAsFraud` | `fraud` boolean |
+
+Charged-off, write-off, fore-closure, and other transaction-creating verbs are exposed
+on `/v1/loans/{loanId}/transactions` — see [/api/loan-transactions](/api/loan-transactions).
+GLIM verbs are a separate set (`approve`, `undoapproval`, `reject`, `disburse`,
+`undodisbursal`, `glimrepayment`) under `/v1/loans/glimAccount/{glimId}`.
+
+## Delinquency actions
+
+```
+POST /v1/loans/{loanId}/delinquency-actions
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "action": "PAUSE",
+  "startDate": "01 January 2024",
+  "endDate": "31 January 2024"
+}
+```
+
+`action` must be `PAUSE` or `RESUME`. The history is exposed via the matching `GET`.
+
+## Approved amount and available disbursement
+
+`PUT /v1/loans/{loanId}/approved-amount` accepts `PutLoansApprovedAmountRequest`:
+
+```json
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "approvedLoanAmount": 1500.00,
+  "approvedOnDate": "28 June 2022"
+}
+```
+
+`PUT /v1/loans/{loanId}/available-disbursement-amount` accepts
+`PutLoansAvailableDisbursementAmountRequest` and sets the upper bound for disbursement
+when over-applied amounts are permitted by the product.
+
+## Bulk loan / repayment upload
+
+`POST /v1/loans/uploadtemplate` and `POST /v1/loans/repayments/uploadtemplate` are
+multipart endpoints. The matching `…/downloadtemplate` endpoints return a `.xlsx`
+template that customer-staff can fill in and upload. Both endpoints persist the upload
+into the `BulkImport` job framework and return an `importDocumentId`.
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 400 | `validation.msg.loan.…` | Missing or invalid request field |
+| 403 | `error.msg.permission.denied` | Calling user lacks the listed permission |
+| 404 | `error.msg.loan.id.invalid` | `loanId` not found |
+| 404 | `error.msg.loan.external.id.invalid` | external id resolve failed |
+| 409 | `error.msg.loan.cannot.be.deleted.in.this.status` | Delete attempted past pending-approval |
+| 409 | `error.msg.loan.disbursal.cannot.be.a.future.date` | Date validation guards |
+
+## See also
+
+- Subsystem overview: [/loans/overview](/loans/overview)
+- State machine: [/loans/loan-lifecycle-and-state-machine](/loans/loan-lifecycle-and-state-machine)
+- Domain model: [/loans/loan-domain-model](/loans/loan-domain-model)
+- API surface index: [/loans/loan-api](/loans/loan-api)
+- Disbursal & repayment flows:
+  [/flows/loan-disbursal-flow](/flows/loan-disbursal-flow) ·
+  [/flows/loan-repayment-flow](/flows/loan-repayment-flow)
+- Data dictionary: [/models/loan-entities](/models/loan-entities)

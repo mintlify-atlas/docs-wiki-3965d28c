@@ -1,0 +1,109 @@
+---
+title: "FloatingRate & FloatingRatePeriod"
+sidebarTitle: "Floating Rates"
+description: "Persistent model for variable-rate lending: m_floating_rates names a curve (optionally the base lending rate) and m_floating_rates_periods stores its dated breakpoints. Loan products and progressive loans both read from this curve."
+---
+
+A **floating rate** in Fineract is a named curve made of dated breakpoints. A loan product can
+either reference the curve directly (any of `m_floating_rates`) or compose it on top of the
+*base lending rate* — the single curve flagged `is_base_lending_rate = true`. The model is two
+tables; everything else (interest recalculation, schedule regeneration) reads from this curve.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_floating_rates ||--o{ m_floating_rates_periods : "floating_rates_id"
+    m_product_loan_floating_rates }o--|| m_floating_rates : "floating_rates_id"
+    m_loan }o--o| m_floating_rates : "via product"
+```
+
+Both entities live in `fineract-rates` under
+`org.apache.fineract.portfolio.floatingrates.domain` and extend
+`AbstractAuditableWithUTCDateTimeCustom<Long>` — they carry standard created/last-modified audit
+columns.
+
+## `FloatingRate` — `m_floating_rates`
+
+- Source: `fineract-rates/src/main/java/org/apache/fineract/portfolio/floatingrates/domain/FloatingRate.java`
+- Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`
+- Unique constraint `unq_name` on `(name)`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR(200)` | NO | Unique |
+| `is_base_lending_rate` | `isBaseLendingRate` | `BOOLEAN` | NO | Exactly one row in the tenant is allowed to be true |
+| `is_active` | `isActive` | `BOOLEAN` | NO | Inactive curves are hidden from product selection |
+
+### Collections
+
+| Mapping | Target | Cascade |
+| --- | --- | --- |
+| `@OneToMany(mappedBy="floatingRate", orphanRemoval=true, fetch=EAGER, OrderBy=fromDate,id)` | `List<FloatingRatePeriod>` | `ALL` |
+
+The periods are eagerly fetched, ordered by `fromDate` ascending — so iterating the list yields
+the curve in chronological order.
+
+### Behaviour
+
+`FloatingRate.createNew(JsonCommand)` parses the request body (with an optional `ratePeriods` array)
+and constructs the curve. `update(JsonCommand)` re-applies the same parser, **appending** new
+periods rather than rewriting existing ones (because they may already have been baked into a
+loan schedule). The deprecated `created_date` and `lastmodified_date` columns remain in the
+schema but are no longer written — see the `Deprecated` comment in the source.
+
+### `FloatingRateDTO` projection
+
+When the schedule generator (or progressive loan) needs an interest rate, it asks for a
+`FloatingRateDTO`, which calls `FloatingRatePeriod.toData(...)` against each period and resolves
+the base lending rate add-on if `isDifferentialToBaseLendingRate == true`.
+
+## `FloatingRatePeriod` — `m_floating_rates_periods`
+
+- Source: `fineract-rates/src/main/java/org/apache/fineract/portfolio/floatingrates/domain/FloatingRatePeriod.java`
+- Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `floating_rates_id` | `floatingRate` → `FloatingRate` | `BIGINT` | NO | Parent curve |
+| `from_date` | `fromDate` | `DATE` | NO | Inclusive — the rate is effective from this date until the next period's `fromDate` |
+| `interest_rate` | `interestRate` | `DECIMAL(19,6)` | NO | The rate itself **or** the differential if `is_differential_to_base_lending_rate` |
+| `is_differential_to_base_lending_rate` | `isDifferentialToBaseLendingRate` | `BOOLEAN` | NO | If true, the effective rate at `fromDate` is `base_rate(fromDate) + interest_rate` |
+| `is_active` | `isActive` | `BOOLEAN` | NO | Soft-disable a single breakpoint |
+
+The `from_date,id` ordering on the parent's collection means the most recent period is the last
+one in the list; the schedule generator walks back from there to find the applicable rate for a
+given installment date.
+
+`toData(FloatingRateDTO)` is the resolver: it adds the `interestRateDiff` carried on the DTO (used
+for per-loan spreads) and, when `isDifferentialToBaseLendingRate`, adds the base lending rate at
+this period's `fromDate`. The result is the effective absolute rate the schedule generator uses.
+
+### Why differential periods exist
+
+A non-base curve like *PrimeFloating* can be modelled as **just** a differential over the base
+lending rate: periods carry the spread (e.g. `+0.5`, `+0.75`), and the actual rate is computed
+at lookup time. This lets a single update to the base lending rate cascade across every
+differential curve, which in turn cascades into every active loan that uses interest
+recalculation.
+
+## How a rate flows into a loan
+
+1. Admin creates / updates a `FloatingRate` curve via [Floating Rates API](/api/floating-rates).
+2. A loan product references the curve through `m_product_loan_floating_rates`, optionally with a
+   spread and min/max rate caps.
+3. On loan creation, the spread is captured on the loan; the curve itself is **not** copied —
+   the loan keeps a foreign key.
+4. Each schedule (re)generation calls `FloatingRate.fetchInterestRates(FloatingRateDTO)`, which
+   walks `floatingRatePeriods` and resolves `interestRate` (plus optional base + spread) per
+   period.
+5. Updates to the curve trigger interest-recalculation jobs against affected loans — the
+   [progressive loan](/models/progressive-loan-entities) variant in particular relies on these
+   rate breakpoints to regenerate the amortization schedule on demand.
+
+## Related pages
+
+- [Floating rates overview](/rates/floating-rates)
+- [Loan products](/models/loan-product-entities) — references `m_floating_rates` through `m_product_loan_floating_rates`
+- [Progressive loan](/models/progressive-loan-entities) — consumes the curve for amortization regeneration
+- [Floating Rates API](/api/floating-rates)

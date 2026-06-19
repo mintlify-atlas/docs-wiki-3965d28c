@@ -1,0 +1,347 @@
+---
+title: "PPI Likelihoods and Poverty Lines"
+sidebarTitle: "Likelihood & poverty line"
+description: "How Fineract's PPI (Progress out of Poverty Index) tables — ppi_likelihoods, ppi_likelihoods_ppi, ppi_scores, ppi_poverty_line — translate a raw PPI survey score into a household-level poverty-line likelihood."
+---
+
+The **Progress out of Poverty Index (PPI)** is a country-specific scorecard that takes ~10
+yes/no household questions and outputs a 0–100 score; the score is then mapped to the
+**likelihood** that the household lives below a given poverty line (national, $1.25/day,
+$2.50/day, etc.). Fineract ships the data model and read/update endpoints for that mapping under
+`org.apache.fineract.infrastructure.survey.*`. The score itself is captured by the generic survey
+engine documented in [Surveys & scorecards](/spm/surveys-and-scorecards) — this page covers the
+**catalogue** side: which poverty lines are configured, which are enabled per country, and how a
+score is looked up.
+
+## The four tables
+
+```mermaid
+erDiagram
+    ppi_likelihoods ||--o{ ppi_likelihoods_ppi : "configured per PPI"
+    ppi_likelihoods_ppi ||--o{ ppi_poverty_line : "has band → percent"
+    ppi_scores ||--o{ ppi_poverty_line : "score interval"
+
+    ppi_likelihoods {
+        BIGINT id PK
+        VARCHAR code "e.g. NATIONAL, INTL_125, INTL_250"
+        VARCHAR name "human-readable label"
+    }
+    ppi_likelihoods_ppi {
+        BIGINT id PK
+        VARCHAR ppi_name "e.g. india_ppi_2012"
+        BIGINT likelihood_id FK
+        BIGINT enabled "100=disabled, 200=enabled"
+    }
+    ppi_scores {
+        BIGINT id PK
+        INT score_from
+        INT score_to
+    }
+    ppi_poverty_line {
+        BIGINT id PK
+        BIGINT likelihood_ppi_id FK
+        BIGINT score_id FK
+        DOUBLE poverty_line "%"
+    }
+```
+
+<AccordionGroup>
+<Accordion title="ppi_likelihoods — the dictionary of poverty lines" icon="book">
+A flat catalogue of *which* poverty lines exist as concepts: the national line, USD 1.25/day PPP,
+USD 2.50/day PPP, the bottom-quartile line, etc. Pure reference data, identical across countries.
+The `code` column is the stable lookup key; `name` is for the UI.
+</Accordion>
+
+<Accordion title="ppi_likelihoods_ppi — which lines are active for which PPI" icon="toggle-on">
+Each country has its own PPI questionnaire (`india_ppi_2012`, `nigeria_ppi_2012`, …) and chooses
+which subset of the global `ppi_likelihoods` rows to compute. Each row in `ppi_likelihoods_ppi`
+links one `(ppi_name, likelihood_id)` pair and stores an `enabled` flag.
+
+```java
+@Entity
+@Table(name = "ppi_likelihoods_ppi")
+public final class Likelihood extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "ppi_name",      nullable = false) private String ppiName;
+    @Column(name = "likelihood_id", nullable = false) private Long   likelihoodId;
+    @Column(name = "enabled",       nullable = false) private Long   enabled;
+}
+```
+
+The `enabled` column uses the magic numbers from `LikelihoodStatus`:
+
+```java
+public final class LikelihoodStatus {
+    public static final long ENABLED  = 200;
+    public static final long DISABLED = 100;
+}
+```
+
+`Likelihood.update(JsonCommand)` reads the `active` boolean from the request and toggles between
+the two:
+
+```java
+final boolean enabled = command.booleanPrimitiveValueOfParameterNamed(LikelihoodApiConstants.ACTIVE);
+Long changeToValue = enabled ? LikelihoodStatus.ENABLED : LikelihoodStatus.DISABLED;
+if (!changeToValue.equals(this.enabled)) {
+    actualChanges.put(LikelihoodApiConstants.ACTIVE, enabled);
+    this.enabled = changeToValue;
+}
+```
+</Accordion>
+
+<Accordion title="ppi_scores — the score intervals" icon="ruler-horizontal">
+A flat list of `(score_from, score_to)` integer half-open intervals — typically every 5 or 10
+points: `(0, 4)`, `(5, 9)`, `(10, 14)`, … `(95, 100)`. Shared across PPIs; reused by every
+`ppi_poverty_line` row.
+</Accordion>
+
+<Accordion title="ppi_poverty_line — the actual lookup" icon="table-cells">
+The intersection table that does the work. Each row says "for likelihood-PPI X, when the raw PPI
+score falls in band Y, the likelihood of being below this line is Z%":
+
+| Column              | Meaning                                                                |
+|---------------------|------------------------------------------------------------------------|
+| `id`                | PK                                                                     |
+| `likelihood_ppi_id` | FK → `ppi_likelihoods_ppi.id`                                          |
+| `score_id`          | FK → `ppi_scores.id`                                                   |
+| `poverty_line`      | percentage (0.0..1.0 or 0.0..100.0 depending on the loaded data set)   |
+</Accordion>
+</AccordionGroup>
+
+The data is loaded by each country-specific PPI seed script (typically an SQL bundle shipped
+outside the standard Fineract changelogs — institutions pull the official PPI data from
+povertyindex.org and import it into `ppi_*` per tenant).
+
+## The read APIs — `/v1/povertyLine` and `/v1/likelihood`
+
+Two thin JAX-RS resources expose the data. Both require the `POVERTY_LINE` read permission.
+
+### `PovertyLineApiResource`
+
+```java
+@Path("/v1/povertyLine")
+@Tag(name = "Poverty Line")
+public class PovertyLineApiResource {
+
+    @GET @Path("{ppiName}")
+    public String retrieveAll(@PathParam("ppiName") String ppiName) {
+        context.authenticatedUser().validateHasReadPermission(POVERTY_LINE_RESOURCE_NAME);
+        PpiPovertyLineData povertyLine = readService.retrieveAll(ppiName);
+        return toApiJsonSerializer.serialize(povertyLine);
+    }
+
+    @GET @Path("{ppiName}/{likelihoodId}")
+    public String retrieveAll(@PathParam("ppiName") String ppiName,
+                               @PathParam("likelihoodId") Long likelihoodId) {
+        context.authenticatedUser().validateHasReadPermission(POVERTY_LINE_RESOURCE_NAME);
+        LikeliHoodPovertyLineData data = readService.retrieveForLikelihood(ppiName, likelihoodId);
+        return likelihoodToApiJsonSerializer.serialize(data);
+    }
+}
+```
+
+### `LikelihoodApiResource`
+
+```java
+@Path("/v1/likelihood")
+@Tag(name = "Likelihood")
+public class LikelihoodApiResource {
+
+    @GET @Path("{ppiName}")
+    public String retrieveAll(@PathParam("ppiName") String ppiName) {
+        context.authenticatedUser().validateHasReadPermission(POVERTY_LINE_RESOURCE_NAME);
+        List<LikelihoodData> data = readService.retrieveAll(ppiName);
+        return toApiJsonSerializer.serialize(data);
+    }
+
+    @GET @Path("{ppiName}/{likelihoodId}")
+    public String retrieve(@PathParam("likelihoodId") Long likelihoodId,
+                            @PathParam("ppiName") String ppiName) { ... }
+
+    @PUT @Path("{ppiName}/{likelihoodId}")
+    public String update(@PathParam("likelihoodId") Long likelihoodId,
+                          final String apiRequestBodyAsJson,
+                          @PathParam("ppiName") String ppiName) {
+        context.authenticatedUser().validateHasReadPermission(POVERTY_LINE_RESOURCE_NAME);
+        CommandWrapper req = new CommandWrapperBuilder()
+                .updateLikelihood(likelihoodId)
+                .withJson(apiRequestBodyAsJson).build();
+        CommandProcessingResult result = commandsSourceWritePlatformService.logCommandSource(req);
+        return toApiJsonSerializer.serialize(result);
+    }
+}
+```
+
+The PUT goes through the standard Fineract command pipeline:
+`PortfolioCommandSourceWritePlatformService.logCommandSource(...)` writes a row to
+`m_audit_command`, then dispatches to `UpdateLikelihoodCommandHandler`, which calls
+`WriteLikelihoodServiceImpl.update(...)` and ultimately `Likelihood.update(JsonCommand)`.
+
+| Endpoint                                      | Returns                                  | Use case                                              |
+|-----------------------------------------------|------------------------------------------|-------------------------------------------------------|
+| `GET /v1/likelihood/{ppiName}`                | `List<LikelihoodData>`                   | Which poverty lines are configured for a PPI          |
+| `GET /v1/likelihood/{ppiName}/{likelihoodId}` | `LikelihoodData`                         | One row's metadata + enabled flag                     |
+| `PUT /v1/likelihood/{ppiName}/{likelihoodId}` | `CommandProcessingResult`                | Toggle `active=true/false`                            |
+| `GET /v1/povertyLine/{ppiName}`               | `PpiPovertyLineData` (all bands × lines) | Full mapping for a country                            |
+| `GET /v1/povertyLine/{ppiName}/{likelihoodId}`| `LikeliHoodPovertyLineData`              | One poverty line's score bands                        |
+
+## The read SQL — `PovertyLineServiceImpl`
+
+The read implementation is pure `JdbcTemplate`, joining the four tables. The two private queries
+that drive every endpoint:
+
+```java
+private SqlRowSet getLikelihoods() {
+    String sql = "SELECT lkp.id, lkh.code , lkh.name, lkp.enabled "
+               + "  FROM ppi_likelihoods lkh "
+               + "  JOIN ppi_likelihoods_ppi lkp ON lkp.likelihood_id = lkh.id ";
+    return this.jdbcTemplate.queryForRowSet(sql);
+}
+
+private SqlRowSet getPovertyLines(final String ppiName) {
+    String sql = "SELECT pl.id, sc.score_from, sc.score_to , pl.poverty_line, "
+               + "       lkh.code , lkh.name , lkp.ppi_name "
+               + "  FROM ppi_poverty_line pl "
+               + "  JOIN ppi_likelihoods     lkh ON lkh.id = pl.likelihood_ppi_id "
+               + "  JOIN ppi_likelihoods_ppi lkp ON lkp.id = pl.likelihood_ppi_id "
+               + "  JOIN ppi_scores          sc  ON sc.id  = pl.score_id "
+               + " WHERE lkp.ppi_name = ? ";
+    return this.jdbcTemplate.queryForRowSet(sql, new Object[] { ppiName });
+}
+```
+
+`retrieveAll(ppiName)` runs both, then in Java pairs every likelihood with its sub-list of
+`PovertyLineData` rows that share the same `code`, returning a `PpiPovertyLineData` wrapper.
+
+`retrieveForLikelihood(ppiName, likelihoodId)` uses a variant `getPovertyLines(Long)` that filters
+on `pl.likelihood_ppi_id = ?` and returns just one likelihood's worth of bands.
+
+## Score → poverty likelihood — a worked example
+
+Suppose the **India PPI 2012** is loaded and the **national** likelihood is enabled:
+
+<Steps>
+  <Step title="Build the questionnaire as a survey">
+    Insert the 10 PPI questions into `m_surveys` + `m_survey_questions` with `a_key =
+    "india-ppi-2012"`. Each response has the official PPI points in `a_value`.
+  </Step>
+  <Step title="Capture a household">
+    The officer scores the survey; `m_survey_scorecards` rows go in summing to (say) **47**.
+  </Step>
+  <Step title="Look up the band">
+    The integration layer (a report, a CoB job, or a custom service) runs:
+
+    ```sql
+    SELECT pl.poverty_line
+      FROM ppi_poverty_line pl
+      JOIN ppi_likelihoods_ppi lkp ON lkp.id = pl.likelihood_ppi_id
+      JOIN ppi_scores          sc  ON sc.id  = pl.score_id
+     WHERE lkp.ppi_name      = 'india-ppi-2012'
+       AND lkp.likelihood_id = (SELECT id FROM ppi_likelihoods WHERE code = 'NATIONAL')
+       AND 47 BETWEEN sc.score_from AND sc.score_to;
+    ```
+
+    The result, say `0.62`, is the percentage likelihood that the household is below the
+    national poverty line.
+  </Step>
+  <Step title="Or call the API and let the client do the lookup">
+    ```http
+    GET /fineract-provider/api/v1/povertyLine/india-ppi-2012
+    Fineract-Platform-TenantId: default
+    ```
+
+    Returns:
+    ```json
+    {
+      "ppi": "india-ppi-2012",
+      "likeliHoodPovertyLineData": [
+        {
+          "resourceId": 12,
+          "likeliHoodName": "National",
+          "likeliHoodCode": "NATIONAL",
+          "enabled": 200,
+          "povertyLineData": [
+            { "resourceId": 71,  "scoreFrom": 0,  "scoreTo": 4,  "povertyLine": 0.95 },
+            { "resourceId": 72,  "scoreFrom": 5,  "scoreTo": 9,  "povertyLine": 0.92 },
+            ...
+            { "resourceId": 89,  "scoreFrom": 45, "scoreTo": 49, "povertyLine": 0.62 },
+            ...
+            { "resourceId": 90,  "scoreFrom": 95, "scoreTo": 100, "povertyLine": 0.01 }
+          ]
+        },
+        { ... "INTL_125" entry ... }
+      ]
+    }
+    ```
+  </Step>
+</Steps>
+
+## Toggling a poverty line on/off
+
+To stop computing the $2.50/day likelihood for India:
+
+```http
+PUT /fineract-provider/api/v1/likelihood/india-ppi-2012/15
+Content-Type: application/json
+Fineract-Platform-TenantId: default
+
+{ "active": false }
+```
+
+Behind the scenes:
+
+```text
+LikelihoodApiResource.update
+  → CommandWrapperBuilder().updateLikelihood(15).withJson(body).build()
+  → PortfolioCommandSourceWritePlatformService.logCommandSource(req)
+       (writes audit row → routes to handler)
+  → UpdateLikelihoodCommandHandler.processCommand(JsonCommand)
+  → WriteLikelihoodServiceImpl.update(15, command)
+  → repository.findById(15) → Likelihood.update(command)
+       (toggles enabled = 100 / 200)
+```
+
+The command-bus integration means the change is fully audited (`m_audit_command`,
+`m_audit_command_processed_data`) — important because changing an enabled flag changes the set of
+poverty-band percentages downstream reports show.
+
+## Relationship to the generic survey engine
+
+These tables live entirely in `infrastructure/survey/*` and are **not** referenced by the
+`m_survey_*` schema documented in [Surveys & scorecards](/spm/surveys-and-scorecards). The
+intended integration pattern is:
+
+1. Build a PPI as a normal `Survey` with `a_key` = `<country>-ppi-<year>`.
+2. The integer raw score from summing `m_survey_scorecards.a_value` per (`client_id`, `survey_id`,
+   `created_on` batch) is the **PPI raw score**.
+3. The PPI raw score is looked up in `ppi_poverty_line` filtered by `ppi_likelihoods_ppi.ppi_name`
+   = the survey's `a_key` (or any other agreed correspondence) to get the per-line likelihood.
+
+Nothing in core Fineract performs step 3 automatically; institutions usually wire it into a
+pentaho/stretchy report or into a CoB job that writes the resulting band into a custom data
+table.
+
+## Permissions
+
+Both APIs check `validateHasReadPermission(POVERTY_LINE_RESOURCE_NAME)` (i.e. `READ_POVERTY_LINE`)
+even for the PUT — the SPM module never gained a separate write permission. Add the read
+permission to the role you want to grant management access; see
+[Users, roles & permissions](/security/users-roles-permissions).
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="SPM overview" icon="circle-info" href="/spm/overview">
+    The generic SPM module that feeds raw scores into this pipeline.
+  </Card>
+  <Card title="Surveys & scorecards" icon="clipboard-question" href="/spm/surveys-and-scorecards">
+    Where the raw integer scores come from.
+  </Card>
+  <Card title="Command bus" icon="terminal" href="/command/overview">
+    How the `updateLikelihood` command is dispatched and audited.
+  </Card>
+  <Card title="Events overview" icon="bolt" href="/events/overview">
+    SPM does not emit business events — see this page for the events that do.
+  </Card>
+</CardGroup>

@@ -1,0 +1,219 @@
+---
+title: "Provisioning Criteria API"
+sidebarTitle: "Provisioning criteria"
+description: "ProvisioningCriteriaApiResource — pin per-product / per-category provisioning percentages and GL accounts at /v1/provisioningcriteria."
+---
+
+`ProvisioningCriteriaApiResource` (`fineract-provider/.../organisation/provisioning/api/ProvisioningCriteriaApiResource.java`) defines the **rules** that bind a list of loan products to per-category provisioning percentages and a pair of GL accounts (expense + liability) per category. A provisioning entry job then walks every active loan and consults these criteria.
+
+```java
+@Path("/v1/provisioningcriteria")
+@Component
+@Tag(name = "Provisioning Criteria", description = "This defines the Provisioning Criteria")
+@RequiredArgsConstructor
+public class ProvisioningCriteriaApiResource {
+
+    private final PlatformSecurityContext platformSecurityContext;
+    private final ApiRequestParameterHelper apiRequestParameterHelper;
+    private final ProvisioningCriteriaReadPlatformService provisioningCriteriaReadPlatformService;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    private final DefaultToApiJsonSerializer<ProvisioningCriteriaData> toApiJsonSerializer;
+```
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as ProvisioningCriteriaApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateProvisioningCriteriaHandler
+    participant Repo as ProvisioningCriteriaRepository
+
+    Client->>API: POST /v1/provisioningcriteria {criteriaName, loanProducts[], provisioningcriteria[]}
+    API->>API: authenticatedUser()
+    API->>CB: createProvisioningCriteria().withJson(...)
+    CB-->>API: CommandWrapper(CREATE_PROVISIONINGCRITERIA)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>Repo: save(ProvisioningCriteria + per-category mappings)
+    H-->>Bus: CommandProcessingResult(resourceId=1)
+    API-->>Client: 200 OK { "resourceId": 1 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-provider/.../organisation/provisioning/api/ProvisioningCriteriaApiResource.java` | JAX-RS resource. |
+| `fineract-provider/.../organisation/provisioning/api/ProvisioningCriteriaApiResourceSwagger.java` | Schemas. |
+| `fineract-provider/.../organisation/provisioning/data/ProvisioningCriteriaData.java` | DTO. |
+| `fineract-provider/.../organisation/provisioning/domain/ProvisioningCriteria.java` | JPA entity. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/provisioningcriteria/template` | — | authenticated | Dropdowns: categories, loan products, GL accounts. |
+| `GET` | `/v1/provisioningcriteria` | — | authenticated | List every criterion. |
+| `GET` | `/v1/provisioningcriteria/{criteriaId}` | — | authenticated | `?template=true` adds dropdowns. |
+| `POST` | `/v1/provisioningcriteria` | — | `CREATE_PROVISIONINGCRITERIA` | One row per category required. |
+| `PUT` | `/v1/provisioningcriteria/{criteriaId}` | — | `UPDATE_PROVISIONINGCRITERIA` | |
+| `DELETE` | `/v1/provisioningcriteria/{criteriaId}` | — | `DELETE_PROVISIONINGCRITERIA` | |
+
+## `GET /v1/provisioningcriteria`
+
+### Response
+
+```json
+[
+  {
+    "id": 1,
+    "criteriaName": "High Risk Products Criteria",
+    "createdBy": "mifos",
+    "definitions": [
+      {
+        "categoryId": 1, "categoryName": "Standard",
+        "minAge": 0, "maxAge": 30,
+        "provisioningPercentage": 0.0,
+        "liabilityAccount": 23, "liabilityCode": "201001", "liabilityName": "Provision for Loan Loss",
+        "expenseAccount": 45,   "expenseCode": "500010",   "expenseName": "Loan Loss Expense"
+      }
+    ],
+    "loanProducts": [ { "id": 1, "name": "Personal Loan" }, { "id": 2, "name": "Group Loan" } ]
+  }
+]
+```
+
+## `GET /v1/provisioningcriteria/template`
+
+Returns a stub with the available `categoryOptions`, `loanProductOptions` and `glAccountOptions`. Use the response as a schema for the `POST` body.
+
+## `POST /v1/provisioningcriteria`
+
+```java
+@Operation(summary = "Create a new Provisioning Criteria",
+    description = "Creates a new Provisioning Criteria\n\nMandatory Fields:\ncriteriaName\nprovisioningcriteria\n\nOptional Fields:\nloanProducts")
+@RequestBody(content = @Content(schema = @Schema(implementation = ProvisioningCriteriaApiResourceSwagger.PostProvisioningCriteriaRequest.class)))
+public CommandProcessingResult createProvisioningCriteria(@Parameter(hidden = true) final String apiRequestBodyAsJson) { … }
+```
+
+### Request body
+
+```json
+{
+  "criteriaName": "High Risk Products Criteria",
+  "loanProducts": [ { "id": 1 }, { "id": 2 } ],
+  "provisioningcriteria": [
+    {
+      "categoryId": 1,
+      "minAge": 0, "maxAge": 30,
+      "provisioningPercentage": 0,
+      "liabilityAccount": 23,
+      "expenseAccount": 45
+    },
+    {
+      "categoryId": 2,
+      "minAge": 31, "maxAge": 60,
+      "provisioningPercentage": 20,
+      "liabilityAccount": 23,
+      "expenseAccount": 45
+    },
+    {
+      "categoryId": 3,
+      "minAge": 61, "maxAge": 180,
+      "provisioningPercentage": 50,
+      "liabilityAccount": 23,
+      "expenseAccount": 45
+    },
+    {
+      "categoryId": 4,
+      "minAge": 181, "maxAge": 9999,
+      "provisioningPercentage": 100,
+      "liabilityAccount": 23,
+      "expenseAccount": 45
+    }
+  ]
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `criteriaName` | string | yes | Unique. |
+| `loanProducts[].id` | long | no | If empty, the criterion applies to every loan product without its own mapping. |
+| `provisioningcriteria[]` | object[] | yes | Exactly one row per `ProvisioningCategory`. |
+| `provisioningcriteria[].provisioningPercentage` | BigDecimal | yes | 0–100. |
+| `provisioningcriteria[].liabilityAccount` | long | yes | DETAIL LIABILITY GL account. |
+| `provisioningcriteria[].expenseAccount` | long | yes | DETAIL EXPENSE GL account. |
+
+The validator also enforces that the `minAge`/`maxAge` on each row matches the corresponding category.
+
+### Response
+
+```json
+{ "resourceId": 1 }
+```
+
+## `PUT /v1/provisioningcriteria/{criteriaId}`
+
+```java
+@Operation(summary = "Updates a new Provisioning Criteria",
+    description = "Optional Fields\ncriteriaName, loanProducts, provisioningcriteria")
+@RequestBody(content = @Content(schema = @Schema(implementation = ProvisioningCriteriaApiResourceSwagger.PutProvisioningCriteriaRequest.class)))
+```
+
+### Request body
+
+```json
+{
+  "criteriaName": "High Risk Products Criteria",
+  "loanProducts": [ { "id": 1 } ],
+  "provisioningcriteria": [
+    { "categoryId": 2, "provisioningPercentage": 25 }
+  ]
+}
+```
+
+### Response
+
+```json
+{
+  "resourceId": 1,
+  "changes": { "criteriaName": "High Risk Products Criteria" }
+}
+```
+
+## `DELETE /v1/provisioningcriteria/{criteriaId}`
+
+```json
+{ "resourceId": 1 }
+```
+
+## How the criterion is applied
+
+Each provisioning entry (see [Provisioning entries API](/api/provisioning-entries)) walks every active loan and:
+
+1. Computes days-past-due as of the entry date.
+2. Selects the criterion that owns the loan's `productId` (or the default criterion if none).
+3. Picks the category row whose `minAge ≤ daysPastDue ≤ maxAge`.
+4. Multiplies the loan's outstanding principal by `provisioningPercentage / 100`.
+5. Records the amount in `m_loanproduct_provisioning_entry` and (when `createjournalentries=true`) posts:
+   - `Dr expenseAccount` / `Cr liabilityAccount`
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.provisioningcriteria.criteriaName.cannot.be.blank` | Missing name. |
+| 400 | `error.msg.provisioningcriteria.percentage.invalid` | `provisioningPercentage` outside 0–100. |
+| 400 | `error.msg.provisioningcriteria.category.missing` | Not every `ProvisioningCategory` is covered. |
+| 400 | `error.msg.provisioningcriteria.account.type.mismatch` | `liabilityAccount` / `expenseAccount` of wrong GL type. |
+| 404 | `error.msg.provisioningcriteria.id.invalid` | Unknown id. |
+| 409 | `error.msg.provisioningcriteria.duplicate.name` | Name collision. |
+
+## See also
+
+- [Organisation → Provisioning](/organisation/provisioning) for the overarching domain model.
+- [Provisioning category API](/api/provisioning-category) for the buckets referenced here.
+- [Provisioning entries API](/api/provisioning-entries) — the consumer of these rules.
+- [GL accounts API](/api/gl-accounts) for the liability/expense accounts.
+- [Loan products API](/api/loan-products) for `loanProducts[].id`.

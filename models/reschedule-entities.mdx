@@ -1,0 +1,140 @@
+---
+title: "Reschedule request, term variation entities"
+sidebarTitle: "Reschedule"
+description: "Persistent model for loan reschedule requests, the term variations they generate and the mapping table that ties them together."
+---
+
+A loan reschedule in Fineract is modelled as a `LoanRescheduleRequest` aggregate plus one or more
+`LoanTermVariations` rows. The request carries the workflow state (submitted / approved / rejected),
+while the variations describe the actual changes — new EMI amount, new interest rate from a given
+installment, inserted installments, interest pause windows, and so on. A mapping table links them so a
+single request can produce several variations atomically.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_loan ||--o{ m_loan_reschedule_request : "loan_id"
+    m_code_value ||--o{ m_loan_reschedule_request : "reschedule_reason_cv_id"
+    m_appuser ||--o{ m_loan_reschedule_request : "submitted_by_user_id"
+    m_appuser ||--o{ m_loan_reschedule_request : "approved_by_user_id"
+    m_appuser ||--o{ m_loan_reschedule_request : "rejected_by_user_id"
+    m_loan_reschedule_request ||--o{ m_loan_reschedule_request_term_variations_mapping : "loan_reschedule_request_id"
+    m_loan_term_variations ||--o{ m_loan_reschedule_request_term_variations_mapping : "loan_term_variations_id"
+    m_loan ||--o{ m_loan_term_variations : "loan_id"
+    m_loan_term_variations ||--o| m_loan_term_variations : "parent_id"
+    m_loan_reschedule_request ||--o| m_loan_repayment_schedule_history : "loan_reschedule_request_id"
+```
+
+## `LoanRescheduleRequest` — `m_loan_reschedule_request`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/rescheduleloan/domain/LoanRescheduleRequest.java`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `loan_id` | `loan` → `Loan` | `BIGINT` | NO | |
+| `status_enum` | `statusEnum` | `INT` | NO | Reuses `LoanStatus` values: `SUBMITTED_AND_PENDING_APPROVAL`, `APPROVED`, `REJECTED` |
+| `reschedule_from_installment` | `rescheduleFromInstallment` | `INT` | YES | The installment the changes start from |
+| `reschedule_from_date` | `rescheduleFromDate` | `DATE` | YES | Or alternatively a date-based anchor |
+| `recalculate_interest` | `recalculateInterest` | `BOOLEAN` | YES | Whether to re-amortise interest |
+| `reschedule_reason_cv_id` | `rescheduleReasonCodeValue` → `CodeValue` | `BIGINT` | YES | Code: `RescheduleReason` |
+| `reschedule_reason_comment` | `rescheduleReasonComment` | `VARCHAR` | YES | Free text |
+| `submitted_on_date` | `submittedOnDate` | `DATE` | YES | |
+| `submitted_by_user_id` | `submittedByUser` → `AppUser` | `BIGINT` | YES | |
+| `approved_on_date` | `approvedOnDate` | `DATE` | YES | |
+| `approved_by_user_id` | `approvedByUser` → `AppUser` | `BIGINT` | YES | |
+| `rejected_on_date` | `rejectedOnDate` | `DATE` | YES | |
+| `rejected_by_user_id` | `rejectedByUser` → `AppUser` | `BIGINT` | YES | |
+
+### Collections
+
+| Mapping | Target | Cascade | Fetch |
+| --- | --- | --- | --- |
+| `@OneToMany(mappedBy="loanRescheduleRequest", orphanRemoval=true)` | `Set<LoanRescheduleRequestToTermVariationMapping>` | ALL | EAGER |
+
+When the request is approved, the schedule generator rewrites the installments and a
+`LoanRepaymentScheduleHistory` snapshot is created referencing the request id (see
+[Loan schedule entities](/models/loan-schedule-entities)).
+
+## `LoanRescheduleRequestToTermVariationMapping`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanRescheduleRequestToTermVariationMapping.java`
+- Table: `m_loan_reschedule_request_term_variations_mapping`
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `loan_reschedule_request_id` | `loanRescheduleRequest` → `LoanRescheduleRequest` | `BIGINT` | NO |
+| `loan_term_variations_id` | `loanTermVariations` → `LoanTermVariations` | `BIGINT` | NO |
+
+Cascades: `CascadeType.ALL` on the request side, `CascadeType.PERSIST` on the variation side. Deleting
+the mapping does not delete the variation — the variation row may be reused by later requests.
+
+## `LoanTermVariations` — `m_loan_term_variations`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanTermVariations.java`
+
+Each row is one change to one specific date or installment. Variations can also be created directly
+without a `LoanRescheduleRequest` (e.g. interest-pause API) and are then applied during schedule
+generation.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `loan_id` | `loan` → `Loan` | `BIGINT` | NO | |
+| `term_type` | `termType` | `INT` | NO | `LoanTermVariationType.value` |
+| `applicable_date` | `termApplicableFrom` | `DATE` | NO | Effective date / installment due date |
+| `decimal_value` | `decimalValue` | `DECIMAL(19,6)` | YES | New amount or rate |
+| `date_value` | `dateValue` | `DATE` | YES | New due date for `DUE_DATE` variations |
+| `is_specific_to_installment` | `isSpecificToInstallment` | `BOOLEAN` | NO | Applies to a single installment vs. all from `applicable_date` |
+| `applied_on_loan_status` | `onLoanStatus` | `INT` | NO | The `LoanStatus.value` the variation was applied against |
+| `is_active` | `isActive` | `BOOLEAN` | NO | Soft-disable used by interest-pause workflows |
+| `parent_id` | `parent` → `LoanTermVariations` | `BIGINT` | YES | Pairs a variation with its undo / supersede counterpart |
+
+## `LoanTermVariationType` enum
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanTermVariationType.java`
+
+| Code | dbValue | Code key | Stores its value in |
+| --- | --- | --- | --- |
+| `INVALID` | 0 | `loanTermType.invalid` | — |
+| `EMI_AMOUNT` | 1 | `loanTermType.emiAmount` | `decimal_value` |
+| `INTEREST_RATE` | 2 | `loanTermType.interestRate` | `decimal_value` |
+| `PRINCIPAL_AMOUNT` | 3 | `loanTermType.principalAmount` | `decimal_value` |
+| `DUE_DATE` | 4 | `loanTermType.dueDate` | `date_value` |
+| `INSERT_INSTALLMENT` | 5 | `loanTermType.insertInstallment` | `decimal_value` |
+| `DELETE_INSTALLMENT` | 6 | `loanTermType.deleteInstallment` | — |
+| `GRACE_ON_INTEREST` | 7 | `loanTermType.graceOnInterest` | `decimal_value` (periods) |
+| `GRACE_ON_PRINCIPAL` | 8 | `loanTermType.graceOnPrincipal` | `decimal_value` (periods) |
+| `EXTEND_REPAYMENT_PERIOD` | 9 | `loanTermType.extendRepaymentPeriod` | `decimal_value` |
+| `INTEREST_RATE_FROM_INSTALLMENT` | 10 | `loanTermType.interestRateFromInstallment` | `decimal_value` |
+| `INTEREST_PAUSE` | 11 | `loanTermType.interestPause` | `applicable_date` … `date_value` window |
+
+## Interaction with the schedule generator
+
+When the reschedule request is approved:
+
+1. The current installments and the `LoanInterestRecalcualtionAdditionalDetails` rows are copied into
+   `m_loan_repayment_schedule_history` with `loan_reschedule_request_id` set.
+2. The associated `LoanTermVariations` rows are inserted (or activated if they already existed).
+3. The schedule is regenerated by `LoanScheduleAssembler` honouring the active variations.
+4. A `LoanTransaction` of type `MARKED_FOR_RESCHEDULING` may be recorded.
+
+The `parent_id` self-reference on `LoanTermVariations` is used to undo variations: the undo variation
+points at the original via `parent_id` and both rows together cancel out during replay.
+
+## Indexes and constraints
+
+| Table | Constraint / FK | Columns |
+| --- | --- | --- |
+| `m_loan_reschedule_request` | FK | `loan_id`, `submitted_by_user_id`, `approved_by_user_id`, `rejected_by_user_id`, `reschedule_reason_cv_id` |
+| `m_loan_reschedule_request_term_variations_mapping` | FK | `loan_reschedule_request_id`, `loan_term_variations_id` |
+| `m_loan_term_variations` | FK | `loan_id`, `parent_id` (self) |
+
+No table-level `@UniqueConstraint` is declared on these entities.
+
+## Cross-references
+
+- Parent loan: [Loan entities](/models/loan-entities)
+- Snapshots written on approval: [Loan schedule entities](/models/loan-schedule-entities)
+- Reschedule reason `CodeValue`: see `m_code_value` reference data
+- Domain narrative: [Loan reschedule](/loans/reschedule), [Interest pause](/loans/interest-pause)
+- REST API: [Reschedule loans](/api/reschedule-loans), [Loan interest pause](/api/loan-interest-pause)

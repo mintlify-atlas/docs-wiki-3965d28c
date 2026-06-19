@@ -1,0 +1,298 @@
+---
+title: "Clients API — /v1/clients CRUD and Lifecycle"
+sidebarTitle: "Clients"
+description: "The /v1/clients REST surface — create, list, fetch, update, delete, plus the dispatch endpoint for activate, close, reject, withdraw, transfer and staff (re)assignment."
+---
+
+`ClientsApiResource` is the largest single REST resource in Fineract and the entry point for the
+entire client aggregate. It owns the core CRUD endpoints, the lifecycle dispatch endpoint
+(`POST /v1/clients/{clientId}` with `?command=`), the accounts overview, the bulk upload/download
+template endpoints, the obligee-details / transfer-template reads and a complete parallel surface
+keyed by external id. Identifier-, address-, family-member-, charge-, transaction- and collateral-
+sub-resources are documented on their own pages.
+
+## Representative call: create then activate a client
+
+```mermaid
+sequenceDiagram
+    participant U as Client UI
+    participant R as /v1/clients
+    participant CB as Command bus
+    participant DB as m_client
+    U->>R: POST /v1/clients (active=false)
+    R->>CB: createClient
+    CB->>DB: INSERT pending client
+    CB-->>R: resourceId=2
+    R-->>U: 200 {clientId:2, resourceId:2}
+    U->>R: POST /v1/clients/2?command=activate
+    R->>CB: activateClient
+    CB->>DB: UPDATE status_enum=300
+    CB-->>R: changes={status, activationDate}
+    R-->>U: 200 {clientId:2, changes:{...}}
+```
+
+## Source files
+
+| Concern | File |
+| --- | --- |
+| Resource class | `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/api/ClientsApiResource.java` |
+| Swagger schemas | `fineract-provider/.../client/api/ClientsApiResourceSwagger.java` |
+| Command handlers | `fineract-provider/.../client/handler/*ClientCommandHandler.java` |
+| Permission code prefix | `CLIENT` (`CREATE_CLIENT`, `READ_CLIENT`, `UPDATE_CLIENT`, `DELETE_CLIENT`, `ACTIVATE_CLIENT`, …) |
+| Resource name constant | `ClientApiConstants.CLIENT_RESOURCE_NAME` (`"client"`) |
+
+## Endpoint table
+
+Paths are relative to `/api/v1`. The `?command=` variants of `POST /clients/{id}` are listed at
+the bottom.
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET  | `/clients/template` | Retrieve client template | `READ_CLIENT` | Query: `officeId`, `commandParam`, `staffInSelectedOfficeOnly`. |
+| GET  | `/clients` | List clients (paginated) | `READ_CLIENT` | See query table below. |
+| GET  | `/clients/{clientId}` | Retrieve a client | `READ_CLIENT` |   |
+| POST | `/clients` | Create a client | `CREATE_CLIENT` | Mandatory: firstname+lastname OR fullname, officeId, active=true+activationDate OR active=false. |
+| PUT  | `/clients/{clientId}` | Update a client | `UPDATE_CLIENT` | Basic attributes only — not office, not group. |
+| DELETE | `/clients/{clientId}` | Delete a client (hard) | `DELETE_CLIENT` | Only allowed in Pending. |
+| POST | `/clients/{clientId}?command=...` | Lifecycle / transfer / staff dispatch | per command (see below) | See "Commands" section. |
+| GET  | `/clients/{clientId}/accounts` | Client accounts overview | `READ_CLIENT` | `fields=loanAccounts,savingsAccounts`. |
+| GET  | `/clients/downloadtemplate` | Download bulk import template | `READ_CLIENT` | XLS for office. |
+| POST | `/clients/uploadtemplate` | Upload bulk import file | `CREATE_CLIENT` | multipart. |
+| GET  | `/clients/{clientId}/obligeedetails` | Client obligee details | `READ_CLIENT` |   |
+| GET  | `/clients/{clientId}/transferproposaldate` | Transfer template | `READ_CLIENT` |   |
+| GET  | `/clients/external-id/{externalId}` | Retrieve by external id | `READ_CLIENT` |   |
+| GET  | `/clients/external-id/{externalId}/accounts` | Accounts overview by external id | `READ_CLIENT` |   |
+| PUT  | `/clients/external-id/{externalId}` | Update by external id | `UPDATE_CLIENT` |   |
+| POST | `/clients/external-id/{externalId}?command=...` | Dispatch by external id | per command |   |
+| DELETE | `/clients/external-id/{externalId}` | Delete by external id | `DELETE_CLIENT` |   |
+| GET  | `/clients/external-id/{externalId}/obligeedetails` | Obligee by external id | `READ_CLIENT` |   |
+| GET  | `/clients/external-id/{externalId}/transferproposaldate` | Transfer template by external id | `READ_CLIENT` |   |
+
+### List query parameters
+
+| Param | Type | Notes |
+| --- | --- | --- |
+| `officeId` | Long | Filter by office. |
+| `externalId` | string | Exact match. |
+| `displayName` | string | Substring match on display name. |
+| `firstName`, `lastName` | string | Person-only filters. |
+| `status` | string | `pending`, `active`, `closed`, `rejected`, `withdrawn`, `transferInProgress`, `transferOnHold`. |
+| `underHierarchy` | string | Office hierarchy path filter. |
+| `offset`, `limit` | int | See [/api/conventions-and-pagination](/api/conventions-and-pagination). |
+| `orderBy`, `sortOrder` | string | Allow-list: `id`, `displayName`, `accountNo`, `officeId`. |
+| `orphansOnly` | bool | `true` returns clients with no group membership. |
+
+## Create a client — POST /v1/clients
+
+Mandatory fields per the resource's Javadoc and the `PostClientsRequest` swagger class:
+`firstname + lastname` (person) **or** `fullname` (entity), `officeId`, and either
+`active=true + activationDate` or `active=false`. If the tenant has the address subsystem enabled
+(`enable-address=true`) you must also supply at least one `address`.
+
+### Request
+
+```json
+{
+  "officeId": 1,
+  "legalFormId": 1,
+  "fullname": "Client of group",
+  "firstname": "Client_FirstName",
+  "middlename": "Client_MiddleName",
+  "externalId": "123",
+  "lastname": "Client_LastName",
+  "dateOfBirth": [2013, 1, 1],
+  "groupId": 1,
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en",
+  "active": true,
+  "activationDate": "04 March 2009",
+  "mobileNo": "+353851239876",
+  "emailAddress": "test@test.com",
+  "datatables": [
+    { "registeredTableName": "Client Beneficiary information", "data": {} }
+  ],
+  "address": [
+    { "street": "Ipca", "addressLine1": "Kandivali", "city": "Mumbai",
+      "stateProvinceId": 800, "countryId": 802, "postalCode": 400064,
+      "addressTypeId": 1, "isActive": true }
+  ]
+}
+```
+
+### Response
+
+```json
+{
+  "officeId": 1,
+  "groupId": 1,
+  "clientId": 2,
+  "resourceId": 2,
+  "resourceExternalId": "123-456"
+}
+```
+
+## Update a client — PUT /v1/clients/{clientId}
+
+```json
+{ "externalId": "786444UUUYYH7" }
+```
+
+Response carries `changes` listing the fields actually modified:
+
+```json
+{
+  "officeId": 1,
+  "clientId": 1,
+  "resourceId": 1,
+  "resourceExternalId": "123-456",
+  "changes": { "externalId": "786444UUUYYH7" }
+}
+```
+
+## Delete a client — DELETE /v1/clients/{clientId}
+
+Only permitted while the client is in `Pending`. Hard delete — the row is removed and cannot be
+recovered. Returns:
+
+```json
+{ "officeId": 1, "clientId": 3, "resourceId": 3, "resourceExternalId": "123-456" }
+```
+
+## Lifecycle commands — POST /v1/clients/{clientId}?command=...
+
+Single dispatch URL that handles every lifecycle transition. The accepted commands come straight
+from the `@Operation(summary=...)` annotation:
+
+| `command=` | Permission | Mandatory body fields |
+| --- | --- | --- |
+| `activate` | `ACTIVATE_CLIENT` | `activationDate`, `dateFormat`, `locale` |
+| `close` | `CLOSE_CLIENT` | `closureDate`, `closureReasonId` |
+| `reject` | `REJECT_CLIENT` | `rejectionDate`, `rejectionReasonId` |
+| `withdraw` | `WITHDRAW_CLIENT` | `withdrawalDate`, `withdrawalReasonId` |
+| `reactivate` | `REACTIVATE_CLIENT` | `reactivationDate` |
+| `undoRejection` | `UNDOREJECT_CLIENT` | `reopenedDate` |
+| `undoWithdrawal` | `UNDOWITHDRAW_CLIENT` | `reopenedDate` |
+| `assignStaff` | `UPDATEASSIGNSTAFF_CLIENT` | `staffId` |
+| `unassignStaff` | `UPDATEUNASSIGNSTAFF_CLIENT` | `staffId` |
+| `updateSavingsAccount` | `UPDATESAVINGSACCOUNT_CLIENT` | `savingsAccountId` |
+| `proposeTransfer` | `PROPOSETRANSFER_CLIENT` | `destinationOfficeId`, `transferDate` |
+| `withdrawTransfer` | `WITHDRAWTRANSFER_CLIENT` | `note` |
+| `rejectTransfer` | `REJECTTRANSFER_CLIENT` | `note` |
+| `acceptTransfer` | `ACCEPTTRANSFER_CLIENT` | `destinationGroupId` (optional), `staffId` (optional) |
+| `proposeAndAcceptTransfer` | `PROPOSEANDACCEPTTRANSFER_CLIENT` | `destinationOfficeId`, `transferDate` |
+
+### Activate request
+
+```json
+{
+  "activationDate": "04 March 2009",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en"
+}
+```
+
+### Activate response
+
+```json
+{
+  "officeId": 1,
+  "clientId": 1,
+  "resourceId": 1,
+  "changes": {
+    "status": { "id": 300, "code": "clientStatusType.active", "value": "Active" },
+    "activationDate": "04 March 2009",
+    "active": true
+  }
+}
+```
+
+### Propose-and-accept transfer request
+
+```json
+{
+  "destinationOfficeId": 2,
+  "transferDate": "01 February 2024",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en",
+  "destinationGroupId": 7,
+  "staffId": 4,
+  "note": "Cross-branch transfer"
+}
+```
+
+## Retrieve one — GET /v1/clients/{clientId}
+
+Returns the full client view as `GetClientsClientIdResponse`. Key fields:
+
+```json
+{
+  "id": 1,
+  "accountNo": "000000001",
+  "externalId": "786444UUUYYH7",
+  "status": { "id": 300, "code": "clientStatusType.active", "value": "Active" },
+  "active": true,
+  "activationDate": [2014, 3, 4],
+  "firstname": "small", "middlename": "k", "lastname": "ravi",
+  "displayName": "small k ravi",
+  "officeId": 1,
+  "officeName": "Head Office",
+  "timeline": {
+    "submittedOnDate": [2014, 3, 4],
+    "submittedByUsername": "mifos",
+    "activatedOnDate": [2014, 3, 4],
+    "activatedByUsername": "mifos"
+  },
+  "groups": [ { "id": 1, "accountNo": "000000001", "name": "Pending Group" } ]
+}
+```
+
+## Accounts overview — GET /v1/clients/{clientId}/accounts
+
+Returns `loanAccounts[]`, `savingsAccounts[]`, `shareAccounts[]` and `guarantorAccounts[]`.
+Use `?fields=loanAccounts,savingsAccounts` to trim the response.
+
+```json
+{
+  "loanAccounts": [
+    {
+      "id": 1,
+      "accountNo": "000000001",
+      "productId": 1,
+      "loanType": { "code": "loanType.individual", "value": "Individual" },
+      "status": { "id": 300, "code": "loanStatusType.active" }
+    }
+  ],
+  "savingsAccounts": [
+    { "id": 1, "accountNo": "000000001", "productId": 1, "status": { "id": 300, "value": "Active" } }
+  ]
+}
+```
+
+## Templates and bulk import
+
+| Endpoint | Use |
+| --- | --- |
+| `GET /clients/template` | Returns office/staff/savingsProduct option lists and datatables metadata required to populate a Create form. |
+| `GET /clients/downloadtemplate` | Returns an XLS template prefilled with the office hierarchy. |
+| `POST /clients/uploadtemplate` | `multipart/form-data` upload of the filled template; runs through the bulk import service. |
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.client.firstname.cannot.be.blank` | Person without firstname/lastname. |
+| 400 | `validation.msg.client.fullname.cannot.be.blank` | Entity without fullname. |
+| 400 | `error.msg.clients.activationDate.in.the.future` | Activation date later than today. |
+| 403 | `error.msg.client.has.active.loan` | Close attempted with active loans. |
+| 404 | `error.msg.client.id.invalid` | Unknown clientId/externalId. |
+| 409 | `error.msg.platform.service.client.conflict` | Concurrent modification. |
+
+See [/api/error-model](/api/error-model) for the envelope.
+
+## Related pages
+
+- [Client aggregate](/portfolio/client)
+- [Client identifiers and addresses](/api/client-identifiers-and-addresses)
+- [Client charges and transactions](/api/client-charges-and-transactions)
+- [Client collateral management](/api/client-collateral-management)
+- [Conventions & pagination](/api/conventions-and-pagination)

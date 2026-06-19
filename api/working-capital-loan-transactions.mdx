@@ -1,0 +1,159 @@
+---
+title: "Working Capital Loan transactions API"
+sidebarTitle: "WCL transactions"
+description: "List, retrieve and post repayments against an Apache Fineract Working Capital Loan via /v1/working-capital-loans/{loanId}/transactions."
+---
+
+The Working Capital Loan transactions sub‑resource is served by `WorkingCapitalLoanTransactionsApiResource`. It exposes paginated reads, single transaction reads (by id or external id, on either side of the relationship), a template for command UIs, and a single `POST {loanId}/transactions?command=…` execute endpoint. The only supported command at the time of writing is `repayment` — disbursement is performed via the lifecycle endpoint (`POST {loanId}?command=disburse`).
+
+All endpoints enforce `READ_WORKINGCAPITALLOAN` (template and reads) or fall through `PortfolioCommandSourceWritePlatformService` for the mutating call. See [WCL accounts](/api/working-capital-loan) for state transitions, [WCL overview](/wcl/overview) and [domain + amortisation](/wcl/domain-and-amortization) for how repayments unwind the amortisation schedule.
+
+## Repayment sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as WorkingCapitalLoanTransactionsApiResource
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant H as RepaymentWorkingCapitalLoanTransactionCommandHandler
+    Client->>API: POST /v1/working-capital-loans/3/transactions?command=repayment
+    API->>Cmd: repaymentWorkingCapitalLoanTransaction(3) + JSON body
+    Cmd->>H: dispatch
+    H-->>Client: { officeId, loanId: 3, resourceId, resourceExternalId, changes }
+```
+
+## Source
+
+| File | Lines | Notes |
+| :--- | :---: | :--- |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloan/api/WorkingCapitalLoanTransactionsApiResource.java` | 227 | JAX‑RS resource. |
+| `WorkingCapitalLoanTransactionsApiResourceSwagger.java` | 187 | DTOs. |
+| `WorkingCapitalLoanTransactionReadPlatformService` | n/a | Paged reads. |
+
+Tag: `Working Capital Loan Transactions`. Resource name for permissions: `WORKINGCAPITALLOAN`.
+
+## Endpoints
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/working-capital-loans/{loanId}/transactions` | `retrieveWorkingCapitalLoanTransactionsById` | `READ_WORKINGCAPITALLOAN` | Paginated. `@Pagination` default; sort + page params. |
+| GET | `/v1/working-capital-loans/external-id/{loanExternalId}/transactions` | `retrieveWorkingCapitalLoanTransactionsByExternalId` | `READ_WORKINGCAPITALLOAN` | Same by external loan id. |
+| GET | `/v1/working-capital-loans/{loanId}/transactions/{transactionId}` | `retrieveWorkingCapitalLoanTransactionById` | `READ_WORKINGCAPITALLOAN` | Single. |
+| GET | `/v1/working-capital-loans/{loanId}/transactions/external-id/{externalTransactionId}` | `retrieveWorkingCapitalLoanTransactionByExternalTransactionId` | `READ_WORKINGCAPITALLOAN` | Single by external txn id under a numeric loan id. |
+| GET | `/v1/working-capital-loans/external-id/{loanExternalId}/transactions/{transactionId}` | `retrieveWorkingCapitalLoanTransactionByExternalLoanIdAndTransactionId` | `READ_WORKINGCAPITALLOAN` | Mixed identifiers. |
+| GET | `/v1/working-capital-loans/external-id/{loanExternalId}/transactions/external-id/{externalTransactionId}` | `retrieveWorkingCapitalLoanTransactionByExternalLoanIdAndExternalTransactionId` | `READ_WORKINGCAPITALLOAN` | Both sides external. |
+| GET | `/v1/working-capital-loans/{loanId}/template` | `retrieveWorkingCapitalLoanTemplate` | `READ_WORKINGCAPITALLOAN` | UI helper. `?templateType=repayment` returns a `WorkingCapitalLoanCommandTemplateData` for building the form. |
+| POST | `/v1/working-capital-loans/{loanId}/transactions?command=…` | `executeWorkingCapitalLoanTransactionById` | varies | See command table. |
+| POST | `/v1/working-capital-loans/external-id/{loanExternalId}/transactions?command=…` | `executeWorkingCapitalLoanTransactionByExternalId` | varies | Same. |
+
+## Command verb table
+
+| `command` value | CommandWrapperBuilder method | Effect |
+| :--- | :--- | :--- |
+| `repayment` | `repaymentWorkingCapitalLoanTransaction(loanId)` | Posts a repayment, runs the WCL payment‑allocation rules to slot principal, fee, penalty buckets, and updates outstanding balances. |
+
+Unknown commands raise `UnrecognizedQueryParamException` (HTTP 400).
+
+## POST transaction request
+
+Schema: `PostWorkingCapitalLoanTransactionsRequest`.
+
+```json
+{
+  "locale": "en_GB",
+  "dateFormat": "dd MMMM yyyy",
+  "transactionDate": "28 June 2024",
+  "transactionAmount": 100.0,
+  "classificationId": 12,
+  "note": "Repayment note",
+  "externalId": "repayment-ext-001",
+  "paymentDetails": {
+    "paymentTypeId": 4,
+    "accountNumber": "acc123",
+    "checkNumber": "che123",
+    "routingCode": "rou123",
+    "receiptNumber": "rec123",
+    "bankNumber": "ban123"
+  }
+}
+```
+
+`classificationId` references a `m_code_value` row under the system code `working_capital_loan_repayment_classification` (a sibling of the disbursement classification code).
+
+Response: `PostWorkingCapitalLoanTransactionsResponse`:
+
+```json
+{
+  "officeId": 1,
+  "clientId": 2,
+  "loanId": 3,
+  "resourceId": 4,
+  "resourceExternalId": "repayment-ext-001",
+  "changes": { }
+}
+```
+
+## GET transaction response
+
+Schema: `GetWorkingCapitalLoanTransactionIdResponse`.
+
+```json
+{
+  "id": 1,
+  "type": { "id": 1, "code": "loanTransactionType.disbursement", "value": "Disbursement" },
+  "date": [2024, 2, 1],
+  "submittedOnDate": [2024, 2, 1],
+  "amount": 10000.00,
+  "paymentDetailData": {
+    "id": 62,
+    "accountNumber": "acc123",
+    "checkNumber": "che123",
+    "routingCode": "rou123",
+    "receiptNumber": "rec123",
+    "bankNumber": "ban123"
+  },
+  "externalId": "txn-ext-001",
+  "reversed": false,
+  "reversalExternalId": "reversal-ext-001",
+  "reversedOnDate": [2024, 2, 5],
+  "classification": { "id": 1, "name": "Some classification" },
+  "principalPortion": 10000.00,
+  "feePortion": 0.00,
+  "penaltyPortion": 0.00
+}
+```
+
+## GET paged response
+
+`GetWorkingCapitalLoanTransactionsResponse` is a Spring Data `Page` wrapper:
+
+```json
+{
+  "content": [ /* GetWorkingCapitalLoanTransactionIdResponse[] */ ],
+  "totalElements": 5,
+  "totalPages": 1,
+  "number": 0,
+  "size": 20,
+  "first": true,
+  "last": true
+}
+```
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | `UnrecognizedQueryParamException` for unknown `command`; validation errors on the body. |
+| 401 | Not authenticated. |
+| 403 | Permission missing. |
+| 404 | `WorkingCapitalLoanNotFoundException` (loan id/external id unresolved); transaction not found. |
+
+## Related
+
+- [WCL accounts and state transitions](/api/working-capital-loan)
+- [WCL projected amortisation schedule](/api/working-capital-loan-amortization-schedule)
+- [WCL breach schedule](/api/working-capital-loan-breach-schedule)
+- [Delinquency actions](/api/working-capital-loan-delinquency)
+- [WCL transactions narrative](/wcl/domain-and-amortization)
+- [Entity model](/models/working-capital-loan-entities)

@@ -1,0 +1,236 @@
+---
+title: "Loan application & approval"
+description: "Submit, modify, approve, reject, withdraw and undo flows — implemented by LoanApplicationWritePlatformServiceJpaRepositoryImpl."
+---
+
+Loan applications enter Fineract through the `LoansApiResource` POST endpoints. The command is routed by
+`PortfolioCommandSourceWritePlatformService` to `LoanApplicationWritePlatformServiceJpaRepositoryImpl`, which
+orchestrates validation, assembly, persistence and event emission.
+
+Pipeline diagram:
+
+```mermaid
+flowchart LR
+    A[POST /v1/loans] --> B[LoanApplicationCommandFromApiJsonHelper]
+    B --> C[LoanApplicationValidator.validateForCreate]
+    C --> D[LoanAssemblerImpl.assembleFrom]
+    D --> E[loanRepositoryWrapper.saveAndFlush]
+    E --> F[accountNumberGeneration]
+    F --> G[createCalendar / link savings / datatables / originators]
+    G --> H[notify LoanCreatedBusinessEvent]
+```
+
+## `LoanApplicationWritePlatformService`
+
+The contract:
+
+| Method | Verb |
+| --- | --- |
+| `submitApplication(JsonCommand)` | POST `/v1/loans` |
+| `modifyApplication(Long, JsonCommand)` | PUT `/v1/loans/{loanId}` |
+| `deleteApplication(Long)` | DELETE `/v1/loans/{loanId}` |
+| `approveApplication(Long, JsonCommand)` | POST `/v1/loans/{loanId}?command=approve` |
+| `undoApplicationApproval(Long, JsonCommand)` | POST `/v1/loans/{loanId}?command=undoApproval` |
+| `rejectApplication(Long, JsonCommand)` | POST `/v1/loans/{loanId}?command=reject` |
+| `applicantWithdrawsFromApplication(Long, JsonCommand)` | POST `/v1/loans/{loanId}?command=withdrawnByApplicant` |
+| `approveGLIMLoanAppplication(Long, JsonCommand)` | POST `/v1/loans/glimAccount/{glimId}?command=approve` |
+| `undoGLIMLoanApplicationApproval(Long, JsonCommand)` | POST `/v1/loans/glimAccount/{glimId}?command=undoApproval` |
+| `rejectGLIMApplicationApproval(Long, JsonCommand)` | POST `/v1/loans/glimAccount/{glimId}?command=reject` |
+
+## Submit
+
+```java
+public CommandProcessingResult submitApplication(final JsonCommand command) {
+    // Validations (prior assembling)
+    this.loanApplicationValidator.validateForCreate(command);
+    // Assembling loan
+    final Loan loan = this.loanAssembler.assembleFrom(command);
+    // Validations (further validations which requires the assembling first)
+    this.loanApplicationValidator.validateForCreate(loan);
+    // Need to flush to gather loan id
+    this.loanRepositoryWrapper.saveAndFlush(loan);
+    // Account number regeneration (need loan id...)
+    this.loanAssembler.accountNumberGeneration(command, loan);
+    // Save interest recalculation calendar
+    if (loan.getLoanProduct().isInterestRecalculationEnabled()) {
+        createAndPersistCalendarInstanceForInterestRecalculation(loan);
+    }
+    // Save note, calendar, savings link, datatables, originators ...
+    businessEventNotifierService.notifyPostBusinessEvent(new LoanCreatedBusinessEvent(loan));
+    return ...;
+}
+```
+
+Validation passes happen twice — once on the raw JSON via `LoanApplicationValidator.validateForCreate(JsonCommand)`,
+once on the assembled aggregate via `validateForCreate(Loan)`. After persistence, the service:
+
+1. Regenerates the account number from `loan.id` if requested.
+2. Persists the interest-recalculation calendar (REST + compounding) if the product enables recalculation.
+3. Creates the linked savings account association if `linkAccountId` is in the payload.
+4. Stores any datatable rows and runs the mandatory-datatable check for the product.
+5. Processes loan originators via `LoanOriginatorLinkingService`.
+6. Emits `LoanCreatedBusinessEvent`.
+
+## `LoanAssemblerImpl` — `assembleFrom(JsonCommand)`
+
+The assembler is the bridge from a JSON command to a `Loan` aggregate. Key responsibilities:
+
+1. Resolve the `Client` (or `Group`) and `LoanProduct`.
+2. Resolve `Fund`, `Staff` loan officer and `LoanPurpose` codeValue if supplied.
+3. Choose the right factory:
+   - `Loan.newIndividualLoanApplication(...)` for client loans,
+   - `Loan.newGroupLoanApplication(...)` for group loans,
+   - `Loan.newIndividualLoanApplicationFromGroup(...)` for JLG,
+   - `Loan.newGlimLoanApplication(...)` for GLIM members.
+4. Pull the configured `LoanRepaymentScheduleTransactionProcessor` from
+   `LoanRepaymentScheduleTransactionProcessorFactory` using the product's strategy code.
+5. Build `LoanProductRelatedDetail` from the product or from the per-loan overrides (interest method,
+   amortization, frequency, grace periods).
+6. Build the initial set of `LoanCharge` rows by delegating to `LoanChargeAssembler.fromParsedJson(...)`.
+7. Build `LoanDisbursementDetails` for multi-tranche products via `LoanDisbursementDetailsAssembler`.
+8. Build `LoanCollateralManagement` rows via `LoanCollateralAssembler` when collateral is attached.
+9. Build the `LoanApplicationTerms` value object that the schedule generator consumes.
+10. Run an initial schedule preview through `LoanScheduleService` so the application has installment data
+    even before approval.
+
+The result is a fully-formed `Loan` whose `loanStatus` is set inside the static factory; the state machine
+emits the `LOAN_CREATED` transition synchronously and `LoanCreatedBusinessEvent` is raised _after_ the
+flush so listeners can resolve the loan id.
+
+## Modify
+
+```java
+public CommandProcessingResult modifyApplication(final Long loanId, final JsonCommand command) {
+    Loan loan = retrieveLoanBy(loanId);
+    this.loanApplicationValidator.validateForModify(command, loan);
+    ...
+}
+```
+
+Allowed only while the loan is in `SUBMITTED_AND_PENDING_APPROVAL`. The validator checks each modifiable
+attribute against the product's `LoanProductConfigurableAttributes`. The assembler `updateFrom(loan, command)`
+rebuilds derived fields and the schedule preview, then the loan is persisted.
+
+## Approve
+
+```java
+public CommandProcessingResult approveApplication(final Long loanId, final JsonCommand command) {
+    final AppUser currentUser = getAppUserIfPresent();
+    loanApplicationValidator.validateApproval(command, loanId);
+
+    Pair<Loan, Map<String, Object>> loanAndChanges =
+        loanScheduleAssembler.assembleLoanApproval(currentUser, command, loanId);
+    final Loan loan = loanAndChanges.getLeft();
+
+    if (!changes.isEmpty()) {
+        createNote(...);
+        businessEventNotifierService.notifyPostBusinessEvent(new LoanApprovedBusinessEvent(loan));
+    }
+    return ...;
+}
+```
+
+Approval is delegated to `LoanScheduleAssembler.assembleLoanApproval(...)`. It:
+
+1. Reads the approved-on date and approved principal from the JSON command.
+2. Validates that approved principal is between `[minPrincipal, proposedPrincipal]` (or up to the
+   over-applied cap if `allowApprovedDisbursedAmountsOverApplied = true` — see
+   `LoanOverAppliedCalculationType`).
+3. Calls `LoanLifecycleStateMachine.transition(LoanEvent.LOAN_APPROVED, loan)`.
+4. Records a `LoanApprovedAmountHistory` row (entity in `fineract-loan`).
+5. Re-generates the repayment schedule using the approved (not proposed) principal.
+6. Returns the changes map and the loan.
+
+## Undo approval
+
+```java
+public CommandProcessingResult undoApplicationApproval(final Long loanId, final JsonCommand command) {
+    this.loanApplicationValidator.validateForUndo(command.json());
+    Loan loan = retrieveLoanBy(loanId);
+    loanApplicationTransitionValidator.checkClientOrGroupActive(loan);
+    loanDownPaymentTransactionValidator.validateAccountStatus(loan, LoanEvent.LOAN_APPROVAL_UNDO);
+    final Map<String, Object> changes = undoApproval(loan);   // calls state machine: LOAN_APPROVAL_UNDO
+    if (!changes.isEmpty()) {
+        if (changes.containsKey("approvedLoanAmount") || changes.containsKey("disbursementPrincipal")) {
+            ScheduleGeneratorDTO dto = loanUtilService.buildScheduleGeneratorDTO(loan, null);
+            loanScheduleService.regenerateRepaymentSchedule(loan, dto);
+            loanAccrualsProcessingService.reprocessExistingAccruals(loan, false);
+        }
+        loan.adjustNetDisbursalAmount(loan.getProposedPrincipal());
+        loan = loanRepository.saveAndFlush(loan);
+        createNote(noteText, loan);
+        businessEventNotifierService.notifyPostBusinessEvent(new LoanUndoApprovalBusinessEvent(loan));
+    }
+    return ...;
+}
+```
+
+Undo flips the state back to `SUBMITTED_AND_PENDING_APPROVAL` (via the state machine) and rolls the schedule
+back to the proposed principal. Any in-flight down-payment-related transactions are validated to be safe to
+remove via `LoanDownPaymentTransactionValidator`.
+
+## Reject
+
+```java
+public CommandProcessingResult rejectApplication(final Long loanId, final JsonCommand command) {
+    Loan loan = retrieveLoanBy(loanId);
+    loanApplicationTransitionValidator.validateRejection(command, loan);
+    entityDatatableChecksWritePlatformService.runTheCheckForProduct(loanId, ..., StatusEnum.REJECTED.getValue(), ...);
+    final AppUser currentUser = getAppUserIfPresent();
+    loanLifecycleStateMachine.transition(LoanEvent.LOAN_REJECTED, loan);
+    final Map<String, Object> changes = loanAssembler.updateLoanApplicationAttributesForRejection(loan, command, currentUser);
+    if (!changes.isEmpty()) { loanRepositoryWrapper.saveAndFlush(loan); createNote(...); }
+    businessEventNotifierService.notifyPostBusinessEvent(new LoanRejectedBusinessEvent(loan));
+    return ...;
+}
+```
+
+Rejection requires that mandatory datatables marked as required-on-rejection have been filled. The state
+machine records the transition; `rejectedOnDate` and `rejectedBy` are written by
+`updateLoanApplicationAttributesForRejection`.
+
+## Withdraw (by applicant)
+
+Mirror of rejection, fires `LOAN_WITHDRAWN`. If the loan is an individual loan, attached collateral is
+released via `releaseAttachedCollaterals(loan)`. Emits `LoanWithdrawnByApplicantBusinessEvent`.
+
+## Delete
+
+Allowed only when the loan is in `SUBMITTED_AND_PENDING_APPROVAL` and never disbursed. Deletes the row plus
+child collateral and disbursement details — handled by orphan-removal on the aggregate.
+
+## GLIM variants
+
+The GLIM versions (`approveGLIMLoanAppplication`, `undoGLIMLoanApplicationApproval`,
+`rejectGLIMApplicationApproval`) walk all child loans of a `GroupLoanIndividualMonitoringAccount` and
+apply the same action to each. When every child has been approved / rejected / undone, the parent's
+`loanStatus` on the `glim_accounts` row is updated to match. See [GLIM](/loans/glim-group-loans).
+
+## Validators
+
+| Validator | Responsibility |
+| --- | --- |
+| `LoanApplicationValidator` | JSON-level + post-assembly validation for create / modify |
+| `LoanApplicationTransitionValidator` | Reject / withdraw / undo guard rails |
+| `LoanScheduleAssembler` (validation parts) | Approval principal in range, approval date sanity |
+| `LoanDownPaymentTransactionValidator` | Ensures no transactions block status undo |
+| `EntityDatatableChecksWritePlatformService` | Runs mandatory datatable checks at each gate |
+
+## Business events emitted
+
+| Action | Event |
+| --- | --- |
+| Submit | `LoanCreatedBusinessEvent` |
+| Approve | `LoanApprovedBusinessEvent` |
+| Undo approval | `LoanUndoApprovalBusinessEvent` |
+| Reject | `LoanRejectedBusinessEvent` |
+| Withdraw | `LoanWithdrawnByApplicantBusinessEvent` |
+| Any status change | `LoanStatusChangedBusinessEvent` (from the state machine) |
+
+## Cross references
+
+- [Lifecycle & state machine](/loans/loan-lifecycle-and-state-machine)
+- [Disbursement](/loans/disbursement) — next step after approval.
+- [Repayment schedule](/loans/repayment-schedule)
+- [GLIM](/loans/glim-group-loans)
+- [Loan API](/loans/loan-api) — full endpoint reference.

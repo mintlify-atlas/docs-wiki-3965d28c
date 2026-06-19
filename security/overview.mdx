@@ -1,0 +1,251 @@
+---
+title: "Security Module Overview and Authentication Modes"
+sidebarTitle: "Overview"
+description: "Tour of fineract-security: Spring Security filter chains, Basic, OAuth2 and 2FA modes, and the property switches that toggle each."
+---
+
+The `fineract-security` Gradle module concentrates everything related to authenticating callers, propagating the tenant, and issuing two‑factor tokens. It exports the wire‑level pieces (filters, JAX‑RS resources, JWT converters, OTP services) while the `fineract-provider` module assembles them into one of three mutually compatible authentication "shapes" through Spring `@ConditionalOnProperty` toggles.
+
+## What lives where
+
+The module tree under `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/` (see `package-info.java`) groups code by responsibility:
+
+| Sub‑package | Purpose |
+| --- | --- |
+| `api/` | JAX‑RS resources (`AuthenticationApiResource`, `TwoFactorApiResource`, `TwoFactorConfigurationApiResource`, `UserDetailsApiResource`) plus the Spring `LoginController` form login page |
+| `command/` | Maker‑checker handlers for `TWOFACTOR_ACCESSTOKEN.INVALIDATE` and `TWOFACTOR_CONFIGURATION.UPDATE` |
+| `constants/` | `TwoFactorConstants`, `TwoFactorConfigurationConstants`, `TenantConstants` |
+| `converter/` | `FineractJwtAuthenticationTokenConverter` — turns a JWT into a `FineractJwtAuthenticationToken` carrying the `AppUser` |
+| `data/` | DTOs and Lombok value objects: `AuthenticatedUserData`, `AuthenticatedOauthUserData`, `AccessTokenData`, `OTPRequest`, `OTPMetadata`, `OTPDeliveryMethod`, `TenantAuthenticationDetails`, `PlatformRequestLog`, `FineractJwtAuthenticationToken`, `TwoFactorConfigurationValidator` |
+| `domain/` | JPA entities and repositories: `TFAccessToken`, `TwoFactorConfiguration`, `PlatformUser` repo, `OTPRequestRepository` |
+| `exception/` | Mapped exceptions (`AccessTokenInvalidIException`, `OTPTokenInvalidException`, `PasswordResetRequiredException`, `ForcePasswordResetException`, `ResetPasswordException`, `EscapeSqlLiteralException`) |
+| `filter/` | Servlet filters: `TenantAwareBasicAuthenticationFilter`, `TenantAwareAuthenticationFilter`, `BusinessDateFilter`, `TwoFactorAuthenticationFilter` |
+| `service/` | `SpringSecurityPlatformSecurityContext`, `TenantAwareJpaPlatformUserDetailsService`, `AuthTenantDetailsServiceJdbc`, `AccessTokenGenerationService` / `UUIDAccessTokenGenerationService`, `RandomOTPGenerator`, `SqlInjectionPreventerServiceImpl`, `CustomAuthenticationFailureHandler`, `TwoFactorService`, `TwoFactorConfigurationService` |
+
+The Spring `@Configuration` classes that actually wire those pieces together live in `fineract-provider`:
+
+- `org.apache.fineract.infrastructure.core.config.SecurityConfig` — the Basic Auth filter chain (gated by `fineract.security.basicauth.enabled`).
+- `org.apache.fineract.infrastructure.security.config.AuthorizationServerConfig` — the OAuth2 Authorization Server + Resource Server filter chains (gated by `fineract.security.oauth2.enabled`).
+
+Both classes import the filters and services from `fineract-security`. The implementation of `TwoFactorService` / `TwoFactorConfigurationService` (`TwoFactorServiceImpl`, `TwoFactorConfigurationServiceImpl`) and the `LoginAttemptEventListener` / `PlatformUserDetailsChecker` Spring beans also sit under `fineract-provider/.../infrastructure/security/service/`.
+
+## Three authentication modes, one set of toggles
+
+Each mode is activated independently by a property in `fineract-provider/src/main/resources/application.properties`:
+
+```properties application.properties
+fineract.security.basicauth.enabled=${FINERACT_SECURITY_BASICAUTH_ENABLED:true}
+fineract.security.oauth2.enabled=${FINERACT_SECURITY_OAUTH_ENABLED:false}
+fineract.security.2fa.enabled=${FINERACT_SECURITY_2FA_ENABLED:false}
+fineract.security.hsts.enabled=${FINERACT_SECURITY_HSTS_ENABLED:false}
+```
+
+`SecurityConfig` and `AuthorizationServerConfig` both carry `@ConditionalOnProperty("fineract.security.basicauth.enabled")` / `@ConditionalOnProperty("fineract.security.oauth2.enabled")` respectively — so you can run a build with Basic Auth only (the default), OAuth2 only, or theoretically both. The 2FA filter is *additive*: when `fineract.security.2fa.enabled=true`, both configs add `TwoFactorAuthenticationFilter` and append `hasAuthority("TWOFACTOR_AUTHENTICATED")` to the authorization manager list.
+
+<CardGroup cols={3}>
+  <Card title="Basic Auth" icon="lock">
+    Stateless HTTP Basic over the `/api/**` matcher. `TenantAwareBasicAuthenticationFilter` extracts the `Fineract-Platform-TenantId` header, calls `AuthTenantDetailsService.loadTenantById`, then defers to Spring's `BasicAuthenticationFilter` to authenticate against `TenantAwareJpaPlatformUserDetailsService`.
+  </Card>
+  <Card title="OAuth2 / JWT" icon="key">
+    `AuthorizationServerConfig` registers three `SecurityFilterChain` beans (`publicEndpoints`, `authorizationServerSecurityFilterChain`, `protectedEndpoints`) using `OAuth2AuthorizationServerConfigurer`. Tokens carry custom `tenant`, `role` and `scope` claims via `tokenCustomizer()`.
+  </Card>
+  <Card title="Two‑Factor" icon="shield-halved">
+    Layered on either of the above. `TwoFactorAuthenticationFilter` validates the `Fineract-Platform-TFA-Token` header against `TFAccessToken` and adds the `TWOFACTOR_AUTHENTICATED` authority.
+  </Card>
+</CardGroup>
+
+## Filter chain — Basic Auth shape
+
+`SecurityConfig.filterChain()` builds the chain in this order:
+
+```mermaid
+flowchart LR
+  REQ[HTTP request /api/**] --> OPT{OPTIONS?}
+  OPT -- yes --> PASS[permitAll]
+  OPT -- no --> TENANT[TenantAwareBasicAuthenticationFilter]
+  TENANT --> RESP[RequestResponseFilter]
+  RESP --> CORR[CorrelationHeaderFilter]
+  CORR --> IP{ipTracking?}
+  IP -- yes --> CALLER[CallerIpTrackingFilter]
+  IP -- no --> INST
+  CALLER --> INST[FineractInstanceModeApiFilter]
+  INST --> TFA{2fa enabled?}
+  TFA -- yes --> TWOF[TwoFactorAuthenticationFilter]
+  TFA -- no --> COB
+  TWOF --> COB{loanCOB helper?}
+  COB -- yes --> COBF[LoanCOBApiFilter + ProgressiveLoanModelCheckerFilter]
+  COB -- no --> IDEMP
+  COBF --> IDEMP[IdempotencyStoreFilter]
+  IDEMP --> AUTHZ[authorizeHttpRequests]
+  AUTHZ --> RESOURCE[JAX-RS resource]
+```
+
+The chain assembly is literal Java in `SecurityConfig.filterChain`:
+
+```java SecurityConfig.java
+.addFilterBefore(tenantAwareBasicAuthenticationFilter(), SecurityContextHolderFilter.class)
+.addFilterAfter(requestResponseFilter(), ExceptionTranslationFilter.class)
+.addFilterAfter(correlationHeaderFilter(), RequestResponseFilter.class)
+.addFilterAfter(fineractInstanceModeApiFilter(), CorrelationHeaderFilter.class);
+```
+
+## Filter chain — OAuth2 shape
+
+`AuthorizationServerConfig` declares three chains, ordered with `@Order`:
+
+| Order | Bean | Matcher | Purpose |
+| --- | --- | --- | --- |
+| 1 | `publicEndpoints` | `/swagger-ui/**`, `/fineract.json`, `/actuator/**`, `/legacy-docs/apiLive.htm` | `permitAll`, no JWT required |
+| 2 | `authorizationServerSecurityFilterChain` | `OAuth2AuthorizationServerConfigurer.getEndpointsMatcher()` | `/oauth2/authorize`, `/oauth2/token`, `/oauth2/jwks` etc. |
+| 3 | `protectedEndpoints` | everything else | JWT bearer + `TenantAwareAuthenticationFilter` + `BusinessDateFilter` + `TwoFactorAuthenticationFilter` (when enabled) |
+
+The OAuth2 protected chain inserts a `TenantAwareAuthenticationFilter` after `SecurityContextHolderFilter` to read the `tenant` claim out of the JWT before the resource server validates it:
+
+```java AuthorizationServerConfig.java
+.addFilterAfter(tenantAwareAuthenticationFilter(), SecurityContextHolderFilter.class)
+.addFilterAfter(businessDateFilter(), TenantAwareAuthenticationFilter.class)
+```
+
+See `security/filters-and-cors.mdx` for the full per‑filter walkthrough.
+
+## Property reference
+
+The full set of `fineract.security.*` properties recognised by the module (from `application.properties` and `FineractProperties.FineractSecurityProperties`):
+
+| Property | Default | Class binding |
+| --- | --- | --- |
+| `fineract.security.basicauth.enabled` | `true` | `FineractSecurityBasicAuth.enabled` — activates `SecurityConfig` |
+| `fineract.security.oauth2.enabled` | `false` | `FineractSecurityOAuth2Properties.enabled` — activates `AuthorizationServerConfig` |
+| `fineract.security.2fa.enabled` | `false` | `FineractSecurityTwoFactorAuth.enabled` — adds `TwoFactorAuthenticationFilter` and requires `TWOFACTOR_AUTHENTICATED` |
+| `fineract.security.hsts.enabled` | `false` | `FineractSecurityHsts.enabled` — enables HSTS header on every request |
+| `fineract.security.cors.enabled` | `true` | `CorsProperties.enabled` |
+| `fineract.security.cors.allowed-origin-patterns` | `*` | `CorsProperties.allowedOriginPatterns` |
+| `fineract.security.cors.allowed-methods` | `*` | `CorsProperties.allowedMethods` |
+| `fineract.security.cors.allowed-headers` | `*` | `CorsProperties.allowedHeaders` |
+| `fineract.security.cors.exposed-headers` | `*` | `CorsProperties.exposedHeaders` |
+| `fineract.security.cors.allow-credentials` | `true` | `CorsProperties.allowCredentials` |
+| `fineract.security.oauth2.client.registrations.<name>.client-id` | `frontend-client` | `Registration.clientId` |
+| `fineract.security.oauth2.client.registrations.<name>.scopes` | `read,write` | `Registration.scopes` |
+| `fineract.security.oauth2.client.registrations.<name>.authorization-grant-types` | `authorization_code,refresh_token` | `Registration.authorizationGrantTypes` |
+| `fineract.security.oauth2.client.registrations.<name>.redirect-uris` | `http://localhost:3000/callback` | `Registration.redirectUris` |
+| `fineract.security.oauth2.client.registrations.<name>.require-authorization-consent` | `false` | `Registration.requireAuthorizationConsent` |
+| `server.ssl.enabled` | `true` | activates HTTPS via `keystore.jks` |
+| `server.ssl.key-store` | `classpath:keystore.jks` | location of the self-signed bundled keystore |
+| `server.ssl.key-store-password` | `openmf` | demo keystore password — **rotate in production** |
+
+<Note>
+Property keys map 1:1 to environment variables via the Spring relaxed binding. For example `FINERACT_SECURITY_OAUTH_ENABLED=true` overrides `fineract.security.oauth2.enabled`. The bindings live in `FineractProperties.FineractSecurityProperties` and `FineractProperties.CorsProperties`.
+</Note>
+
+## How a request becomes an `AppUser`
+
+Regardless of mode, the authenticated principal ends up as an `org.apache.fineract.useradministration.domain.AppUser`. The journey:
+
+<Steps>
+  <Step title="Tenant resolution">
+    Filter reads `Fineract-Platform-TenantId` (Basic) or the `tenant` JWT claim (OAuth2) and calls `AuthTenantDetailsServiceJdbc.loadTenantById`, storing the resulting `FineractPlatformTenant` in `ThreadLocalContextUtil`.
+  </Step>
+  <Step title="User lookup">
+    `TenantAwareJpaPlatformUserDetailsService.loadUserByUsername(username)` hits `m_appuser` (cached by `usersByUsername`) and returns the `AppUser` as a Spring `UserDetails`.
+  </Step>
+  <Step title="Credential check">
+    For Basic Auth the `DaoAuthenticationProvider` (qualified `customAuthenticationProvider`) compares the BCrypt-encoded password and runs `PlatformUserDetailsChecker` to enforce credential expiry. For OAuth2 the `FineractJwtAuthenticationTokenConverter` validates the JWT signature and converts it to a `FineractJwtAuthenticationToken` carrying the same `AppUser`.
+  </Step>
+  <Step title="2FA elevation (optional)">
+    If `fineract.security.2fa.enabled=true` and the user lacks `BYPASS_TWOFACTOR`, the `TwoFactorAuthenticationFilter` consults `TFAccessTokenRepository` for the `Fineract-Platform-TFA-Token` header and either grants `TWOFACTOR_AUTHENTICATED` or returns `401`.
+  </Step>
+  <Step title="Authorization">
+    The configured `AuthorizationManager` list (built by `SecurityConfig`/`AuthorizationServerConfig`) checks `fullyAuthenticated()` AND optionally `hasAuthority("TWOFACTOR_AUTHENTICATED")` before the JAX‑RS resource runs.
+  </Step>
+</Steps>
+
+The downstream code uses `SpringSecurityPlatformSecurityContext.authenticatedUser()` to retrieve the current `AppUser` from `SecurityContextHolder` and additionally enforces password renewal via `doesPasswordHasToBeRenewed(...)`.
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Basic Auth & OAuth2" icon="key" href="/security/basic-and-oauth2">
+    Deep dive on `SecurityConfig`, `AuthorizationServerConfig`, the `frontend-client` registration, and JWT customisation.
+  </Card>
+  <Card title="Two-Factor Authentication" icon="shield-halved" href="/security/two-factor-auth">
+    OTP generation, `TFAccessToken`, the `twofactor-tests` integration suite.
+  </Card>
+  <Card title="Filters & CORS" icon="filter" href="/security/filters-and-cors">
+    Every filter under `security/filter/` plus the CORS / HSTS configuration.
+  </Card>
+  <Card title="Users, Roles, Permissions" icon="user-shield" href="/security/users-roles-permissions">
+    The `AppUser` / `Role` / `Permission` graph and how the `validateHasReadPermission` calls work.
+  </Card>
+  <Card title="Password preferences" icon="key-skeleton" href="/security/password-preferences">
+    Validation policies, `PasswordValidationPolicy` regexes, change flow.
+  </Card>
+  <Card title="Security API" icon="square-terminal" href="/security/security-api">
+    Endpoint-by-endpoint walkthrough of the JAX‑RS resources under `security/api/`.
+  </Card>
+  <Card title="Encryption & keystore" icon="lock-keyhole" href="/security/encryption-and-keystore">
+    `keystore.jks`, `EncryptionUtil`, the JWT signing key path.
+  </Card>
+  <Card title="Core overview" icon="cubes" href="/core/overview">
+    Where the security filters integrate with the broader request lifecycle.
+  </Card>
+</CardGroup>
+
+For the user/role data model that this module consumes see [/useradmin/users-and-roles](/useradmin/users-and-roles). The maker‑checker handlers in `command/` plug directly into the framework documented at [/command/maker-checker](/command/maker-checker). End-to-end request flows that touch tenancy plus auth are covered in [/flows/authentication-flow](/flows/authentication-flow), and the public API surface is enumerated under [/api/authentication-endpoints](/api/authentication-endpoints).
+
+## Public endpoints (unauthenticated)
+
+Both filter chains carve out a small set of paths that bypass authentication. The exhaustive list, from `SecurityConfig.filterChain()` and `AuthorizationServerConfig.publicEndpoints()`:
+
+| Path matcher | HTTP method | Source |
+| --- | --- | --- |
+| `/api/**` | `OPTIONS` | Basic — CORS preflight |
+| `/api/*/echo` | `POST` | Basic — diagnostic |
+| `/api/*/authentication` | `POST` | Basic — login |
+| `/api/*/instance-mode` | `PUT` | Basic — bootstrap |
+| `/swagger-ui/**` | any | OAuth2 — Swagger UI |
+| `/fineract.json` | `GET` | OAuth2 — OpenAPI spec |
+| `/actuator/**` | any | OAuth2 — Spring Boot health |
+| `/legacy-docs/apiLive.htm` | `GET` | OAuth2 — legacy docs |
+| `/login` | any | OAuth2 — form login page (`LoginController`) |
+| `/oauth2/**`, `/.well-known/**` | any | OAuth2 — Authorization Server endpoints |
+
+Everything else is gated by the `fullyAuthenticated()` authorization manager (plus `hasAuthority("TWOFACTOR_AUTHENTICATED")` when 2FA is on).
+
+## Cache layout
+
+Authentication paths are heavily cached so the same JWT or basic-auth header does not hit the database on every request. The relevant caches and their key templates:
+
+| Cache name | Key | Populated by | Evicted by |
+| --- | --- | --- | --- |
+| `usersByUsername` | `tenant + username + 'ubu'` | `TenantAwareJpaPlatformUserDetailsService.loadUserByUsername` | `LoginAttemptEventListener` on lock/unlock |
+| `users` | `tenant + userId` | `AppUserRepository.findOne(...)` | `LoginAttemptEventListener` |
+| `tenantsById` | `tenantIdentifier` | `AuthTenantDetailsServiceJdbc.loadTenantById` | manual |
+| `userTFAccessToken` | `tenant + username + token + 'tok'` | `TwoFactorServiceImpl.fetchAccessTokenForUser` | `invalidateAccessToken` |
+| `tfConfig` | `tenant identifier` | `TwoFactorConfigurationServiceImpl.retrieveAll` | `TwoFactorConfigurationServiceImpl.update` |
+
+Cache invalidation on user state change is the responsibility of `LoginAttemptEventListener`, which listens to `AuthenticationSuccessEvent` and `AbstractAuthenticationFailureEvent` and resets `failed_login_attempts` accordingly.
+
+## Hardening defaults checklist
+
+The shipped defaults are tuned for developer ergonomics. Before going to production, verify:
+
+<Steps>
+  <Step title="Disable Basic Auth if you only use OAuth2">
+    Setting `fineract.security.basicauth.enabled=false` removes the entire `SecurityConfig` chain so `/api/v1/authentication` returns 404 and there is no fallback for stolen credentials.
+  </Step>
+  <Step title="Replace keystore.jks">
+    The bundled file has password `openmf` and is self-signed. See [/security/encryption-and-keystore](/security/encryption-and-keystore).
+  </Step>
+  <Step title="Lock down CORS">
+    Replace the `*` defaults with explicit origin patterns. Browsers reject `allowCredentials=true` with wildcard origins.
+  </Step>
+  <Step title="Turn on HSTS">
+    `fineract.security.hsts.enabled=true` once all clients use HTTPS.
+  </Step>
+  <Step title="Enable 2FA for admin roles">
+    Grant `BYPASS_TWOFACTOR` only to one break-glass account and remove it from `Super user` after setup.
+  </Step>
+  <Step title="Rotate master passwords">
+    `FINERACT_DEFAULT_MASTER_PASSWORD` and `FINERACT_DEFAULT_TENANTDB_MASTER_PASSWORD` must not stay at `fineract`.
+  </Step>
+</Steps>

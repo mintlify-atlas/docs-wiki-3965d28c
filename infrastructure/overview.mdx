@@ -1,0 +1,149 @@
+---
+title: "Infrastructure services overview"
+sidebarTitle: "Overview"
+description: "Map of the supporting subsystems that live under fineract-provider/src/main/java/org/apache/fineract/infrastructure — codes, configuration, jobs, hooks, external events, datatables, campaigns, S3, GCM, instance mode, spring batch and friends."
+---
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/` is the home of every "platform plumbing" service that the business domains (loans, savings, accounting, …) rely on but that does not itself belong to a single product domain. Whereas `fineract-core` defines abstractions (events, command, JPA, multi-tenancy, security primitives), `fineract-provider/infrastructure` contains the concrete *provider-side* implementation: REST endpoints, JPA repositories, scheduler glue, Kafka/JMS producers, SMS gateways, hook processors, datatable runtime, S3 client wiring and so on.
+
+This page is a map. Each box below is a deep-dive that follows.
+
+```mermaid
+flowchart TB
+  subgraph CONFIG["Configuration & Codes"]
+    GCFG[global-configuration<br/>m_configuration]
+    EXTSVC[external-services<br/>m_external_service_properties]
+    CODES[codes / code values<br/>m_code, m_code_value]
+    ACFMT[account-number-format<br/>m_account_number_format]
+  end
+
+  subgraph DATA["Data and reporting"]
+    DT[datatables<br/>x_registered_table]
+    DTC[entity datatable checks<br/>x_table_check]
+    SURV[surveys + SPM<br/>m_survey, ppi_*]
+  end
+
+  subgraph JOBS["Scheduling & batch"]
+    SCHED[Scheduler<br/>JobRegisterServiceImpl<br/>Quartz]
+    INLINE[Inline Jobs<br/>InlineJobApiResource]
+    SB[Spring Batch<br/>Manager/Worker<br/>JMS·Kafka·Spring]
+    STUCK[StuckJobExecutorService]
+  end
+
+  subgraph EVENTS["Messaging out"]
+    EE[ExternalEvent outbox<br/>m_external_event]
+    EEPROD[Producer<br/>JMS · Kafka · Noop]
+    HOOKS[Hooks<br/>m_hook + processors]
+    GCM[GCM push<br/>FCM/legacy]
+  end
+
+  subgraph CAMP["Customer messaging"]
+    SMSC[SmsCampaign<br/>SmsApiResource]
+    EMAILC[EmailCampaign<br/>EmailApiResource]
+    RMJ[Report Mailing Job]
+  end
+
+  subgraph PLAT["Platform mode & storage"]
+    INST[Instance Mode<br/>read/write/batch toggle]
+    S3[S3 content store + report export]
+    EACC[Entity Access<br/>office-specific products]
+    CBUR[Credit Bureau<br/>configurations + reports]
+    BULK[Bulk Import<br/>XLS handlers]
+  end
+
+  CODES --> CAMP
+  CODES --> EACC
+  GCFG --> ACFMT
+  GCFG --> S3
+  GCFG --> EVENTS
+  GCFG --> JOBS
+
+  EVENTS --> SCHED
+  CAMP --> SCHED
+  RMJ --> SCHED
+  DT --> SURV
+```
+
+## Subsystem cross-reference
+
+| Subsystem | Page | Source path |
+| --- | --- | --- |
+| Account-number generation | [Account number format](/infrastructure/account-number-format) | `infrastructure/accountnumberformat/` |
+| Excel-based bulk imports | [Bulk import](/infrastructure/bulk-import) | `infrastructure/bulkimport/` |
+| SMS / Email / Notification campaigns | [Campaigns](/infrastructure/campaigns-sms-and-email) | `infrastructure/campaigns/` |
+| `m_code` lookups | [Codes & code values](/infrastructure/codes-and-code-values) | `infrastructure/codes/` |
+| Global flags (`m_configuration`) | [Global configuration](/infrastructure/global-configuration) | `infrastructure/configuration/` |
+| Credit Bureau integration | [Credit bureau](/infrastructure/credit-bureau) | `infrastructure/creditbureau/` |
+| Registered datatables, reports, queries | [Data queries & datatables](/infrastructure/data-queries-and-datatables) | `infrastructure/dataqueries/` |
+| Office-specific entity access checks | [Entity access & checks](/infrastructure/entity-access-and-checks) | `infrastructure/entityaccess/` and `dataqueries/EntityDatatableChecks*` |
+| Avro/JSON external event outbox | [External events](/infrastructure/external-events) | `infrastructure/event/external/` (core) + `event/external/producer/` (provider) |
+| Google FCM push notifications | [GCM push](/infrastructure/gcm-push) | `infrastructure/gcm/` |
+| Outbound web hooks (Twilio, ES, web, MG) | [Hooks](/infrastructure/hooks) | `infrastructure/hooks/` |
+| Read / write / batch instance toggling | [Instance mode](/infrastructure/instance-mode) | `infrastructure/instancemode/` |
+| Quartz scheduler + every job name | [Jobs & scheduler](/infrastructure/jobs-and-scheduler) | `infrastructure/jobs/` |
+| Scheduled report-by-email dispatch | [Report mailing job](/infrastructure/report-mailing-job) | `infrastructure/reportmailingjob/` |
+| AWS S3 content / report export | [S3 content](/infrastructure/s3-content) | `infrastructure/s3/` |
+| Ad-hoc SMS send & delivery report | [SMS](/infrastructure/sms) | `infrastructure/sms/` |
+| Spring Batch manager / worker pair | [Spring Batch](/infrastructure/spring-batch) | `infrastructure/springbatch/` |
+| Progress-out-of-Poverty surveys | [Survey & SPM](/infrastructure/survey-and-spm) | `infrastructure/survey/` |
+
+<Tip>
+The boundary between `fineract-core` and `fineract-provider/infrastructure` is not sharp. Some sub-packages — notably `event.business.*` (in core) and `event.external.*` (split across both modules) — exist on both sides. The pages here cover the provider-side classes; cross-links to [core/messaging-and-events](/core/messaging-and-events) and [events/overview](/events/overview) handle the core side.
+</Tip>
+
+## How a typical request fans out
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Client (REST)
+  participant J as Jersey resource
+  participant CB as CommandSourceWritePlatformService
+  participant H as Handler
+  participant D as Domain + JPA
+  participant BUS as BusinessEventNotifier
+  participant EXT as External event outbox
+  participant HK as Hook listener
+  participant Q as Quartz job (purge / send)
+  participant K as Kafka / JMS
+
+  C->>J: POST /api/v1/loans/1/transactions
+  J->>CB: build CommandWrapper
+  CB->>H: dispatch by action+entity
+  H->>D: mutate domain
+  D->>BUS: notifyPostBusinessEvent(...)
+  BUS->>EXT: store row in m_external_event
+  BUS->>HK: Spring ApplicationEvent → HookProcessor
+  Note over EXT,Q: Decoupled
+  Q->>EXT: SendAsynchronousEventsTasklet (cron)
+  Q->>K: publish Avro payload
+  Q->>EXT: PurgeExternalEventsTasklet (TTL)
+```
+
+The same `BusinessEventNotifier` invocation seeds three sinks: the in-process Spring listener (which drives **Hooks**), the persistent outbox table `m_external_event` (which drives the **external event** producers), and downstream sources such as the **report mailing job** that piggybacks on Quartz triggers. See [core/messaging-and-events](/core/messaging-and-events) for the in-process side and [flows/external-event-publishing](/flows/external-event-publishing) for the outbox-to-broker flow.
+
+## Configuration entry points
+
+All infrastructure subsystems pull configuration from one of three layers:
+
+1. `application.properties` / environment variables — Spring properties on `FineractProperties`. Examples: `fineract.events.external.producer.jms.enabled`, `fineract.mode.batch-manager-enabled`, `fineract.tenant.*`.
+2. `m_configuration` — runtime-mutable global flags edited through `PUT /api/v1/configurations/{id}`. Full key list lives at [global configuration](/infrastructure/global-configuration) and on [config/global-configuration-flags](/config/global-configuration-flags).
+3. `m_external_service_properties` — per-tenant credentials for S3, SMTP, SMS gateway, Notification provider. Edited via `PUT /api/v1/externalservice/{servicename}`.
+
+## Subsystems that *generate* Quartz jobs
+
+Many infrastructure modules contribute their own Quartz job, all routed through `JobName` and `JobRegisterServiceImpl`:
+
+| Module | Job(s) |
+| --- | --- |
+| `campaigns/email` | `EXECUTE_EMAIL`, `UPDATE_EMAIL_OUTBOUND_WITH_CAMPAIGN_MESSAGE` |
+| `campaigns/sms` | `UPDATE_SMS_OUTBOUND_WITH_CAMPAIGN_MESSAGE`, `SEND_MESSAGES_TO_SMS_GATEWAY`, `GET_DELIVERY_REPORTS_FROM_SMS_GATEWAY` |
+| `reportmailingjob` | `EXECUTE_REPORT_MAILING_JOBS` |
+| `event/external/jobs` | `SEND_ASYNCHRONOUS_EVENTS`, `PURGE_EXTERNAL_EVENTS` |
+| `jobs/service/executealldirtyjobs` | `EXECUTE_DIRTY_JOBS` |
+| `jobs/service/increasedateby1day` | `INCREASE_BUSINESS_DATE_BY_1_DAY`, `INCREASE_COB_DATE_BY_1_DAY` |
+| `jobs/service/aggregationjob` | `JOURNAL_ENTRY_AGGREGATION` |
+| `jobs/service/updatenpa` | `UPDATE_NPA` |
+| command bus (separate module) | `PURGE_PROCESSED_COMMANDS` |
+
+See [Jobs & scheduler](/infrastructure/jobs-and-scheduler) for the full enum and registration mechanics.

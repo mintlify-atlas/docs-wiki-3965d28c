@@ -1,0 +1,113 @@
+---
+title: "Email Configuration API"
+sidebarTitle: "Email Configuration"
+description: "EmailConfigurationApiResource — the tenant-wide SMTP settings (server, port, username, password, …) used by the Send Email scheduler job, at /v1/email/configuration."
+---
+
+`EmailConfigurationApiResource` (`fineract-provider/.../infrastructure/campaigns/email/api/EmailConfigurationApiResource.java`) is the **tenant SMTP** surface. It reads/writes the `c_external_service_properties` rows whose `external_service_id` corresponds to the email integration. Each row is a single `(name, value)` setting; the resource exposes all rows at once and accepts a partial update.
+
+```java
+@Path("/v1/email/configuration")
+@Produces({ MediaType.APPLICATION_JSON })
+@Component
+@RequiredArgsConstructor
+public class EmailConfigurationApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "EMAIL_CONFIGURATION";
+
+    private final EmailConfigurationReadPlatformService emailConfigurationReadPlatformService;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+```
+
+```mermaid
+flowchart LR
+    Admin -->|GET| API
+    API --> SVC[EmailConfigurationReadPlatformService]
+    SVC --> DB[(c_external_service_properties)]
+    Admin -->|PUT { SMTP_SERVER, SMTP_PORT, … }| API
+    API -->|UPDATE_EMAIL_CONFIGURATION| CMD[CommandSource]
+    CMD --> DB
+    Job["Send Email" job] --> DB
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../campaigns/email/api/EmailConfigurationApiResource.java` | JAX-RS resource. |
+| `.../campaigns/email/data/EmailConfigurationData.java` | `{ id, name, value }`. |
+| `.../campaigns/email/EmailApiConstants.java` | Known keys: `SMTP_SERVER`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`. |
+| `.../campaigns/email/data/EmailConfigurationValidator.java` | Per-key validation (port range, etc.). |
+| `.../campaigns/email/service/EmailConfigurationWritePlatformServiceImpl.java` | Handler. |
+| `.../campaigns/email/service/EmailMessageJobEmailServiceImpl.java` | Reader used by the scheduler tasklet. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| `GET` | `/v1/email/configuration` | `retrieveAllEmailConfigurations` | `READ_EMAIL_CONFIGURATION` |
+| `PUT` | `/v1/email/configuration` | `updateEmailConfiguration` | `UPDATE_EMAIL_CONFIGURATION` |
+
+## Known keys
+
+| Key | Notes |
+| --- | --- |
+| `SMTP_SERVER` | Hostname of the SMTP server. |
+| `SMTP_PORT` | Numeric. 25, 465, 587 typical. |
+| `SMTP_USERNAME` | Login. Required by some servers. |
+| `SMTP_PASSWORD` | Password; the GET endpoint returns it verbatim, so guard it with `READ_EMAIL_CONFIGURATION`. |
+
+Additional keys may be added without code change — the resource is schema-less and reflects whatever rows live in `c_external_service_properties`.
+
+## `GET /v1/email/configuration`
+
+```json
+[
+  { "id": 1, "name": "SMTP_SERVER",   "value": "smtp.example.com" },
+  { "id": 2, "name": "SMTP_PORT",     "value": "587" },
+  { "id": 3, "name": "SMTP_USERNAME", "value": "fineract" },
+  { "id": 4, "name": "SMTP_PASSWORD", "value": "********" }
+]
+```
+
+## `PUT /v1/email/configuration`
+
+Body is the partial update — only the keys you send are written.
+
+```json
+{
+  "SMTP_SERVER":   "smtp.gmail.com",
+  "SMTP_PORT":     "587",
+  "SMTP_USERNAME": "noreply@example.com",
+  "SMTP_PASSWORD": "secret-app-password"
+}
+```
+
+### Response
+
+```json
+{
+  "resourceId": 1,
+  "changes": {
+    "SMTP_SERVER":   "smtp.gmail.com",
+    "SMTP_PORT":     "587",
+    "SMTP_USERNAME": "noreply@example.com",
+    "SMTP_PASSWORD": "secret-app-password"
+  }
+}
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.emailConfiguration.SMTP_USERNAME.cannot.be.blank` | Empty username when `SMTP_PASSWORD` is set. |
+| 400 | `validation.msg.emailConfiguration.SMTP_PORT.not.numeric` | Non-numeric port. |
+| 403 | `error.msg.no.permission` | Missing `*_EMAIL_CONFIGURATION`. |
+
+## See also
+
+- [Email API](/api/email) — message queue.
+- [Email Campaign API](/api/email-campaign) — campaigns.
+- [Scheduler Jobs API](/api/scheduler-jobs) — "Send Email" tasklet reads these rows.
+- [Maker-Checker](/command/maker-checker) — `UPDATE_EMAIL_CONFIGURATION` flows through the command source.

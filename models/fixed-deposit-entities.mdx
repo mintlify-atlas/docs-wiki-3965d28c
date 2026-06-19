@@ -1,0 +1,327 @@
+---
+title: "FixedDepositProduct, account and term/pre-closure tables"
+sidebarTitle: "Fixed Deposits"
+description: "Persistent model for fixed-deposit products and accounts: embedded term and pre-closure detail, account-level rate-chart copy and closure instructions."
+---
+
+Fixed deposits in Fineract reuse the savings tables via JPA single-table inheritance and add their own
+satellite tables for term, pre-closure penalty and per-account interest-rate chart. `FixedDepositProduct`
+sits in `m_savings_product` keyed on `deposit_type_enum = 200`, and `FixedDepositAccount` lives in
+`m_savings_account` keyed on the same discriminator. This page covers those two discriminator-only
+classes plus the four satellite tables: `m_deposit_product_term_and_preclosure`,
+`m_deposit_account_term_and_preclosure`, `m_savings_account_interest_rate_chart` and
+`m_savings_account_interest_rate_slab`.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_savings_product ||--o| m_deposit_product_term_and_preclosure : "savings_product_id"
+    m_savings_product ||--o{ m_deposit_product_interest_rate_chart : "deposit_product_id"
+    m_interest_rate_chart ||--o{ m_deposit_product_interest_rate_chart : "interest_rate_chart_id"
+    m_savings_account ||--o| m_deposit_account_term_and_preclosure : "savings_account_id"
+    m_savings_account ||--o| m_savings_account_interest_rate_chart : "savings_account_id"
+    m_savings_account_interest_rate_chart ||--o{ m_savings_account_interest_rate_slab : "savings_account_interest_rate_chart_id"
+    m_savings_account_interest_rate_slab ||--o{ m_savings_interest_incentives : "deposit_account_interest_rate_slab_id"
+    m_savings_account ||--o{ m_savings_account : "transfer_to_savings_account_id"
+```
+
+## `FixedDepositProduct` — `m_savings_product` (`deposit_type_enum = 200`)
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/FixedDepositProduct.java`
+- Extends `SavingsProduct` with `@DiscriminatorValue("200")` — no extra columns of its own.
+- See [SavingsProduct](/models/savings-product-entities) for the full column list of
+  `m_savings_product`.
+
+### Subclass-specific relations
+
+| Mapping | Target | Join table / column | Notes |
+| --- | --- | --- | --- |
+| `@OneToOne(mappedBy = "product", cascade = ALL)` `productTermAndPreClosure` | `DepositProductTermAndPreClosure` | `m_deposit_product_term_and_preclosure.savings_product_id` | Owning side on the child entity |
+| `@OneToMany(cascade = ALL, fetch = LAZY)` `charts` | `Set<InterestRateChart>` | `m_deposit_product_interest_rate_chart` | `deposit_product_id` / `interest_rate_chart_id`; `interest_rate_chart_id` is `unique` |
+| `@Transient` `chartAssembler` | `InterestRateChartAssembler` | — | Service injected at runtime |
+
+The `m_deposit_product_interest_rate_chart` link table has both columns NOT NULL and a uniqueness
+constraint `deposit_product_id_interest_rate_chart_id` (see `0001_initial_schema.xml`, change set 227).
+
+## `DepositProductTermAndPreClosure` — `m_deposit_product_term_and_preclosure`
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositProductTermAndPreClosure.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Owning side of the `@OneToOne` with `FixedDepositProduct` (column `savings_product_id`).
+- Aggregates three embeddables: `DepositPreClosureDetail`, `DepositTermDetail`,
+  `DepositProductAmountDetails`.
+
+| Column | Field / source | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | PK | `BIGINT` | NO | Auto-increment |
+| `savings_product_id` | `product` → `FixedDepositProduct` | `BIGINT` | NO | FK; index `FKDPTP00000000000001` |
+| `min_deposit_term` | `depositTermDetail.minDepositTerm` | `INT` | YES | |
+| `max_deposit_term` | `depositTermDetail.maxDepositTerm` | `INT` | YES | |
+| `min_deposit_term_type_enum` | `depositTermDetail.minDepositTermType` | `SMALLINT` | YES | `SavingsPeriodFrequencyType` |
+| `max_deposit_term_type_enum` | `depositTermDetail.maxDepositTermType` | `SMALLINT` | YES | `SavingsPeriodFrequencyType` |
+| `in_multiples_of_deposit_term` | `depositTermDetail.inMultiplesOfDepositTerm` | `INT` | YES | |
+| `in_multiples_of_deposit_term_type_enum` | `depositTermDetail.inMultiplesOfDepositTermType` | `SMALLINT` | YES | `SavingsPeriodFrequencyType` |
+| `pre_closure_penal_applicable` | `preClosureDetail.preClosurePenalApplicable` | `BOOLEAN` | YES | |
+| `pre_closure_penal_interest` | `preClosureDetail.preClosurePenalInterest` | `DECIMAL(19,6)` | YES | |
+| `pre_closure_penal_interest_on_enum` | `preClosureDetail.preClosurePenalInterestOnType` | `SMALLINT` | YES | `PreClosurePenalInterestOnType` |
+| `min_deposit_amount` | `depositProductAmountDetails.minDepositAmount` | `DECIMAL(19,6)` | YES | |
+| `max_deposit_amount` | `depositProductAmountDetails.maxDepositAmount` | `DECIMAL(19,6)` | YES | |
+| `deposit_amount` | `depositProductAmountDetails.depositAmount` | `DECIMAL(19,6)` | YES (NOT NULL on the embeddable) | Default/preferred amount |
+
+## `DepositPreClosureDetail` — embeddable
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositPreClosureDetail.java`
+- `@Embeddable` — embedded in **both** `DepositProductTermAndPreClosure` and
+  `DepositAccountTermAndPreClosure`, so the same three columns appear in both tables.
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `pre_closure_penal_applicable` | `preClosurePenalApplicable` | `BOOLEAN` | YES |
+| `pre_closure_penal_interest` | `preClosurePenalInterest` | `DECIMAL(19,6)` | YES |
+| `pre_closure_penal_interest_on_enum` | `preClosurePenalInterestOnType` | `SMALLINT` | YES |
+
+The `copy()` method on this embeddable is what propagates product-level penalty configuration onto the
+account at submission time.
+
+## `DepositTermDetail` and `DepositProductAmountDetails` — embeddables
+
+- Sources:
+  - `fineract-savings/.../DepositTermDetail.java`
+  - `fineract-savings/.../DepositProductAmountDetails.java`
+
+`DepositTermDetail` contributes the six `*_deposit_term*` columns listed above; it is embedded in
+both `DepositProductTermAndPreClosure` and `DepositAccountTermAndPreClosure`.
+
+`DepositProductAmountDetails` contributes `min_deposit_amount`, `max_deposit_amount` and
+`deposit_amount`. The Java field is declared `nullable = false` for `deposit_amount`, while the
+Liquibase column allows NULL.
+
+## `FixedDepositAccount` — `m_savings_account` (`deposit_type_enum = 200`)
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/domain/FixedDepositAccount.java`
+- Extends `SavingsAccount` with `@DiscriminatorValue("200")` — no extra columns on `m_savings_account`.
+- See [SavingsAccount](/models/savings-account-entities) for the parent column list.
+
+### Subclass-specific relations
+
+| Mapping | Target | Join | Notes |
+| --- | --- | --- | --- |
+| `@OneToOne(mappedBy = "account", cascade = ALL)` `accountTermAndPreClosure` | `DepositAccountTermAndPreClosure` | `m_deposit_account_term_and_preclosure.savings_account_id` | Per-account copy of the product term |
+| `@OneToOne(fetch = LAZY, cascade = ALL, mappedBy = "account")` `chart` | `DepositAccountInterestRateChart` | `m_savings_account_interest_rate_chart.savings_account_id` | Per-account copy of the product interest-rate chart |
+| `@Transient` `chartAssembler` | `InterestRateChartAssembler` | — | Service |
+| `@Transient` `configurationDomainService` | `ConfigurationDomainService` | — | Service |
+
+`RecurringDepositAccount` extends `SavingsAccount` directly (not `FixedDepositAccount`) but reuses the
+same `m_deposit_account_term_and_preclosure` row — see [recurring deposit entities](/models/recurring-deposit-entities).
+
+## `DepositAccountTermAndPreClosure` — `m_deposit_account_term_and_preclosure`
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositAccountTermAndPreClosure.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Owning side of the `@OneToOne` with `SavingsAccount` (column `savings_account_id`).
+
+### Deposit and maturity
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | PK | `BIGINT` | NO | Auto-increment |
+| `savings_account_id` | `account` → `SavingsAccount` | `BIGINT` | NO | FK |
+| `deposit_amount` | `depositAmount` | `DECIMAL(19,6)` | YES | Submitted/approved principal |
+| `maturity_amount` | `maturityAmount` | `DECIMAL(19,6)` | YES | Calculated at activation |
+| `maturity_date` | `maturityDate` | `DATE` | YES | |
+| `expected_firstdepositon_date` | `expectedFirstDepositOnDate` | `DATE` | YES | RD uses this too |
+| `deposit_period` | `depositPeriod` | `INT` | YES | Numeric value |
+| `deposit_period_frequency_enum` | `depositPeriodFrequency` | `SMALLINT` | YES | `SavingsPeriodFrequencyType` |
+
+### Pre-closure (embedded `DepositPreClosureDetail`)
+
+| Column | Field |
+| --- | --- |
+| `pre_closure_penal_applicable` | `preClosureDetail.preClosurePenalApplicable` |
+| `pre_closure_penal_interest` | `preClosureDetail.preClosurePenalInterest` |
+| `pre_closure_penal_interest_on_enum` | `preClosureDetail.preClosurePenalInterestOnType` |
+
+### Term (embedded `DepositTermDetail`)
+
+| Column | Field |
+| --- | --- |
+| `min_deposit_term`, `max_deposit_term` | `depositTermDetail.minDepositTerm` / `maxDepositTerm` |
+| `min_deposit_term_type_enum`, `max_deposit_term_type_enum` | `depositTermDetail.minDepositTermType` / `maxDepositTermType` |
+| `in_multiples_of_deposit_term`, `in_multiples_of_deposit_term_type_enum` | `depositTermDetail.inMultiplesOfDepositTerm` / `inMultiplesOfDepositTermType` |
+
+### Closure instructions
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `on_account_closure_enum` | `onAccountClosureType` | `SMALLINT` | YES | `DepositAccountOnClosureType` |
+| `transfer_interest_to_linked_account` | `transferInterestToLinkedAccount` | `BOOLEAN` | NO | Default `false` |
+| `transfer_to_savings_account_id` | `transferToSavingsAccountId` | `BIGINT` | YES | Soft pointer to another `m_savings_account.id` |
+
+Note `transfer_to_savings_account_id` is held as a raw `Long`, not a JPA relation, so cross-account
+deletes are not cascaded by the ORM.
+
+## `DepositAccountInterestRateChart` — `m_savings_account_interest_rate_chart`
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositAccountInterestRateChart.java`
+- Extends `AbstractPersistableCustom<Long>`
+- `@OneToOne` to `SavingsAccount` via `savings_account_id`. The fields driving the chart name, date
+  window and primary-grouping flag come from the embeddable `InterestRateChartFields` — the same
+  embeddable used by the catalog `InterestRateChart` (see [interest-rate-chart entities](/models/interest-rate-chart-entities)).
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `id` | PK | `BIGINT` | NO |
+| `savings_account_id` | `account` | `BIGINT` | NO |
+| `name` | `chartFields.name` | `VARCHAR(100)` | YES on DDL, NO on entity |
+| `description` | `chartFields.description` | `VARCHAR(200)` | YES |
+| `from_date` | `chartFields.fromDate` | `DATE` | NO |
+| `end_date` | `chartFields.endDate` | `DATE` | YES |
+| `is_primary_grouping_by_amount` | `chartFields.isPrimaryGroupingByAmount` | `BOOLEAN` | NO |
+
+### Relations
+
+| Mapping | Target | Notes |
+| --- | --- | --- |
+| `@OneToOne` `account` | `SavingsAccount` | `savings_account_id` |
+| `@OneToMany(mappedBy = "depositAccountInterestRateChart", cascade = ALL, orphanRemoval = true, fetch = EAGER)` `chartSlabs` | `Set<DepositAccountInterestRateChartSlabs>` | Per-account slab copy |
+
+## `DepositAccountInterestRateChartSlabs` — `m_savings_account_interest_rate_slab`
+
+- Source: `fineract-savings/.../DepositAccountInterestRateChartSlabs.java`
+- Owning side via `@ManyToOne(optional = false)` to `DepositAccountInterestRateChart` through
+  `savings_account_interest_rate_chart_id`.
+- Embeds `InterestRateChartSlabFields` for the slab values themselves.
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `id` | PK | `BIGINT` | NO |
+| `savings_account_interest_rate_chart_id` | `depositAccountInterestRateChart` | `BIGINT` | NO |
+| `description` | `slabFields.description` | `VARCHAR(200)` | YES |
+| `period_type_enum` | `slabFields.periodType` | `SMALLINT` | YES |
+| `from_period`, `to_period` | `slabFields.fromPeriod` / `toPeriod` | `INT` | YES |
+| `amount_range_from`, `amount_range_to` | `slabFields.amountRangeFrom` / `amountRangeTo` | `DECIMAL(19,6)` | YES |
+| `annual_interest_rate` | `slabFields.annualInterestRate` | `DECIMAL(19,6)` | NO |
+| `currency_code` | `slabFields.currencyCode` | `VARCHAR(3)` | NO |
+
+### Relations
+
+| Mapping | Target | Notes |
+| --- | --- | --- |
+| `@OneToMany(mappedBy = "depositAccountInterestRateChartSlabs", cascade = ALL, orphanRemoval = true, fetch = EAGER)` `interestIncentives` | `Set<DepositAccountInterestIncentives>` | Per-account incentives table `m_savings_interest_incentives` |
+
+## `DepositAccountInterestIncentives` — `m_savings_interest_incentives`
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositAccountInterestIncentives.java`
+- `@ManyToOne` to `DepositAccountInterestRateChartSlabs` via `deposit_account_interest_rate_slab_id`.
+- Same `InterestIncentivesFields` embeddable as the catalog table; see
+  [interest-rate-chart entities](/models/interest-rate-chart-entities).
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `id` | PK | `BIGINT` | NO |
+| `deposit_account_interest_rate_slab_id` | parent slab | `BIGINT` | NO |
+| `entiry_type` | `entityType` (typo preserved from DDL) | `SMALLINT` | NO |
+| `attribute_name` | `attributeName` | `SMALLINT` | NO |
+| `condition_type` | `conditionType` | `SMALLINT` | NO |
+| `attribute_value` | `attributeValue` | `VARCHAR(50)` | NO |
+| `incentive_type` | `incentiveType` | `SMALLINT` | NO |
+| `amount` | `amount` | `DECIMAL(19,6)` | NO |
+
+## Enums specific to fixed deposits
+
+### `PreClosurePenalInterestOnType`
+
+Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/PreClosurePenalInterestOnType.java`
+
+| Value | Constant |
+| --- | --- |
+| `0` | `INVALID` |
+| `1` | `WHOLE_TERM` |
+| `2` | `TILL_PREMATURE_WITHDRAWAL` |
+
+### `DepositAccountOnClosureType`
+
+Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/DepositAccountOnClosureType.java`
+
+| Value | Constant |
+| --- | --- |
+| `0` | `INVALID` |
+| `100` | `WITHDRAW_DEPOSIT` |
+| `200` | `TRANSFER_TO_SAVINGS` |
+| `300` | `REINVEST_PRINCIPAL_AND_INTEREST` |
+| `400` | `REINVEST_PRINCIPAL_ONLY` |
+
+`TRANSFER_TO_SAVINGS` is the value that requires `transfer_to_savings_account_id` to be populated.
+
+### Period frequency
+
+The `*_deposit_term_type_enum` columns and `deposit_period_frequency_enum` all use
+`SavingsPeriodFrequencyType` (see [savings products](/models/savings-product-entities#enums)).
+
+## Lifecycle and derived columns
+
+### Activation
+
+When a Fixed Deposit account is activated, three things land in the satellite tables:
+
+1. `DepositAccountTermAndPreClosure` rows are populated from the product term (copying the embedded
+   `DepositPreClosureDetail` and `DepositTermDetail`) and from the submission payload (`depositAmount`,
+   `depositPeriod`, `expectedFirstDepositOnDate`).
+2. The product chart is snapshotted onto `DepositAccountInterestRateChart` via
+   `DepositAccountInterestRateChart.from(productChart)`, which in turn copies every
+   `InterestRateChartSlab` and its `InterestIncentives` rows. See
+   [interest-rate-chart entities](/models/interest-rate-chart-entities) for the snapshot mechanics.
+3. `maturity_date` and `maturity_amount` are calculated and stored. The maturity amount is the
+   compounded value at the slab-selected `annual_interest_rate` over the term, expressed in the
+   currency on the parent savings account.
+
+### Pre-mature closure
+
+A close request before `maturity_date` runs the pre-closure penalty path:
+
+- If `pre_closure_penal_applicable = false`, the slab rate is used unchanged.
+- If `true`, `pre_closure_penal_interest` is subtracted, and the resulting rate is applied either to
+  the whole accrued period (`PreClosurePenalInterestOnType.WHOLE_TERM`) or only up to the early
+  withdrawal date (`TILL_PREMATURE_WITHDRAWAL`).
+
+`DepositAccountTermAndPreClosure.preClosureDetail` is the copy used at this point — it survives even
+if the product's pre-closure policy is later edited.
+
+### Maturity instructions
+
+The `on_account_closure_enum` column on `m_deposit_account_term_and_preclosure` decides what happens
+when the account reaches `maturity_date`:
+
+| `DepositAccountOnClosureType` | Behaviour |
+| --- | --- |
+| `WITHDRAW_DEPOSIT` | Default — close and pay out principal + interest |
+| `TRANSFER_TO_SAVINGS` | Auto-transfer to the savings account at `transfer_to_savings_account_id` |
+| `REINVEST_PRINCIPAL_AND_INTEREST` | Roll into a new FD with the maturity amount as principal |
+| `REINVEST_PRINCIPAL_ONLY` | Roll only the original principal; pay out the interest |
+
+If `transfer_interest_to_linked_account = true`, each scheduled interest posting is auto-transferred
+out to the same `transfer_to_savings_account_id` rather than capitalised, regardless of the closure
+choice.
+
+## Indexes and constraints (DDL)
+
+From `fineract-provider/src/main/resources/db/changelog/tenant/parts/0001_initial_schema.xml`:
+
+- `m_deposit_product_term_and_preclosure.savings_product_id` — index `FKDPTP00000000000001`
+- `m_deposit_product_interest_rate_chart` — `addUniqueConstraint deposit_product_id_interest_rate_chart_id`
+- `m_savings_account_interest_rate_slab.savings_account_interest_rate_chart_id` — FK index
+- `m_savings_interest_incentives.deposit_account_interest_rate_slab_id` — FK index
+  `FK_m_savings_interest_incentives_m_savings_interest_rate_slab`
+
+## Cross-references
+
+- **Behavior**: [Fixed Deposits](/savings/fixed-deposit), [Savings Products](/savings/savings-products),
+  [Interest Rate Charts](/savings/interest-rate-charts)
+- **APIs**: [Fixed Deposit Products API](/api/fixed-deposit-products),
+  [Savings Products API](/api/savings-products),
+  [Interest Rate Charts API](/api/interest-rate-charts)
+- **Related models**: [SavingsProduct](/models/savings-product-entities),
+  [SavingsAccount](/models/savings-account-entities),
+  [RecurringDeposit entities](/models/recurring-deposit-entities),
+  [InterestRateChart entities](/models/interest-rate-chart-entities)

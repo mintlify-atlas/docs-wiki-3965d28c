@@ -1,0 +1,493 @@
+---
+title: "Inline CoB — on‑demand catch‑up for one loan"
+sidebarTitle: "Inline CoB"
+description: "How Fineract runs the loan CoB pipeline in‑request when a write API touches a loan whose last_closed_business_date is behind the current COB date."
+---
+
+The scheduled `LOAN_COB` job is the bulk path: it walks every open loan once per business day. **Inline CoB** is the surgical path: when one specific write request arrives — a repayment, a charge, a disbursement — and the target loan is *behind* the current COB date, Fineract refuses to let the request mutate the loan until CoB has caught up on it. Rather than reject the call, the filter chain catches up that single loan in‑band, then forwards the original request.
+
+This page walks the inline machinery: the filter that decides when to fire, the executor that drives it day‑by‑day, the dedicated `INLINE_LOAN_COB` Spring Batch job, and the job's reader/processor/writer/tasklet beans.
+
+<Note>
+Inline CoB shares its *business steps* with the scheduled job — same `LoanCOBBusinessStep` beans, same ordering from `m_batch_business_steps`. Only the orchestration (partitioning, locking owner, parameter wiring) differs.
+</Note>
+
+## Why inline CoB exists
+
+Picture a clerk posting a repayment at 09:30. The scheduled CoB for yesterday started at 02:00, but loan 4711 was hard‑locked because a business step threw mid‑chunk. Its `last_closed_business_date` is still two days ago. The repayment can't be applied: charging interest after a repayment that itself precedes the missing accrual is meaningless. The choices are:
+
+<CardGroup cols={3}>
+  <Card title="Reject the call" icon="ban">
+    Honest, but useless to the clerk who has the customer at the counter.
+  </Card>
+  <Card title="Apply anyway" icon="triangle-exclamation">
+    Silent data corruption — accruals end up double‑counted or missing.
+  </Card>
+  <Card title="Catch up just this loan" icon="bolt">
+    Run the CoB pipeline only for loan 4711, day‑by‑day, until it reaches today's COB date, then process the repayment.
+  </Card>
+</CardGroup>
+
+Fineract picks option three. The entry point is `LoanCOBFilterHelperImpl` (a servlet filter helper). It matches the request URL against `LOAN_PATH_PATTERN = /v[1-9][0-9]*/(?:reschedule)?loans/(?:external-id/)?([^/?]+).*`, extracts the loan ID, asks `RetrieveLoanIdService.retrieveLoanIdsBehindDate(...)` whether that loan is behind, and — if it is — hands the ID list to `InlineLoanCOBExecutorServiceImpl.execute(loanIds, jobName)`.
+
+## `InlineLoanCOBExecutorServiceImpl`
+
+The concrete service is tiny — it picks the right lock type and delegates everything else to the base class:
+
+```java
+@Service
+@Slf4j
+@Conditional(LoanCOBEnabledCondition.class)
+public class InlineLoanCOBExecutorServiceImpl extends InlineCommonLockableCOBExecutorService<LoanAccountLock> {
+
+    @Override
+    public LoanAccountLock createAccountLock(Long loanId, LockOwner loanInlineCobProcessing, LocalDate businessDate) {
+        return new LoanAccountLock(loanId, LockOwner.LOAN_INLINE_COB_PROCESSING, businessDate);
+    }
+}
+```
+
+`@Conditional(LoanCOBEnabledCondition.class)` means the bean is created only when `fineract.job.loanCobEnabled=true`. Below it, `InlineCommonLockableCOBExecutorService<T>` does the real work.
+
+### The execution loop
+
+```java
+@Override
+public void execute(List<Long> loanIds, String jobName) {
+    LocalDate cobBusinessDate = ThreadLocalContextUtil.getBusinessDateByType(BusinessDateType.COB_DATE);
+    List<COBIdAndLastClosedBusinessDate> loansToBeProcessed = getLoansToBeProcessed(loanIds, cobBusinessDate);
+    LocalDate executingBusinessDate = getOldestCOBBusinessDate(loansToBeProcessed).plusDays(1);
+    if (!loansToBeProcessed.isEmpty()) {
+        while (!DateUtils.isAfter(executingBusinessDate, cobBusinessDate)) {
+            execute(getLoanIdsToBeProcessed(loansToBeProcessed, executingBusinessDate), jobName, executingBusinessDate);
+            executingBusinessDate = executingBusinessDate.plusDays(1);
+        }
+    }
+}
+```
+
+Two things to notice:
+
+1. **It walks every missing day**, not just the latest. If the loan was last closed three days ago, the inline job runs three times — for D−2, D−1, D — so business steps see each day's state in order.
+2. **Per‑day filtering**: `getLoanIdsToBeProcessed` drops loans whose `last_closed_business_date` is already past `executingBusinessDate`, so each iteration only re‑processes loans that genuinely need that day.
+
+### Per‑day inner execute
+
+```java
+private void execute(List<Long> loanIds, String jobName, LocalDate businessDate) {
+    lockLoanAccounts(loanIds, businessDate);
+    Job inlineLoanCOBJob;
+    try {
+        inlineLoanCOBJob = jobLocator.getJob(jobName);
+    } catch (NoSuchJobException e) {
+        throw new JobNotFoundException(jobName, e);
+    }
+    JobParameters jobParameters = new JobParametersBuilder(jobExplorer).getNextJobParameters(inlineLoanCOBJob)
+            .addJobParameters(new JobParameters(getJobParametersMap(loanIds, businessDate))).toJobParameters();
+    JobExecution jobExecution;
+    try {
+        jobExecution = jobLauncher.run(inlineLoanCOBJob, jobParameters);
+    } catch (Exception e) {
+        throw new PlatformInternalServerException("error.msg.sheduler.job.execution.failed", JOB_EXECUTION_FAILED_MESSAGE, jobName, e);
+    }
+    if (!BatchStatus.COMPLETED.equals(jobExecution.getStatus())) {
+        throw new PlatformInternalServerException("error.msg.sheduler.job.execution.failed", JOB_EXECUTION_FAILED_MESSAGE, jobName);
+    }
+}
+```
+
+Three steps in order:
+
+<Steps>
+  <Step title="Lock">
+    `lockLoanAccounts` inserts or upgrades a row in `m_loan_account_locks` with owner `LOAN_INLINE_COB_PROCESSING`. The transaction uses `PROPAGATION_REQUIRES_NEW` so the lock is visible even before the job starts.
+  </Step>
+  <Step title="Resolve & build parameters">
+    The loan ID list is serialised to JSON via `gson.toJson(loanIds)` and stored in `m_custom_job_parameters` under `LoanIds`; the target date goes under `BusinessDate`. Both rows return Long IDs that become Spring Batch `JobParameter<Long>` entries.
+  </Step>
+  <Step title="Run">
+    `JobLauncher.run(inlineLoanCOBJob, jobParameters)` executes synchronously on the calling thread. If `BatchStatus != COMPLETED`, the executor throws — the original write request fails fast.
+  </Step>
+</Steps>
+
+### Lock conflict handling
+
+```java
+private List<T> getLoanAccountLocks(List<Long> loanIds, LocalDate businessDate) {
+    List<T> loanAccountLocks = new ArrayList<>();
+    List<Long> alreadyLockedLoanIds = new ArrayList<>();
+    loanIds.forEach(loanId -> {
+        Optional<T> loanLockOptional = loanAccountLockRepository.findById(loanId);
+        if (loanLockOptional.isPresent()) {
+            T loanAccountLock = loanLockOptional.get();
+            if (isLockOverrulable(loanAccountLock)) {
+                loanAccountLocks.add(loanAccountLock);
+            } else {
+                alreadyLockedLoanIds.add(loanId);
+            }
+        } else {
+            loanAccountLocks.add(createAccountLock(loanId, LockOwner.LOAN_INLINE_COB_PROCESSING, businessDate));
+        }
+    });
+    if (!alreadyLockedLoanIds.isEmpty()) {
+        String message = "There is a hard lock on the loan account without any error, so it can't be overruled.";
+        throw new AccountLockCannotBeOverruledException(message + " Locked loan IDs: " + alreadyLockedLoanIds);
+    }
+    return loanAccountLocks;
+}
+
+private boolean isLockOverrulable(T loanAccountLock) {
+    if (isBypassUser()) {
+        return true;
+    } else {
+        return StringUtils.isNotBlank(loanAccountLock.getError());
+    }
+}
+```
+
+A loan that is already locked **without an error** is treated as actively held by a concurrent CoB run; inline CoB refuses to overrule it. A loan locked with `error != null` is a stuck‑from‑last‑night chunk and *is* overrulable — inline CoB takes the lock from `LOAN_COB_CHUNK_PROCESSING` and continues. Bypass users (the technical account used by integration tests and internal admin APIs) can always overrule.
+
+## The `INLINE_LOAN_COB` Spring Batch job
+
+`LoanInlineCOBConfig` defines the job. Note the conditional — the entire configuration is loaded only when loan CoB is enabled:
+
+```java
+@Configuration
+@EnableBatchIntegration
+@Conditional(LoanCOBEnabledCondition.class)
+public class LoanInlineCOBConfig {
+
+    @Bean(name = "loanInlineCOBJob")
+    public Job loanInlineCOBJob() {
+        return new JobBuilder(LoanCOBConstant.INLINE_LOAN_COB_JOB_NAME, jobRepository) //
+                .start(inlineCOBBuildExecutionContextStep()).next(inlineLoanCOBStep()).next(inlineCOBResetContextStep()) //
+                .incrementer(new RunIdIncrementer()) //
+                .build();
+    }
+}
+```
+
+Three steps in sequence, no partitioning — inline CoB always runs on the caller's thread.
+
+### Step 1 — build execution context
+
+```java
+@Bean
+public InlineLoanCOBBuildExecutionContextTasklet<Loan, LoanCOBBusinessStep> inlineLoanCOBBuildExecutionContextTasklet() {
+    return new InlineLoanCOBBuildExecutionContextTasklet<>(cobBusinessStepService, customJobParameterRepository,
+            customJobParameterResolver, LoanCOBBusinessStep.class, LoanCOBConstant.LOAN_COB_JOB_NAME);
+}
+
+@Bean
+protected Step inlineCOBBuildExecutionContextStep() {
+    return new StepBuilder("Inline COB build execution context step", jobRepository)
+            .tasklet(inlineLoanCOBBuildExecutionContextTasklet(), transactionManager)
+            .listener(inlineCobPromotionListener()).build();
+}
+```
+
+The tasklet itself is generic over the entity type and business‑step interface — the same class is reused by working‑capital loan inline CoB. Its body:
+
+```java
+@Override
+public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) throws Exception {
+    HashMap<BusinessDateType, LocalDate> businessDates = ThreadLocalContextUtil.getBusinessDates();
+    ThreadLocalContextUtil.setActionContext(ActionContext.COB);
+    Set<BusinessStepNameAndOrder> cobBusinessSteps = resolveBusinessSteps();
+    contribution.getStepExecution().getExecutionContext().put(COBConstant.COB_PARAMETER, getLoanIdsFromJobParameters(chunkContext));
+    contribution.getStepExecution().getExecutionContext().put(COBConstant.BUSINESS_STEPS, cobBusinessSteps);
+    String businessDateString = getBusinessDateFromJobParameters(chunkContext);
+    contribution.getStepExecution().getExecutionContext().put(COBConstant.BUSINESS_DATE_PARAMETER_NAME, businessDateString);
+    LocalDate businessDate = LocalDate.parse(businessDateString, DateTimeFormatter.ISO_DATE);
+    businessDates.put(BusinessDateType.COB_DATE, businessDate);
+    businessDates.put(BusinessDateType.BUSINESS_DATE, businessDate.plusDays(1));
+    ThreadLocalContextUtil.setBusinessDates(businessDates);
+    return RepeatStatus.FINISHED;
+}
+```
+
+What it does, line by line:
+
+1. Switches `ActionContext` to `COB` so downstream code sees `ThreadLocalContextUtil.getBusinessDate()` resolve to the COB date.
+2. Resolves the ordered list of `LoanCOBBusinessStep` beans for `LOAN_CLOSE_OF_BUSINESS` from `m_batch_business_steps` (via `COBBusinessStepService.getCOBBusinessSteps`).
+3. Pulls the loan IDs back from the custom job parameter row stored by the executor.
+4. **Crucially**, sets the thread's COB date to the *executing* date and BUSINESS_DATE to executing+1. This is why the steps see the correct day even though wall‑clock time is now.
+5. Promotes three keys (`loanCobParameter`, `businessSteps`, `BusinessDate`) onto the job execution context via the `ExecutionContextPromotionListener` registered as a step listener:
+
+```java
+@Bean
+public ExecutionContextPromotionListener inlineCobPromotionListener() {
+    ExecutionContextPromotionListener listener = new ExecutionContextPromotionListener();
+    listener.setKeys(new String[] { LoanCOBConstant.COB_PARAMETER, LoanCOBConstant.BUSINESS_STEPS,
+            LoanCOBConstant.BUSINESS_DATE_PARAMETER_NAME });
+    return listener;
+}
+```
+
+### Step 2 — process the loans
+
+```java
+@Bean
+public Step inlineLoanCOBStep() {
+    return new StepBuilder("Inline Loan COB Step", jobRepository)
+            .<Loan, Loan>chunk(propertyService.getChunkSize(JobName.LOAN_COB.name()), transactionManager)
+            .reader(inlineCobWorkerItemReader()).processor(inlineCobWorkerItemProcessor()).writer(inlineCobWorkerItemWriter())
+            .listener(inlineCobLoanItemListener()).build();
+}
+```
+
+A chunk‑oriented step with reader → processor → writer:
+
+#### `InlineCOBLoanItemReader`
+
+```java
+public class InlineCOBLoanItemReader extends AbstractLoanItemReader<Loan> {
+
+    public InlineCOBLoanItemReader(LoanRepository loanRepository) {
+        super(loanRepository);
+    }
+
+    @BeforeStep
+    public void beforeStep(@NonNull StepExecution stepExecution) {
+        ExecutionContext executionContext = stepExecution.getJobExecution().getExecutionContext();
+        List<Long> loanIds = (List<Long>) executionContext.get(LoanCOBConstant.COB_PARAMETER);
+        setRemainingData(new LinkedBlockingQueue<>(loanIds));
+    }
+}
+```
+
+Pulls the loan ID list from the job execution context (where step 1 placed it) and seeds the abstract reader's `LinkedBlockingQueue`. The base class then pages loans out of the repository one by one until the queue is empty.
+
+#### `InlineCOBLoanItemProcessor`
+
+```java
+public class InlineCOBLoanItemProcessor extends AbstractLoanItemProcessor {
+
+    public InlineCOBLoanItemProcessor(COBBusinessStepService cobBusinessStepService,
+            ProgressiveLoanModelProcessingService progressiveLoanModelProcessingService) {
+        super(cobBusinessStepService, progressiveLoanModelProcessingService);
+    }
+
+    @BeforeStep
+    public void beforeStep(StepExecution stepExecution) {
+        setExecutionContext(stepExecution.getJobExecution().getExecutionContext());
+        setBusinessDate(stepExecution);
+    }
+}
+```
+
+Exactly the same `AbstractLoanItemProcessor` the bulk worker uses. It loops over the resolved business‑step beans and applies each to the loan — identical to the scheduled pipeline, see [Loan CoB pipeline](/cob/loan-cob-pipeline).
+
+#### `InlineCOBLoanItemWriter`
+
+```java
+public class InlineCOBLoanItemWriter extends AbstractLoanItemWriter {
+
+    public InlineCOBLoanItemWriter(LockingService<LoanAccountLock> loanLockingService) {
+        super(loanLockingService);
+    }
+
+    @Override
+    protected LockOwner getLockOwner() {
+        return LockOwner.LOAN_INLINE_COB_PROCESSING;
+    }
+}
+```
+
+The only difference from the bulk writer is the lock owner. The base class persists the updated loan, then deletes the `m_loan_account_locks` row whose owner matches — releasing the lock only if this run owns it.
+
+### Step 3 — reset context
+
+```java
+@Bean
+public Step inlineCOBResetContextStep() {
+    return new StepBuilder("Reset context - Step", jobRepository).tasklet(inlineCOBResetContext(), transactionManager).build();
+}
+
+@Bean
+public ResetContextTasklet inlineCOBResetContext() {
+    return new ResetContextTasklet();
+}
+```
+
+Restores `ActionContext` and the business date map on the calling thread so that, when control returns to the servlet filter and the original write request runs, it sees the *real* current business date rather than the COB date the inline job mutated.
+
+## Working‑capital loan inline CoB
+
+`WorkingCapitalLoanInlineCOBConfig` is the parallel configuration for working‑capital loans. It defines `inlineWorkingCapitalLoanCOBJob` and reuses the same generic `InlineLoanCOBBuildExecutionContextTasklet`:
+
+```java
+@Bean
+public InlineLoanCOBBuildExecutionContextTasklet<WorkingCapitalLoan, WorkingCapitalLoanCOBBusinessStep> inlineWorkingCapitalLoanCOBBuildExecutionContextTasklet() {
+    return new InlineLoanCOBBuildExecutionContextTasklet<>(cobBusinessStepService, customJobParameterRepository,
+            customJobParameterResolver, WorkingCapitalLoanCOBBusinessStep.class,
+            WorkingCapitalLoanCOBConstant.WORKING_CAPITAL_LOAN_COB_JOB_NAME);
+}
+
+@Bean(name = "inlineWorkingCapitalLoanCOBJob")
+public Job inlineWorkingCapitalLoanCOBJob(...) {
+    return new JobBuilder(WorkingCapitalLoanCOBConstant.INLINE_WORKING_CAPITAL_LOAN_COB_JOB_NAME, jobRepository) //
+            .start(inlineWorkingCapitalLoanCOBBuildExecutionContextStep).next(inlineWorkingCapitalLoanCOBStep)
+            .next(inlineWorkingCapitalLoanCOBResetContextStep) //
+            .incrementer(new RunIdIncrementer()) //
+            .build();
+}
+```
+
+The reader is the only worth showing — it points at the working‑capital repository instead of the regular loan one:
+
+```java
+public class WorkingCapitalInlineCOBLoanItemReader extends AbstractLoanItemReader<WorkingCapitalLoan> {
+
+    public WorkingCapitalInlineCOBLoanItemReader(WorkingCapitalLoanRepository loanRepository) {
+        super(loanRepository);
+    }
+
+    @BeforeStep
+    public void beforeStep(@NonNull StepExecution stepExecution) {
+        ExecutionContext executionContext = stepExecution.getJobExecution().getExecutionContext();
+        List<Long> loanIds = (List<Long>) executionContext.get(COBConstant.COB_PARAMETER);
+        setRemainingData(new LinkedBlockingQueue<>(loanIds));
+    }
+}
+```
+
+See [Working‑capital loan CoB](/cob/working-capital-loan-cob) for the matching bulk pipeline.
+
+## Supporting wiring
+
+### `ResolveLoanCOBCustomJobParametersTasklet`
+
+This tasklet is part of the *bulk* `LOAN_COB` job, but it's worth seeing here because it's the symmetric counterpart of how inline CoB serialises parameters:
+
+```java
+@Slf4j
+@RequiredArgsConstructor
+public class ResolveLoanCOBCustomJobParametersTasklet implements Tasklet {
+
+    private final CustomJobParameterResolver customJobParameterResolver;
+
+    @Override
+    public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) throws Exception {
+        customJobParameterResolver.resolve(contribution, chunkContext, LoanCOBConstant.BUSINESS_DATE_PARAMETER_NAME,
+                LoanCOBConstant.BUSINESS_DATE_PARAMETER_NAME);
+        return RepeatStatus.FINISHED;
+    }
+}
+```
+
+The same `m_custom_job_parameters` table backs both the scheduled and the inline jobs — the bulk path uses this tasklet to copy the resolved business‑date string into the job's execution context.
+
+### `RetrieveLoanIdConfiguration` and `RetrieveAllNonClosedIdServiceImpl`
+
+The inline executor needs to ask *which* loans are behind. That question is answered by `RetrieveLoanIdService`, wired via:
+
+```java
+@Configuration
+public class RetrieveLoanIdConfiguration {
+
+    @Autowired private LoanRepository loanRepository;
+    @Autowired private NamedParameterJdbcTemplate namedParameterJdbcTemplate;
+
+    @Bean
+    @ConditionalOnMissingBean
+    public RetrieveLoanIdService retrieveLoanIdService() {
+        return new RetrieveAllNonClosedIdServiceImpl(loanRepository, namedParameterJdbcTemplate);
+    }
+}
+```
+
+The default implementation answers the inline filter's question with the right SQL — limited to non‑closed loans:
+
+```java
+private static final Collection<LoanStatus> NON_CLOSED_LOAN_STATUSES = new ArrayList<>(
+        Arrays.asList(LoanStatus.SUBMITTED_AND_PENDING_APPROVAL, LoanStatus.APPROVED, LoanStatus.ACTIVE,
+                LoanStatus.TRANSFER_IN_PROGRESS, LoanStatus.TRANSFER_ON_HOLD));
+
+@Override
+public List<COBIdAndLastClosedBusinessDate> retrieveLoanIdsBehindDateOrNull(LocalDate businessDate, List<Long> loanIds) {
+    return loanRepository.findAllLoansBehindOrNullByLoanIdsAndStatuses(businessDate, loanIds, NON_CLOSED_LOAN_STATUSES);
+}
+```
+
+`retrieveLoanIdsBehindDateOrNull` is the one inline CoB calls — it returns a loan if its `last_closed_business_date` is null *or* less than the current COB date, exactly the set of loans that need catch‑up.
+
+The same class also feeds the scheduled partitioner (`retrieveLoanCOBPartitions`) and the stayed‑locked event tasklet (`findAllStayedLockedByCobBusinessDate`). One service, three callers, three different SQL queries — the abstraction sits at the *purpose* boundary, not the SQL boundary.
+
+`@ConditionalOnMissingBean` lets a deployment substitute a tenant‑specific implementation (e.g. excluding certain product types from inline catch‑up) without touching core code.
+
+## End‑to‑end sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as REST client
+    participant F as LoanCOBFilterHelperImpl
+    participant Ex as InlineLoanCOBExecutorServiceImpl
+    participant CJP as CustomJobParameterRepository
+    participant JL as JobLauncher
+    participant J as INLINE_LOAN_COB job
+    participant DB as m_loan_account_locks
+
+    C->>F: POST /v1/loans/4711/transactions/repayment
+    F->>F: extract loanId 4711
+    F->>F: retrieveIdService.retrieveLoanIdsBehindDate(...)
+    alt loan is up to date
+        F-->>C: continue chain (original handler runs)
+    else loan is behind
+        F->>Ex: execute([4711], "INLINE_LOAN_COB")
+        loop for each missing day D
+            Ex->>DB: insert/upgrade lock (LOAN_INLINE_COB_PROCESSING, D)
+            Ex->>CJP: save LoanIds + BusinessDate parameters
+            Ex->>JL: run(inlineLoanCOBJob, params)
+            JL->>J: step1 buildExecutionContext → COB_DATE=D
+            JL->>J: step2 reader→processor→writer (business steps)
+            J->>DB: delete lock row
+            JL->>J: step3 resetContext
+            J-->>Ex: BatchStatus.COMPLETED
+        end
+        Ex-->>F: returns
+        F-->>C: continue chain (original handler now runs against caught‑up loan)
+    end
+```
+
+## When inline CoB does *not* fire
+
+The filter has several escape hatches:
+
+<Accordion title="The IGNORE_LOAN_PATH_PATTERN">
+`/v[1-9][0-9]*/loans/catch-up` is explicitly excluded — that endpoint *is* the catch‑up trigger, so filtering it would loop. See [Catch‑up and locking](/cob/catch-up-and-locking).
+</Accordion>
+
+<Accordion title="Bypass users">
+`isBypassUser()` returns true for the bootstrap technical user. Bypass users always pass through and can also overrule existing locks. Used by internal admin tools and integration tests.
+</Accordion>
+
+<Accordion title="HTTP method mismatch">
+Only `POST`, `PUT`, `DELETE` are intercepted (`HTTP_METHODS = List.of(POST, PUT, DELETE)`). `GET` requests read stale data freely — that's the design.
+</Accordion>
+
+<Accordion title="`fineract.job.loanCobEnabled=false`">
+Without the `LoanCOBEnabledCondition` predicate matching, `InlineLoanCOBExecutorServiceImpl` is not even instantiated and the filter helper itself fails to load. CoB is then operator‑responsibility only.
+</Accordion>
+
+## What inline CoB does *not* do
+
+| Behaviour                                            | Bulk `LOAN_COB`     | Inline `INLINE_LOAN_COB` |
+| ---------------------------------------------------- | ------------------- | ------------------------ |
+| Partitioned across many threads                      | Yes                 | **No** — caller thread.   |
+| Walks every open loan                                | Yes                 | **No** — only the IDs the filter passed in. |
+| Catches up multiple missing days                     | One day per run     | **Yes** — loop in `execute(...)`. |
+| Persists `stayed-locked` business event              | Yes                 | **No** — see [Catch‑up and locking](/cob/catch-up-and-locking). |
+| Honours `m_batch_business_steps` ordering            | Yes                 | Yes (same `LOAN_CLOSE_OF_BUSINESS` rows). |
+| Lock owner written to `m_loan_account_locks`         | `LOAN_COB_CHUNK_PROCESSING` | `LOAN_INLINE_COB_PROCESSING` |
+
+The two pipelines share their business‑step logic and their locking infrastructure; everything else is purpose‑specific.
+
+## See also
+
+- [CoB overview](/cob/overview) for the dual‑pipeline picture.
+- [Loan CoB pipeline](/cob/loan-cob-pipeline) for the bulk job this inline path mirrors.
+- [Catch‑up and locking](/cob/catch-up-and-locking) for the lock model and the operator catch‑up endpoint.
+- [Business date and conditions](/cob/business-date-and-conditions) for `BusinessDateType` and `LoanCOBEnabledCondition`.
+- [Loan jobs and CoB](/loans/loan-jobs-and-cob) · [Loan account lock API](/api/loan-account-lock) · [Loan CoB catch‑up API](/api/loan-cob-catchup).

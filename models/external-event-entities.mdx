@@ -1,0 +1,115 @@
+---
+title: "ExternalEvent & ExternalEventConfiguration"
+sidebarTitle: "External Events"
+description: "Outbox-pattern persistent model for Fineract's external business events: m_external_event holds the event payload, m_external_event_configuration toggles per-type emission."
+---
+
+Fineract emits **business events** (loan created, repayment posted, COB completed…) using a classic
+outbox pattern. Two tables back the system:
+
+- `m_external_event_configuration` — one row per event type, declaring whether that type is emitted.
+- `m_external_event` — the outbox: one row per event instance, holding a serialized Avro/JSON
+  payload, the schema, an idempotency key and a status flag flipped from `TO_BE_SENT` to `SENT` by
+  the producer thread.
+
+Both `@Entity` classes live in `fineract-core` under
+`org.apache.fineract.infrastructure.event.external.repository.domain`.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_external_event_configuration ||..o{ m_external_event : "type"
+    m_external_event_configuration {
+        string type PK
+        bool enabled
+    }
+    m_external_event {
+        bigint id PK
+        string type
+        string category
+        string schema
+        bytea data
+        timestamptz created_at
+        string status
+        timestamptz sent_at
+        string idempotency_key
+        date business_date
+        bigint aggregate_root_id
+    }
+```
+
+The link between the two is by string `type` (the configuration row is the source of truth for
+whether the producer will publish events of that type). There is no FK in the schema.
+
+## `ExternalEvent` — `m_external_event`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/repository/domain/ExternalEvent.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `type` | `type` | `VARCHAR` | NO | e.g. `LoanCreatedBusinessEvent`. Matches `ExternalEventConfiguration.type` |
+| `category` | `category` | `VARCHAR` | NO | Grouping for downstream routing — e.g. `Loan`, `Client` |
+| `schema` | `schema` | `VARCHAR` | NO | Fully-qualified Avro schema class name |
+| `data` | `data` | `BYTEA` / `BLOB` | NO | Serialized payload — fetched **lazy** (`@Basic(fetch = LAZY)`) so list queries stay cheap |
+| `created_at` | `createdAt` | `TIMESTAMP WITH TZ` | NO | Set by `DateUtils.getAuditOffsetDateTime()` in the constructor |
+| `status` | `status` | `VARCHAR` (enum `ExternalEventStatus`) | NO | `TO_BE_SENT` on insert, flipped to `SENT` by the producer |
+| `sent_at` | `sentAt` | `TIMESTAMP WITH TZ` | YES | Stamped when status flips to `SENT` |
+| `idempotency_key` | `idempotencyKey` | `VARCHAR` | NO | De-dup key for downstream consumers |
+| `business_date` | `businessDate` | `DATE` | NO | The Fineract business date at emit time |
+| `aggregate_root_id` | `aggregateRootId` | `BIGINT` | YES | E.g. loan id, savings account id — for partitioning / replay |
+
+The constructor `new ExternalEvent(type, category, schema, data, idempotencyKey, aggregateRootId)`
+seeds `createdAt`, `businessDate` and `status = TO_BE_SENT` automatically.
+
+### `ExternalEventStatus` enum
+
+- Source: same package
+
+| Value | Meaning |
+| --- | --- |
+| `TO_BE_SENT` | Newly persisted. The asynchronous producer picks these up in order. |
+| `SENT` | Successfully published to the message bus. `sent_at` is non-null. |
+
+There is intentionally no `FAILED` value — failed publishes leave the row in `TO_BE_SENT` so the
+producer can retry. See [External Events](/infrastructure/external-events) for the producer
+implementation (Kafka / ActiveMQ depending on profile).
+
+## `ExternalEventConfiguration` — `m_external_event_configuration`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/repository/domain/ExternalEventConfiguration.java`
+
+The `id` of this entity is the event `type` itself (`@Id` on the `type` column) — no surrogate
+key.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `type` | `type` | `VARCHAR` | NO, PK | Fully-qualified business-event class name |
+| `enabled` | `enabled` | `BOOLEAN` | NO | If `false`, the producer skips emitting events of this type |
+
+The setter `setEnabled(boolean)` is the only mutator — toggled by the
+[external events configuration API](/api/external-events). Defaults to `false` on a fresh install,
+so operators must explicitly turn each event family on before downstream consumers see any traffic.
+
+## Lifecycle
+
+1. A business operation (e.g. a loan disbursal) raises a `BusinessEvent`.
+2. The dispatcher consults `m_external_event_configuration`: if `enabled = false` for that `type`,
+   the event is dropped.
+3. Otherwise the dispatcher serializes the event with the registered Avro schema and inserts a row
+   into `m_external_event` with `status = TO_BE_SENT`.
+4. The producer thread polls `WHERE status = 'TO_BE_SENT' ORDER BY id` (using `data` only when it
+   actually publishes — the lazy fetch keeps the polling query cheap), publishes to the message
+   bus, then `UPDATE`s the row to `SENT` and stamps `sent_at`.
+5. Consumers de-duplicate using `idempotency_key`.
+
+The row is **not** deleted after sending — a separate purge job (operator-controlled) removes old
+`SENT` rows on a retention window.
+
+## Related pages
+
+- [External Events overview](/infrastructure/external-events) — producer, transports, schema registry
+- [Avro schemas](/avro/business-events) — schema classes referenced by the `schema` column
+- [Audit / maker-checker](/models/audit-and-maker-checker-entities) — sibling table for inbound commands
+- [Business events API](/api/external-events) — toggles `ExternalEventConfiguration.enabled`

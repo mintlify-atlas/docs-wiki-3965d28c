@@ -1,0 +1,460 @@
+---
+title: "Batch API — Request, Resolution & Commands"
+description: "Field-by-field tour of BatchRequest/BatchResponse, the dependency-tree builder, JSON-Path substitution, atomic-transaction handling, and the CommandStrategy registry."
+---
+
+This page is the deep dive into how the Batch API turns a JSON array into ordered, dependency-resolved REST calls. Read [the overview](/batch/overview) first if you haven't.
+
+## BatchRequest — every field
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/batch/domain/BatchRequest.java
+@NoArgsConstructor @Data @Accessors(chain = true)
+public class BatchRequest {
+    private Long requestId;
+    private String relativeUrl;
+    private String method;
+    private Set<Header> headers;
+    private Long reference;
+    private String body;
+}
+```
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `requestId` | **yes** | Client-assigned identifier, unique within the batch. Used as the join key for `reference`, and `BatchResponse.requestId` echoes it back. The final response list is sorted by this id. |
+| `relativeUrl` | **yes** | Path *after* `/v1/` (e.g. `clients`, `loans/4711?command=approve`, `savingsaccounts/12/transactions?command=deposit`). May contain `$.xxx` JSON-Path tokens for substitution from the parent response. The Batch API also accepts legacy non-versioned URLs and prepends `v1/` internally (`CommandStrategyProvider.getCommandStrategy`). |
+| `method` | **yes** | Standard HTTP verb: `GET`, `POST`, `PUT`, `DELETE`. Matched together with the regex of `relativeUrl` to find a `CommandStrategy`. |
+| `headers` | no | A `Set<Header>` of `{name, value}` pairs. They are propagated to the underlying call via `BatchRequestContextHolder.setRequestAttributes(...)` so downstream resources can read them (e.g. `Fineract-Platform-TenantId` is usually set on the *outer* request and inherited, but request-specific overrides go here). |
+| `reference` | no | The `requestId` of the parent that this request depends on. The child is held until the parent completes and may use `$.path` substitution from the parent's response body. |
+| `body` | no | Serialized JSON body for the inner request. May contain `$.path` tokens that point into the parent response. |
+
+```java
+// Header.java
+@NoArgsConstructor @AllArgsConstructor @Data @Accessors(chain = true)
+public class Header { private String name; private String value; }
+```
+
+## BatchResponse
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/batch/domain/BatchResponse.java
+@NoArgsConstructor @Data @Accessors(chain = true)
+public class BatchResponse {
+    private Long requestId;
+    private Integer statusCode;
+    private Set<Header> headers;
+    private String body;
+}
+```
+
+`statusCode` mirrors the HTTP status the inner call would have produced (200 on success). On framework-level failures (auth, validation, JSON parsing) the strategy still constructs a `BatchResponse` with the right code and an error body — the outer batch never returns 200 while wrapping an inner 500. See the error matrix below.
+
+## The dependency tree
+
+The first thing `BatchApiServiceImpl.handleRequestNodes(...)` does is hand the request list to `ResolutionHelper.buildNodesTree(...)`:
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/batch/service/ResolutionHelper.java
+public List<BatchRequestNode> buildNodesTree(final List<BatchRequest> requests) {
+    final List<BatchRequestNode> rootNodes = new ArrayList<>();
+    for (BatchRequest request : requests) {
+        if (request.getReference() == null) {
+            rootNodes.add(new BatchRequestNode(request));
+        } else {
+            if (!addDependingRequest(request, rootNodes)) {
+                throw new BatchReferenceInvalidException(request.getReference());
+            }
+        }
+    }
+    return rootNodes;
+}
+
+private boolean addDependingRequest(final BatchRequest request, final List<BatchRequestNode> parentNodes) {
+    for (BatchRequestNode parentNode : parentNodes) {
+        if (parentNode.getRequest().getRequestId().equals(request.getReference())) {
+            parentNode.addChildNode(new BatchRequestNode(request));
+            return true;
+        } else {
+            if (addDependingRequest(request, parentNode.getChildNodes())) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+```
+
+A few things to notice:
+
+- Order in the input array doesn't matter for *correctness* — a child can appear before its parent and still be attached, **provided** the parent appears somewhere in the input. (`buildNodesTree` walks the list once, so a child whose parent comes later won't find it — the validator order does matter in practice.) The safe convention is parent-before-child.
+- An unknown `reference` throws `BatchReferenceInvalidException` immediately. **No requests execute.**
+- The tree can be arbitrarily deep. A grand-child `3` referencing `2` referencing `1` is allowed; `$.path` substitutions resolve against the immediate parent response.
+
+```mermaid
+flowchart LR
+  R1[req 1<br/>POST clients<br/>reference: none] --> R2[req 2<br/>POST loans<br/>reference: 1<br/>body has $.clientId]
+  R2 --> R3[req 3<br/>POST loans/$.loanId?command=approve<br/>reference: 2]
+  R3 --> R4[req 4<br/>POST loans/$.loanId?command=disburse<br/>reference: 3]
+  R1 -.root.- R2
+  R5[req 5<br/>GET clients/123<br/>reference: none] -.another root.- R6[req 6<br/>...<br/>reference: 5]
+```
+
+## JSON-Path substitution
+
+`ResolutionHelper.resolveRequest(child, parentResponse)` walks the child's `body` and `relativeUrl` and replaces every `$.something` token using the parent response body parsed as a `ReadContext`:
+
+```java
+final ReadContext responseCtx = JsonPath.parse(parentResponse.getBody());
+String requestBody = request.getBody();
+if (requestBody != null) {
+    final JsonObject jsonRequestBody = this.fromJsonHelper.parse(requestBody).getAsJsonObject();
+    JsonObject jsonResultBody = new JsonObject();
+    for (Map.Entry<String, JsonElement> element : jsonRequestBody.entrySet()) {
+        final String key = element.getKey();
+        final JsonElement value = resolveDependentVariables(element.getValue(), requestBody, responseCtx);
+        jsonResultBody.add(key, value);
+    }
+    request.setBody(jsonResultBody.toString());
+}
+```
+
+And for the URL:
+
+```java
+String relativeUrl = request.getRelativeUrl();
+if (relativeUrl.contains("$.")) {
+    String queryParams = "";
+    if (relativeUrl.contains("?")) {
+        queryParams = relativeUrl.substring(relativeUrl.indexOf("?"));
+        relativeUrl = relativeUrl.substring(0, relativeUrl.indexOf("?"));
+    }
+    final Iterable<String> parameters = Splitter.on('/').split(relativeUrl);
+    for (String parameter : parameters) {
+        if (parameter.contains("$.")) {
+            final String resParamValue = responseCtx.read(parameter).toString();
+            relativeUrl = relativeUrl.replace(parameter, resParamValue);
+            request.setRelativeUrl(relativeUrl + queryParams);
+        }
+    }
+}
+```
+
+### Supported substitution shapes
+
+<AccordionGroup>
+  <Accordion title="Simple field replacement">
+    Parent response body: `{"clientId":42,"resourceId":42}`
+    Child body: `{"clientId":$.clientId,"productId":1}`
+    After resolve: `{"clientId":42,"productId":1}`
+  </Accordion>
+  <Accordion title="Nested field">
+    Parent: `{"changes":{"id":17},"resourceId":17}`
+    Child URL: `loans/$.changes.id?command=approve` → `loans/17?command=approve`
+  </Accordion>
+  <Accordion title="Inside nested JSON objects">
+    `resolveDependentVariables` recurses into `JsonObject` and `JsonArray` children of the request body so a `$.path` inside an arbitrarily nested input still resolves.
+  </Accordion>
+  <Accordion title="What is not supported">
+    There is no expression language — only literal JSON-Path lookups. You cannot compute `$.clientId + 1` or call functions. If the path resolves to a missing field, JSON-Path throws and the child is replaced by an error response (caught as `JsonPathException` in `BatchApiServiceImpl.callRequestRecursive`).
+  </Accordion>
+</AccordionGroup>
+
+## Strategy lookup — how URL → bean
+
+`CommandStrategyProvider` keeps a static map of `CommandContext` (regex + method) → Spring bean name. Both `relativeUrl` and `method` must match.
+
+```java
+// CommandContext.matcher
+public boolean matcher(CommandContext other) {
+    if (this.resource.matches(other.resource) && this.method.equals(other.method)) {
+        return true;
+    }
+    return false;
+}
+```
+
+A few sample entries from `CommandStrategyProvider.init()`:
+
+```java
+commandStrategies.put(CommandContext.resource("v1\\/clients").method(POST).build(),                "createClientCommandStrategy");
+commandStrategies.put(CommandContext.resource("v1\\/clients\\/" + NUMBER_REGEX).method(PUT).build(),"updateClientCommandStrategy");
+commandStrategies.put(CommandContext.resource("v1\\/loans").method(POST).build(),                  "applyLoanCommandStrategy");
+commandStrategies.put(CommandContext.resource("v1\\/loans\\/" + NUMBER_REGEX
+    + "\\?command=approve").method(POST).build(),                                                  "approveLoanCommandStrategy");
+commandStrategies.put(CommandContext.resource("v1\\/loans\\/" + NUMBER_REGEX
+    + "\\?command=disburse").method(POST).build(),                                                 "disburseLoanCommandStrategy");
+commandStrategies.put(CommandContext.resource("v1\\/savingsaccounts\\/" + NUMBER_REGEX
+    + "\\/transactions" + OPTIONAL_COMMAND_PARAM_REGEX).method(POST).build(),                      "savingsAccountTransactionCommandStrategy");
+```
+
+The path regex fragments are reusable:
+
+| Constant | Pattern | Matches |
+| --- | --- | --- |
+| `NUMBER_REGEX` | `\d+` | numeric id |
+| `UUID_PARAM_REGEX` | `[\w\d-]+` | external id |
+| `ALPHANUMBERIC_WITH_UNDERSCORE_REGEX` | `[a-zA-Z0-9_]*` | datatable name |
+| `OPTIONAL_QUERY_PARAM_REGEX` | `(\?([\w-]+=[^&]+)(?:&[\w-]+=[^&]+)*)?` | zero or more `?a=b&c=d` |
+| `OPTIONAL_COMMAND_PARAM_REGEX` | `(\?command=[\w\-]+)?` | optional `?command=approve` |
+| `MANDATORY_COMMAND_PARAM_REGEX` | `\?command=[\w\-]+` | required `?command=...` |
+
+If the relative URL is missing the `v1/` prefix the provider tries again with `"v1/" + relativeUrl`:
+
+```java
+public CommandStrategy getCommandStrategy(final CommandContext commandContext) {
+    if (isResourceVersioned(commandContext)) {
+        return internalGetCommandStrategy(commandContext);
+    } else {
+        CommandContext alteredCommandContext = CommandContext.resource("v1/" + commandContext.getResource())
+                .method(commandContext.getMethod()).build();
+        return internalGetCommandStrategy(alteredCommandContext);
+    }
+}
+```
+
+When no entry matches, an `UnknownCommandStrategy` is returned which produces a `501 Not Implemented` response with body `"Could not find any strategy for this request"`. The batch otherwise proceeds — only that one request fails.
+
+## CommandStrategy interface
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/batch/command/CommandStrategy.java
+public interface CommandStrategy {
+    BatchResponse execute(BatchRequest batchRequest, UriInfo uriInfo);
+}
+```
+
+A concrete strategy is typically a Spring `@Component` that delegates to the corresponding JAX-RS resource. The simplest example:
+
+```java
+// fineract-provider/.../batch/command/internal/CreateClientCommandStrategy.java
+@Component
+@RequiredArgsConstructor
+public class CreateClientCommandStrategy implements CommandStrategy {
+
+    private final ClientsApiResource clientsApiResource;
+
+    @Override
+    public BatchResponse execute(final BatchRequest request, @SuppressWarnings("unused") UriInfo uriInfo) {
+        final BatchResponse response = new BatchResponse();
+        response.setRequestId(request.getRequestId());
+        response.setHeaders(request.getHeaders());
+
+        // Calls 'create' function from 'ClientsApiResource' to create a new client
+        final String responseBody = clientsApiResource.create(request.getBody());
+
+        response.setStatusCode(HttpStatus.SC_OK);
+        response.setBody(responseBody);
+        return response;
+    }
+}
+```
+
+A strategy that parses path parameters from the URL:
+
+```java
+// ApproveLoanCommandStrategy.java
+@Component
+@RequiredArgsConstructor
+public class ApproveLoanCommandStrategy implements CommandStrategy {
+    private final LoansApiResource loansApiResource;
+
+    @Override
+    public BatchResponse execute(final BatchRequest request, UriInfo uriInfo) {
+        final BatchResponse response = new BatchResponse();
+        response.setRequestId(request.getRequestId());
+        response.setHeaders(request.getHeaders());
+
+        final List<String> pathParameters = Splitter.on('/').splitToList(relativeUrlWithoutVersion(request));
+        final Long loanId = Long.parseLong(pathParameters.get(1).substring(0, pathParameters.get(1).indexOf("?")));
+
+        final String responseBody = loansApiResource.stateTransitions(loanId, "approve", request.getBody());
+
+        response.setStatusCode(HttpStatus.SC_OK);
+        response.setBody(responseBody);
+        return response;
+    }
+}
+```
+
+The full strategy catalogue is documented in [Batch handlers](/batch/handlers).
+
+## Atomic transaction handling
+
+When `enclosingTransaction=true`, `BatchApiServiceImpl` wraps the whole run in a `TransactionTemplate`:
+
+```java
+private List<BatchResponse> callInTransaction(Consumer<TransactionTemplate> transactionConfigurator,
+        Supplier<List<BatchResponse>> request) {
+
+    Retry retry = retryConfigurationAssembler.getRetryConfigurationForBatchApiWithEnclosingTransaction();
+    List<BatchResponse> responseList = new ArrayList<>();
+    Supplier<List<BatchResponse>> batchSupplier = () -> {
+        responseList.clear();
+        try {
+            TransactionTemplate transactionTemplate = new TransactionTemplate(transactionManager);
+            transactionTemplate.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+            if (transactionManager instanceof ExtendedJpaTransactionManager extendedJpaTransactionManager) {
+                transactionTemplate.setReadOnly(extendedJpaTransactionManager.isReadOnlyConnection());
+            }
+            transactionConfigurator.accept(transactionTemplate);
+            return transactionTemplate.execute(status -> {
+                BatchRequestContextHolder.setEnclosingTransaction(status);
+                responseList.addAll(request.get());
+                return responseList;
+            });
+        } finally {
+            BatchRequestContextHolder.resetTransaction();
+        }
+    };
+    Supplier<List<BatchResponse>> retryingBatch = Retry.decorateSupplier(retry, batchSupplier);
+    ...
+}
+```
+
+Key details:
+
+- Isolation is `REPEATABLE_READ` regardless of the default. This protects against repeated reads diverging mid-batch.
+- A failed strategy throws `BatchExecutionException` from `buildOrThrowErrorResponse`, which calls `setRollbackOnly()`.
+- `TransactionSystemException` (typically optimistic locking on entity `version` columns) escapes the `try` and is retried by Resilience4j. The retry config decides max attempts and backoff.
+- `BatchRequestContextHolder.isEnclosingTransaction()` lets nested code know it should `entityManager.flush()` between child requests so subsequent reads see the in-batch writes:
+
+```java
+if (BatchRequestContextHolder.isEnclosingTransaction()
+        && BatchRequestContextHolder.getEnclosingTransaction().stream().anyMatch(ts -> !ts.isReadOnly())) {
+    entityManager.flush();
+}
+```
+
+## Failure flows
+
+### Parent fails (`enclosingTransaction=false`)
+
+```mermaid
+sequenceDiagram
+  participant SVC as BatchApiServiceImpl
+  participant P as parent strategy
+  participant C as child strategy
+
+  SVC->>P: execute(req 1)
+  P-->>SVC: 400 BatchResponse
+  SVC->>SVC: parentRequestFailedRecursive(req 1, node, resp)
+  Note over SVC: synthesise 409 for every descendant<br/>"Parent request with id 1 was erroneous!"
+  SVC-->>SVC: skip executing req 2, req 3, ...
+```
+
+### Atomic — first failure rolls back everything
+
+```mermaid
+sequenceDiagram
+  participant T as TransactionTemplate
+  participant SVC as BatchApiServiceImpl
+  participant S2 as strategy 2
+
+  T->>SVC: handleRequestNodes
+  SVC->>SVC: req 1 → 200, appended
+  SVC->>S2: execute(req 2)
+  S2-->>SVC: throws RuntimeException
+  SVC->>SVC: buildOrThrowErrorResponse → setRollbackOnly() + throw BatchExecutionException
+  SVC-->>T: bubble up
+  T-->>SVC: rollback
+  SVC-->>SVC: buildErrorResponses → single BatchResponse with status 4xx/5xx<br/>body: "Transaction is being rolled back. First erroneous request: { req 2 ... }"
+```
+
+In atomic mode the API returns exactly **one** error response, not the original-shape array.
+
+## Preprocessors & filters
+
+Two extension points are baked into the executor:
+
+| Extension | When | Source |
+| --- | --- | --- |
+| `List<BatchRequestPreprocessor>` | Runs *before* the strategy. Returns `Either<RuntimeException, BatchRequest>` so it can short-circuit or transform. | `infrastructure/core/filters/BatchRequestPreprocessor.java` |
+| `List<BatchFilter>` via `BatchCallHandler` | Wraps the strategy call. Each filter sees the request and the next handler. | `infrastructure/core/filters/BatchFilter.java`, `BatchCallHandler.java` |
+
+```java
+// inside executeRequest(...)
+Either<RuntimeException, BatchRequest> preprocessorResult = runPreprocessors(request);
+if (preprocessorResult.isLeft()) {
+    return buildOrThrowErrorResponse(preprocessorResult.getLeft(), request);
+} else {
+    request = preprocessorResult.get();
+}
+...
+BatchCallHandler callHandler = new BatchCallHandler(this.batchFilters, commandStrategy::execute);
+final BatchResponse rootResponse = callHandler.serviceCall(request, uriInfo);
+```
+
+Add a `@Component` implementing either interface and it joins the chain automatically — no registration needed.
+
+## Headers, request attributes & context propagation
+
+Per-request headers travel into `BatchRequestContextHolder.setRequestAttributes(Map<String, String>)`:
+
+```java
+BatchRequestContextHolder.setRequestAttributes(new HashMap<>(Optional.ofNullable(request.getHeaders())
+        .map(list -> list.stream().collect(Collectors.toMap(Header::getName, Header::getValue)))
+        .orElse(Collections.emptyMap())));
+```
+
+Downstream code (filters, JSON-Path resolution, idempotency checks) can read them. The holder is `ThreadLocal` and cleared in the `finally` block. The outer request's tenant id and authenticated user are inherited from the `UriInfo` / security context of the original `POST /v1/batches` call — they are not per-batch-request.
+
+## Error response shape
+
+```java
+// excerpt from buildErrorResponse(Throwable, BatchRequest)
+ErrorInfo errorInfo = errorHandler.handle(ErrorHandler.getMappable(ex));
+statusCode = errorInfo.getStatusCode();
+body = errorInfo.getMessage();
+headers = Optional.ofNullable(errorInfo.getHeaders()).orElse(new HashSet<>());
+```
+
+So `BatchResponse.body` for a failed request is the regular Fineract error JSON (developer message, defaultUserMessage, errors array). It's directly comparable to what the non-batch endpoint would have returned.
+
+## Putting it together — full lifecycle
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant API as BatchApiResource
+  participant SVC as BatchApiServiceImpl
+  participant RH as ResolutionHelper
+  participant PRO as BatchRequestPreprocessor
+  participant CH as BatchCallHandler
+  participant CSP as CommandStrategyProvider
+  participant STR as CommandStrategy
+  participant RES as ApiResource
+
+  API->>SVC: handleBatchRequests(list, uriInfo, enclosing)
+  SVC->>RH: buildNodesTree(list)
+  RH-->>SVC: List<BatchRequestNode>
+  loop for each root node
+    SVC->>SVC: callRequestRecursive(req, node)
+    SVC->>CSP: getCommandStrategy(CommandContext)
+    CSP-->>SVC: strategy
+    SVC->>PRO: preprocess(req)
+    PRO-->>SVC: Either<Ex, BatchRequest>
+    SVC->>CH: serviceCall(req, uriInfo)
+    CH->>STR: execute(req, uriInfo)
+    STR->>RES: clientsApiResource.create(body) / loansApiResource.stateTransitions(...) / ...
+    RES-->>STR: response body
+    STR-->>CH: BatchResponse{200, body}
+    CH-->>SVC: BatchResponse
+    alt 200
+      SVC->>RH: resolveRequest(child, response) for each child
+      SVC->>SVC: callRequestRecursive(child)
+    else non-200
+      SVC->>SVC: parentRequestFailedRecursive → 409 children
+    end
+  end
+  SVC->>SVC: sort by requestId
+  SVC-->>API: List<BatchResponse>
+```
+
+## See also
+
+- [Batch overview](/batch/overview)
+- [Batch handlers](/batch/handlers) — the full strategy registry
+- [Command bus overview](/command/overview) — what runs *underneath* most strategies
+- [Batch API (REST)](/api/batch) — endpoint contract & examples
+- [Multi-tenancy](/core/multi-tenancy) — header propagation and the outer tenant id

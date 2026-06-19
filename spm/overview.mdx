@@ -1,0 +1,263 @@
+---
+title: "SPM (Social Performance Management) — Overview"
+sidebarTitle: "Overview"
+description: "How Fineract models social-performance surveys: surveys built from components, questions and responses are answered for a client to produce a scorecard, then mapped through a lookup table or a PPI likelihood into a poverty-line score."
+---
+
+The `fineract-provider` SPM module is Fineract's lightweight survey engine for **social-performance
+measurement**. Microfinance institutions and other social-mission lenders need to track non-financial
+outcomes alongside loans and savings — household poverty status, financial inclusion indicators, client
+graduation surveys, branch-level service quality, anything that can be expressed as a structured
+questionnaire. The module gives you a generic *survey → scorecard → lookup* pipeline that plugs into
+the standard Fineract client model.
+
+There are two coexisting code paths:
+
+<CardGroup cols={2}>
+  <Card title="Generic survey engine" icon="clipboard-list">
+    `org.apache.fineract.spm.*` — surveys (`m_surveys`), components, questions, responses,
+    scorecards and lookup tables. Surfaced under `/v1/surveys`, `/v1/surveys/scorecards` and
+    `/v1/surveys/{id}/lookuptables`.
+  </Card>
+  <Card title="PPI poverty pipeline" icon="chart-line">
+    `org.apache.fineract.infrastructure.survey.*` — Progress out of Poverty Index (PPI) tables
+    `ppi_likelihoods`, `ppi_likelihoods_ppi`, `ppi_poverty_line` and `ppi_scores`. Surfaced under
+    `/v1/likelihood/{ppiName}` and `/v1/povertyLine/{ppiName}`.
+  </Card>
+</CardGroup>
+
+Both pieces share one mental model: **a survey produces a numeric score per client; the score is
+then translated, via a per-survey or per-country lookup, into a categorical outcome** — a score band,
+a likelihood of being below the national poverty line, an internally defined risk grade. That
+translation is the only piece of business logic the SPM module enforces; everything else is data.
+
+## End-to-end flow
+
+```mermaid
+flowchart TB
+    A[Define survey<br/>POST /v1/surveys] --> B[Survey<br/>m_surveys]
+    B --> C[Components<br/>m_survey_components]
+    B --> D[Questions<br/>m_survey_questions]
+    D --> E[Responses<br/>m_survey_responses<br/>each carries a_value]
+    B --> F[Lookup table<br/>m_survey_lookup_tables<br/>value_from..value_to → score]
+
+    G[Branch officer<br/>visits client] --> H[POST /v1/surveys/scorecards/&lcub;surveyId&rcub;]
+    H --> I[Scorecard rows<br/>m_survey_scorecards<br/>client_id + question_id + response_id]
+    I --> J[GET /v1/surveys/scorecards/clients/&lcub;clientId&rcub;]
+
+    K[PPI catalogue] --> L[ppi_likelihoods_ppi<br/>per ppi_name]
+    L --> M[ppi_poverty_line<br/>score_from..score_to → poverty_line %]
+    H -.if survey is a PPI.-> N[ppi_scores<br/>computed score per client]
+    N --> M
+```
+
+The left side is the **generic engine** — a survey defines a structure, a scorecard captures one
+client's answers, and an optional lookup table converts those answers to a score band.
+
+The right side is the **PPI-specific extension** — a country-specific PPI questionnaire has a fixed
+score range (0–100), and that score maps to a likelihood of the household living below national,
+international, $1.25/day, $2.50/day or other configurable poverty lines.
+
+## What lives where
+
+<CodeGroup>
+```text src/main/java/org/apache/fineract/spm/
+api/
+  SpmApiResource.java          -> /v1/surveys
+  ScorecardApiResource.java    -> /v1/surveys/scorecards
+  LookupTableApiResource.java  -> /v1/surveys/{surveyId}/lookuptables
+data/
+  SurveyData.java
+  ComponentData.java
+  QuestionData.java
+  ResponseData.java
+  ScorecardData.java
+  ScorecardValue.java
+  LookupTableData.java
+  LookupTableEntry.java
+domain/
+  Survey.java                  -> @Table("m_surveys")
+  Component.java               -> @Table("m_survey_components")
+  Question.java                -> @Table("m_survey_questions")
+  Response.java                -> @Table("m_survey_responses")
+  Scorecard.java               -> @Table("m_survey_scorecards")
+  LookupTable.java             -> @Table("m_survey_lookup_tables")
+  SurveyValidator.java
+  *Repository.java
+service/
+  SpmService.java
+  ScorecardService.java
+  ScorecardReadPlatformService.java + Impl
+  LookupTableService.java
+util/
+  SurveyMapper.java
+  ScorecardMapper.java
+  LookupTableMapper.java
+  SurveyApiConstants.java
+exception/
+  SurveyNotFoundException.java
+  LookupTableNotFoundException.java
+  SurveyResponseNotAvailableException.java
+```
+
+```text src/main/java/org/apache/fineract/infrastructure/survey/
+api/
+  LikelihoodApiResource.java   -> /v1/likelihood
+  PovertyLineApiResource.java  -> /v1/povertyLine
+domain/
+  Likelihood.java              -> @Table("ppi_likelihoods_ppi")
+service/
+  ReadLikelihoodService(Impl)
+  WriteLikelihoodService(Impl)
+  PovertyLineService(Impl)
+handler/
+  UpdateLikelihoodCommandHandler.java
+```
+</CodeGroup>
+
+The split is mostly historical — the generic SPM engine was contributed later and lives in the
+top-level `spm` package, while the original PPI integration (back to Mifos X days, hence the
+`Cieyou` comments from 2014) stayed under `infrastructure/survey/`. The on-disk tables (`ppi_*` vs
+`m_survey_*`) reflect that origin and are unrelated; you can use one, the other, or both.
+
+## The three building blocks
+
+<AccordionGroup>
+<Accordion title="Survey — the template" icon="file-lines">
+A `Survey` is a versioned questionnaire with a stable `a_key` (e.g. `ppi-india-2012`,
+`graduation-baseline-v3`), an `a_name`, a free-form `description`, an ISO-2 `country_code`, and an
+optional `valid_from`/`valid_to` validity window. It owns two eager collections via JPA: a list of
+`Component`s (logical sections — *household*, *assets*, *income*) and a list of `Question`s, both
+sorted by `sequence_no`. Each `Question` in turn owns a list of pre-defined `Response`s with a
+numeric `a_value`.
+
+The whole structure is loaded eagerly because surveys are small (tens of questions, a few hundred
+rows per survey) and clients of `SpmService.findById` always need the full tree to render the form.
+See [Surveys & scorecards](/spm/surveys-and-scorecards) for the schema details.
+</Accordion>
+
+<Accordion title="Scorecard — one client's answers" icon="square-check">
+A `Scorecard` row is **one (client, question, response)** triple. Filling in a survey for a client
+creates N scorecard rows where N = number of answered questions, all sharing the same `client_id`,
+`survey_id`, `user_id` and `created_on` timestamp. The `a_value` column is denormalised from the
+chosen `Response.value` so historic scoring survives later edits to the response catalogue.
+
+Two read APIs aggregate across rows: `GET /v1/surveys/scorecards/{surveyId}` returns all scorecards
+for a survey (typically used by analytics pipelines exporting to a data warehouse), and
+`GET /v1/surveys/scorecards/clients/{clientId}` returns everything ever scored for a client (used
+by the client profile UI).
+</Accordion>
+
+<Accordion title="Lookup table — answers to score band" icon="ruler">
+A `LookupTable` is an ordered list of `(value_from, value_to, score)` rows attached to a survey by
+`a_key`. After totalling a scorecard's `a_value`s, you binary-search the lookup to obtain a
+`Double` score — typically a probability (0.0..1.0) or a percentage. The PPI pipeline does the same
+thing but with the dedicated `ppi_poverty_line` table keyed on a `(ppi_name, score_from, score_to)`
+range and producing a `poverty_line` percentage. See
+[Likelihood and poverty line](/spm/likelihood-and-poverty-line).
+</Accordion>
+</AccordionGroup>
+
+## A worked example
+
+A field officer captures the **PPI India 2012** survey for client #4711:
+
+1. The mobile app calls `GET /v1/surveys?isActive=true`, picks the active survey with
+   `key = "ppi-india-2012"`, and renders the 10 component-grouped questions.
+2. The officer ticks one response per question. The app POSTs each (or all) answers to
+   `POST /v1/surveys/scorecards/{surveyId}` with body
+   ```json
+   { "userId": 17, "clientId": 4711, "questionId": 102, "responseId": 8, "createdOn": "2024-06-18T11:22:00" }
+   ```
+   The handler reads the chosen `Response` row, copies its `a_value` (e.g. 8) into the new
+   `Scorecard.a_value`, and persists.
+3. After all 10 questions are answered, an analytics job (or the UI itself) sums the 10 `a_value`s
+   to get the PPI raw score, say 47.
+4. The score is looked up in `ppi_poverty_line` for `ppi_name = "india_ppi_2012"` and
+   `score_from <= 47 <= score_to`, returning `poverty_line = 0.65` (a 65% likelihood the household
+   is below the national poverty line, given the active `ppi_likelihoods_ppi.likelihood_id`).
+5. The poverty band is stored against the client (typically as a data table or a code value) and
+   reported in dashboards. None of step 5 is part of the SPM module — it leaves that to the host
+   institution's reporting stack.
+
+## API surface at a glance
+
+| Resource path                                          | Methods            | Class                       |
+|--------------------------------------------------------|--------------------|------------------------------|
+| `/v1/surveys`                                          | `GET`, `POST`      | `SpmApiResource`             |
+| `/v1/surveys/{id}`                                     | `GET`, `PUT`, `POST` (activate/deactivate via `?command=`) | `SpmApiResource` |
+| `/v1/surveys/scorecards/{surveyId}`                    | `GET`, `POST`      | `ScorecardApiResource`       |
+| `/v1/surveys/scorecards/{surveyId}/clients/{clientId}` | `GET`              | `ScorecardApiResource`       |
+| `/v1/surveys/scorecards/clients/{clientId}`            | `GET`              | `ScorecardApiResource`       |
+| `/v1/surveys/{surveyId}/lookuptables`                  | `GET`, `POST`      | `LookupTableApiResource`     |
+| `/v1/surveys/{surveyId}/lookuptables/{key}`            | `GET`              | `LookupTableApiResource`     |
+| `/v1/likelihood/{ppiName}`                             | `GET`              | `LikelihoodApiResource`      |
+| `/v1/likelihood/{ppiName}/{likelihoodId}`              | `GET`, `PUT`       | `LikelihoodApiResource`      |
+| `/v1/povertyLine/{ppiName}`                            | `GET`              | `PovertyLineApiResource`     |
+| `/v1/povertyLine/{ppiName}/{likelihoodId}`             | `GET`              | `PovertyLineApiResource`     |
+
+All endpoints require an authenticated user (`PlatformSecurityContext.authenticatedUser()` is the
+first call in every method). The Swagger tag is `Spm-Surveys`. See
+[API: SPM](/api/spm) for the generated reference.
+
+## Validation rules
+
+`SurveyValidator` and the constants in `SurveyApiConstants` enforce:
+
+- `key` ≤ 32 chars, non-blank, unique-ish (no DB constraint but `SpmService.findByKey` will reject
+  duplicates at create time).
+- `name` ≤ 255 chars.
+- `description` ≤ 4000 chars.
+- `countryCode` exactly 2 chars (ISO-3166 alpha-2).
+- `sequenceNo` ≤ 9999.
+- `text` (question/response/component text) ≤ 255 chars.
+- `value` (response numeric value) integer; the `Response.a_value` column stores it as `precision=4`.
+
+`SurveyResponseNotAvailableException` is thrown when a `Scorecard` POST references a `responseId`
+that does not belong to the referenced `questionId`. `SurveyNotFoundException` and
+`LookupTableNotFoundException` map to HTTP 404.
+
+## How it integrates with the rest of Fineract
+
+<Steps>
+  <Step title="Client linkage">
+    `Scorecard.client` is a `@ManyToOne` to `org.apache.fineract.portfolio.client.domain.Client`.
+    Deleting a survey does not cascade to scorecards (orphan rows are kept for audit), but deleting
+    a client cascades through normal client cleanup.
+  </Step>
+  <Step title="Audit & user attribution">
+    `Scorecard.appUser` references `AppUser`; the `createdOn` timestamp is set by the API. Standard
+    Fineract auditing (`m_audit_command` from the command-bus) covers the POST operations.
+  </Step>
+  <Step title="Multi-tenancy">
+    All `m_survey_*` and `ppi_*` tables live in the **per-tenant** schema (see
+    [Multi-tenancy](/core/multi-tenancy)). Each tenant has its own survey catalogue and its own
+    PPI lookup data, allowing one Fineract instance to host MFIs from different countries with
+    different PPI variants.
+  </Step>
+  <Step title="Events">
+    The SPM module does **not** emit Avro business events (there is no `SurveyScoredBusinessEvent`
+    in `fineract-avro-schemas`). External analytics integrate either by polling
+    `/v1/surveys/scorecards/{surveyId}` or by reading the underlying tables through Fineract's
+    reporting API.
+  </Step>
+</Steps>
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Surveys & scorecards" icon="clipboard-question" href="/spm/surveys-and-scorecards">
+    The full entity model, REST contracts and lookup-table examples.
+  </Card>
+  <Card title="Likelihood & poverty line" icon="chart-mixed" href="/spm/likelihood-and-poverty-line">
+    The PPI tables, the `LikelihoodApiResource` / `PovertyLineApiResource` endpoints, and how
+    scores roll up into poverty-band estimates.
+  </Card>
+  <Card title="API: SPM" icon="code" href="/api/spm">
+    Generated OpenAPI reference for `/v1/surveys` and friends.
+  </Card>
+  <Card title="Multi-tenancy" icon="layer-group" href="/core/multi-tenancy">
+    Where SPM tables sit in the two-database model and why every tenant gets its own survey
+    catalogue.
+  </Card>
+</CardGroup>

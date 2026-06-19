@@ -1,0 +1,390 @@
+---
+title: "JMS producer (ActiveMQ)"
+sidebarTitle: "JMS producer"
+description: "ActiveMQ wiring in fineract-provider: CachingConnectionFactory, per-aggregate consistent-hash to parallel MessageProducers, ThreadPoolTaskExecutor fanout, topic vs queue destination, and the message envelope."
+---
+
+`JMSMultiExternalEventProducer` is the ActiveMQ-backed implementation of [`ExternalEventProducer`](/events/overview). It is the default ship-stage when you run Fineract on the `docker-compose-postgresql-activemq.yml` profile and is activated by a single property:
+
+```properties
+fineract.events.external.producer.jms.enabled=true
+```
+
+Everything in this page lives under `fineract-provider/src/main/java/org/apache/fineract/infrastructure/event/external/`:
+
+```
+config/
+└── ExternalEventJMSConfiguration.java
+producer/jms/
+└── JMSMultiExternalEventProducer.java
+```
+
+## Where it fits
+
+```mermaid
+flowchart LR
+    tasklet["SEND_ASYNCHRONOUS_EVENTS"]
+    map["Map&lt;Long, List&lt;byte[]&gt;&gt;<br/>keyed by aggregateRootId"]
+    producer["JMSMultiExternalEventProducer"]
+    hash["HashingService<br/>consistentHash(aggregateId, N)"]
+    pool["ThreadPoolTaskExecutor<br/>(N threads)"]
+    p0["MessageProducer #0"]
+    p1["MessageProducer #1"]
+    pN["MessageProducer #N-1"]
+    dest{{"externalEventDestination<br/>Topic or Queue"}}
+    broker[("ActiveMQ broker")]
+    tasklet --> map --> producer
+    producer --> hash
+    hash --> pool
+    pool --> p0 & p1 & pN
+    p0 & p1 & pN --> dest --> broker
+```
+
+The producer takes the per-aggregate partitions and dispatches them across **N parallel `MessageProducer`s** running on a dedicated `ThreadPoolTaskExecutor`. The partition key (the aggregate root id from `BusinessEvent.getAggregateRootId()`) is consistently hashed into a producer slot — so all events for a given loan / client / savings account flow through the same producer thread and arrive at the broker in submission order.
+
+## Configuration class
+
+```java
+// fineract-provider/.../event/external/config/ExternalEventJMSConfiguration.java
+@Configuration
+@ConditionalOnProperty(value = "fineract.events.external.producer.jms.enabled", havingValue = "true")
+public class ExternalEventJMSConfiguration {
+
+    @Autowired
+    private FineractProperties fineractProperties;
+
+    @Bean(name = "externalEventConnectionFactory")
+    public CachingConnectionFactory connectionFactory() {
+        FineractExternalEventsProducerJmsProperties jmsProps =
+                fineractProperties.getEvents().getExternal().getProducer().getJms();
+        ActiveMQConnectionFactory connectionFactory = new ActiveMQConnectionFactory();
+        connectionFactory.setBrokerURL(jmsProps.getBrokerUrl());
+        connectionFactory.setUseAsyncSend(jmsProps.isAsyncSendEnabled());
+        connectionFactory.setTrustAllPackages(true);
+        if (jmsProps.isBrokerPasswordProtected()) {
+            connectionFactory.setUserName(jmsProps.getBrokerUsername());
+            connectionFactory.setPassword(jmsProps.getBrokerPassword());
+        }
+        CachingConnectionFactory cachingConnectionFactory = new CachingConnectionFactory();
+        cachingConnectionFactory.setSessionCacheSize(jmsProps.getProducerCount());
+        cachingConnectionFactory.setReconnectOnException(true);
+        cachingConnectionFactory.setTargetConnectionFactory(connectionFactory);
+        return cachingConnectionFactory;
+    }
+
+    @Conditional(EnableExternalEventTopicCondition.class)
+    @Bean(name = "externalEventDestination")
+    public ActiveMQTopic activeMqTopic() {
+        return new ActiveMQTopic(
+                fineractProperties.getEvents().getExternal().getProducer().getJms().getEventTopicName());
+    }
+
+    @Conditional(EnableExternalEventQueueCondition.class)
+    @Bean(name = "externalEventDestination")
+    public ActiveMQQueue activeMqQueue() {
+        return new ActiveMQQueue(
+                fineractProperties.getEvents().getExternal().getProducer().getJms().getEventQueueName());
+    }
+
+    @Bean(TaskExecutorConstant.EVENT_TASK_EXECUTOR_BEAN_NAME)
+    public ThreadPoolTaskExecutor externalEventJmsProducerExecutor() {
+        ThreadPoolTaskExecutor threadPoolTaskExecutor = new ThreadPoolTaskExecutor();
+        threadPoolTaskExecutor.setCorePoolSize(fineractProperties.getEvents().getExternal()
+                .getProducer().getJms().getThreadPoolTaskExecutorCorePoolSize());
+        threadPoolTaskExecutor.setMaxPoolSize(fineractProperties.getEvents().getExternal()
+                .getProducer().getJms().getThreadPoolTaskExecutorMaxPoolSize());
+        threadPoolTaskExecutor.setThreadNamePrefix("externalEventJms");
+        return threadPoolTaskExecutor;
+    }
+}
+```
+
+Three things to notice about that file:
+
+1. **`CachingConnectionFactory` wrapping `ActiveMQConnectionFactory`.** The Spring caching layer is what makes the per-aggregate parallel sessions cheap — the inner `ActiveMQConnectionFactory` is created once, and the cache hands out short-lived `Session` objects to the producer threads. `sessionCacheSize = producerCount` is the critical sizing parameter: too small and the producer blocks waiting for a session.
+2. **Topic vs queue is a runtime choice.** Two competing `@Conditional` beans produce the bean named `externalEventDestination`. `EnableExternalEventTopicCondition` and `EnableExternalEventQueueCondition` evaluate `fineract.events.external.producer.jms.event-topic-name` vs `event-queue-name` properties; whichever is configured wins. Topic = pub/sub fanout, Queue = competing-consumer single delivery.
+3. **A dedicated `ThreadPoolTaskExecutor`** is created with the bean name from `TaskExecutorConstant.EVENT_TASK_EXECUTOR_BEAN_NAME` and a `externalEventJms` thread-name prefix. The producer pulls this executor in via a qualifier — see below.
+
+## Producer class
+
+`JMSMultiExternalEventProducer` is gated by the same property and wires up the three beans created above:
+
+```java
+// fineract-provider/.../event/external/producer/jms/JMSMultiExternalEventProducer.java
+@Component
+@Slf4j
+@RequiredArgsConstructor
+@ConditionalOnProperty(value = "fineract.events.external.producer.jms.enabled", havingValue = "true")
+public class JMSMultiExternalEventProducer implements ExternalEventProducer {
+
+    @Qualifier("externalEventDestination")
+    private final Destination destination;
+
+    @Qualifier("externalEventConnectionFactory")
+    private final ConnectionFactory connectionFactory;
+
+    private final MessageFactory messageFactory;
+
+    @Qualifier(TaskExecutorConstant.EVENT_TASK_EXECUTOR_BEAN_NAME)
+    private final AsyncTaskExecutor taskExecutor;
+
+    private final HashingService hashingService;
+
+    private final FineractProperties fineractProperties;
+    // ...
+}
+```
+
+`MessageFactory` and `HashingService` come from `fineract-core` and `fineract-provider`'s `infrastructure.core` packages respectively. They are intentionally simple:
+
+```java
+// fineract-core/.../core/messaging/jms/MessageFactory.java
+public interface MessageFactory {
+    BytesMessage createByteMessage(byte[] msg) throws JMSException;
+}
+
+// fineract-provider/.../core/service/HashingService.java
+@Component
+public class HashingService {
+    public int consistentHash(long input, int buckets) {
+        return Hashing.consistentHash(input, buckets);
+    }
+}
+```
+
+`Hashing.consistentHash` is Guava's Jump Consistent Hash — given the same `(aggregateRootId, N)` pair you always get the same producer slot, so a given loan's events go through the same `MessageProducer` for a given run of the JVM.
+
+### sendEvents — the orchestration
+
+```java
+@Override
+public void sendEvents(Map<Long, List<byte[]>> partitions) throws AcknowledgementTimeoutException {
+    Map<Integer, List<byte[]>> indexedPartitions = mapPartitionsToProducers(partitions);
+    measure(() -> {
+        List<Pair<Session, MessageProducer>> producersWithSessions = obtainProducers();
+        List<MessageProducer> producers = producersWithSessions.stream()
+                .map(Pair::getRight).collect(Collectors.toList());
+        List<Session> sessions = producersWithSessions.stream()
+                .map(Pair::getLeft).collect(Collectors.toList());
+        List<Future<?>> tasks = sendPartitions(indexedPartitions, producers);
+        waitForSendingCompletion(tasks);
+        closeSessions(sessions);
+    }, timeTaken -> {
+        if (log.isDebugEnabled()) {
+            int eventCount = partitions.values().stream()
+                    .map(Collection::size).reduce(0, Integer::sum);
+            int msgPerSec = (int) (((double) eventCount / timeTaken.toMillis()) * 1000);
+            log.debug("Sent messages with {} msg/s", msgPerSec);
+        }
+    });
+}
+```
+
+Four ordered steps:
+
+<Steps>
+  <Step title="Hash partitions to producer slots">
+    `mapPartitionsToProducers` rebuckets the caller's `Map<Long, List<byte[]>>` into a `Map<Integer, List<byte[]>>` where the integer is the producer index `[0, producerCount)`.
+  </Step>
+  <Step title="Open one session per producer">
+    `obtainProducers` opens a fresh `Session` per producer index from the cached `Connection`. The comment in the source makes the rationale explicit: *"It's crucial to create the session within the loop, otherwise the producers won't be handled as parallel producers."*
+  </Step>
+  <Step title="Submit one task per producer to the executor">
+    `sendPartitions` submits a runnable per producer-slot to `taskExecutor`. Inside each runnable the messages are sent serially via `messageProducer.send(destination, byteMessage)`. Because the per-slot list is already ordered (the outbox preserves insertion order), ordering is preserved per aggregate.
+  </Step>
+  <Step title="Wait, close, log">
+    `waitForSendingCompletion` blocks on every `Future`. `closeSessions` explicitly closes the `Session` objects — the source carries a load-bearing comment about this: *"The sessions retrieved from a CachingConnectionFactory needs to be explicitly closed, otherwise we're making orphan sessions, leaking memory."*
+  </Step>
+</Steps>
+
+### mapPartitionsToProducers
+
+The hashing collapse — multiple aggregate ids can map to the same producer slot:
+
+```java
+private Map<Integer, List<byte[]>> mapPartitionsToProducers(Map<Long, List<byte[]>> partitions) {
+    Map<Integer, List<byte[]>> indexedPartitions = new HashMap<>();
+    for (Map.Entry<Long, List<byte[]>> partition : partitions.entrySet()) {
+        Long key = partition.getKey();
+        List<byte[]> messages = partition.getValue();
+
+        int producerIndex = hashingService.consistentHash(key, getProducerCount());
+        indexedPartitions.putIfAbsent(producerIndex, new ArrayList<>());
+        indexedPartitions.get(producerIndex).addAll(messages);
+    }
+    return indexedPartitions;
+}
+```
+
+A producer slot can therefore handle messages from multiple aggregates — what matters is that the *same* aggregate always maps to the *same* slot, so the per-aggregate ordering invariant survives.
+
+### obtainProducers
+
+```java
+private List<Pair<Session, MessageProducer>> obtainProducers() {
+    List<Pair<Session, MessageProducer>> result = new ArrayList<>();
+    int producerCount = getProducerCount();
+    try {
+        // No need to close the connection since it's a pooled one
+        Connection connection = connectionFactory.createConnection();
+        for (int i = 0; i < producerCount; i++) {
+            // It's crucial to create the session within the loop, otherwise the producers won't be handled as
+            // parallel producers
+            Session session = connection.createSession(false, Session.AUTO_ACKNOWLEDGE);
+            MessageProducer producer = session.createProducer(destination);
+            result.add(new ImmutablePair<>(session, producer));
+        }
+    } catch (JMSException e) {
+        throw new RuntimeException("Error while obtaining message producers", e);
+    }
+    return result;
+}
+```
+
+`Session.AUTO_ACKNOWLEDGE` keeps the code path simple — the producer treats the broker's accept as the durability guarantee. There is no transactional `Session` on this path because durability is already established by the outbox row.
+
+### createSendingTask
+
+```java
+private Future<?> createSendingTask(MessageProducer messageProducer, List<byte[]> messages) {
+    return taskExecutor.submit(() -> {
+        for (byte[] message : messages) {
+            try {
+                messageProducer.send(destination, messageFactory.createByteMessage(message));
+            } catch (JMSException e) {
+                throw new RuntimeException("Error while sending the message", e);
+            }
+        }
+    });
+}
+```
+
+`MessageFactory.createByteMessage(byte[])` wraps the Avro payload in a JMS `BytesMessage`. There is no JSON envelope, no extra header — the entire wire body is the Avro `byte[]` from the outbox row.
+
+## Topic vs queue
+
+```mermaid
+flowchart LR
+    subgraph topic["Topic mode (pub/sub)"]
+        T_p["JMS producer"]
+        T_t([externalEventDestination<br/>ActiveMQTopic])
+        T_c1["Consumer A"]
+        T_c2["Consumer B"]
+        T_c3["Consumer C"]
+        T_p --> T_t --> T_c1
+        T_t --> T_c2
+        T_t --> T_c3
+    end
+    subgraph queue["Queue mode (competing consumers)"]
+        Q_p["JMS producer"]
+        Q_q([externalEventDestination<br/>ActiveMQQueue])
+        Q_c1["Consumer 1"]
+        Q_c2["Consumer 2"]
+        Q_p --> Q_q --> Q_c1
+        Q_q -.-> Q_c2
+    end
+```
+
+You set exactly one of the two destination names — leave the other unset (or empty) and the corresponding `@Conditional` fails, so only one `externalEventDestination` bean is created.
+
+| Property                                                                | Effect                                          |
+|--------------------------------------------------------------------------|-------------------------------------------------|
+| `fineract.events.external.producer.jms.event-topic-name=fineract-events` | Use a topic (broadcast to all consumers).      |
+| `fineract.events.external.producer.jms.event-queue-name=fineract-events` | Use a queue (round-robin to one consumer).     |
+
+A topic is the right answer for *event sourcing* style downstream systems (analytics, search index, audit copy). A queue is the right answer for *task processing* downstream (one worker pool draining the events to take an action).
+
+## Property reference
+
+The `FineractProperties.FineractExternalEventsProducerJmsProperties` object referenced from the configuration class maps the following:
+
+| Property                                                                                              | Used at                                                                | Notes                                                          |
+|-------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------|----------------------------------------------------------------|
+| `fineract.events.external.producer.jms.enabled`                                                       | `@ConditionalOnProperty` on both beans                                  | Master switch.                                                 |
+| `fineract.events.external.producer.jms.broker-url`                                                    | `ActiveMQConnectionFactory.setBrokerURL`                                | e.g. `tcp://activemq:61616`.                                   |
+| `fineract.events.external.producer.jms.async-send-enabled`                                            | `ActiveMQConnectionFactory.setUseAsyncSend`                             | Async send improves throughput, weakens per-message durability.|
+| `fineract.events.external.producer.jms.broker-password-protected`                                     | Triggers username/password setters.                                     |                                                                |
+| `fineract.events.external.producer.jms.broker-username` / `broker-password`                           | Passed to `ActiveMQConnectionFactory`.                                  |                                                                |
+| `fineract.events.external.producer.jms.producer-count`                                                | `sessionCacheSize` and the partitioning bucket count                    | N parallel producers. Sets `consistentHash` modulus.           |
+| `fineract.events.external.producer.jms.thread-pool-task-executor-core-pool-size`                      | `ThreadPoolTaskExecutor.corePoolSize`                                  | Often = `producer-count`.                                      |
+| `fineract.events.external.producer.jms.thread-pool-task-executor-max-pool-size`                       | `ThreadPoolTaskExecutor.maxPoolSize`                                   |                                                                |
+| `fineract.events.external.producer.jms.event-topic-name`                                              | Bean named `externalEventDestination` (Topic flavour)                   | Topic mode.                                                    |
+| `fineract.events.external.producer.jms.event-queue-name`                                              | Bean named `externalEventDestination` (Queue flavour)                   | Queue mode.                                                    |
+
+The full set is on [`/config/application-properties`](/config/application-properties).
+
+## Wire format
+
+Every `BytesMessage` body is the Avro-serialized [`BusinessEvent`](/avro/overview). There are no JMS headers added by Fineract — if you need a `type` header at the consumer, derive it from the Avro schema or set it in your consumer's MDB/STOMP layer. The serializer chain is documented at [`/infrastructure/external-events`](/infrastructure/external-events#serializers).
+
+## Choosing producer-count
+
+The `producer-count` knob has two distinct effects, both of which you tune for the same value:
+
+1. **Modulus of the consistent hash.** A loan with id `42` will land on producer slot `consistentHash(42, N)`. Changing `N` between runs renumbers slots — that is fine because the broker doesn't care; only ordering within a run matters.
+2. **Cap on parallel send throughput.** Each slot is one thread, one session, one producer. If you have, say, 4 producers, you cannot exceed 4× single-producer throughput regardless of how many events the outbox hands you.
+
+A reasonable starting heuristic: set `producer-count` to roughly the number of physical cores you want to dedicate to event shipping, and set `thread-pool-task-executor-core-pool-size = thread-pool-task-executor-max-pool-size = producer-count`.
+
+## Compose example
+
+The repository ships a ready-to-run compose file at `docker-compose-postgresql-activemq.yml`:
+
+```yaml
+services:
+  activemq:
+    image: rmohr/activemq
+    ports: ["61616:61616", "8161:8161"]
+  fineract-server:
+    environment:
+      FINERACT_EVENTS_EXTERNAL_ENABLED: "true"
+      FINERACT_EVENTS_EXTERNAL_PRODUCER_JMS_ENABLED: "true"
+      FINERACT_EVENTS_EXTERNAL_PRODUCER_JMS_BROKER_URL: "tcp://activemq:61616"
+      FINERACT_EVENTS_EXTERNAL_PRODUCER_JMS_EVENT_TOPIC_NAME: "fineract-events"
+```
+
+(See [`/build/docker-and-compose`](/build/docker-and-compose) for the full table of compose files.)
+
+## Diagnostics
+
+<AccordionGroup>
+  <Accordion title="Throughput log line">
+    `MeasuringUtil.measure(...)` wraps the send and logs at DEBUG:
+    ```
+    Sent messages with 4823 msg/s
+    ```
+    Enable `org.apache.fineract.infrastructure.event.external.producer.jms=DEBUG` in `logback-spring.xml` to see it.
+  </Accordion>
+  <Accordion title="Session leak symptom">
+    If you see ActiveMQ session count climbing with no corresponding consumer activity, look for an exception path that skips `closeSessions(sessions)`. The current code closes them in a `finally` semantics via the `measure` block — patches to that path should preserve the close.
+  </Accordion>
+  <Accordion title="`Error while obtaining message producers`">
+    Wraps a `JMSException` from `createConnection` / `createSession`. Almost always indicates a broker connectivity issue or a `trustAllPackages=false` ClassNotFound on the broker side. The configuration sets `trustAllPackages(true)` on the factory side for this reason.
+  </Accordion>
+  <Accordion title="Slow producer = job timeout">
+    The `SEND_ASYNCHRONOUS_EVENTS` tasklet has its own job timeout in Spring Batch metadata. A persistently slow broker shows up as a FAILED job in `BATCH_JOB_EXECUTION`. Increase `producer-count` or fix the broker.
+  </Accordion>
+</AccordionGroup>
+
+## Comparison with the Kafka producer
+
+| Concern                | JMS producer                                          | [Kafka producer](/events/kafka-producer)                |
+|------------------------|-------------------------------------------------------|---------------------------------------------------------|
+| Parallel sends         | N `MessageProducer`s, one per consistent-hash slot.   | One `KafkaTemplate`, Kafka client batches internally.   |
+| Partition key delivery | Consistent hash → producer slot → ordered serial send | Aggregate id passed as Kafka record key → partitioner.  |
+| Acknowledgement model  | `AUTO_ACKNOWLEDGE`, sync per send                     | `CompletableFuture.allOf(...).get(timeout, SECONDS)`    |
+| Multiple consumers     | Topic (pub/sub) or Queue (competing)                   | Topic + consumer groups (configured downstream)         |
+| Broker auto-create     | Manual on broker side                                  | `KafkaAdmin` bean can create on startup                 |
+| Property prefix        | `fineract.events.external.producer.jms.*`              | `fineract.events.external.producer.kafka.*`             |
+
+If you only need one of the two, ship only the relevant gating property. If neither is set, `NoopExternalEventProducer` from `fineract-core` takes over and rows accumulate in the outbox without being sent — useful for tests and for cold-standby modes.
+
+## See also
+
+- [`/events/overview`](/events/overview) — the four-stage pipeline.
+- [`/events/business-event-model`](/events/business-event-model) — `BusinessEvent<T>` subclass hierarchy.
+- [`/events/kafka-producer`](/events/kafka-producer) — the Kafka alternative.
+- [`/infrastructure/external-events`](/infrastructure/external-events) — outbox table, Spring Batch jobs, serializer registry.
+- [`/avro/overview`](/avro/overview) — the on-the-wire format.
+- [`/api/external-event-config`](/api/external-event-config) — toggle which event types are produced.
+- [`/core/messaging-and-events`](/core/messaging-and-events) — the in-process notifier this stage sits behind.

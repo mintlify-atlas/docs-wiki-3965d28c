@@ -1,0 +1,386 @@
+---
+title: "fineract-war (legacy WAR distribution)"
+sidebarTitle: "fineract-war"
+description: "Legacy WAR distribution: build.gradle, the WAR archive layout, the binary and source tarball distributions, deployment to an external Tomcat with setenv.sh, and the relationship with the Spring Boot fat-JAR runtime."
+---
+
+`fineract-war` is the legacy packaging of Fineract for deployment to an **external servlet container** (Tomcat 10+ / Jetty 11+ with Jakarta EE 9 APIs). It produces `fineract-provider.war`, plus the two release tarballs (`apache-fineract-bin` and `apache-fineract-src`) that the Apache release process ultimately publishes to the mirror system.
+
+For container / cloud workloads the recommended path is the fat-JAR / Docker image — see [`/build/docker-and-compose`](/build/docker-and-compose) and, for the bundled-extension flavour, [`/war/custom-docker`](/war/custom-docker). Use `fineract-war` when:
+
+- You are constrained to an existing Tomcat / Jetty estate.
+- You need an Apache-foundation-signed source-and-binary tarball pair for compliance.
+- You package downstream extensions as another WAR sharing the same servlet container.
+
+## Module layout
+
+```
+fineract-war/
+├── build.gradle
+└── setenv.sh
+```
+
+There is no Java source — the module is purely a packaging artefact that aggregates `fineract-provider` and the per-domain modules into a single WAR.
+
+## Build script
+
+```groovy
+// fineract-war/build.gradle
+description = 'Fineract WAR'
+
+apply plugin: 'war'
+apply plugin: 'distribution'
+apply from: "${rootDir}/buildSrc/src/main/groovy/org.apache.fineract.dependencies.gradle"
+
+war {
+    description = 'Assembles a WAR archive containing the web application'
+    archiveFileName = 'fineract-provider.war'
+
+    outputs.cacheIf { true }
+    inputs.files(project.configurations.runtimeClasspath)
+            .withPropertyName("runtimeClasspath")
+            .withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.files(project.sourceSets.main.output.classesDirs)
+            .withPropertyName("classes")
+            .withPathSensitivity(PathSensitivity.RELATIVE)
+
+    def licensesDir = file("$rootDir/licenses/binary/")
+    if (licensesDir.exists()) {
+        inputs.dir(licensesDir).withPropertyName("licenses").withPathSensitivity(PathSensitivity.RELATIVE)
+        from(licensesDir) { into "WEB-INF/licenses/binary/" }
+    }
+
+    def legalFiles = [
+        file("$rootDir/LICENSE_RELEASE"),
+        file("$rootDir/NOTICE_RELEASE"),
+        file("$rootDir/DISCLAIMER")
+    ].findAll { it.exists() }
+    legalFiles.each { file -> from(file) { into "WEB-INF/" } }
+
+    rename ('LICENSE_RELEASE', 'LICENSE')
+    rename ('NOTICE_RELEASE', 'NOTICE')
+
+    enabled = true
+    archiveClassifier = ''
+
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+dependencies {
+    implementation project(':fineract-core')
+    implementation project(':fineract-accounting')
+    implementation project(':fineract-investor')
+    implementation project(':fineract-branch')
+    implementation project(':fineract-document')
+    implementation project(':fineract-mix')
+    implementation project(':fineract-charge')
+    implementation project(':fineract-rates')
+    implementation project(':fineract-loan')
+    implementation project(':fineract-loan-origination')
+    implementation project(':fineract-progressive-loan')
+    implementation project(':fineract-savings')
+    implementation project(':fineract-provider')
+    implementation project(':fineract-working-capital-loan')
+}
+```
+
+Three things to note:
+
+1. **`archiveFileName = 'fineract-provider.war'`** — the WAR is named after `fineract-provider`, not after this module. That is deliberate: when you copy the file into `$CATALINA_BASE/webapps/`, Tomcat exposes it at the context path `/fineract-provider` which matches the historical context the SDK and CUI expect.
+2. **Reproducible by construction.** `preserveFileTimestamps = false` and `reproducibleFileOrder = true` give bit-for-bit identical WAR output across builds — important for ASF release voting and for signing pipelines.
+3. **Dependency closure.** The WAR pulls in every shippable domain JAR. There is no `compileOnly` or `providedRuntime` — Spring, Hibernate, all third-party libs go into `WEB-INF/lib`. The servlet container only contributes the Jakarta servlet API and the JDK.
+
+## Artefact map
+
+After `./gradlew :fineract-war:assemble` you get:
+
+```
+fineract-war/build/libs/
+└── fineract-provider.war         ← the deployable artefact
+
+fineract-war/build/distributions/
+├── apache-fineract-bin-<version>.tar.gz
+└── apache-fineract-src-<version>.tar.gz
+```
+
+The WAR layout inside the archive:
+
+```
+fineract-provider.war
+├── META-INF/MANIFEST.MF
+├── WEB-INF/
+│   ├── classes/                    (empty — fineract-war contributes nothing to classes)
+│   ├── lib/
+│   │   ├── fineract-core-*.jar
+│   │   ├── fineract-provider-*.jar
+│   │   ├── fineract-accounting-*.jar
+│   │   ├── fineract-loan-*.jar
+│   │   ├── fineract-savings-*.jar
+│   │   ├── ...                    (all module JARs + Spring + Hibernate + ...)
+│   ├── licenses/binary/            (transitively shipped per Apache LICENSE rules)
+│   ├── LICENSE                     (renamed from LICENSE_RELEASE)
+│   ├── NOTICE                      (renamed from NOTICE_RELEASE)
+│   └── DISCLAIMER
+```
+
+There is no `web.xml` — Fineract uses Spring Boot's `SpringBootServletInitializer` from `fineract-provider`'s `ServerApplication` class to bootstrap the application context when the WAR is loaded by the container.
+
+## The binary distribution
+
+```groovy
+distributions {
+    binary {
+        distributionBaseName = 'apache-fineract-bin'
+        contents {
+            filesMatching('**/*.jar') {
+                it.path = it.path.replaceAll('-\\d+\\.\\d+\\.\\d+(-SNAPSHOT)?', '-' + version)
+            }
+            from ("$rootDir/fineract-client/build/libs/")          { include 'fineract-client-*.jar' }
+            from ("$rootDir/fineract-avro-schemas/build/libs/")    { include 'fineract-avro-schemas-*.jar' }
+            from ("$rootDir/fineract-provider/build/libs/") {
+                include 'fineract-provider-*.jar'
+                exclude 'fineract-provider-*-plain.jar'
+            }
+            from war
+            from("$rootDir/licenses/") { into "licenses/" }
+            from "$rootDir/LICENSE_RELEASE"
+            from "$rootDir/NOTICE_RELEASE"
+            rename ('LICENSE_RELEASE', 'LICENSE')
+            rename ('NOTICE_RELEASE', 'NOTICE')
+            from "$rootDir/DISCLAIMER"
+            from "$rootDir/README.md"
+            from "$rootDir/fineract-doc/build/docs/pdf/en/index.pdf"
+            rename ('index.pdf', 'fineract-documentation.pdf')
+            from "$rootDir/.atr-rat-excludes-bin.txt"
+            rename ('.atr-rat-excludes-bin.txt', '.rat-excludes')
+        }
+    }
+}
+```
+
+So the binary tarball includes:
+
+| Inclusion                                                  | What it is for                                                                              |
+|------------------------------------------------------------|---------------------------------------------------------------------------------------------|
+| `fineract-client-*.jar`                                    | The [Retrofit Java SDK](/client/fineract-client). Lets downstream integrators consume Fineract immediately. |
+| `fineract-avro-schemas-*.jar`                              | The on-the-wire [event schemas](/avro/overview). Consumers compile against this.            |
+| `fineract-provider-*.jar` (excluding `-plain.jar`)         | The runnable fat-JAR for Spring Boot mode.                                                  |
+| `fineract-provider.war` (via `from war`)                   | The WAR for servlet-container deployment.                                                   |
+| `licenses/`, `LICENSE`, `NOTICE`, `DISCLAIMER`             | ASF license compliance.                                                                     |
+| `README.md`                                                | Repository README at the time of build.                                                     |
+| `fineract-documentation.pdf`                               | Rendered from [fineract-doc](/fineract-doc/overview).                                       |
+| `.rat-excludes`                                            | Apache RAT excludes for the binary distribution.                                            |
+
+That single tarball is the official Apache release artefact. The dependencies block on `binaryDistTar` makes it explicit:
+
+```groovy
+tasks.named('binaryDistTar') {
+    dependsOn(war, ':fineract-client:jar', ':fineract-avro-schemas:jar',
+              ':fineract-provider:build', ':fineract-doc:doc',
+              ':fineract-client:javadocJar', ':fineract-client:sourcesJar',
+              ':fineract-avro-schemas:javadocJar', ':fineract-avro-schemas:sourcesJar')
+}
+```
+
+`binaryDistZip` and `srcDistZip` are explicitly disabled:
+
+```groovy
+binaryDistZip.enabled false
+srcDistZip.enabled false
+```
+
+ASF releases are tar.gz-only.
+
+## The source distribution
+
+```groovy
+src {
+    distributionBaseName = 'apache-fineract-src'
+    contents {
+        from("$rootDir/") {
+            exclude '**/build', '.git', '**/.gradle', '.github', '**/.settings', '**/.project',
+                    '**/.classpath', '.idea', 'out', '._.DS_Store', '.DS_Store', 'WebContent',
+                    '**/.externalToolbuilders', '.theia', 'LICENSE_RELEASE',
+                    'NOTICE_RELEASE', '**/licenses', '*.class', '**/bin', '*.log', '.dockerignore',
+                    '**/.gitkeep', '*.swp', '.atr-rat-excludes-bin.txt'
+            eachFile { details -> details.path = details.path.replace('\\', '/') }
+        }
+        rename ('LICENSE_SOURCE', 'LICENSE')
+        rename ('NOTICE_SOURCE', 'NOTICE')
+        rename ('.atr-rat-excludes-src.txt', '.rat-excludes')
+    }
+}
+```
+
+A clean checkout of the repository plus a source-distribution-specific `LICENSE` / `NOTICE` / `.rat-excludes`. No `build/`, `.git/`, `.gradle/`, or IDE files. The path normalisation (`'\\' -> '/'`) ensures the tarball is identical when built on Windows vs Linux.
+
+## Deploying to Tomcat
+
+The repository ships `fineract-war/setenv.sh` — drop it into your Tomcat `bin/` directory and Tomcat will source it on `catalina.sh start`. It exposes the canonical environment variables Fineract reads:
+
+```sh
+# fineract-war/setenv.sh
+export FINERACT_NODE_ID="1"
+export FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME="org.mariadb.jdbc.Driver"
+export FINERACT_HIKARI_JDBC_URL="jdbc:mariadb://fineractmysql:3306/fineract_tenants"
+export FINERACT_HIKARI_USERNAME="root"
+export FINERACT_HIKARI_PASSWORD="skdcnwauicn2ucnaecasdsajdnizucawencascdca"
+export FINERACT_HIKARI_MINIMUM_IDLE="3"
+export FINERACT_HIKARI_MAXIMUM_POOL_SIZE="10"
+export FINERACT_HIKARI_IDLE_TIMEOUT="60000"
+export FINERACT_HIKARI_CONNECTION_TIMEOUT="20000"
+export FINERACT_HIKARI_TEST_QUERY="SELECT 1"
+# ... DS_PROPERTIES_* are forwarded to the MariaDB driver's dataSource.properties
+export FINERACT_DEFAULT_TENANTDB_HOSTNAME="fineractmysql"
+export FINERACT_DEFAULT_TENANTDB_PORT="3306"
+export FINERACT_DEFAULT_TENANTDB_UID="root"
+export FINERACT_DEFAULT_TENANTDB_PWD="skdcnwauicn2ucnaecasdsajdnizucawencascdca"
+export FINERACT_DEFAULT_TENANTDB_TIMEZONE="Asia/Kolkata"
+export FINERACT_DEFAULT_TENANTDB_IDENTIFIER="default"
+export FINERACT_DEFAULT_TENANTDB_NAME="fineract_default"
+export FINERACT_DEFAULT_TENANTDB_DESCRIPTION="Default Demo Tenant"
+export FINERACT_INSECURE_HTTP_CLIENT="true"
+```
+
+The full property catalogue is on [`/config/environment-variables`](/config/environment-variables). The two halves of this file are:
+
+- **`FINERACT_HIKARI_*`** — the HikariCP connection pool for the **tenants store** (the database that holds the list of tenants and their connection details).
+- **`FINERACT_DEFAULT_TENANTDB_*`** — bootstrapping info for the *default* tenant, used to provision the per-tenant schema if it does not yet exist.
+
+The driver choice — MariaDB in the shipped file — drives the rest of the connection-property block. PostgreSQL or MySQL substitutions are detailed at [`/core/multi-tenancy`](/core/multi-tenancy).
+
+### Deployment steps
+
+<Steps>
+  <Step title="Build">
+    ```sh
+    ./gradlew :fineract-war:war
+    ls fineract-war/build/libs/fineract-provider.war
+    ```
+  </Step>
+  <Step title="Provision the tenant store">
+    Run the Liquibase changelogs from `fineract-db` against your tenant-store database. The default config expects a `fineract_tenants` DB and a per-tenant `fineract_default` DB. See [`/db/tenant-and-tenant-store`](/db/tenant-and-tenant-store).
+  </Step>
+  <Step title="Wire setenv.sh">
+    Copy `fineract-war/setenv.sh` into `$CATALINA_BASE/bin/setenv.sh`, edit the `FINERACT_HIKARI_*` and `FINERACT_DEFAULT_TENANTDB_*` blocks for your DB host, port, and credentials. Drop the JDBC driver JAR into `$CATALINA_BASE/lib/` if Tomcat needs to load it via JNDI; the WAR also ships its own copy inside `WEB-INF/lib/` for in-WAR loading.
+  </Step>
+  <Step title="Deploy">
+    ```sh
+    cp fineract-war/build/libs/fineract-provider.war $CATALINA_BASE/webapps/
+    $CATALINA_HOME/bin/catalina.sh run
+    ```
+  </Step>
+  <Step title="Smoke-test">
+    ```sh
+    curl -k -u mifos:password \
+         -H 'Fineract-Platform-TenantId: default' \
+         http://localhost:8080/fineract-provider/api/v1/offices
+    ```
+    A non-empty JSON array confirms the WAR is up and the default tenant is reachable.
+  </Step>
+</Steps>
+
+## Tomcat version requirements
+
+Fineract is on Jakarta EE 9+. That means:
+
+- **Tomcat 10.1.x** (Servlet 6.0 / Jakarta) — supported.
+- **Tomcat 9.x** (Servlet 4.0 / javax) — **not** supported; the `jakarta.*` namespace switch was made in the codebase.
+
+For Jetty, use 11.x or 12.x with the `ee9` / `ee10` modules. For WildFly, the embedded container in v27+ is compatible.
+
+## The WAR vs the fat-JAR
+
+```mermaid
+flowchart LR
+    subgraph War["fineract-war (legacy)"]
+        srcw["fineract-war/build.gradle"]
+        warart["fineract-provider.war"]
+        tomcat[("External Tomcat 10+")]
+        srcw --> warart --> tomcat
+    end
+    subgraph Jar["fineract-provider fat-JAR (recommended)"]
+        srcj["fineract-provider/build.gradle"]
+        jarart["fineract-provider-*.jar"]
+        embeddedt[("Embedded Tomcat")]
+        docker[("Docker image")]
+        srcj --> jarart --> embeddedt
+        jarart --> docker
+    end
+```
+
+| Concern                  | WAR (fineract-war)                                  | Fat-JAR (fineract-provider)                                       |
+|--------------------------|------------------------------------------------------|-------------------------------------------------------------------|
+| Servlet container        | External Tomcat 10+ / Jetty 11+                      | Embedded Tomcat (Spring Boot autoconfigured)                     |
+| Configuration            | `setenv.sh` + `application.properties` overrides     | Environment variables + `application.properties` overrides       |
+| Hot redeploy             | Container-managed                                    | Restart the JVM                                                  |
+| Footprint                | Smaller per-app, shared container heap                | Self-contained per-app                                            |
+| Docker compatibility     | Possible but unusual                                 | First-class — see [`/build/docker-and-compose`](/build/docker-and-compose) |
+| Kubernetes compatibility | Awkward (you'd containerise Tomcat)                  | Native — see [`/build/kubernetes`](/build/kubernetes)             |
+| Custom modules           | Re-bundle into WAR or use shared `WEB-INF/lib/ext`   | Use [`/war/custom-docker`](/war/custom-docker) Jib image          |
+
+Today the project's deployment guidance pushes new users to the fat-JAR / Docker image. The WAR is retained for compliance and legacy hosting scenarios.
+
+## Caching & reproducibility
+
+The build script enables Gradle build cache on every long-running task:
+
+```groovy
+war {
+    outputs.cacheIf { true }
+    // ...
+}
+tasks.withType(Tar) {
+    compression Compression.GZIP
+    archiveExtension = 'tar.gz'
+    outputs.cacheIf { true }
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+tasks.named('binaryDistTar') { outputs.cacheIf { true } /* ... */ }
+tasks.named('srcDistTar')    { outputs.cacheIf { true } }
+```
+
+Combined with the file-timestamp normalisation and stable ordering, a clean checkout on identical JDK + Gradle versions produces bit-identical WAR and tarball outputs — the property the ASF release voting process relies on.
+
+## What can go wrong
+
+<AccordionGroup>
+  <Accordion title="ClassCastException on a Jakarta type">
+    You are deploying on a `javax.servlet` container. Upgrade to Tomcat 10.x / Jetty 11+, or use the fat-JAR / Docker path.
+  </Accordion>
+  <Accordion title="`Cannot connect to tenants DB`">
+    `FINERACT_HIKARI_JDBC_URL` is wrong, the driver JAR is missing, or the Hikari pool exhausted before the DB was up. Set `FINERACT_HIKARI_CONNECTION_TIMEOUT` to a higher value during startup; check the JDBC URL against your DB version.
+  </Accordion>
+  <Accordion title="Multiple tenant DBs but only `default` works">
+    `setenv.sh` only declares the *default* tenant. Additional tenants live in the tenants store and must be inserted via the bootstrap SQL — see [`/db/tenant-and-tenant-store`](/db/tenant-and-tenant-store).
+  </Accordion>
+  <Accordion title="`OOMKilled` under load">
+    Sustained throughput needs more heap than Tomcat's stock defaults. Set `CATALINA_OPTS="-Xms2g -Xmx4g"` in `setenv.sh` (the file as shipped does not set heap; tune per workload).
+  </Accordion>
+  <Accordion title="WAR boots but `/api/v1/*` returns 404">
+    Spring Boot's servlet initializer takes a few seconds to scan classpath. Watch `$CATALINA_BASE/logs/catalina.out` for `Started ServerApplication in <n> seconds` before testing endpoints.
+  </Accordion>
+</AccordionGroup>
+
+## Custom modules in WAR mode
+
+Custom modules under `custom/<company>/<category>/<module>` (see [`/war/custom-modules-acme`](/war/custom-modules-acme)) are *not* part of the stock `fineract-war` graph. To deploy a custom WAR with extensions:
+
+1. Add the custom module project dependencies to a downstream Gradle subproject.
+2. Re-package using the same `war` plugin, copying the layout from `fineract-war/build.gradle`.
+3. Deploy that downstream WAR instead of the stock one.
+
+Or, more commonly, use the [`custom/docker`](/war/custom-docker) Jib build to produce a custom container image that bundles the extensions into the fat-JAR boot path.
+
+## See also
+
+- [`/war/custom-modules-acme`](/war/custom-modules-acme) — the ACME custom-module pattern.
+- [`/war/custom-docker`](/war/custom-docker) — the JIB-based custom Docker image.
+- [`/build/docker-and-compose`](/build/docker-and-compose) — fat-JAR + compose profiles.
+- [`/build/kubernetes`](/build/kubernetes) — fat-JAR on K8s.
+- [`/core/multi-tenancy`](/core/multi-tenancy) — what the `setenv.sh` `FINERACT_DEFAULT_TENANTDB_*` block configures.
+- [`/db/tenant-and-tenant-store`](/db/tenant-and-tenant-store) — tenant store schema.
+- [`/config/environment-variables`](/config/environment-variables) — the full env-var catalogue.
+- [`/overview/runtime-and-entry-points`](/overview/runtime-and-entry-points) — `ServerApplication` and Spring Boot bootstrap.

@@ -1,0 +1,226 @@
+---
+title: "fineract-command-async — CompletableFuture Dispatcher Reference"
+sidebarTitle: "Async execution"
+description: "The AsyncCommandDispatcher that runs commands on the common ForkJoin pool, returns a blocking Supplier with a 3-second timeout, and is gated by fineract.command.async.enabled."
+---
+
+The `fineract-command-async` module supplies an alternative `CommandDispatcher` that runs the handler on a background thread via `CompletableFuture.supplyAsync(...)`, while the calling thread waits on a bounded timeout. It is one of three dispatchers shipped today (sync, async, Disruptor); together they form the substitutable execution layer of the new command bus.
+
+<Warning>
+The source explicitly marks `AsyncCommandDispatcher` with `// TODO: WIP - not ready yet for prime time`. The timeout is currently hard-coded to 3 seconds in the dispatcher body even though `AsyncCommandProperties.timeout` is configurable. Treat this module as an active proof-of-concept rather than a production-ready surface.
+</Warning>
+
+## Module layout
+
+```
+fineract-command-async/src/main/java/org/apache/fineract/command/async/
+├── AsyncCommandProperties.java
+├── implementation/
+│   └── AsyncCommandDispatcher.java
+└── starter/
+    └── AsyncCommandAutoConfiguration.java
+```
+
+Three files. No new SPIs, no new domain types — the module exists solely to replace `SynchronousCommandDispatcher` with a `CompletableFuture`-backed variant when its flag is on.
+
+## The dispatcher
+
+```java title="fineract-command-async/.../implementation/AsyncCommandDispatcher.java"
+@Slf4j
+@RequiredArgsConstructor
+@Component
+@ConditionalOnProperty(value = "fineract.command.async.enabled", havingValue = "true")
+public class AsyncCommandDispatcher implements CommandDispatcher {
+
+    private final CommandHandlerManager handlerManager;
+    private final CommandHookManager hookManager;
+
+    @Override
+    public <REQ, RES> Supplier<RES> dispatch(final Command<REQ> command) {
+        requireNonNull(command, "Command must not be null");
+
+        CompletableFuture<RES> future = CompletableFuture.supplyAsync(() -> {
+            hookManager.before(command);
+            RES response = handlerManager.handle(command);
+            hookManager.after(command, response);
+            return response;
+        }).whenComplete((response, t) -> {
+            if (t != null) {
+                hookManager.error(command, t);
+            }
+        });
+
+        return () -> {
+            try {
+                // TODO: make this configurable
+                return future.get(3, SECONDS);
+            } catch (InterruptedException | ExecutionException | TimeoutException e) {
+                throw new RuntimeException(e);
+            }
+        };
+    }
+}
+```
+
+<Steps>
+<Step title="Submit the unit of work to ForkJoinPool.commonPool()">
+`CompletableFuture.supplyAsync(...)` defaults to `ForkJoinPool.commonPool()` because no `Executor` is passed. Inside the lambda the dispatcher runs the same `before → handle → after` triad as the synchronous version.
+</Step>
+<Step title="Hook the error path via whenComplete">
+`whenComplete` runs the error hook **on the completion thread** if and only if a throwable was thrown. The exception is *not* swallowed — it stays in the future and surfaces when the caller calls `.get()`.
+</Step>
+<Step title="Block on get(3, SECONDS)">
+The returned `Supplier<RES>` does a bounded wait. If the handler is still running after 3 seconds, the supplier throws a `TimeoutException` wrapped in `RuntimeException`. The handler continues executing in the background — the timeout does not cancel the future.
+</Step>
+</Steps>
+
+### What is `Supplier<RES>` doing here?
+
+The same SPI is used for sync (`SynchronousCommandDispatcher`) and Disruptor. By returning a `Supplier`, the dispatcher hides the actual concurrency primitive from the caller — the caller invokes `supplier.get()` whenever it is ready to block. In the async dispatcher that supplier joins a future; in the sync dispatcher it eagerly runs the handler.
+
+## The fan-out shape
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Caller<br/>(REST resource / job)
+    participant D as AsyncCommandDispatcher
+    participant FJ as ForkJoinPool.<br/>commonPool()
+    participant HM as CommandHookManager
+    participant CM as CommandHandlerManager
+    participant H as CommandHandler<REQ,RES>
+
+    C->>D: dispatch(command)
+    D->>FJ: supplyAsync(...)
+    FJ-->>D: CompletableFuture<RES>
+    D-->>C: Supplier<RES>
+
+    par background work
+        FJ->>HM: before(command)
+        FJ->>CM: handle(command)
+        CM->>H: matches() + handle()
+        H-->>CM: response
+        CM-->>FJ: response
+        FJ->>HM: after(command, response)
+    and caller blocks
+        C->>D: supplier.get()
+        Note over C,D: future.get(3, SECONDS)
+    end
+
+    alt success
+        FJ-->>C: response (via future.complete)
+    else exception
+        FJ->>HM: error(command, throwable)
+        FJ-->>C: ExecutionException wrapped<br/>in RuntimeException
+    else still running after 3s
+        FJ-->>C: TimeoutException wrapped<br/>in RuntimeException
+        Note over FJ: Handler keeps running<br/>in background
+    end
+```
+
+## Configuration
+
+```java title="fineract-command-async/.../AsyncCommandProperties.java"
+@ConfigurationProperties(prefix = "fineract.command.async")
+public final class AsyncCommandProperties implements Serializable {
+
+    @Builder.Default
+    private Boolean enabled = false;
+
+    @Builder.Default
+    private Duration timeout = Duration.ofSeconds(3L);
+}
+```
+
+| Property | Default | Effect |
+| --- | --- | --- |
+| `fineract.command.async.enabled` | `false` | Activates the auto-config and registers the bean. |
+| `fineract.command.async.timeout` | `PT3S` | **Intended** caller wait timeout. The current dispatcher body ignores this and uses a literal `3, SECONDS`. Tracked as a `TODO` in the source. |
+
+## Boot wiring
+
+```java title="fineract-command-async/.../starter/AsyncCommandAutoConfiguration.java"
+@AutoConfiguration
+@EnableConfigurationProperties(AsyncCommandProperties.class)
+@ComponentScan("org.apache.fineract.command.async.implementation")
+@ConditionalOnProperty(value = "fineract.command.async.enabled", havingValue = "true")
+public class AsyncCommandAutoConfiguration {}
+```
+
+The auto-config is conditional twice — the class-level `@ConditionalOnProperty` and the dispatcher-level `@ConditionalOnProperty`. Result: if the flag is off, the dispatcher bean is not even instantiated; if it is on, `SynchronousCommandDispatcher` steps aside because the default is registered with `@ConditionalOnMissingBean(CommandDispatcher.class, ignored = SynchronousCommandDispatcher.class)`.
+
+## Threading model and concurrency hazards
+
+<CardGroup cols={2}>
+<Card title="Pool is shared" icon="users-rays">
+`ForkJoinPool.commonPool()` is **shared with the JVM**: parallel streams, `CompletableFuture.runAsync`, anything else without an explicit executor. A burst of slow commands can starve unrelated parallel-stream work and vice versa.
+</Card>
+<Card title="Tenant context does not propagate" icon="triangle-exclamation">
+`ThreadLocalContextUtil` (multi-tenant context) is on the caller thread; the supplied lambda runs on a pool thread without it. Tenant context, security context, and Sentry MDC must be propagated explicitly before this dispatcher is safe in production.
+</Card>
+<Card title="Timeout does not cancel" icon="stopwatch">
+The 3 s `future.get(...)` only abandons the wait. The handler keeps running. If the same idempotency key is retried before the original completes, the audit store (if configured) sees two concurrent attempts.
+</Card>
+<Card title="Hook ordering is best-effort" icon="diagram-project">
+`before → handle → after` runs on the same pool thread; the **error** hook runs in `whenComplete`, which may be a different thread depending on what completed the future. Hook implementations must not assume thread affinity.
+</Card>
+</CardGroup>
+
+## When to choose async
+
+Async dispatch is interesting for:
+
+- **Slow non-critical write paths** where the caller just wants to know "accepted" within a few seconds — e.g. background notification commands.
+- **Fire-and-mostly-forget hooks** that complete out of band — for instance, asynchronous post-processing of an idempotent enqueue.
+
+It is not a substitute for:
+
+- **Job scheduling** — the existing Spring Batch / Quartz layer is the right tool. See [Job scheduling](/jobs/job-scheduling).
+- **Outbound integrations** — those should go through the hook/event bus.
+- **Long-running batch operations** — the COB pipeline (see [COB overview](/cob/overview)) already provides chunked execution.
+
+## Comparison to sync and Disruptor
+
+| Trait | Sync (default) | Async (this module) | Disruptor |
+| --- | --- | --- | --- |
+| Class | `SynchronousCommandDispatcher` | `AsyncCommandDispatcher` | `DisruptorCommandDispatcher` |
+| Thread | Caller | `ForkJoinPool.commonPool()` | Disruptor consumer thread (daemon) |
+| Returns | Eager `Supplier<RES>` (runs on `.get()`) | Lazy `Supplier<RES>` that joins a future | Lazy `Supplier<RES>` that joins a future |
+| Exception path | Propagates immediately | Wrapped in `RuntimeException` | `CompletableFuture.completeExceptionally` |
+| Timeout | None | Hard-coded 3 s | None (waits forever) |
+| Backpressure | Caller blocks | Pool queue saturates | Ring buffer fills; producer waits per `WaitStrategy` |
+| Status | GA | WIP (TODO in source) | WIP (TODO in source) |
+
+## Operational checklist before enabling
+
+<Steps>
+<Step title="Decide on a bounded executor">
+The current dispatcher does not let you inject one. To run this in production you almost certainly want to fork the bean to take a `@Qualifier`’d `ExecutorService` (with a fixed pool size + a backpressure-friendly queue) instead of `commonPool()`. The `JobExecutionTaskExecutor` defined in `fineract-core` is one candidate.
+</Step>
+<Step title="Wire tenant + security context propagation">
+Wrap the `supplyAsync` lambda in a Runnable that captures `ThreadLocalContextUtil.getContext()` and `SecurityContextHolder.getContext()` on the caller thread and restores them on the worker. The legacy stack does this via `TaskExecutorWrapper`; the new pluggable layer does not — yet.
+</Step>
+<Step title="Read AsyncCommandProperties.timeout">
+Replace the literal `3, SECONDS` with `properties.getTimeout()` before relying on the property. Otherwise the property is documentation, not behaviour.
+</Step>
+<Step title="Pair with audit hooks">
+Without `fineract-command-audit` enabled, the only sign that an async dispatch happened is the log lines from the hook manager. Wire `JdbcCommandStore` + audit hooks so the `m_command` row exists before the supplier returns, otherwise observability is poor.
+</Step>
+</Steps>
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Command core" href="/command/command-core" icon="cube">
+The `CommandDispatcher` SPI and the sync default this dispatcher replaces.
+</Card>
+<Card title="Disruptor pipeline" href="/command/disruptor-pipeline" icon="circle-dot">
+The sibling dispatcher that batches commands through an LMAX ring buffer.
+</Card>
+<Card title="Audit trail" href="/command/audit-trail" icon="clipboard-list">
+The hooks needed to make async commands persistent and observable.
+</Card>
+<Card title="Multi-tenancy" href="/core/multi-tenancy" icon="layer-group">
+Why tenant context must travel with async tasks.
+</Card>
+</CardGroup>

@@ -1,0 +1,116 @@
+---
+title: "Two-factor configuration — Channel and token settings"
+sidebarTitle: "Two-factor configuration"
+description: "Apache Fineract /v1/twofactor/configure — configure OTP delivery channels (email, SMS), token lifetimes, and templates."
+---
+
+This endpoint is the admin-side companion to [`/v1/twofactor`](/api/two-factor). It
+controls **which** delivery methods are enabled, the OTP token lifetimes, and the
+SMTP/SMS message templates. Only users with `READ_TWOFACTOR_CONFIG` /
+`UPDATE_TWOFACTOR_CONFIG` permission may invoke it; the resource is conditional on
+`fineract.security.2fa.enabled=true`.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Admin
+    participant API as TwoFactorConfigurationApiResource
+    participant Cmd as Command bus
+    participant DB as m_twofactor_configuration
+    Admin->>API: GET /v1/twofactor/configure
+    API->>DB: SELECT name, value FROM m_twofactor_configuration
+    Admin->>API: PUT /v1/twofactor/configure { otp-delivery-email-enable: true, otp-token-live-time: 600 }
+    API->>Cmd: updateTwoFactorConfiguration
+    Cmd->>DB: UPDATE m_twofactor_configuration
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-security/.../security/api/TwoFactorConfigurationApiResource.java` | fineract-security |
+| `fineract-security/.../security/service/TwoFactorConfigurationService.java` | fineract-security |
+| `fineract-security/.../security/data/TwoFactorConfigurationConstants.java` | fineract-security |
+
+Class: `org.apache.fineract.infrastructure.security.api.TwoFactorConfigurationApiResource`,
+`@Path("/v1/twofactor/configure")`, conditional on `fineract.security.2fa.enabled=true`.
+Permission resource: `TWOFACTOR_CONFIG`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| GET | `/v1/twofactor/configure` | `retrieveAll` | `READ_TWOFACTOR_CONFIG` |
+| PUT | `/v1/twofactor/configure` | `updateConfiguration` | `UPDATE_TWOFACTOR_CONFIG` |
+
+## Retrieve
+
+```
+GET /v1/twofactor/configure
+```
+
+```json
+{
+  "otp-delivery-email-enable": true,
+  "otp-delivery-email-subject": "Fineract — your OTP",
+  "otp-delivery-email-body": "Hello {{user}}, your OTP is {{token}} (valid {{tokenLiveTimeInSec}}s).",
+  "otp-delivery-sms-enable": false,
+  "otp-delivery-sms-provider-id": null,
+  "otp-delivery-sms-text": "Your OTP: {{token}}",
+  "otp-token-length": 6,
+  "otp-token-live-time": 300,
+  "access-token-live-time": 1800,
+  "access-token-live-time-extended": 86400
+}
+```
+
+## Update
+
+```
+PUT /v1/twofactor/configure
+Content-Type: application/json
+
+{
+  "otp-delivery-email-enable": true,
+  "otp-delivery-email-subject": "Your one-time code",
+  "otp-token-length": 8,
+  "otp-token-live-time": 600,
+  "access-token-live-time": 3600
+}
+```
+
+Each key may be supplied independently; only those present in the body are updated.
+
+Response is a standard command-processing result with the changed keys under `changes`:
+
+```json
+{
+  "resourceId": null,
+  "changes": {
+    "otp-token-length": 8,
+    "otp-token-live-time": 600
+  }
+}
+```
+
+## Configuration keys
+
+| Key | Type | Notes |
+| --- | --- | --- |
+| `otp-delivery-email-enable` | boolean | Master switch for email OTPs |
+| `otp-delivery-email-subject` | string | Subject line template |
+| `otp-delivery-email-body` | string | Body template — `{{user}}`, `{{token}}`, `{{tokenLiveTimeInSec}}` |
+| `otp-delivery-sms-enable` | boolean | Master switch for SMS OTPs |
+| `otp-delivery-sms-provider-id` | long | FK into the SMS provider table |
+| `otp-delivery-sms-text` | string | SMS body template |
+| `otp-token-length` | int | Number of digits in the OTP |
+| `otp-token-live-time` | int | OTP validity in seconds |
+| `access-token-live-time` | int | TFA token validity (normal) in seconds |
+| `access-token-live-time-extended` | int | Validity when client asks for `extendedToken=true` |
+
+## See also
+
+- [Two-factor authentication API](/api/two-factor)
+- [Two-factor authentication (deep dive)](/security/two-factor-auth)
+- [Two-factor and OAuth2 tests](/build/twofactor-and-oauth2-tests)
+- [Security overview](/security/overview)

@@ -1,0 +1,74 @@
+---
+title: "Internal configurations — Test-only global configuration trap-door"
+sidebarTitle: "Internal configurations"
+description: "Apache Fineract /v1/internal/configurations — TEST-PROFILE-ONLY endpoint to flip global configuration values by name, bypassing the command-bus and audit trail."
+---
+
+<Warning>
+`@Profile(FineractProfiles.TEST)` only. The startup banner reads
+`Internal Config services mode is enabled` / `DO NOT USE THIS IN PRODUCTION!`.
+Use the regular [Global configurations API](/infrastructure/global-configurations) in
+real environments — it goes through the command bus, audit trail and maker-checker.
+</Warning>
+
+```mermaid
+sequenceDiagram
+    participant Test
+    participant API as InternalConfigurationsApiResource
+    participant Repo as GlobalConfigurationRepositoryWrapper
+    participant MH as MoneyHelperInitializationService
+    Test->>API: PUT /v1/internal/configurations/name/penalty-wait-period/value/0
+    API->>Repo: findOneByNameWithNotFoundDetection
+    API->>Repo: save(config)
+    API->>Repo: removeFromCache(name)
+    alt name == rounding-mode
+        API->>MH: initializeTenantRoundingMode(tenant)
+    end
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../infrastructure/configuration/api/InternalConfigurationsApiResource.java` | fineract-provider |
+| `fineract-provider/.../infrastructure/configuration/domain/GlobalConfigurationProperty.java` | fineract-provider |
+| `fineract-provider/.../infrastructure/configuration/domain/GlobalConfigurationConstants.java` | fineract-provider |
+
+Class: `org.apache.fineract.infrastructure.configuration.api.InternalConfigurationsApiResource`,
+`@Path("/v1/internal/configurations")`, `@Profile(FineractProfiles.TEST)`.
+
+## Endpoint
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| PUT | `/v1/internal/configurations/name/{configName}/value/{configValue}` | `updateGlobalConfiguration` | Both params path-encoded; `value` is a long |
+
+## Example
+
+```
+PUT /v1/internal/configurations/name/penalty-wait-period/value/0
+```
+
+Sets `c_configuration.value = 0` for the `penalty-wait-period` row, evicts it from
+the configuration cache and returns HTTP 200.
+
+If the configuration name is `rounding-mode` the platform additionally calls
+`moneyHelperInitializationService.initializeTenantRoundingMode(tenant)` so subsequent
+money math picks up the new mode without a tenant restart.
+
+Common test-only flips:
+
+| Config | Effect |
+| --- | --- |
+| `penalty-wait-period` | How many days after due date penalties accrue |
+| `grace-on-arrears-ageing` | Arrears tolerance window |
+| `rounding-mode` | `BigDecimal` rounding mode used by `MoneyHelper` |
+| `is-cob-bypass-user` | Treat a user as bypassing the COB |
+| `enable-business-date` | Allow business-date manipulation |
+
+## See also
+
+- [Global configurations](/infrastructure/global-configurations) — the production API
+- [Business date](/infrastructure/business-date)
+- [MoneyHelper](/core/money-helper)
+- [Internal COB API](/api/internal-cob)

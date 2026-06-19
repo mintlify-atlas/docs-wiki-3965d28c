@@ -1,0 +1,152 @@
+---
+title: "Code, CodeValue entities"
+sidebarTitle: "Codes & Code Values"
+description: "Persistent model for Fineract's generic code/value lookup mechanism — the schema-light way to add enumerated dropdowns (gender, client type, fund source, …) without altering tables."
+---
+
+`Code` / `CodeValue` is Fineract's homegrown lookup-table mechanism. Anywhere the platform needs
+"pick one of N labels" and you don't want to hardcode a Java enum, you create a `Code` row to
+name the list and one `CodeValue` row per allowed entry. Client metadata (gender, client type,
+client classification, marital status), loan metadata (purpose, collateral type), and several
+infrastructure dropdowns all sit in this table.
+
+The mechanism splits into two camps:
+
+- **System-defined codes** — created by db migrations, `is_system_defined = true`. The platform
+  reads them by *name* (e.g. `Customer Identifier`) and they cannot be renamed via the API.
+- **User-defined codes** — created by an admin through `/codes`. Fully editable; values can be
+  added, deactivated, or reordered.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_code ||--o{ m_code_value : "code_id"
+    m_code_value }o..|| m_client : "soft FK on m_client.client_type_cv_id et al."
+```
+
+The "soft FK" arrow is deliberate: `m_code_value.id` is referenced by `BIGINT` columns on many
+tables (`m_client.client_type_cv_id`, `m_loan.loanpurpose_cv_id`, `m_collateral.collateral_type_id`,
+`m_staff.organisational_role_enum`, …) but **the database constraint is rarely declared**. The
+read-side code calls `CodeValueReadPlatformServiceImpl` to look up the label.
+
+## `Code` — `m_code`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/infrastructure/codes/domain/Code.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint `code_name` on `code_name`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `code_name` | `name` | `VARCHAR(100)` | YES | Unique. System-defined names are referenced verbatim by domain code (e.g. `"Customer Identifier"`) |
+| `is_system_defined` | `systemDefined` | `BOOLEAN` | — | Defaults to `false` |
+
+### Relationships
+
+```java
+@OneToMany(fetch = FetchType.EAGER, cascade = CascadeType.ALL,
+           mappedBy = "code", orphanRemoval = true)
+private Set<CodeValue> values;
+```
+
+- EAGER on purpose — looking up a code almost always means iterating its values.
+- `orphanRemoval = true` plus `cascade = ALL` means dropping a `Code` deletes its `CodeValue`
+  rows, and removing a `CodeValue` from the in-memory set is enough to delete the row at flush.
+
+### Behaviour
+
+- `Code.fromJson(command)` / `Code.createNew(name)` are the two builders.
+- `update(JsonCommand)` throws `SystemDefinedCodeCannotBeChangedException` if `systemDefined` is
+  true; otherwise it tracks `name` changes through the standard "dirty map" pattern.
+- `remove(CodeValue)` exists so the service layer can drop a value from the set and rely on
+  orphan removal to delete the row.
+
+## `CodeValue` — `m_code_value`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/infrastructure/codes/domain/CodeValue.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint `code_value_duplicate` on (`code_id`, `code_value`)
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `code_value` | `label` | `VARCHAR(100)` | YES | The displayed string. Unique within a code |
+| `order_position` | `position` | `INT` | — | Display order, primitive `int` defaulting to 0 |
+| `code_description` | `description` | `VARCHAR` | YES | Tooltip / long form |
+| `code_id` | `code` → `Code` | `BIGINT` | NO | Parent code |
+| `is_active` | `isActive` | `BOOLEAN` | — | Inactive values stay queryable but disappear from create-dropdown lists |
+| `is_mandatory` | `mandatory` | `BOOLEAN` | — | Marks the value as "must be picked" — actually a *per-value* flag, used by validators that want to force selection on certain codes |
+
+### Builders
+
+```java
+CodeValue.createNew(code, label, position, description, isActive, mandatory)
+CodeValue.fromJson(code, command)  // reads name/position/description/isActive/isMandatory
+```
+
+`fromJson` has two defaulting quirks:
+
+1. If `isActive` is omitted, it defaults to `true`.
+2. If `position` is omitted, it defaults to `0`.
+
+### `update(JsonCommand)`
+
+Returns the conventional dirty map. Tracks name, description, position and `isActive`. The
+`isMandatory` flag is **not** updateable through this path — it's set on creation and stays.
+
+### `toData()` → `CodeValueData`
+
+Read projection used by the API layer:
+
+```java
+CodeValueData.instance(id, label, description, position, isActive, mandatory)
+```
+
+## How application code consumes codes
+
+The typical pattern: the platform owns a static name and the database owns the value.
+
+```java
+CodeValue gender = codeValueRepositoryWrapper
+    .findOneByCodeNameAndIdWithNotFoundDetection("Gender", genderId);
+client.updateGender(gender);
+```
+
+`Code` is loaded by name; the chosen `CodeValue.id` is the FK stored on `m_client.gender_cv_id`.
+
+A non-exhaustive list of system-defined codes seeded by migration:
+
+| Code name | Used by |
+| --- | --- |
+| `Customer Identifier` | `m_client_identifier.document_type_id` |
+| `ClientType` | `m_client.client_type_cv_id` |
+| `ClientClassification` | `m_client.client_classification_cv_id` |
+| `Gender` | `m_client.gender_cv_id` |
+| `LoanPurpose` | `m_loan.loanpurpose_cv_id` |
+| `LoanCollateral` | `m_loan_collateral.type_cv_id` |
+| `FundSource`, `PaymentType` (legacy) | journal entry fund tagging |
+| `AssetTransferInRestriction`, … | client transfer flow |
+
+User-defined codes are unconstrained — any string name not already taken.
+
+## Lifecycle and cross-links
+
+- A `Code` cannot be deleted while it has any `CodeValue` rows that are referenced by another
+  table — this is enforced at the service layer, not by the schema (the FKs from other tables are
+  rarely declared).
+- Deleting a `CodeValue` is also service-layer guarded; the read side returns the label even for
+  inactive rows so historic data renders correctly.
+- The REST surface is `/codes`, `/codes/{id}`, `/codes/{codeId}/codevalues`,
+  `/codes/{codeId}/codevalues/{codeValueId}`. See the [Codes API reference](/api/codes).
+- Client-facing reads of code values are at `/codes/{codeId}/codevalues`; the [Client entities](/models/client-entities)
+  page shows which client columns are soft-FKs into `m_code_value`.
+- For *system* configuration (booleans, dates, etc.) the analogous mechanism is
+  [GlobalConfigurationProperty](/models/configuration-entities) — that's the "one row per setting"
+  table, while `Code`/`CodeValue` is "one row per option in a dropdown".
+
+## Schema reminders
+
+- `m_code.code_name` is `VARCHAR(100)`; the unique index makes name-based lookup cheap.
+- `m_code_value.position` is a plain `INT`. The API does not auto-renumber when a row is deleted
+  — there can be gaps in the sequence.
+- Cascade rules mean that dropping a `Code` row through the entity layer deletes its values,
+  but a direct `DELETE FROM m_code WHERE id = ?` in SQL would violate the FK on `m_code_value`.

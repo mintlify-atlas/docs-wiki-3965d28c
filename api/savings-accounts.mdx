@@ -1,0 +1,143 @@
+---
+title: "Savings accounts API"
+sidebarTitle: "Savings accounts"
+description: "Submit, approve, activate, block, close and post interest on Apache Fineract savings accounts via the /v1/savingsaccounts JAX‑RS resource."
+---
+
+The savings account API is the workhorse of Apache Fineract's deposit module. It exposes the full savings application → active → closed lifecycle, GSIM group accounts, withhold‑tax tweaks, block / credit‑block / debit‑block guards, interest calculation and posting, plus CSV import/export. It lives at `/v1/savingsaccounts` and is served by `SavingsAccountsApiResource` (one of the largest JAX‑RS classes in the codebase). All state transitions go through a single `POST {accountId}?command=…` dispatcher that routes to a `CommandWrapperBuilder` method for each verb.
+
+See [Savings overview](/savings/overview), [Savings REST API map](/savings/savings-api), [Savings deposit flow](/flows/savings-deposit-flow) and [models/savings‑account‑entities](/models/savings-account-entities) for the broader picture. Charges and transactions live on separate sub‑resources: [savings account charges](/api/savings-account-charges), [savings account transactions](/api/savings-account-transactions). Hold/release on‑hold balances are on [deposit on‑hold fund transactions](/api/deposit-onhold-fund-transactions).
+
+## Submit → approve → activate
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as SavingsAccountsApiResource
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant Svc as SavingsAccountWritePlatformService
+    Client->>API: POST /v1/savingsaccounts (productId, clientId, …)
+    API->>Cmd: createSavingsAccount
+    Cmd-->>Client: { savingsId, resourceId } status = SUBMITTED
+    Client->>API: POST /v1/savingsaccounts/12?command=approve
+    API->>Cmd: approveSavingsAccountApplication(12)
+    Cmd->>Svc: status = APPROVED
+    Svc-->>Client: { resourceId: 12, changes }
+    Client->>API: POST /v1/savingsaccounts/12?command=activate
+    API->>Cmd: activateSavingsAccountApplication(12)
+    Cmd->>Svc: status = ACTIVE
+    Svc-->>Client: { resourceId: 12, changes }
+```
+
+## Source
+
+| File | Notes |
+| :--- | :--- |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/SavingsAccountsApiResource.java` | JAX‑RS resource. |
+| `SavingsAccountsApiResourceSwagger.java` | DTO shapes. |
+| `SavingsAccountWritePlatformServiceJpaRepositoryImpl` | Write side. |
+| `SavingsAccountReadPlatformServiceImpl` | Read side. |
+| `SavingsApiConstants.SAVINGS_ACCOUNT_RESOURCE_NAME` | Permission resource name. |
+
+Tag: `Savings Account`. Resource name: `SAVINGSACCOUNT`.
+
+## Endpoints
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/savingsaccounts/template` | `retrieveSavingsAccountTemplate` | `READ_SAVINGSACCOUNT` | Empty account + allowed‑value lists. Query: `clientId`, `groupId`, `productId`, `staffInSelectedOfficeOnly`. |
+| GET | `/v1/savingsaccounts` | `retrieveAllSavingsAccounts` | `READ_SAVINGSACCOUNT` | Paged. Query: `sqlSearch`, `externalId`, `offset`, `limit`, `orderBy`, `sortOrder`. |
+| POST | `/v1/savingsaccounts` | `submitSavingsApplication` | `CREATE_SAVINGSACCOUNT` | Submit a new application. |
+| POST | `/v1/savingsaccounts/gsim` | (`gsimCommands`) | `CREATE_SAVINGSACCOUNT` | Submit a Group Savings Individual Monitoring (GSIM) parent + child applications. |
+| GET | `/v1/savingsaccounts/{accountId}` | `retrieveSavingsAccount` | `READ_SAVINGSACCOUNT` | Retrieve one. |
+| GET | `/v1/savingsaccounts/external-id/{externalId}` | `retrieveSavingsAccountByExternalId` | `READ_SAVINGSACCOUNT` | By external id. |
+| PUT | `/v1/savingsaccounts/{accountId}?command=updateWithHoldTax` | `updateSavingsAccount` | `UPDATE_SAVINGSACCOUNT` | Modify application; or `?command=updateWithHoldTax` to toggle withhold tax. |
+| PUT | `/v1/savingsaccounts/external-id/{externalId}` | `updateSavingsAccountByExternalId` | `UPDATE_SAVINGSACCOUNT` | Same. |
+| PUT | `/v1/savingsaccounts/gsim/{parentAccountId}` | (`updateGsim`) | `UPDATE_SAVINGSACCOUNT` | Modify a GSIM parent. |
+| POST | `/v1/savingsaccounts/gsimcommands/{parentAccountId}?command=…` | (`handleGSIMCommands`) | varies | `approve`, `undoapproval`, `reject`, `withdrawnByApplicant`, `activate`, `close` for the GSIM parent and its children. |
+| POST | `/v1/savingsaccounts/{accountId}?command=…` | `handleCommandsSavingsAccount` | varies | State transition (see verb table). |
+| POST | `/v1/savingsaccounts/external-id/{externalId}?command=…` | `handleCommandsSavingsAccountByExternalId` | varies | Same. |
+| DELETE | `/v1/savingsaccounts/{accountId}` | `deleteSavingsAccount` | `DELETE_SAVINGSACCOUNT` | Only in `SUBMITTED_AND_PENDING_APPROVAL`. |
+| DELETE | `/v1/savingsaccounts/external-id/{externalId}` | `deleteSavingsAccountByExternalId` | `DELETE_SAVINGSACCOUNT` | Same. |
+| GET | `/v1/savingsaccounts/downloadtemplate` | (CSV template) | `READ_SAVINGSACCOUNT` | Account import template (XLSX bytes). |
+| POST | `/v1/savingsaccounts/uploadtemplate` | (CSV upload) | `CREATE_SAVINGSACCOUNT` | Bulk submit via CSV. |
+| GET | `/v1/savingsaccounts/transactions/downloadtemplate` | (CSV template) | `READ_SAVINGSACCOUNT` | Transactions import template. |
+| POST | `/v1/savingsaccounts/transactions/uploadtemplate` | (CSV upload) | `CREATE_SAVINGSACCOUNT` | Bulk transactions via CSV. |
+
+## Command verb table
+
+The `POST {accountId}?command=…` dispatcher accepts the following verbs (`UnrecognizedQueryParamException` for any other value):
+
+| `command` value | CommandWrapperBuilder method | Effect |
+| :--- | :--- | :--- |
+| `reject` | `rejectSavingsAccountApplication` | Reject application in `SUBMITTED_AND_PENDING_APPROVAL`. |
+| `withdrawnByApplicant` | `withdrawSavingsAccountApplication` | Applicant withdraws. |
+| `approve` | `approveSavingsAccountApplication` | Approve. |
+| `undoapproval` | `undoSavingsAccountApplication` | Move back to pending. |
+| `activate` | `activateSavingsAccountApplication` | Make `ACTIVE`. |
+| `calculateInterest` | `savingsAccountInterestCalculation` | Calculate accrued interest only (no posting). |
+| `postInterest` | `savingsAccountInterestPosting` | Calculate + post interest. |
+| `applyAnnualFees` | `applyAnnualFeeForSavings` | Apply the configured annual fee charges. |
+| `close` | `closeSavingsAccountApplication` | Close. Requires `closedOnDate`. Optional `withdrawBalance`, `note`, payment‑details fields. |
+| `assignSavingsOfficer` | `assignSavingsOfficer` | Assign a staff member. |
+| `unassignSavingsOfficer` | `unassignSavingsOfficer` | Unassign. |
+| `blockDebit` (`COMMAND_BLOCK_DEBIT`) | `blockDebitsFromSavingsAccount` | Stop debit transactions. |
+| `unblockDebit` | `unblockDebitsFromSavingsAccount` | Resume debits. |
+| `blockCredit` | `blockCreditsToSavingsAccount` | Stop credits. |
+| `unblockCredit` | `unblockCreditsToSavingsAccount` | Resume credits. |
+| `block` (`COMMAND_BLOCK_ACCOUNT`) | `blockSavingsAccount` | Block all transactions. |
+| `unblock` | `unblockSavingsAccount` | Unblock. |
+
+The `PUT {accountId}` endpoint accepts one optional command verb:
+
+| `command` value | Effect |
+| :--- | :--- |
+| `updateWithHoldTax` | Toggle withhold‑tax applicability for the account. |
+| _no command_ | Modify the savings application (only allowed while pending approval). |
+
+## POST `/v1/savingsaccounts` — submit application
+
+Request body schema: `PostSavingsAccountsRequest`. Mandatory fields: `productId`, `clientId` or `groupId`, `submittedOnDate`. Optional fields: `accountNo`, `externalId`, `nominalAnnualInterestRate`, `interestCompoundingPeriodType`, `interestPostingPeriodType`, `interestCalculationType`, `interestCalculationDaysInYearType`, `minRequiredOpeningBalance`, `lockinPeriodFrequency`, `lockinPeriodFrequencyType`, `withdrawalFeeForTransfers`, `allowOverdraft`, `overdraftLimit`, `nominalAnnualInterestRateOverdraft`, `minOverdraftForInterestCalculation`, `withHoldTax`, `charges[]`, plus the standard `locale`, `dateFormat`.
+
+Response: `PostSavingsAccountsResponse` — `{ "officeId", "clientId", "savingsId", "resourceId" }`.
+
+## POST `/v1/savingsaccounts/{accountId}?command=close`
+
+```json
+{
+  "closedOnDate": "01 January 2024",
+  "withdrawBalance": true,
+  "note": "Customer requested close",
+  "paymentTypeId": 1,
+  "accountNumber": "acc123",
+  "checkNumber": "che123",
+  "routingCode": "rou123",
+  "receiptNumber": "rec123",
+  "bankNumber": "ban123",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+`withdrawBalance=true` posts a withdrawal transaction for the running balance before closing.
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | `UnrecognizedQueryParamException` for unknown `command`; validation errors; illegal state transitions. |
+| 401 | Not authenticated. |
+| 403 | Permission missing. |
+| 404 | `SavingsAccountNotFoundException`. |
+| 409 | Duplicate `externalId`. |
+
+## Related
+
+- [Savings products](/api/savings-products)
+- [Savings account charges](/api/savings-account-charges)
+- [Savings account transactions](/api/savings-account-transactions)
+- [Deposit on‑hold fund transactions](/api/deposit-onhold-fund-transactions)
+- [Savings overview](/savings/overview), [Savings API](/savings/savings-api)
+- [Savings deposit flow](/flows/savings-deposit-flow)
+- [Savings account domain](/savings/savings-account-domain), [Entity model](/models/savings-account-entities)

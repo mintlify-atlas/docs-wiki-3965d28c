@@ -1,0 +1,336 @@
+---
+title: "Investor Module Overview"
+description: "External asset ownership of loans — selling loan receivables to third-party investors, tracking owners and transfers, posting investor-side journal entries, and enriching loan events with the active owner."
+---
+
+The `fineract-investor` module lets a tenant **sell loan receivables to outside parties** ("external asset owners" — investors, securitisation vehicles, master servicers) without disturbing the regular [loan lifecycle](/loans/loan-lifecycle-and-state-machine). The borrower keeps repaying Fineract; Fineract tracks who actually owns the loan today and posts a parallel set of journal entries that move the principal, interest, fees, penalties and overpayment balance through a `FinancialActivity.ASSET_TRANSFER` account.
+
+The module is **opt-in**. Every API, business step, listener and serializer in the module is gated by `InvestorModuleIsEnabledCondition`:
+
+```java
+// fineract-investor/.../config/InvestorModuleIsEnabledCondition.java
+public class InvestorModuleIsEnabledCondition extends PropertiesCondition {
+    @Override
+    protected boolean matches(FineractProperties properties) {
+        return properties.getModule().getInvestor().isEnabled();
+    }
+}
+```
+
+When the flag is off, none of the REST resources, the COB business step or the journal-entry listener are wired — the loan engine behaves as if the module did not exist.
+
+## What problem does it solve?
+
+Imagine a microfinance institution that originates and services loans, but funds them by **selling tranches** to several investors. Each loan can be:
+
+- **Originated and held internally** — no transfer rows.
+- **Sold** to one investor on a future settlement date — a `PENDING` transfer is created today; the COB step on the settlement date promotes it to `ACTIVE`.
+- **Sold via a delayed-settlement intermediate** — the loan first becomes `ACTIVE_INTERMEDIATE` on an internal "warehouse" owner, and is later sold to the final investor.
+- **Bought back** from the current owner — symmetric to a sale.
+- **Cancelled** before settlement — the pending transfer is annulled.
+- **Declined** at settlement — outstanding balance is zero or negative, so the asset cannot legitimately be sold.
+
+Through all of this, the borrower's loan account, schedule, repayment processing and accounting in `fineract-loan` remain unchanged. The investor module sits **alongside** the loan, mirroring movements into the investor ledger.
+
+## Core entities
+
+The whole module turns around four tables (defined in `org.apache.fineract.investor.domain`):
+
+| Table | Java entity | Purpose |
+| --- | --- | --- |
+| `m_external_asset_owner` | `ExternalAssetOwner` | One investor, identified by `external_id`. |
+| `m_external_asset_owner_transfer` | `ExternalAssetOwnerTransfer` | One sale / buyback / cancel / decline event for one loan. |
+| `m_external_asset_owner_transfer_details` | `ExternalAssetOwnerTransferDetails` | Outstanding-balance snapshot captured at settlement. |
+| `m_external_asset_owner_transfer_loan_mapping` | `ExternalAssetOwnerTransferLoanMapping` | The single row that flags a loan as currently externally owned. |
+
+Plus two journal-entry bridge tables that link a `JournalEntry` back to the owner or the transfer that produced it:
+
+- `m_external_asset_owner_journal_entry_mapping` — `JournalEntry → ExternalAssetOwner`.
+- `m_external_asset_owner_transfer_journal_entry_mapping` — `JournalEntry → ExternalAssetOwnerTransfer`.
+
+And a configuration table:
+
+- `m_external_asset_owner_loan_product_configurable_attributes` — `(loan_product_id, attribute_key, attribute_value)`, currently used to flip a loan product into **delayed-settlement** mode.
+
+## End-to-end picture
+
+```mermaid
+flowchart TB
+    subgraph API["REST surface"]
+        A1["POST /v1/external-asset-owners — create owner"]
+        A2["POST /v1/external-asset-owners/transfers/loans/{loanId}?command=sale"]
+        A3["POST /v1/external-asset-owners/transfers/loans/{loanId}?command=buyback"]
+        A4["POST /v1/external-asset-owners/transfers/{id}?command=cancel"]
+        A5["POST /v1/external-asset-owners/search"]
+        A6["GET /v1/external-asset-owners/transfers"]
+    end
+
+    subgraph WriteServices["Write services"]
+        W1["ExternalAssetOwnersWriteServiceImpl"]
+        W2["DelayedSettlementAttributeService"]
+    end
+
+    subgraph DB["Persistent state"]
+        D1[(m_external_asset_owner)]
+        D2[(m_external_asset_owner_transfer)]
+        D3[(m_external_asset_owner_transfer_details)]
+        D4[(m_external_asset_owner_transfer_loan_mapping)]
+        D5[(m_external_asset_owner_journal_entry_mapping)]
+        D6[(m_external_asset_owner_transfer_journal_entry_mapping)]
+    end
+
+    subgraph COB["End-of-day"]
+        C1["LoanAccountOwnerTransferBusinessStep"]
+        C2["LoanTransferabilityService"]
+        C3["AccountingServiceImpl"]
+        C4["LoanJournalEntryPoster"]
+    end
+
+    subgraph Events["Events & external publishing"]
+        E1["LoanOwnershipTransferBusinessEvent"]
+        E2["LoanAccountSnapshotBusinessEvent"]
+        E3["InvestorBusinessEventSerializer → LoanOwnershipTransferDataV1"]
+        E4["LoanAccountDataV1Enricher / charges / transactions"]
+    end
+
+    A1 --> W1 --> D1
+    A2 --> W1
+    A3 --> W1
+    A4 --> W1
+    A5 -->|search service| D2
+    A6 -->|read service| D2
+
+    W1 --> D2
+    W1 -.checks.-> W2
+
+    C1 --> D2
+    C1 --> D4
+    C1 --> C2
+    C1 --> C4
+    C4 --> C3
+    C3 --> D5
+    C3 --> D6
+
+    C1 --> E1
+    C1 --> E2
+    E1 --> E3
+    E4 -.reads.-> D2
+    E4 -.reads.-> D4
+```
+
+The diagram captures three distinct "moments" in an investor lifecycle:
+
+<Steps>
+<Step title="Initiate (REST)">
+    A user POSTs a `sale`, `intermediarySale`, `buyback`, or `cancel` command against a loan. `ExternalAssetOwnersWriteServiceImpl` validates the request, ensures no conflicting transfer is already in flight, finds-or-creates the `ExternalAssetOwner` row (via `ExternalAssetOwnerHelper.findOrCreateId` in a `REQUIRES_NEW` transaction), and inserts a new `ExternalAssetOwnerTransfer` row in `PENDING`, `PENDING_INTERMEDIATE`, `BUYBACK`, `BUYBACK_INTERMEDIATE` or `CANCELLED` state.
+</Step>
+<Step title="Settle (COB)">
+    On the **settlement date** the `LoanAccountOwnerTransferBusinessStep` runs as part of the [Loan COB pipeline](/cob/loan-cob-pipeline). It loads pending and buyback transfers whose `settlementDate` equals today, validates the loan is still transferable (positive outstanding for a direct sale, ACTIVE-INTERMEDIATE for a delayed sale), and either promotes the transfer to `ACTIVE` / `ACTIVE_INTERMEDIATE` or `DECLINED`. Same-day sale-and-buyback pairs are detected and both cancelled.
+</Step>
+<Step title="Post & publish">
+    On a successful sale or buyback, the step calls `LoanJournalEntryPoster.postJournalEntriesForExternalOwnerTransfer`, which delegates to `AccountingServiceImpl` to build a balanced set of `JournalEntry` rows that move the outstanding balance through the `ASSET_TRANSFER` financial-activity account. A `LoanOwnershipTransferBusinessEvent` and a `LoanAccountSnapshotBusinessEvent` are fired; `InvestorBusinessEventSerializer` turns the ownership event into an Avro `LoanOwnershipTransferDataV1` for external consumers.
+</Step>
+</Steps>
+
+## Status machine in one picture
+
+`ExternalTransferStatus` and `ExternalTransferSubStatus` are simple enums but they capture the entire lifecycle:
+
+```java
+// fineract-investor/.../data/ExternalTransferStatus.java
+public enum ExternalTransferStatus {
+    ACTIVE,
+    ACTIVE_INTERMEDIATE,
+    DECLINED,
+    PENDING,
+    PENDING_INTERMEDIATE,
+    BUYBACK,
+    BUYBACK_INTERMEDIATE,
+    CANCELLED
+}
+```
+
+```java
+// fineract-investor/.../data/ExternalTransferSubStatus.java
+public enum ExternalTransferSubStatus {
+    BALANCE_ZERO,
+    BALANCE_NEGATIVE,
+    SAMEDAY_TRANSFERS,
+    USER_REQUESTED,
+    UNSOLD
+}
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : sale (default settlement)
+    [*] --> PENDING_INTERMEDIATE : intermediarySale (delayed)
+    PENDING --> ACTIVE : settlement COB, isTransferable=true
+    PENDING --> DECLINED : settlement COB, balance ≤ 0
+    PENDING --> CANCELLED : POST ?command=cancel (USER_REQUESTED)
+    PENDING_INTERMEDIATE --> ACTIVE_INTERMEDIATE : settlement COB
+    PENDING_INTERMEDIATE --> CANCELLED : POST ?command=cancel
+    ACTIVE --> BUYBACK : sale-then-buyback initiated
+    ACTIVE_INTERMEDIATE --> BUYBACK_INTERMEDIATE : buyback initiated (delayed)
+    ACTIVE_INTERMEDIATE --> ACTIVE : intermediarySale settles to final owner
+    BUYBACK --> [*] : settlement COB closes the active transfer
+    BUYBACK_INTERMEDIATE --> [*] : settlement COB
+    BUYBACK --> CANCELLED : POST ?command=cancel
+    PENDING --> CANCELLED : same-day sale+buyback (SAMEDAY_TRANSFERS)
+    BUYBACK --> CANCELLED : same-day sale+buyback (SAMEDAY_TRANSFERS)
+```
+
+`SubStatus` is the **reason** for entering a terminal state:
+
+| Sub-status | When it is set |
+| --- | --- |
+| `BALANCE_ZERO` | Sale declined because `loan.summary.totalOutstanding == 0`. |
+| `BALANCE_NEGATIVE` | Sale declined because `loan.totalOverpaid > 0`. |
+| `SAMEDAY_TRANSFERS` | A `PENDING` sale and a `BUYBACK` are both due on the same business date — both are cancelled by the COB step. |
+| `USER_REQUESTED` | Operator hit `?command=cancel` on an in-flight transfer. |
+| `UNSOLD` | A buyback was raised but no matching active transfer was found — the buyback is recorded as cancelled-UNSOLD. |
+
+## Settlement model: default vs delayed
+
+A loan product can opt into a **delayed settlement** workflow by storing a row in `m_external_asset_owner_loan_product_configurable_attributes`:
+
+```java
+// fineract-investor/.../data/attribute/SettlementModelExternalAssetOwnerLoanProductAttribute.java
+public enum SettlementModelExternalAssetOwnerLoanProductAttribute implements ExternalAssetOwnerLoanProductAttribute {
+    DEFAULT_SETTLEMENT("DEFAULT_SETTLEMENT"),
+    DELAYED_SETTLEMENT("DELAYED_SETTLEMENT");
+
+    SettlementModelExternalAssetOwnerLoanProductAttribute(String attributeValue) {
+        this.attributeKey = "SETTLEMENT_MODEL";
+        this.attributeValue = attributeValue;
+    }
+    ...
+}
+```
+
+`DelayedSettlementAttributeServiceImpl` queries that table for `SETTLEMENT_MODEL` and reports whether the loan product is in delayed mode:
+
+```java
+// fineract-investor/.../service/DelayedSettlementAttributeServiceImpl.java
+@Override
+public boolean isEnabled(final Long loanProductId) {
+    Page<ExternalTransferLoanProductAttributesData> attributesDataPage =
+        externalAssetOwnerLoanProductAttributesReadService
+            .retrieveAllLoanProductAttributesByLoanProductId(loanProductId, DELAYED_SETTLEMENT.getAttributeKey());
+    String attributeValue = attributesDataPage.getPageItems().stream().findFirst()
+        .map(ExternalTransferLoanProductAttributesData::getAttributeValue).orElse(null);
+    return DELAYED_SETTLEMENT.getAttributeValue().equals(attributeValue);
+}
+```
+
+When delayed-settlement is **off** (the default), every sale goes straight to the final investor:
+
+```
+internal → PENDING → ACTIVE (single hop)
+```
+
+When delayed-settlement is **on**, a sale is broken into two hops via an "intermediate" warehouse owner:
+
+```
+internal → PENDING_INTERMEDIATE → ACTIVE_INTERMEDIATE  (first intermediarySale settles)
+ACTIVE_INTERMEDIATE → PENDING → ACTIVE                 (subsequent sale to final investor settles)
+```
+
+`LoanTransferabilityServiceImpl` decides whether the outstanding-balance check is required on each hop: it is required on the direct sale and on the intermediate hop, but **skipped** when transferring from intermediate to the final investor (the intermediate has already taken the risk).
+
+## Module map
+
+```mermaid
+flowchart LR
+    subgraph api["api/"]
+        ApiR[ExternalAssetOwnersApiResource]
+        ApiAttr[ExternalAssetOwnerLoanProductAttributesApiResource]
+        ApiSearch[ExternalAssetOwnersSearchApi + Delegate]
+    end
+    subgraph svc["service/"]
+        WriteSvc[ExternalAssetOwnersWriteService]
+        ReadSvc[ExternalAssetOwnersReadService]
+        Helper[ExternalAssetOwnerHelper]
+        Validator[ExternalAssetOwnerValidator]
+        TransferSvc[LoanAccountOwnerTransferService]
+        Transferability[LoanTransferabilityService]
+        DelayedSvc[DelayedSettlementAttributeService]
+        OutstSvc[ExternalAssetOwnerTransferOutstandingInterestCalculation]
+        AcctSvc[AccountingService]
+        JournalLstn[ExternalAssetOwnerJournalEntryService]
+        StatusLstn[ExternalAssetOwnerLoanStatusChangePlatformService]
+    end
+    subgraph cob["cob/loan/"]
+        Step[LoanAccountOwnerTransferBusinessStep]
+    end
+    subgraph acc["accounting/journalentry/service/"]
+        AcctHelper[InvestorAccountingHelper]
+    end
+    subgraph enr["enricher/"]
+        EnrAcct[LoanAccountDataV1Enricher]
+        EnrTx[LoanTransactionDataV1Enricher]
+        EnrAdj[LoanTransactionAdjustmentDataV1Enricher]
+        EnrChg[LoanChargeDataV1Enricher]
+    end
+    subgraph dom["domain/"]
+        DOwner[ExternalAssetOwner]
+        DTransfer[ExternalAssetOwnerTransfer]
+        DDetails[ExternalAssetOwnerTransferDetails]
+        DMap[ExternalAssetOwnerTransferLoanMapping]
+        DJem[ExternalAssetOwnerJournalEntryMapping]
+        DTjem[ExternalAssetOwnerTransferJournalEntryMapping]
+        DEvent[LoanOwnershipTransferBusinessEvent]
+    end
+
+    ApiR --> WriteSvc
+    ApiR --> ReadSvc
+    ApiR --> ApiSearch
+    ApiAttr --> DelayedSvc
+
+    WriteSvc --> Helper
+    WriteSvc --> Validator
+    WriteSvc --> DelayedSvc
+    WriteSvc --> DOwner
+    WriteSvc --> DTransfer
+
+    Step --> Transferability
+    Step --> DelayedSvc
+    Step --> OutstSvc
+    Step --> DTransfer
+    Step --> DMap
+    Step --> DEvent
+
+    Step --> AcctSvc
+    AcctSvc --> AcctHelper
+    AcctSvc --> DJem
+    AcctSvc --> DTjem
+
+    JournalLstn -.listens.-> AcctSvc
+    StatusLstn -.listens to LoanStatusChangedBusinessEvent.-> TransferSvc
+
+    EnrAcct -.reads.-> DTransfer
+    EnrTx -.reads.-> DTransfer
+    EnrChg -.reads.-> DTransfer
+    EnrAdj --> EnrTx
+```
+
+## Where to read next
+
+<CardGroup cols={2}>
+<Card title="External asset owners & transfers" icon="user-tie" href="/investor/external-asset-owners">
+    The `ExternalAssetOwner` and `ExternalAssetOwnerTransfer` entities, status machine, and how `ExternalAssetOwnersWriteServiceImpl` orchestrates sale / intermediarySale / buyback / cancel commands.
+</Card>
+<Card title="Loan product attributes & enrichers" icon="puzzle-piece" href="/investor/loan-attributes-and-enricher">
+    The `SETTLEMENT_MODEL=DELAYED_SETTLEMENT` flag and the `DataEnricher` chain that injects the active `externalOwnerId` into loan, transaction and charge events.
+</Card>
+<Card title="COB business step & investor accounting" icon="calculator" href="/investor/investor-cob-and-accounting">
+    The `LoanAccountOwnerTransferBusinessStep` and `AccountingServiceImpl` — how transfers are promoted, declined or cancelled at settlement and which journal entries are posted.
+</Card>
+<Card title="Search & internal API" icon="magnifying-glass" href="/investor/search-and-internal-api">
+    `POST /v1/external-asset-owners/search`, the `SearchingExternalAssetOwnerRepositoryImpl` Criteria query, the MapStruct mapper, and the (currently empty) `internal/InternalAPIForTesting` placeholder.
+</Card>
+</CardGroup>
+
+<Note>
+    The REST surface is documented separately in [API › External Asset Owners](/api/external-asset-owners) and [API › External Asset Owner Attributes](/api/external-asset-owner-attributes). Investor accounting reuses the primitives from [Accounting › Journal Entries](/accounting/journal-entries) and [Accounting › Financial Activity Accounts](/accounting/financial-activity-accounts).
+</Note>

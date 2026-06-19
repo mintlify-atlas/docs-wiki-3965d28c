@@ -1,0 +1,270 @@
+---
+title: "GL Closures"
+description: "Period control: closing an office's books on a specific date so that no service in Fineract can post `JournalEntry` rows on or before that date."
+---
+
+A `GLClosure` is the tombstone of a finished accounting period for a single office. It says: *"on this date, branch HQ closed its books; from now on no `JournalEntry` may be written to HQ with `entry_date <= closingDate`."* Fineract enforces it at the write-service level, not at the database — every code path that creates a journal entry first calls the closure repository.
+
+## Entity
+
+```java
+// fineract-accounting/.../closure/domain/GLClosure.java
+@Entity
+@Table(name = "acc_gl_closure", uniqueConstraints = {
+        @UniqueConstraint(columnNames = { "office_id", "closing_date" },
+                          name = "office_id_closing_date") })
+public class GLClosure extends AbstractAuditableCustom {
+
+    @ManyToOne
+    @JoinColumn(name = "office_id", nullable = false)
+    private Office office;
+
+    @Column(name = "is_deleted", nullable = false)
+    private boolean deleted = true;
+
+    @Column(name = "closing_date")
+    private LocalDate closingDate;
+
+    @Column(name = "comments", nullable = true, length = 500)
+    private String comments;
+
+    public GLClosure(final Office office, final LocalDate closingDate, final String comments) {
+        this.office = office;
+        this.deleted = false;
+        this.closingDate = closingDate;
+        this.comments = StringUtils.defaultIfEmpty(comments, null);
+        if (this.comments != null) {
+            this.comments = this.comments.trim();
+        }
+    }
+}
+```
+
+### Field reference
+
+| DB column | Field | Notes |
+| --- | --- | --- |
+| `office_id` | `office` | The branch this closure applies to. Composite-unique with `closing_date`. |
+| `is_deleted` | `deleted` | Soft-delete flag. Default `false`. |
+| `closing_date` | `closingDate` | The last day of the closed period. Anything ≤ this date is blocked. |
+| `comments` | `comments` | Free-form audit note. |
+| `created_date`, `created_by`, `last_modified_*` | inherited | Provided by `AbstractAuditableCustom`. |
+
+The `(office_id, closing_date)` unique constraint means an office cannot have two closures with the same end date — a `DataIntegrityViolationException` is caught and re-thrown as `GLClosureDuplicateException`.
+
+## REST API — `GLClosuresApiResource`
+
+`@Path("/v1/glclosures")` — full file: `fineract-accounting/.../closure/api/GLClosuresApiResource.java`.
+
+| Verb | Path | Operation | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/v1/glclosures` | `retrieveAllGLClosures` | List all closures (optionally filter by `officeId`). |
+| `GET` | `/v1/glclosures/{glClosureId}` | `retrieveOneGLClosure` | Single closure by id. |
+| `POST` | `/v1/glclosures` | `createGLClosure` | Close an office on a specific date. |
+| `PUT` | `/v1/glclosures/{glClosureId}` | `updateGLClosure` | Update *only* the `comments` field — `closing_date` is immutable. |
+| `DELETE` | `/v1/glclosures/{glClosureId}` | `deleteGLClosure` | Delete; refused unless this is the *latest* closure for its office. |
+
+```java
+@POST
+@Operation(summary = "Create an Accounting Closure", operationId = "createGLClosure",
+           description = "Mandatory Fields\n" + "officeId, closingDate")
+public CommandProcessingResult createGLClosure(final String jsonRequestBody) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().createGLClosure().withJson(jsonRequestBody).build();
+    return this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+
+@PUT @Path("{glClosureId}")
+@Operation(summary = "Update an Accounting closure", operationId = "updateGLClosure",
+           description = "Once an accounting closure is created, only the comments associated with it may be edited")
+public CommandProcessingResult updateGLClosure(final Long glClosureId, final String jsonRequestBody) { … }
+
+@DELETE @Path("{glClosureId}")
+@Operation(summary = "Delete an accounting closure", operationId = "deleteGLClosure",
+           description = "Note: Only the latest accounting closure associated with a branch may be deleted.")
+public CommandProcessingResult deleteGLClosure(final Long glClosureId) { … }
+```
+
+### Request body
+
+| Param | Type | Notes |
+| --- | --- | --- |
+| `officeId` | long | Branch to close. |
+| `closingDate` | date | Last day of the closed period — must be ≤ today. |
+| `comments` | string | Optional. |
+| `locale`, `dateFormat` | string | Standard parsing helpers. |
+
+```http
+POST /v1/glclosures
+Content-Type: application/json
+
+{
+  "officeId": 1,
+  "closingDate": "30 June 2024",
+  "comments": "Q2 close",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+## Write service
+
+`GLClosureWritePlatformService` (in `fineract-accounting`) is the interface; the JPA implementation lives next door.
+
+```java
+// fineract-accounting/.../closure/service/GLClosureWritePlatformService.java
+public interface GLClosureWritePlatformService {
+    CommandProcessingResult createGLClosure(JsonCommand command);
+    CommandProcessingResult updateGLClosure(Long glClosureId, JsonCommand command);
+    CommandProcessingResult deleteGLClosure(Long glClosureId);
+}
+```
+
+### `createGLClosure` — the rules
+
+```java
+// GLClosureWritePlatformServiceJpaRepositoryImpl.createGLClosure
+final GLClosureCommand closureCommand = this.fromApiJsonDeserializer.commandFromApiJson(command.json());
+closureCommand.validateForCreate();
+
+// check office is valid
+final Long officeId = command.longValueOfParameterNamed(GLClosureJsonInputParams.OFFICE_ID.getValue());
+final Office office = this.officeRepositoryWrapper.findOneWithNotFoundDetection(officeId);
+
+// ensure closure date is not in the future
+final LocalDate closureDate = command.localDateValueOfParameterNamed(GLClosureJsonInputParams.CLOSING_DATE.getValue());
+if (DateUtils.isDateInTheFuture(closureDate)) {
+    throw new GLClosureInvalidException(GlClosureInvalidReason.FUTURE_DATE, closureDate);
+}
+
+// shouldn't be before an existing accounting closure
+final GLClosure latestGLClosure = this.glClosureRepository.getLatestGLClosureByBranch(officeId);
+if (latestGLClosure != null && DateUtils.isAfter(latestGLClosure.getClosingDate(), closureDate)) {
+    throw new GLClosureInvalidException(GlClosureInvalidReason.ACCOUNTING_CLOSED, latestGLClosure.getClosingDate());
+}
+
+final GLClosure glClosure = GLClosure.fromJson(office, command);
+this.glClosureRepository.saveAndFlush(glClosure);
+```
+
+The invariants:
+
+1. `closing_date` must not be in the future.
+2. There must not already be a closure for this office at a later date — closures only march forward.
+3. The `(office_id, closing_date)` uniqueness constraint blocks duplicates.
+
+### `updateGLClosure`
+
+`GLClosure#update(JsonCommand)` only inspects `comments`:
+
+```java
+public Map<String, Object> update(final JsonCommand command) {
+    final Map<String, Object> actualChanges = new LinkedHashMap<>(5);
+    handlePropertyUpdate(command, actualChanges, GLClosureJsonInputParams.COMMENTS.getValue(), this.comments);
+    return actualChanges;
+}
+```
+
+That mirrors the Swagger description: "Once an accounting closure is created, only the comments associated with it may be edited."
+
+### `deleteGLClosure` — only the latest
+
+```java
+final GLClosure glClosure = this.glClosureRepository.findById(glClosureId)
+        .orElseThrow(() -> new GLClosureNotFoundException(glClosureId));
+
+// check if any closures are present for this branch at a later date than this closure date
+final LocalDate closureDate = glClosure.getClosingDate();
+final GLClosure latestGLClosure = this.glClosureRepository.getLatestGLClosureByBranch(glClosure.getOffice().getId());
+if (DateUtils.isAfter(latestGLClosure.getClosingDate(), closureDate)) {
+    throw new GLClosureInvalidDeleteException(latestGLClosure.getOffice().getId(),
+            latestGLClosure.getOffice().getName(), latestGLClosure.getClosingDate());
+}
+
+this.glClosureRepository.delete(glClosure);
+```
+
+In other words, you can only roll back the *most recent* closure per office. If June and July are both closed for HQ, you must delete July first.
+
+## How closures gate journal entries
+
+Every write path — manual or processor-driven — calls `getLatestGLClosureByBranch(officeId)` before persisting. The journal-entry write service refuses to post when the candidate `transactionDate <= latestClosure.getClosingDate()`:
+
+```mermaid
+sequenceDiagram
+  participant Caller
+  participant Write as JournalEntryWritePlatformService
+  participant ClosureRepo as GLClosureRepository
+
+  Caller->>Write: createJournalEntry(officeId, transactionDate, …)
+  Write->>ClosureRepo: getLatestGLClosureByBranch(officeId)
+  ClosureRepo-->>Write: GLClosure (or null)
+  alt closingDate >= transactionDate
+    Write-->>Caller: 400 — JournalEntryInvalidException (PERIOD_CLOSED)
+  else
+    Write->>Write: persist debit/credit rows
+    Write-->>Caller: CommandProcessingResult
+  end
+```
+
+The same check runs inside the cash and accrual processors — when an operator back-dates a loan transaction into a closed period, the platform fails the *transaction*, not just the posting. That guarantees the loan ledger and the GL ledger remain consistent.
+
+## Closure granularity & propagation
+
+Closures are **per office**, but Fineract treats them hierarchically when posting cross-office transactions:
+
+- A teller-level transfer that touches HQ and branch B will fail if **either** office has a closure on or after the transaction date.
+- The accrual job (see [Accrual Accounting](/accounting/accrual-accounting)) skips any loan whose branch is closed past the accrual date.
+- The running-balance update walks every office, so closing HQ does not stop balance refresh for branch B.
+
+## Exceptions
+
+| Exception | When |
+| --- | --- |
+| `GLClosureNotFoundException` | Unknown id on `GET`/`PUT`/`DELETE`. |
+| `GLClosureDuplicateException` | Same `(office_id, closing_date)` already exists. |
+| `GLClosureInvalidException` | `FUTURE_DATE` — closingDate is in the future.<br/>`ACCOUNTING_CLOSED` — a later closure already exists for the office. |
+| `GLClosureInvalidDeleteException` | Refused: not the latest closure for the office. |
+
+`GLClosureInvalidException.GlClosureInvalidReason` is the explicit enum that carries the rejection reason back to the API caller.
+
+## Worked example
+
+Initial state for office 1 (HQ):
+
+| id | office_id | closing_date | comments |
+| --- | --- | --- | --- |
+| 1 | 1 | 2024-06-30 | Q2 |
+
+`POST /v1/glclosures` with `closingDate = 2024-05-31` → **rejected** (`ACCOUNTING_CLOSED`, latest closure is later).
+
+`POST /v1/glclosures` with `closingDate = 2024-07-31` → ✅ closure 2 created.
+
+`POST /v1/journalentries` with `officeId = 1, transactionDate = 2024-07-15` → **rejected** (period closed at 2024-07-31).
+
+`DELETE /v1/glclosures/1` → **rejected** (not the latest; delete id 2 first).
+
+`DELETE /v1/glclosures/2` → ✅ removed; now `2024-06-30` is the latest closure again.
+
+## Audit trail
+
+Because `GLClosure` extends `AbstractAuditableCustom`, the row carries `created_by`, `created_date`, `last_modified_by`, `last_modified_date` — useful when reconstructing who locked the books and when. Combined with the `comments` field, it's the audit substrate for SOX-style controls.
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Journal Entries" icon="book" href="/accounting/journal-entries">
+    Closures gate every posting in the platform.
+  </Card>
+  <Card title="Overview" icon="circle-info" href="/accounting/overview">
+    Where closures fit in the larger ledger model.
+  </Card>
+  <Card title="Accrual Accounting" icon="calendar" href="/accounting/accrual-accounting">
+    The accrual job respects per-office closures.
+  </Card>
+  <Card title="Loans Overview" icon="hand-holding-dollar" href="/loans/overview">
+    Back-dated loan transactions are blocked by closure.
+  </Card>
+</CardGroup>
+
+- REST reference: [Journal Entries API](/api/journal-entries) (closure checks fire on every create).
+- ER reference: [GL account entity model](/models/gl-account-entities) — see `acc_gl_closure`.

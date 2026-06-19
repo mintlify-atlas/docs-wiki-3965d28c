@@ -1,0 +1,133 @@
+---
+title: "Report Mailing Jobs — schedule report emails on a recurrence"
+sidebarTitle: "Report Mailing Jobs"
+description: "Create scheduled jobs that run a stretchy report and email the result as PDF, XLS or CSV to a list of recipients on a recurrence."
+---
+
+A **report mailing job** is a saved schedule that runs a registered [stretchy report](/api/reports) at a given start time, formats the output as PDF, XLS, XLSX or CSV, and emails it to a comma-separated list of recipients. The schedule is expressed as an iCalendar RRULE — so it can be daily, weekly, monthly, or one-off — and dispatched by the platform scheduler. Each execution writes a row into [report-mailing-job-run-history](/api/report-mailing-job-run-history) with status, error message (if any) and the actual recipients. The endpoint group lives at `/v1/reportmailingjobs` and the resource name for permissions is `REPORTMAILINGJOB`.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as /v1/reportmailingjobs
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant Scheduler
+    Admin->>API: POST { name, stretchyReportId, startDateTime, recurrence, emailRecipients, ... }
+    API->>Cmd: createReportMailingJob
+    Cmd-->>API: { resourceId }
+    Scheduler->>Scheduler: fires per RRULE
+    Scheduler->>Scheduler: run report → email
+    Scheduler->>API: write run history row
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/reportmailingjob/api/ReportMailingJobApiResource.java` | `fineract-provider` |
+| `ReportMailingJobConstants` — `RESOURCE_NAME = "reportmailingjobs"`, `ENTITY_NAME = "REPORTMAILINGJOB"` | same package |
+| `ReportMailingJobApiResourceSwagger` | request/response shapes |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/reportmailingjobs` | List Report Mailing Jobs (`retrieveAllReportMailingJobs`) | `READ_REPORTMAILINGJOB` | Paged via `offset`, `limit`, `orderBy`, `sortOrder` (validated by `SqlValidator`). |
+| GET | `/v1/reportmailingjobs/{entityId}` | Retrieve a Report Mailing Job (`retrieveOneReportMailingJob`) | `READ_REPORTMAILINGJOB` | `?template=true` appends enum options. |
+| GET | `/v1/reportmailingjobs/template` | Retrieve Template (`retrieveTemplateReportMailingJob`) | `READ_REPORTMAILINGJOB` | Field defaults + allowed enums. |
+| POST | `/v1/reportmailingjobs` | Create (`createReportMailingJob`) | `CREATE_REPORTMAILINGJOB` | Mandatory: `name, startDateTime, stretchyReportId, emailRecipients, emailSubject, emailMessage, emailAttachmentFileFormatId, recurrence, isActive`. Optional: `description, stretchyReportParamMap`. |
+| PUT | `/v1/reportmailingjobs/{entityId}` | Update (`updateReportMailingJob`) | `UPDATE_REPORTMAILINGJOB` | |
+| DELETE | `/v1/reportmailingjobs/{entityId}` | Delete (`deleteReportMailingJob`) | `DELETE_REPORTMAILINGJOB` | Soft-deletes the job. |
+
+### POST /v1/reportmailingjobs
+
+```json
+{
+  "name": "Daily Disbursement Summary",
+  "description": "Sends disbursement report at 7am",
+  "startDateTime": "2024-01-15 07:00:00",
+  "recurrence": "FREQ=DAILY;INTERVAL=1",
+  "emailRecipients": "head.office@example.org,ops@example.org",
+  "emailSubject": "Disbursement Summary — {{ runDate }}",
+  "emailMessage": "Daily disbursement summary attached.",
+  "emailAttachmentFileFormatId": 1,
+  "stretchyReportId": 12,
+  "stretchyReportParamMap": "{\"R_officeId\":\"1\",\"R_fromDate\":\"{{ runDate }}\",\"R_toDate\":\"{{ runDate }}\"}",
+  "isActive": true,
+  "dateFormat": "yyyy-MM-dd HH:mm:ss",
+  "locale": "en"
+}
+```
+
+`emailAttachmentFileFormatId` values: **1 = PDF, 2 = XLS, 3 = XLSX, 4 = CSV** (see template endpoint for the canonical list).
+
+Response:
+
+```json
+{ "resourceId": 1 }
+```
+
+### GET /v1/reportmailingjobs
+
+```json
+{
+  "totalFilteredRecords": 1,
+  "pageItems": [
+    {
+      "id": 1,
+      "name": "Daily Disbursement Summary",
+      "description": "Sends disbursement report at 7am",
+      "startDateTime": "2024-01-15T07:00:00",
+      "recurrence": "FREQ=DAILY;INTERVAL=1",
+      "emailRecipients": "head.office@example.org,ops@example.org",
+      "emailSubject": "Disbursement Summary — {{ runDate }}",
+      "stretchyReport": { "id": 12, "reportName": "Loan Disbursements By Office" },
+      "emailAttachmentFileFormat": { "id": 1, "code": "PDF Format", "value": "pdf" },
+      "isActive": true,
+      "previousRunStatus": "success",
+      "previousRunDateTime": "2024-01-14T07:00:02",
+      "nextRunDateTime": "2024-01-15T07:00:00"
+    }
+  ]
+}
+```
+
+### GET /v1/reportmailingjobs/template
+
+Returns the available `emailAttachmentFileFormatOptions`, `stretchyReportOptions`, recurrence frequency options and `runStatus` enum.
+
+### PUT /v1/reportmailingjobs/{entityId}
+
+Body accepts any subset of the create payload.
+
+```json
+{ "isActive": false, "recurrence": "FREQ=WEEKLY;BYDAY=MO" }
+```
+
+Response:
+
+```json
+{ "resourceId": 1, "changes": { "isActive": false, "recurrence": "FREQ=WEEKLY;BYDAY=MO" } }
+```
+
+### DELETE /v1/reportmailingjobs/{entityId}
+
+```json
+{ "resourceId": 1 }
+```
+
+## Errors
+
+- **400** — invalid `recurrence` RRULE; `stretchyReportId` does not exist; `emailRecipients` blank.
+- **403** — `READ_REPORTMAILINGJOB` / `CREATE_REPORTMAILINGJOB` etc. missing.
+- **404** — `entityId` not found.
+
+## Related
+
+- [Run history](/api/report-mailing-job-run-history) — per-execution audit trail.
+- [Reports](/api/reports) — register the report referenced by `stretchyReportId`.
+- [Run Reports](/api/runreports) — interactive equivalent.
+- [External services configuration](/api/external-services-config) — SMTP settings used to send mail.
+- [`ReportMailingJobData`](/models/report-mailing-job)

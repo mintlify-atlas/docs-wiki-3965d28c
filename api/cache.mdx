@@ -1,0 +1,76 @@
+---
+title: "Cache — list and switch the platform cache backend at runtime"
+sidebarTitle: "Cache"
+description: "List the cache backends available to the running Fineract process and switch between no-cache and single-node modes without restarting."
+---
+
+Fineract ships with a pluggable cache layer used to memoize hot reads (offices, permissions, currency rows, configuration). At any moment exactly **one** `CacheManager` is active: either **No Caching** (every read hits the database) or **Single node** (in-process cache, safe only for single-instance deployments — multi-instance writes would invalidate stale data on other nodes). The default is No Caching; this resource lets an operator toggle without restart. Switching cache types **clears the cache** as a side effect, so it can also be used to invalidate aggressively at runtime.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as /v1/caches
+    participant Dispatcher
+    participant Mgr as RuntimeDelegatingCacheManager
+    Admin->>API: GET /v1/caches
+    API->>Mgr: retrieveAll()
+    Mgr-->>API: [ {id:1, name:"No Caching", enabled:true}, {id:2, name:"Single node"} ]
+    Admin->>API: PUT { cacheType: 2 }
+    API->>Dispatcher: CacheSwitchCommand
+    Dispatcher->>Mgr: switch + flush
+    Dispatcher-->>API: CacheSwitchResponse
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/cache/api/CacheApiResource.java` | `fineract-core` |
+| `RuntimeDelegatingCacheManager` | `infrastructure.cache.service` |
+| `CacheSwitchCommand` / `CacheSwitchRequest` / `CacheSwitchResponse` | `infrastructure.cache.command` / `.data` |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/caches` | Retrieve Cache Types | `CACHE_READ` | Returns all known cache implementations and the active one. |
+| PUT | `/v1/caches` | Switch Cache | `UPDATE_CACHE` | Body: `{ cacheType: <id> }`. Side-effect: flushes the previous cache. |
+
+### GET /v1/caches
+
+```json
+[
+  { "id": 1, "name": "No Caching", "enabled": true },
+  { "id": 2, "name": "Single node", "enabled": false }
+]
+```
+
+### PUT /v1/caches
+
+```json
+{ "cacheType": 2 }
+```
+
+Response:
+
+```json
+{ "resourceId": 2, "changes": { "cacheType": 2 } }
+```
+
+## Errors
+
+- **400** — `cacheType` not one of the ids returned by GET.
+- **403** — caller lacks `CACHE_READ` / `UPDATE_CACHE`.
+
+## Operational notes
+
+- **Do not** enable `Single node` on a multi-node deployment — there is no invalidation channel, so writes on one node will leave stale entries on others. Use an external cache (Redis, distributed cache) at the deployment level instead.
+- Use the `PUT` to forcibly clear all caches (`PUT { cacheType: 1 }` then back to `{ cacheType: 2 }`).
+
+## Related
+
+- [Architecture overview](/overview)
+- [Global configuration](/api/global-configuration) — tenant-wide settings, separate concern.
+- [`CacheData`](/models/cache)

@@ -1,0 +1,187 @@
+---
+title: "Office Transactions API"
+sidebarTitle: "Office transactions"
+description: "OfficeTransactionsApiResource — log inter-office cash / asset movements that drive the head-office reconciliation report at /v1/officetransactions."
+---
+
+`OfficeTransactionsApiResource` (`fineract-provider/.../organisation/office/api/OfficeTransactionsApiResource.java`) records **head-office ↔ branch cash and asset movements** in `m_office_transaction`. Each row tracks the amount moving from one office to another on a given date and lets the head-office reconcile cash positions across the network.
+
+```java
+@Path("/v1/officetransactions")
+@Component
+@RequiredArgsConstructor
+public class OfficeTransactionsApiResource {
+
+    private static final Set<String> RESPONSE_DATA_PARAMETERS = new HashSet<>(Arrays.asList(
+            "id", "transactionDate", "fromOfficeId", "fromOfficeName", "toOfficeId", "toOfficeIdName",
+            "currencyCode", "digitsAfterDecimal", "inMultiplesOf", "transactionAmount", "description",
+            "allowedOffices", "currencyOptions"));
+
+    private static final String RESOURCE_NAME_FOR_READ_PERMISSIONS = "OFFICE";
+```
+
+The resource shares the `OFFICE` permission with [Offices API](/api/offices) — `READ_OFFICE` allows listing, and the command bus gates writes on `CREATE_OFFICETRANSACTION` / `DELETE_OFFICETRANSACTION`.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as OfficeTransactionsApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateOfficeTransactionHandler
+    participant Repo as OfficeTransactionRepository
+
+    Client->>API: POST /v1/officetransactions {fromOfficeId, toOfficeId, amount, ...}
+    API->>CB: createOfficeTransaction().withJson(...)
+    CB-->>API: CommandWrapper(CREATE_OFFICETRANSACTION)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>Repo: save(new OfficeTransaction(...))
+    H-->>Bus: CommandProcessingResult(resourceId=1)
+    API-->>Client: 200 OK { "resourceId": 1 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-provider/.../organisation/office/api/OfficeTransactionsApiResource.java` | JAX-RS resource. |
+| `fineract-core/.../organisation/office/data/OfficeTransactionData.java` | DTO. |
+| `fineract-provider/.../organisation/office/service/OfficeReadPlatformService.java` | Reader (shared with Offices). |
+| `fineract-core/.../organisation/office/domain/OfficeTransaction.java` | JPA entity. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/officetransactions` | — | `READ_OFFICE` | List every recorded transfer. |
+| `GET` | `/v1/officetransactions/template` | — | `READ_OFFICE` | Dropdowns (allowed offices + currencies). |
+| `POST` | `/v1/officetransactions` | — | `CREATE_OFFICETRANSACTION` | Records one transfer. |
+| `DELETE` | `/v1/officetransactions/{transactionId}` | — | `DELETE_OFFICETRANSACTION` | Soft-undo. |
+
+Operation ids are not explicitly set in the source — the OpenAPI generator falls back to the method name.
+
+## `GET /v1/officetransactions`
+
+```java
+public String retrieveOfficeTransactions(@Context final UriInfo uriInfo) {
+    this.context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_READ_PERMISSIONS);
+    final Collection<OfficeTransactionData> officeTransactions = this.readPlatformService.retrieveAllOfficeTransactions();
+    ...
+}
+```
+
+### Response
+
+```json
+[
+  {
+    "id": 1,
+    "transactionDate": [2024, 7, 1],
+    "fromOfficeId": 1,
+    "fromOfficeName": "Head Office",
+    "toOfficeId": 2,
+    "toOfficeIdName": "Branch Bangalore",
+    "currencyCode": "USD",
+    "digitsAfterDecimal": 2,
+    "inMultiplesOf": 0,
+    "transactionAmount": 5000.00,
+    "description": "Branch float top-up"
+  }
+]
+```
+
+## `GET /v1/officetransactions/template`
+
+Returns an empty `OfficeTransactionData` populated with dropdowns:
+
+```json
+{
+  "allowedOffices": [
+    { "id": 1, "name": "Head Office", "nameDecorated": "Head Office" },
+    { "id": 2, "name": "Branch Bangalore", "nameDecorated": ".Branch Bangalore" }
+  ],
+  "currencyOptions": [
+    { "code": "USD", "name": "US Dollar", "decimalPlaces": 2, "inMultiplesOf": 0, "displaySymbol": "$" }
+  ]
+}
+```
+
+## `POST /v1/officetransactions`
+
+```java
+public String transferMoneyFrom(final String apiRequestBodyAsJson) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().createOfficeTransaction()
+        .withJson(apiRequestBodyAsJson).build();
+    final CommandProcessingResult result = this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+    return this.toApiJsonSerializer.serialize(result);
+}
+```
+
+### Request body
+
+```json
+{
+  "fromOfficeId": 1,
+  "toOfficeId": 2,
+  "transactionDate": "01 July 2024",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "currencyCode": "USD",
+  "transactionAmount": 5000,
+  "description": "Branch float top-up"
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `fromOfficeId` | long | yes | The office releasing cash. |
+| `toOfficeId` | long | yes | The office receiving cash. Must differ from `fromOfficeId`. |
+| `transactionDate` | string | yes | Parsed with `dateFormat`/`locale`. |
+| `currencyCode` | string | yes | Must exist in `m_organisation_currency`. |
+| `transactionAmount` | BigDecimal | yes | |
+| `description` | string | no | Free-text. |
+
+### Response
+
+```json
+{ "resourceId": 1 }
+```
+
+The command does **not** post journal entries by itself — it is a record-keeping endpoint. To post the corresponding cash journal entries use the [Journal entries API](/api/journal-entries) with a manual balanced post, or have the head office configure `CASH_AT_MAINVAULT` and `CASH_AT_TELLER` financial activity accounts so the [Tellers API](/api/tellers) handles the GL side.
+
+## `DELETE /v1/officetransactions/{transactionId}`
+
+```java
+public String delete(@PathParam("transactionId") final Long transactionId) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().deleteOfficeTransaction(transactionId).build();
+    ...
+}
+```
+
+### Response
+
+```json
+{ "resourceId": 1 }
+```
+
+The handler removes the row in one transaction; no audit trail is preserved on the row itself (the command source is logged in `m_portfolio_command_source` like every other write).
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.officetransaction.transactionAmount.cannot.be.blank` | Missing amount. |
+| 400 | `error.msg.officetransaction.same.office` | `fromOfficeId == toOfficeId`. |
+| 400 | `error.msg.officetransaction.currency.invalid` | `currencyCode` not in `m_organisation_currency`. |
+| 403 | `error.msg.no.permission` | Missing `*_OFFICETRANSACTION` / `READ_OFFICE`. |
+| 404 | `error.msg.office.id.invalid` | Unknown office. |
+| 404 | `error.msg.officetransaction.id.invalid` | Unknown transaction id (delete). |
+
+## See also
+
+- [Organisation → Offices](/organisation/offices) for the office hierarchy.
+- [Offices API](/api/offices) — the entity referenced by `fromOfficeId` / `toOfficeId`.
+- [Currencies API](/api/currencies) for `currencyCode`.
+- [Journal entries API](/api/journal-entries) — pair this record with a balanced JE for full accounting.
+- [Tellers API](/api/tellers) — the teller subsystem handles head-office cash via `CASH_AT_MAINVAULT`.

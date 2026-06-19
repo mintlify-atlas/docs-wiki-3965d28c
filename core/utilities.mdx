@@ -1,0 +1,303 @@
+---
+title: "Utility Classes in fineract-core: Dates, Math, Strings, Pagination"
+sidebarTitle: "Utilities"
+description: "DateUtils tenant-aware time, MathUtil null-safe arithmetic, StringUtil masking, PaginationHelper, MDCWrapper, IpAddressUtils, ExternalIdFactory, LoopGuard, and the DataValidatorBuilder."
+---
+
+`fineract-core` ships two utility packages that together cover almost every cross-cutting helper used by the platform: `infrastructure/core/service/` for tenant-aware service utilities and `org.apache.fineract.util/` for stream and loop helpers. Plus `infrastructure/core/data/DataValidatorBuilder.java`, which lives in the `data/` package but is effectively the fluent validation utility every command deserializer relies on. This page inventories them all.
+
+## `DateUtils` — tenant-aware temporal API
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/DateUtils.java` is the single source of truth for "what time is it?" in Fineract. The reason it exists rather than calling `LocalDateTime.now()` directly: a request runs in a specific tenant's timezone (read from `FineractPlatformTenant.timezoneId`), but audit columns may need UTC (see [Auditing](/core/auditing)), and business-date operations need a separate clock so that a COB job can rewind the day.
+
+Constants at the top of the file:
+
+```java
+public static final String DEFAULT_DATE_FORMAT = "yyyy-MM-dd";
+public static final String DEFAULT_DATETIME_FORMAT = DEFAULT_DATE_FORMAT + " HH:mm:ss";
+public static final DateTimeFormatter DEFAULT_DATE_FORMATTER = DateTimeFormatter.ofPattern(DEFAULT_DATE_FORMAT);
+public static final DateTimeFormatter DEFAULT_DATETIME_FORMATTER = DateTimeFormatter.ofPattern(DEFAULT_DATETIME_FORMAT);
+```
+
+Method families:
+
+| Category | Methods (selected) |
+| --- | --- |
+| Zones | `getSystemZoneId()`, `getDateTimeZoneOfTenant()` |
+| Tenant clock | `getLocalDateOfTenant()`, `getLocalDateTimeOfTenant()`, `getLocalDateTimeOfTenant(ChronoUnit)`, `getOffsetDateTimeOfTenant()`, `getOffsetDateTimeOfTenantFromLocalDate(LocalDate)` |
+| System clock | `getLocalDateTimeOfSystem()`, `getLocalDateTimeOfSystem(ChronoUnit)` |
+| Audit | `getAuditLocalDateTime()`, `getAuditOffsetDateTime()` — used by `CustomDateTimeProvider` |
+| Comparison | `compare(LocalDateTime, LocalDateTime)`, `compare(LocalDateTime, LocalDateTime, ChronoUnit)`, `isEqual(...)`, `isBefore(...)`, `isAfter(...)` (overloads for `OffsetDateTime` too) |
+| Tenant time predicates | `isAfterTenantDateTime(...)`, `isAfterSystemDateTime(...)`, `isEqualTenantDateTime(...)`, `isEqualSystemDateTime(...)` |
+
+The `ChronoUnit` overloads are an important detail: they truncate both sides before comparing, so `isEqual(t1, t2, ChronoUnit.SECONDS)` is true even if `t1.getNano() != t2.getNano()`. That matches the "we don't care about sub-second precision" semantics of most loan-day calculations.
+
+<Note>
+Always use `DateUtils.getLocalDateOfTenant()` rather than `LocalDate.now()` inside services. The latter uses the JVM timezone, which is fine only if every JVM in a cluster has the same `-Duser.timezone` value and that value happens to match the tenant. The utility consults `ThreadLocalContextUtil.getTenant().getTimezoneId()` directly.
+</Note>
+
+## `MathUtil` — null-safe `Long`/`BigDecimal` arithmetic
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/MathUtil.java` deals with the fact that many monetary and aggregate values come in as `Long` or `BigDecimal` *or* `null`. Writing `a + b` when either could be null is a NullPointerException waiting to happen, so Fineract centralises this:
+
+```java
+public final class MathUtil {
+    public static <E extends Number> E nullToDefault(E value, E def);
+
+    public static Long nullToZero(Long value);
+    public static Integer nullToZero(Integer value);
+    public static Long zeroToNull(Long value);
+    public static Long negativeToZero(Long value);
+
+    public static boolean isEmpty(Long value);
+    public static boolean isGreaterThanZero(Long value);
+    public static boolean isLessThanZero(Long value);
+    public static boolean isZero(Long value);
+    public static boolean isEqualTo(Long first, Long second);
+    public static boolean isGreaterThan(Long first, Long second);
+    public static boolean isLessThan(Long first, Long second);
+    public static boolean isGreaterThanOrEqualTo(Long first, Long second);
+    public static boolean isLessThanOrEqualZero(Long value);
+
+    public static Long abs(Long value);
+    public static Long min(Long first, Long second, boolean notNull);
+    public static Long min(boolean notNull, Long first, Long... amounts);
+
+    public static Long add(Long first, Long second);
+    public static Long add(Long... amounts);
+    public static Long subtract(Long first, Long second);
+    // ... BigDecimal and Money overloads continue
+}
+```
+
+Equivalent `BigDecimal` overloads handle currency math, using `MoneyHelper`'s scale and rounding mode (the `fineract.tenant.config.rounding-mode` property from `application.properties`).
+
+## `StringUtil` — masking
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/StringUtil.java`:
+
+```java
+public final class StringUtil {
+    public static String maskValue(String value);                       // mask all but last 4
+    public static String maskValue(String value, Integer unmaskedLength);
+}
+```
+
+Used by audit serialization, log filters, and the `MaskedValueSerializer` Gson type adapter (`fineract-provider/.../jersey/serializer/MaskedValueSerializer.java`) so that PII can be redacted before being written to logs.
+
+## `PaginationHelper` — JDBC paging
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/PaginationHelper.java`:
+
+```java
+public class PaginationHelper {
+    public PaginationHelper(DatabaseSpecificSQLGenerator sqlGenerator, DatabaseTypeResolver databaseTypeResolver);
+
+    public <E> Page<E> fetchPage(final JdbcTemplate jt, final String sqlFetchRows,
+                                 final Object[] args, final RowMapper<E> rowMapper);
+    public <E> Page<Long> fetchPage(JdbcTemplate jdbcTemplate, String sql, Class<Long> type);
+}
+```
+
+It composes the right `SELECT FOUND_ROWS()` style call for MySQL and the equivalent `COUNT(*) OVER ()` window for PostgreSQL using `DatabaseSpecificSQLGenerator` (in `infrastructure/core/service/database/`). The returned `Page<E>` is the simple immutable wrapper in `infrastructure/core/service/Page.java` (a record-like class with `totalFilteredRecords` + `pageItems`). The Spring Data `Page` is not used because Fineract's pagination predates Spring Data being available.
+
+## `SearchParameters` — read-API filter container
+
+`fineract-core/.../infrastructure/core/service/SearchParameters.java`:
+
+```java
+@Builder
+@Getter
+@AllArgsConstructor
+public class SearchParameters {
+    public static final int DEFAULT_MAX_LIMIT = 200;
+
+    private Long officeId;
+    private String externalId;
+    private String name;
+    private String hierarchy;
+    private String firstname;
+    private String lastname;
+    private String status;
+    // ... limit, offset, orderBy, sortOrder ...
+}
+```
+
+Every list endpoint builds a `SearchParameters` from query string parameters and hands it to a read service. The static `DEFAULT_MAX_LIMIT = 200` is the platform default page size when the caller doesn't specify `limit`.
+
+## `MDCWrapper` — testable MDC
+
+`fineract-core/.../infrastructure/core/service/MDCWrapper.java`:
+
+```java
+public class MDCWrapper {
+    public void put(String key, String val);
+    public void remove(String key);
+    public String get(String key);
+}
+```
+
+A thin `@Component` around `org.slf4j.MDC`. The level of indirection lets unit tests mock the MDC interaction — used by `CorrelationHeaderFilter` (see [API platform & Jersey](/core/api-platform-jersey)) so the test can assert that the correlation id was set without touching real SLF4J state.
+
+## `IpAddressUtils`
+
+`fineract-core/.../infrastructure/core/service/IpAddressUtils.java`:
+
+```java
+public final class IpAddressUtils {
+    public static String getClientIp();
+}
+```
+
+Reads the current `HttpServletRequest` from `RequestContextHolder`, honours `X-Forwarded-For` and `X-Real-IP` (the first non-empty value), and falls back to `request.getRemoteAddr()`. Used by `CallerIpTrackingFilter` when `fineract.ip-tracking.enabled=true`.
+
+## `ExternalIdFactory`
+
+`fineract-core/.../infrastructure/core/service/ExternalIdFactory.java`:
+
+```java
+public class ExternalIdFactory {
+    public static ExternalId produce(String value);
+    public static List<ExternalId> produce(List<String> values);
+
+    public ExternalId createFromCommand(JsonCommand command, final String externalIdKey);
+    public ExternalId create(String externalIdStr);
+    public ExternalId create();
+}
+```
+
+`ExternalId` (in `infrastructure/core/domain/ExternalId.java`) is the value object for client-provided business identifiers (loan number, client reference, etc.). The factory both normalises null/blank input and auto-generates a UUID when the caller omits one (the parameterless `create()` overload).
+
+## `JdbcTemplateFactory`
+
+`fineract-core/.../infrastructure/core/service/JdbcTemplateFactory.java` produces a `JdbcTemplate` bound to an explicit `DataSource`, bypassing the routing one — used when a service needs to read the master `tenants` DB directly, or when migration code needs to target one specific tenant pool.
+
+## `CommandParameterUtil`, `DefaultOption`
+
+Smaller helpers in `infrastructure/core/service/`:
+
+- `CommandParameterUtil` — extracts standard parameters from a `JsonCommand` (e.g. `dateFormat`, `locale`).
+- `DefaultOption` — a generic `(id, name, value)` triple for option dropdowns returned by read services.
+
+## `Page<T>`, `PagedRequest`, `PagedLocalRequest`
+
+The pagination DTOs in `infrastructure/core/service/`:
+
+| Class | Role |
+| --- | --- |
+| `Page<T>` | Output: `{ totalFilteredRecords, pageItems[] }`. |
+| `PagedRequest<T>` | Input: payload + Spring Data `Pageable`. |
+| `PagedLocalRequest<T>` | Same but with a `LocalDate` filter on top — used for COB-style endpoints. |
+
+## `DataEnricher` and `DataEnricherProcessor`
+
+`infrastructure/core/service/DataEnricher.java` + `DataEnricherProcessor.java` are a plug-in mechanism: any `DataEnricher<T>` bean discovered by the processor can post-process a DTO (e.g. add a derived field) before it leaves the service layer. Modules use this to attach module-specific fields to shared DTOs without modifying the core class.
+
+## `DataValidatorBuilder` — the validation DSL
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/data/DataValidatorBuilder.java` is the fluent API every `*CommandFromApiJsonDeserializer` uses to accumulate validation errors. The conventional usage:
+
+```java
+final List<ApiParameterError> dataValidationErrors = new ArrayList<>();
+final DataValidatorBuilder baseDataValidator =
+        new DataValidatorBuilder(dataValidationErrors).resource("client");
+
+baseDataValidator.reset().parameter("firstname").value(firstname).notBlank().notExceedingLengthOf(100);
+baseDataValidator.reset().parameter("dateOfBirth").value(dateOfBirth)
+        .notNull().validateDateBefore(DateUtils.getLocalDateOfTenant());
+
+if (!dataValidationErrors.isEmpty()) {
+    throw new PlatformApiDataValidationException(dataValidationErrors);
+}
+```
+
+The builder produces structured `ApiParameterError` instances that the `PlatformApiDataValidationExceptionMapper` (see [Exception handling](/core/exception-handling)) renders into the API response. Method chain covers: `notNull`, `notBlank`, `notExceedingLengthOf`, `inMinMaxRange`, `integerGreaterThanZero`, `validateDateBefore`, `validateDateBeforeOrEqual`, `arrayNotEmpty`, `validateForBooleanValue`, `expectedArrayButIsNot`, and many more.
+
+## `util/` package: stream and loop helpers
+
+`fineract-core/src/main/java/org/apache/fineract/util/` is a much smaller, lower-level helper package.
+
+### `LoopGuard`
+
+```java
+public final class LoopGuard {
+    public interface LoopBody<T extends LoopContext> { void execute(T context); }
+
+    public static <T extends LoopContext> void runSafeDoWhileLoop(int maxIterations, T context,
+                                                                   Predicate<T> condition, LoopBody<T> body) {
+        int count = 0;
+        do {
+            if (++count > maxIterations) {
+                throw new IllegalStateException("Loop exceeded " + maxIterations
+                        + " iterations. Possible infinite loop.");
+            }
+            body.execute(context);
+        } while (condition.test(context));
+    }
+
+    public static <T extends LoopContext> void runSafeWhileLoop(int maxIterations, T context,
+                                                                 Predicate<T> condition, LoopBody<T> body) { ... }
+}
+```
+
+A guard rail against runaway loops in interest calculation, schedule generation, etc. Throws a clear exception when iteration count exceeds a developer-supplied bound. `LoopContext` is a marker interface for the per-iteration state object.
+
+### `StreamUtil` and `StreamResponseUtil`
+
+- `StreamUtil` — generic Java Stream helpers (concatenation, batching, type-safe casting).
+- `StreamResponseUtil` (`@Slf4j`) — supports streaming large API responses (CSV exports, report downloads) directly from a `JdbcTemplate` cursor to an HTTP response without holding the result set in memory.
+
+## Quick reference — when to reach for what
+
+<CardGroup cols={2}>
+<Card title="Need the current date/time" icon="clock">
+`DateUtils.getLocalDateOfTenant()` for tenant timezone, `DateUtils.getAuditOffsetDateTime()` for UTC audit columns.
+</Card>
+<Card title="Adding/comparing money or counts" icon="calculator">
+`MathUtil.add(...)`, `MathUtil.isGreaterThanZero(...)` — handles nulls cleanly.
+</Card>
+<Card title="Parsing a write-API body" icon="braces">
+`*FromApiJsonDeserializer` extending `AbstractFromApiJsonDeserializer` plus `FromJsonHelper` and `DataValidatorBuilder`.
+</Card>
+<Card title="Pagination on a SQL-backed list" icon="layer-group">
+`PaginationHelper.fetchPage(jdbcTemplate, sql, args, rowMapper)`.
+</Card>
+<Card title="Logging context with correlation id" icon="link">
+`MDCWrapper.put("correlationId", ...)` — runs through `CorrelationHeaderFilter`.
+</Card>
+<Card title="External id handling" icon="fingerprint">
+`ExternalIdFactory.create()` for auto-generated, `produce(String)` to normalise client input.
+</Card>
+<Card title="Avoiding infinite loops" icon="rotate">
+`LoopGuard.runSafeDoWhileLoop(MAX, state, cond, body)`.
+</Card>
+<Card title="Stream out a large response" icon="download">
+`StreamResponseUtil` with a JDBC cursor — no full materialisation.
+</Card>
+</CardGroup>
+
+## Common pitfalls
+
+<Accordion title="Mixing `LocalDate.now()` and `DateUtils.getLocalDateOfTenant()`">
+The first uses the JVM clock; the second uses the tenant's timezone. Tests that pass with both methods producing the same value will fail in production when the cluster runs in UTC but a tenant lives in `Asia/Kolkata`. Use the tenant-aware accessor for any field stored against business data.
+</Accordion>
+
+<Accordion title="`MathUtil.add(null, null)` is `null`">
+Some accumulator paths assume `null` means "no contribution yet" rather than zero. Read the method JavaDoc carefully — `nullToZero` is your friend if you want a true zero.
+</Accordion>
+
+<Accordion title="`PaginationHelper` requires a known SQL dialect">
+The injected `DatabaseSpecificSQLGenerator` resolves at startup based on the master DB JDBC URL; if a tenant uses a different DB type the helper won't know. In practice all tenants must use the same DB engine.
+</Accordion>
+
+<Accordion title="`StringUtil.maskValue` does not log original">
+The method returns the masked value but does not log the unmasked input. If you then log the original value separately the masking is moot. Never log the unmasked PII.
+</Accordion>
+
+## Cross-references
+
+- [Auditing](/core/auditing) — `DateUtils.getAuditOffsetDateTime()` and `CustomDateTimeProvider`.
+- [Multi-tenancy](/core/multi-tenancy) — `ThreadLocalContextUtil` accessor used by `DateUtils.getDateTimeZoneOfTenant()`.
+- [Serialization](/core/serialization-and-json) — `FromJsonHelper` works hand-in-hand with `DataValidatorBuilder`.
+- [Exception handling](/core/exception-handling) — `PlatformApiDataValidationException` is the carrier for validator output.
+- [Cache and metrics](/core/cache-and-metrics) — `MeasuringUtil` complements Micrometer.

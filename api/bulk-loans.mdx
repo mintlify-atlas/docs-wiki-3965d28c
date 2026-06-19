@@ -1,0 +1,134 @@
+---
+title: "Bulk loans — Loan officer reassignment across a portfolio"
+sidebarTitle: "Bulk loans"
+description: "Apache Fineract /v1/loans/loanreassignment — fetch the bulk-reassignment template and reassign loans between loan officers in a single command."
+---
+
+`BulkLoansApiResource` is the back-office endpoint for **bulk loan-officer reassignment**:
+moving a list of active loans and savings accounts from one loan officer to another in a
+single command (typical use cases: officer leaving the branch, portfolio re-balancing,
+absences). The endpoint pairs with a GET *template* that returns the dropdown payload —
+offices, candidate loan officers in that office, and the current loan / savings caseload
+of the *from* officer — that the bulk-reassignment UI uses to pre-populate the form.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Manager
+    participant API as BulkLoansApiResource
+    participant CmdSvc as PortfolioCommandSourceWritePlatformService
+    participant Engine as LoanAssignmentService
+    Manager->>API: GET /v1/loans/loanreassignment/template?officeId=1&fromLoanOfficerId=7
+    API-->>Manager: 200 OK { offices, loanOfficers, accountSummary }
+    Manager->>API: POST /v1/loans/loanreassignment { fromLoanOfficerId, toLoanOfficerId, loans, savings, assignmentDate }
+    API->>CmdSvc: assignLoanOfficersInBulk
+    CmdSvc->>Engine: reassign(loans[], savings[])
+    Engine-->>Manager: 200 OK { changes }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/loanaccount/api/BulkLoansApiResource.java` | fineract-provider |
+| `fineract-provider/.../portfolio/loanaccount/data/BulkTransferLoanOfficerData.java` | fineract-provider |
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.BulkLoansApiResource`,
+`@Path("/v1/loans/loanreassignment")`,
+`@Tag(name = "Bulk Loans")`. Permission resource: `BULK_LOAN_REASSIGNMENT`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/loans/loanreassignment/template` | `loanReassignmentTemplate` | `READ_BULK_LOAN_REASSIGNMENT` | `?officeId=&fromLoanOfficerId=` |
+| POST | `/v1/loans/loanreassignment` | `loanReassignment` | `BULK_LOAN_REASSIGNMENT` | Body = reassignment payload |
+
+## Get the template
+
+```
+GET /v1/loans/loanreassignment/template?officeId=1&fromLoanOfficerId=7
+```
+
+The handler builds a `BulkTransferLoanOfficerData` containing:
+
+- `offices` — all offices the caller can transfer between, from
+  `OfficeReadPlatformService.retrieveAllOfficesForDropdown()`.
+- `loanOfficers` — staff in `officeId` (only populated when the query parameter is
+  supplied) from `StaffReadPlatformService.retrieveAllLoanOfficersInOfficeById`.
+- `accountSummaryCollection` — the current loan & savings caseload of
+  `fromLoanOfficerId` (only populated when supplied) from
+  `BulkLoansReadPlatformService.retrieveLoanOfficerAccountSummary`.
+- `assignmentDate` — today's date in the tenant timezone.
+
+```json
+{
+  "officeId": 1,
+  "fromLoanOfficerId": 7,
+  "assignmentDate": "2024-04-01",
+  "officeOptions": [
+    { "id": 1, "name": "Head Office" },
+    { "id": 2, "name": "Branch A" }
+  ],
+  "loanOfficerOptions": [
+    { "id": 7, "displayName": "Mary Brown" },
+    { "id": 9, "displayName": "Aamir Khan" }
+  ],
+  "accountSummaryCollection": {
+    "loanAccounts": [
+      { "loanId": 14, "loanProductName": "LP Accrual" }
+    ],
+    "savingsAccounts": []
+  }
+}
+```
+
+## Submit a reassignment
+
+```
+POST /v1/loans/loanreassignment
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "officeId": 1,
+  "fromLoanOfficerId": 7,
+  "toLoanOfficerId": 9,
+  "assignmentDate": "01 April 2024",
+  "loans": [14, 15, 16],
+  "savings": [22, 23]
+}
+```
+
+The handler dispatches the standard `assignLoanOfficersInBulk` command, which fans out
+to one `assignLoanOfficer` per loan and one `assignSavingsOfficer` per savings account
+in a single transaction, all dated `assignmentDate`.
+
+Response is a standard `CommandProcessingResult`:
+
+```json
+{
+  "officeId": 1,
+  "resourceId": 1,
+  "changes": {
+    "loans": [14, 15, 16],
+    "savings": [22, 23],
+    "toLoanOfficerId": 9
+  }
+}
+```
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 400 | `validation.msg.bulkloan.…` | Empty `loans` *and* `savings` lists |
+| 403 | `error.msg.permission.denied` | Missing `BULK_LOAN_REASSIGNMENT` |
+| 404 | `error.msg.staff.id.invalid` | `fromLoanOfficerId` / `toLoanOfficerId` not found |
+| 409 | `error.msg.staff.is.not.a.loan.officer` | Target staff isn't flagged as loan officer |
+
+## See also
+
+- Loan officer assignment on a single loan: [/api/loans](/api/loans)
+  (`?command=assignloanofficer` / `unassignloanofficer`)
+- Offices and staff: [/organisation](/organisation)
+- Data model: [/models/loan-entities](/models/loan-entities)

@@ -1,0 +1,141 @@
+---
+title: "Business Step Configuration API"
+sidebarTitle: "Business Step Config"
+description: "ConfigureBusinessStepApiResource — list, read and reorder the business steps that run inside each COB job (LOAN_CLOSE_OF_BUSINESS_STEP, …) at /v1/jobs/{jobName}/steps."
+---
+
+`ConfigureBusinessStepApiResource` (`fineract-provider/.../cob/api/ConfigureBusinessStepApiResource.java`) is the configuration surface for **Close-of-Business (COB)** job pipelines. Each business job (today `LOAN_COB`, but the schema is generic) is a sequence of **business steps** stored in `m_batch_business_step` with an explicit execution order. The resource lets you discover steps and reorder them.
+
+```java
+@Path("/v1/jobs")
+@Component
+@Tag(name = "Business Step Configuration", description = "")
+@RequiredArgsConstructor
+public class ConfigureBusinessStepApiResource {
+
+    private final DefaultToApiJsonSerializer<String> toApiJsonSerializer;
+    private final ConfigJobParameterService configJobParameterService;
+    private final PortfolioCommandSourceWritePlatformService commandWritePlatformService;
+```
+
+The read paths hit `ConfigJobParameterService` directly. The PUT is wrapped through `CommandWrapperBuilder.updateBusinessStepConfig(jobName)` so it flows through the normal **maker-checker** machinery — meaning a tenant with the `LOAN_COB` job under four-eyes will not see its steps change until the checker approves the command.
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as ConfigureBusinessStepApiResource
+    participant SVC as ConfigJobParameterService
+    participant CMD as PortfolioCommandSourceWritePlatformService
+    participant DB as m_batch_business_step
+
+    Admin->>API: GET /v1/jobs/names
+    API->>SVC: getAllConfiguredJobNames()
+    SVC-->>API: ["LOAN_COB"]
+    API-->>Admin: ConfiguredJobNamesDTO
+
+    Admin->>API: GET /v1/jobs/LOAN_COB/steps
+    API->>SVC: getBusinessStepConfigByJobName("LOAN_COB")
+    SVC->>DB: SELECT step_name, step_order
+    DB-->>SVC: rows
+    SVC-->>API: JobBusinessStepConfigData
+    API-->>Admin: { jobName, businessSteps:[...] }
+
+    Admin->>API: PUT /v1/jobs/LOAN_COB/steps
+    API->>CMD: logCommandSource(UPDATE_BUSINESS_STEP_CONFIG)
+    CMD->>DB: UPDATE step_order
+    API-->>Admin: 204 No Content
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-provider/.../cob/api/ConfigureBusinessStepApiResource.java` | JAX-RS resource at `/v1/jobs`. |
+| `fineract-cob/.../cob/data/ConfiguredJobNamesDTO.java` | `{ businessJobs: [...] }`. |
+| `fineract-cob/.../cob/data/JobBusinessStepConfigData.java` | `{ jobName, businessSteps:[BusinessStep] }`. |
+| `fineract-cob/.../cob/data/BusinessStep.java` | `{ stepName, order }`. |
+| `fineract-cob/.../cob/data/JobBusinessStepDetail.java` | `{ jobName, availableBusinessSteps:[BusinessStepDetail] }`. |
+| `fineract-cob/.../cob/data/BusinessStepDetail.java` | `{ stepName, stepDescription }`. |
+| `fineract-provider/.../cob/data/request/BusinessStepRequest.java` | `record BusinessStepRequest(List<BusinessStep> businessSteps)`. |
+| `fineract-provider/.../cob/service/ConfigJobParameterService.java` | JDBC reader/persistence. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Auth | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/jobs/names` | `retrieveAllConfiguredBusinessJobs` | authenticated | Returns job names that are step-configurable. |
+| `GET` | `/v1/jobs/{jobName}/steps` | `retrieveAllConfiguredBusinessStep` | authenticated | Returns the **ordered** step list for the job. |
+| `PUT` | `/v1/jobs/{jobName}/steps` | `updateJobBusinessStepConfig` | maker-checker | Reorders / adds / removes steps. `204 No Content`. |
+| `GET` | `/v1/jobs/{jobName}/available-steps` | `retrieveAllAvailableBusinessStep` | authenticated | All `@BusinessStep` beans wired for that job — i.e. what you can put into the pipeline. |
+
+## `GET /v1/jobs/names`
+
+```json
+{
+  "businessJobs": [
+    "LOAN_COB"
+  ]
+}
+```
+
+## `GET /v1/jobs/{jobName}/steps`
+
+```json
+{
+  "jobName": "LOAN_COB",
+  "businessSteps": [
+    { "stepName": "APPLY_CHARGE_TO_OVERDUE_LOANS", "order": 1 },
+    { "stepName": "LOAN_DELINQUENCY_CLASSIFICATION", "order": 2 },
+    { "stepName": "CHECK_LOAN_REPAYMENT_DUE",       "order": 3 },
+    { "stepName": "CHECK_LOAN_REPAYMENT_OVERDUE",   "order": 4 },
+    { "stepName": "UPDATE_LOAN_ARREARS_AGEING",     "order": 5 },
+    { "stepName": "ADD_PERIODIC_ACCRUAL_ENTRIES",   "order": 6 },
+    { "stepName": "EXTERNAL_ASSET_OWNER_TRANSFER",  "order": 7 },
+    { "stepName": "LOAN_TAG_CLASSIFICATION",        "order": 8 }
+  ]
+}
+```
+
+## `GET /v1/jobs/{jobName}/available-steps`
+
+The bean catalogue — every `@BusinessStep` Spring bean known for the job, regardless of whether it is currently in the pipeline. Use it to build the picker that lets an operator add a step they do not yet have configured.
+
+```json
+{
+  "jobName": "LOAN_COB",
+  "availableBusinessSteps": [
+    { "stepName": "APPLY_CHARGE_TO_OVERDUE_LOANS",  "stepDescription": "Apply charge to overdue loans" },
+    { "stepName": "LOAN_DELINQUENCY_CLASSIFICATION", "stepDescription": "Loan Delinquency Classification" },
+    { "stepName": "ADD_PERIODIC_ACCRUAL_ENTRIES",   "stepDescription": "Add periodic accrual entries" }
+  ]
+}
+```
+
+## `PUT /v1/jobs/{jobName}/steps`
+
+Body is the full desired pipeline — the persistence layer overwrites the existing rows. Sending an empty list is valid and disables the job.
+
+```json
+{
+  "businessSteps": [
+    { "stepName": "APPLY_CHARGE_TO_OVERDUE_LOANS", "order": 1 },
+    { "stepName": "LOAN_DELINQUENCY_CLASSIFICATION", "order": 2 },
+    { "stepName": "ADD_PERIODIC_ACCRUAL_ENTRIES",   "order": 3 }
+  ]
+}
+```
+
+Response: `204 No Content` on success (or on maker-checker enqueue). Errors surface as:
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.business.step.not.available.for.job` | `stepName` is not in the available catalogue. |
+| 400 | `error.msg.business.step.order.duplicate` | Two steps share the same `order`. |
+| 404 | `error.msg.business.job.not.found` | Unknown `jobName`. |
+
+## See also
+
+- [COB → Business date & business steps](/cob/business-date-and-conditions) for the lifecycle of a COB run.
+- [Scheduler Jobs API](/api/scheduler-jobs) — the schedule that **fires** the LOAN_COB job. The two surfaces are orthogonal: scheduler decides *when*, business-step config decides *what runs inside*.
+- [Inline Jobs API](/api/inline-jobs) — manually trigger LOAN_COB for a single business date without waiting for the schedule.
+- [Maker-Checker](/command/maker-checker) — `UPDATE_BUSINESS_STEP_CONFIG` is routed through the command source.

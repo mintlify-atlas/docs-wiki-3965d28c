@@ -1,0 +1,195 @@
+---
+title: "Rates API"
+sidebarTitle: "Rates"
+description: "RateApiResource — flat percentage definitions that loans and savings products use to add a contract rate on top of interest at /v1/rates."
+---
+
+`RateApiResource` (`fineract-provider/.../portfolio/rate/api/RateApiResource.java`) maintains the **rate catalogue** — flat percentage values (think tax-like add-ons or service rates) that loan products and savings products can attach to apply an extra charge on top of interest. Unlike charges, a Rate has no calendar — it is a plain percentage that follows the principal.
+
+```java
+@Path("/v1/rates")
+@Component
+@Tag(name = "Rate", description = "")
+@RequiredArgsConstructor
+public class RateApiResource {
+
+    private static final Set<String> RESPONSE_DATA_PARAMETERS = new HashSet<>(
+            Arrays.asList("id", "name", "percentage", "productApply", "active"));
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "RATE";
+```
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as RateApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateRateCommandHandler
+    participant Repo as RateRepository
+
+    Client->>API: POST /v1/rates { name, percentage, productApply, active }
+    API->>CB: createRate().withJson(...)
+    CB-->>API: CommandWrapper(CREATE_RATE)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>Repo: save(new Rate(...))
+    H-->>Bus: CommandProcessingResult(resourceId=1)
+    API-->>Client: 200 OK { "resourceId": 1 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-provider/.../portfolio/rate/api/RateApiResource.java` | JAX-RS resource. |
+| `fineract-provider/.../portfolio/rate/api/RateApiConstants.java` | JSON parameter names. |
+| `fineract-provider/.../portfolio/rate/api/RateRequest.java` | DTO bound from JSON. |
+| `fineract-provider/.../portfolio/rate/data/RateData.java` | Response DTO. |
+| `fineract-provider/.../portfolio/rate/service/RateReadService.java` | JDBC reader. |
+| `fineract-provider/.../portfolio/rate/domain/Rate.java` | JPA entity (`m_rate`). |
+
+## JSON parameter names
+
+```java
+public static final String approveUserIdParamName = "approveUserId";
+public static final String rate                   = "rate";
+public static final String rateName               = "name";
+public static final String ratePercentage         = "percentage";
+public static final String rateProductApply       = "productApply";
+```
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/rates` | `retrieveAllRates` | `READ_RATE` | List every rate. |
+| `GET` | `/v1/rates/{rateId}` | `retrieveOneRate` | `READ_RATE` | |
+| `POST` | `/v1/rates` | `createRate` | `CREATE_RATE` | |
+| `PUT` | `/v1/rates/{rateId}` | `updateRate` | `UPDATE_RATE` | |
+
+There is no `DELETE` endpoint — once a rate is referenced by a product, only the `active` flag is toggled.
+
+## `GET /v1/rates`
+
+```java
+public List<RateData> getAllRates() {
+    this.context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+    return readPlatformService.retrieveAllRates();
+}
+```
+
+### Response
+
+```json
+[
+  { "id": 1, "name": "Service rate", "percentage": 2.5,  "productApply": 1, "active": true  },
+  { "id": 2, "name": "Stamp duty",   "percentage": 0.25, "productApply": 1, "active": false }
+]
+```
+
+## `GET /v1/rates/{rateId}`
+
+```java
+public RateData retrieveRate(@PathParam("rateId") Long rateId) {
+    this.context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+    return this.readPlatformService.retrieveOne(rateId);
+}
+```
+
+Same row shape as the list element.
+
+## `POST /v1/rates`
+
+```java
+@Operation(summary = "Create a rate", operationId = "createRate")
+public CommandProcessingResult createRate(final RateRequest rateRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().createRate()
+        .withJson(toApiJsonSerializer.serialize(rateRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+### Request body (`RateRequest`)
+
+```java
+public class RateRequest implements Serializable {
+    private String name;
+    private BigDecimal percentage;
+    private Integer productApply;
+    private Boolean active;
+    private String locale;
+}
+```
+
+```json
+{
+  "name": "Service rate",
+  "percentage": 2.5,
+  "productApply": 1,
+  "active": true,
+  "locale": "en"
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `name` | string | yes | Unique. |
+| `percentage` | BigDecimal | yes | 0–100. |
+| `productApply` | int | yes | 1 = LOAN, 2 = SAVINGS. Drives the dropdown in the product editor. |
+| `active` | bool | no | Defaults to `true`. Inactive rates are still listed but won't appear in new product editors. |
+| `locale` | string | yes | Required for number parsing. |
+
+### Response
+
+```json
+{ "resourceId": 1 }
+```
+
+## `PUT /v1/rates/{rateId}`
+
+```java
+public CommandProcessingResult updateRate(@PathParam("rateId") Long rateId, final RateRequest rateRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().updateRate(rateId)
+            .withJson(toApiJsonSerializer.serialize(rateRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+Same body as create. `productApply` cannot be changed once at least one product references the rate — the validator rejects with `error.msg.rate.productApply.cannot.be.modified`.
+
+### Response
+
+```json
+{
+  "resourceId": 1,
+  "changes": { "percentage": 3.0 }
+}
+```
+
+## Difference vs. charges and floating rates
+
+| Concept | Endpoint | Calendar? | Time-varying? | Typical use |
+| --- | --- | --- | --- | --- |
+| Charge | `/v1/charges` | Yes (disbursement, repayment, monthly, …) | No | Service fee, insurance fee. |
+| Rate | `/v1/rates` | No — applied flat on each repayment | No | Stamp duty as % of principal. |
+| Floating rate | `/v1/floatingrates` | n/a | Yes — multiple periods | Variable-rate loans pegged to a benchmark. |
+
+A loan product can reference both charges and rates; the rates are summed across attached `Rate` rows and added to the per-period repayment.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.rate.name.cannot.be.blank` | Missing name. |
+| 400 | `error.msg.rate.percentage.cannot.be.negative` | `percentage < 0`. |
+| 400 | `error.msg.rate.productApply.cannot.be.modified` | Update tried to change `productApply` on a referenced rate. |
+| 403 | `error.msg.no.permission` | Missing `*_RATE`. |
+| 404 | `error.msg.rate.id.invalid` | Unknown id. |
+| 409 | `error.msg.rate.duplicate.name` | Name collision. |
+
+## See also
+
+- [Rates → Overview](/rates/overview) for the long-form domain reference.
+- [Floating rates API](/api/floating-rates) for variable-rate loans.
+- [Loan products API](/api/loan-products) — attaches rate ids.
+- [Charges API](/api/charges) for fee / penalty alternatives.

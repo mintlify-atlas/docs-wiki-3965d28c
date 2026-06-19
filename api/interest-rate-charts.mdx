@@ -1,0 +1,129 @@
+---
+title: "Interest rate charts API"
+sidebarTitle: "Interest rate charts"
+description: "Create, update, list and delete the slabbed interest rate charts Apache Fineract attaches to fixed and recurring deposit products."
+---
+
+An **interest rate chart** defines slabbed (banded) interest rates for term deposit products. Each chart is a calendar window (`fromDate` → `endDate`) holding one or more `chartSlabs` keyed by deposit period and optionally amount range. Slabs can be primary‑grouped by amount or by period, and may carry per‑slab incentives (per client classification, gender, etc.). Charts are attached to fixed‑deposit and recurring‑deposit products and drive the interest rate used when an account is activated.
+
+The API lives at `/v1/interestratecharts` and is served by `InterestRateChartsApiResource`. Unlike most JAX‑RS resources in Fineract, this one is wired through the new `CommandDispatcher` rather than `PortfolioCommandSourceWritePlatformService` — see [Command bus overview](/command/overview).
+
+For the entity model see [models/interest‑rate‑chart‑entities](/models/interest-rate-chart-entities); for the products that consume the charts see [FD products](/api/fixed-deposit-products) and [RD products](/api/recurring-deposit-products).
+
+## Create chart sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as InterestRateChartsApiResource
+    participant Disp as CommandDispatcher
+    participant Cmd as InterestRateChartCreateCommand
+    Client->>API: POST /v1/interestratecharts { name, fromDate, chartSlabs: [...] }
+    API->>Cmd: setPayload(request)
+    API->>Disp: dispatch(cmd)
+    Disp-->>API: response supplier
+    API-->>Client: InterestRateChartCreateResponse { resourceId }
+```
+
+## Source
+
+| File | Notes |
+| :--- | :--- |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/interestratechart/api/InterestRateChartsApiResource.java` | JAX‑RS resource. |
+| `InterestRateChartsApiResourceSwagger.java` | Response schemas (`GetInterestRateChartsTemplateResponse`, `GetInterestRateChartsResponse`). |
+| `InterestRateChartCreateCommand`, `…UpdateCommand`, `…DeleteCommand` | Command objects dispatched by `CommandDispatcher`. |
+| `InterestRateChartReadService` | Read side. |
+
+Tag: `Interest Rate Chart`. The resource produces JSON for every method (class‑level `@Produces`).
+
+## Endpoints
+
+| Method | Path | Operation id | Notes |
+| :--- | :--- | :--- | :--- |
+| GET | `/v1/interestratecharts/template` | `retrieveTemplateInterestRateChart` | Defaults + allowed‑value lists for building a chart. |
+| GET | `/v1/interestratecharts?productId=…` | `retrieveAllInterestRateCharts` | Charts attached to a term deposit product, with their slabs. |
+| GET | `/v1/interestratecharts/{chartId}?associations=chartSlabs` | `retrieveOneInterestRateChart` | Single chart; `associations=chartSlabs` includes nested slabs. |
+| POST | `/v1/interestratecharts` | `createInterestRateChart` | Create. |
+| PUT | `/v1/interestratecharts/{chartId}` | `updateInterestRateChart` | Update. |
+| DELETE | `/v1/interestratecharts/{chartId}` | `deleteInterestRateChart` | Delete. |
+
+## POST request
+
+Schema: `InterestRateChartCreateRequest`. Typical body:
+
+```json
+{
+  "name": "FD chart 2024",
+  "description": "Standard FD chart for 2024",
+  "fromDate": "01 January 2024",
+  "endDate": "31 December 2024",
+  "isPrimaryGroupingByAmount": false,
+  "productId": 7,
+  "chartSlabs": [
+    {
+      "description": "6–12 months",
+      "periodType": 2,
+      "fromPeriod": 6,
+      "toPeriod": 12,
+      "amountRangeFrom": null,
+      "amountRangeTo": null,
+      "annualInterestRate": 6.0,
+      "incentives": []
+    },
+    {
+      "description": "12–24 months",
+      "periodType": 2,
+      "fromPeriod": 12,
+      "toPeriod": 24,
+      "annualInterestRate": 6.5,
+      "incentives": [
+        { "entityType": 1, "attributeName": 1, "conditionType": 2, "attributeValue": "F", "incentiveType": 1, "amount": 0.25 }
+      ]
+    }
+  ],
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+| Enum | Values |
+| :--- | :--- |
+| `periodType` | 0 = Days, 1 = Weeks, 2 = Months, 3 = Years. |
+| Incentive `entityType` | 1 = Client. |
+| Incentive `attributeName` | 1 = Gender, 2 = Age, 3 = Client classification, 4 = Client type. |
+| Incentive `conditionType` | 1 = Equals, 2 = Not equals, 3 = Greater than, 4 = Less than. |
+| Incentive `incentiveType` | 1 = Fixed, 2 = Incentive (added/subtracted from base). |
+
+Response: `InterestRateChartCreateResponse` — `{ "resourceId": 1 }`.
+
+## PUT request
+
+Schema: `InterestRateChartUpdateRequest` (same shape as create). `chartId` is taken from the path; the resource calls `request.setId(chartId)` before dispatching `InterestRateChartUpdateCommand`.
+
+Response: `InterestRateChartUpdateResponse` — `{ "resourceId": 1, "changes": { } }`.
+
+## DELETE
+
+The resource constructs `InterestRateChartDeleteRequest { chartId }` and dispatches `InterestRateChartDeleteCommand`. Response: `InterestRateChartDeleteResponse` — `{ "resourceId": 1 }`.
+
+## GET response
+
+`GetInterestRateChartsResponse` carries `id`, `name`, `description`, `fromDate`, `endDate`, `isPrimaryGroupingByAmount`, `productId`, and (when `associations=chartSlabs` is set) `chartSlabs[]` with each slab's `description`, `periodType`, period band, amount band, `annualInterestRate`, and incentives.
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | Validation errors (overlapping slabs, invalid enums, missing mandatory fields). |
+| 401 | Not authenticated. |
+| 404 | `InterestRateChartNotFoundException`. |
+| 409 | Delete attempted with active accounts referencing the chart. |
+
+## Related
+
+- [FD products](/api/fixed-deposit-products)
+- [RD products](/api/recurring-deposit-products)
+- [Savings interest rate charts narrative](/savings/interest-rate-charts)
+- [Entity model](/models/interest-rate-chart-entities)
+- [Command bus overview](/command/overview)

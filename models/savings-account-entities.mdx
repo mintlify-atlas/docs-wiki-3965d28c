@@ -1,0 +1,286 @@
+---
+title: "SavingsAccount, transaction and charge entities"
+sidebarTitle: "Savings Accounts"
+description: "Persistent model for savings accounts, status / sub-status enums, posting period type, account transactions and per-account charges."
+---
+
+`SavingsAccount` is the savings counterpart to `Loan` and lives in `fineract-savings`. The same JPA
+table backs Fixed Deposit and Recurring Deposit accounts via JPA single-table inheritance keyed on
+`deposit_type_enum`. This page covers the root `SavingsAccount`, the two status enums, the interest
+posting period enum, the per-account `SavingsAccountTransaction` and the per-account `SavingsAccountCharge`.
+Fixed-deposit and recurring-deposit subclasses are documented separately.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_client ||--o{ m_savings_account : "client_id"
+    m_group ||--o{ m_savings_account : "group_id"
+    m_savings_product ||--o{ m_savings_account : "product_id"
+    m_staff ||--o{ m_savings_account : "field_officer_id"
+    m_savings_account ||--o{ m_savings_account_transaction : "savings_account_id"
+    m_office ||--o{ m_savings_account_transaction : "office_id"
+    m_payment_detail ||--o{ m_savings_account_transaction : "payment_detail_id"
+    m_savings_account ||--o{ m_savings_account_charge : "savings_account_id"
+    m_charge ||--o{ m_savings_account_charge : "charge_id"
+    m_savings_account_transaction ||--o{ m_savings_account_charge_paid_by : "savings_account_transaction_id"
+    m_savings_account_charge ||--o{ m_savings_account_charge_paid_by : "savings_account_charge_id"
+    m_tax_group ||--o{ m_savings_account : "tax_group_id"
+```
+
+## `SavingsAccount` — `m_savings_account`
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccount.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraints: `account_no` (`sa_account_no_UNIQUE`), `external_id` (`sa_external_id_UNIQUE`)
+- JPA single-table inheritance:
+  - `@Inheritance(strategy = InheritanceType.SINGLE_TABLE)`
+  - `@DiscriminatorColumn(name = "deposit_type_enum", discriminatorType = DiscriminatorType.INTEGER)`
+  - Root `@DiscriminatorValue("100")` — savings; subclasses `FixedDepositAccount` (`"200"`),
+    `RecurringDepositAccount` (`"300"`) live under
+    `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/`.
+
+### Identity & references
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `account_no` | `accountNumber` | `VARCHAR(20)` | NO | Unique |
+| `external_id` | `externalId` | `VARCHAR` | YES | Unique |
+| `client_id` | `client` → `Client` | `BIGINT` | YES | |
+| `group_id` | `group` → `Group` | `BIGINT` | YES | |
+| `gsim_id` | `gsim` → `GroupSavingsIndividualMonitoring` | `BIGINT` | YES | GSIM bundle |
+| `product_id` | `product` → `SavingsProduct` | `BIGINT` | NO | |
+| `field_officer_id` | `savingsOfficer` → `Staff` | `BIGINT` | YES | |
+| `deposit_type_enum` | `depositType` | `INT` | NO | Read-only mirror of the discriminator |
+| `account_type_enum` | `accountType` | `INT` | NO | `AccountType` (INDIVIDUAL/GROUP/JLG/GSIM) |
+
+### Status & sub-status
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `status_enum` | `status` | `INT` | `SavingsAccountStatusType.value` |
+| `sub_status_enum` | `subStatus` | `INT` | `SavingsAccountSubStatusEnum.value` |
+| `reason_for_block` | `reasonForBlock` | `VARCHAR` | Free-text when blocked |
+
+### Lifecycle dates
+
+| Column | Field |
+| --- | --- |
+| `submittedon_date` / `submittedon_userid` | `submittedOnDate`, `submittedBy` |
+| `rejectedon_date` / `rejectedon_userid` | `rejectedOnDate`, `rejectedBy` |
+| `withdrawnon_date` / `withdrawnon_userid` | `withdrawnOnDate`, `withdrawnBy` |
+| `approvedon_date` / `approvedon_userid` | `approvedOnDate`, `approvedBy` |
+| `activatedon_date` / `activatedon_userid` | `activatedOnDate`, `activatedBy` |
+| `closedon_date` / `closedon_userid` | `closedOnDate`, `closedBy` |
+| `start_interest_calculation_date` | `startInterestCalculationDate` |
+| `accrued_till_date` | `accruedTillDate` |
+| `last_closed_business_date` | `lastClosedBusinessDate` |
+
+### Interest configuration
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `nominal_annual_interest_rate` | `nominalAnnualInterestRate` | |
+| `interest_compounding_period_enum` | `interestCompoundingPeriodType` | |
+| `interest_posting_period_enum` | `interestPostingPeriodType` | `SavingsPostingInterestPeriodType` |
+| `interest_calculation_type_enum` | `interestCalculationType` | |
+| `interest_calculation_days_in_year_type_enum` | `interestCalculationDaysInYearType` | |
+| `min_balance_for_interest_calculation` | `minBalanceForInterestCalculation` | |
+
+### Balance configuration
+
+| Column | Field |
+| --- | --- |
+| `min_required_opening_balance` | `minRequiredOpeningBalance` |
+| `enforce_min_required_balance` | `enforceMinRequiredBalance` |
+| `min_required_balance` | `minRequiredBalance` |
+| `withdrawal_fee_for_transfer` | `withdrawalFeeApplicableForTransfer` |
+| `allow_overdraft` | `allowOverdraft` |
+| `overdraft_limit` | `overdraftLimit` |
+| `nominal_annual_interest_rate_overdraft` | `nominalAnnualInterestRateOverdraft` |
+| `min_overdraft_for_interest_calculation` | `minOverdraftForInterestCalculation` |
+| `is_lien_allowed` | `lienAllowed` |
+| `max_allowed_lien_limit` | `maxAllowedLienLimit` |
+| `on_hold_funds_derived` | `onHoldFunds` |
+| `total_savings_amount_on_hold` | `savingsAmountOnHold` |
+
+### Lock-in & tax
+
+| Column | Field |
+| --- | --- |
+| `lockin_period_frequency` | `lockinPeriodFrequency` |
+| `lockin_period_frequency_enum` | `lockinPeriodFrequencyType` |
+| `lockedin_until_date_derived` | `lockedInUntilDate` |
+| `withhold_tax` | `withHoldTax` |
+| `tax_group_id` | `taxGroup` → `TaxGroup` |
+
+### Embedded & collections
+
+| Mapping | Target | Cascade | Fetch |
+| --- | --- | --- | --- |
+| `@Embedded` | `currency` (`MonetaryCurrency`) | — | — |
+| `@Embedded` | `summary` (`SavingsAccountSummary`) | — | — |
+| `@OneToMany(mappedBy="savingsAccount", orphanRemoval=true)` | `List<SavingsAccountTransaction>` | ALL | LAZY |
+| `@OneToMany(mappedBy="savingsAccount", orphanRemoval=true)` | `Set<SavingsAccountCharge>` | ALL | LAZY |
+| `@OneToMany(mappedBy="savingsAccount", orphanRemoval=true)` | `Set<SavingsOfficerAssignmentHistory>` | ALL | LAZY |
+| `@OneToMany(mappedBy="account", orphanRemoval=true)` | `Set<SavingsAccountInterestRateChart>` (for FD/RD subclasses) | ALL | LAZY |
+
+## `SavingsAccountStatusType` enum
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountStatusType.java`
+
+| Code | dbValue | Code key |
+| --- | --- | --- |
+| `INVALID` | 0 | `savingsAccountStatusType.invalid` |
+| `SUBMITTED_AND_PENDING_APPROVAL` | 100 | `savingsAccountStatusType.submitted.and.pending.approval` |
+| `APPROVED` | 200 | `savingsAccountStatusType.approved` |
+| `ACTIVE` | 300 | `savingsAccountStatusType.active` |
+| `TRANSFER_IN_PROGRESS` | 303 | `savingsAccountStatusType.transfer.in.progress` |
+| `TRANSFER_ON_HOLD` | 304 | `savingsAccountStatusType.transfer.on.hold` |
+| `WITHDRAWN_BY_APPLICANT` | 400 | `savingsAccountStatusType.withdrawn.by.applicant` |
+| `REJECTED` | 500 | `savingsAccountStatusType.rejected` |
+| `CLOSED` | 600 | `savingsAccountStatusType.closed` |
+| `PRE_MATURE_CLOSURE` | 700 | `savingsAccountStatusType.pre.mature.closure` |
+| `MATURED` | 800 | `savingsAccountStatusType.matured` |
+
+`PRE_MATURE_CLOSURE` and `MATURED` only apply to FD / RD subclasses.
+
+## `SavingsAccountSubStatusEnum`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountSubStatusEnum.java`
+
+| Code | dbValue | Code key |
+| --- | --- | --- |
+| `NONE` | 0 | `SavingsAccountSubStatusEnum.none` |
+| `INACTIVE` | 100 | `SavingsAccountSubStatusEnum.inactive` |
+| `DORMANT` | 200 | `SavingsAccountSubStatusEnum.dormant` |
+| `ESCHEAT` | 300 | `SavingsAccountSubStatusEnum.escheat` |
+| `BLOCK` | 400 | `SavingsAccountSubStatusEnum.block` |
+| `BLOCK_CREDIT` | 500 | `SavingsAccountSubStatusEnum.blockCredit` |
+| `BLOCK_DEBIT` | 600 | `SavingsAccountSubStatusEnum.blockDebit` |
+
+## `SavingsPostingInterestPeriodType`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/SavingsPostingInterestPeriodType.java`
+
+The interest posting period — the cadence at which accrued interest is credited to the account.
+
+| Code | dbValue | Code key |
+| --- | --- | --- |
+| `INVALID` | 0 | `savingsPostingInterestPeriodType.invalid` |
+| `DAILY` | 1 | `savingsPostingInterestPeriodType.daily` |
+| `MONTHLY` | 4 | `savingsPostingInterestPeriodType.monthly` |
+| `QUATERLY` | 5 | `savingsPostingInterestPeriodType.quarterly` |
+| `BIANNUAL` | 6 | `savingsPostingInterestPeriodType.biannual` |
+| `ANNUAL` | 7 | `savingsPostingInterestPeriodType.annual` |
+
+(Codes 2 and 3 are skipped for historical reasons — they were used by removed weekly / bi-weekly
+options.) The enum referenced by the question's `SavingsAccountInterestPostingPeriodType` name is this
+`SavingsPostingInterestPeriodType` — there is no separate `SavingsAccountInterestPostingPeriodType`
+class in the codebase.
+
+## `SavingsAccountTransaction` — `m_savings_account_transaction`
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountTransaction.java`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `savings_account_id` | `savingsAccount` → `SavingsAccount` | `BIGINT` | NO | |
+| `office_id` | `office` → `Office` | `BIGINT` | NO | |
+| `payment_detail_id` | `paymentDetail` → `PaymentDetail` | `BIGINT` | YES | cascade=ALL |
+| `transaction_type_enum` | `typeOf` | `INT` | NO | `SavingsAccountTransactionType` |
+| `transaction_date` | `dateOf` | `DATE` | NO | |
+| `submitted_on_date` | `submittedOnDate` | `DATE` | NO | |
+| `created_date` | `createdDate` | `TIMESTAMP` | YES | Legacy column |
+| `amount` | `amount` | `DECIMAL(19,6)` | NO | |
+| `is_reversed` | `reversed` | `BOOLEAN` | NO | |
+| `running_balance_derived` | `runningBalance` | `DECIMAL(19,6)` | YES | |
+| `cumulative_balance_derived` | `cumulativeBalance` | `DECIMAL(19,6)` | YES | |
+| `balance_end_date_derived` | `balanceEndDate` | `DATE` | YES | |
+| `balance_number_of_days_derived` | `balanceNumberOfDays` | `INT` | YES | |
+| `overdraft_amount_derived` | `overdraftAmount` | `DECIMAL(19,6)` | YES | |
+| `is_manual` | `isManualTransaction` | `BOOLEAN` | YES | |
+| `is_loan_disbursement` | `loanDisbursement` | `BOOLEAN` | YES | |
+| `release_id_of_hold_amount` | `releaseIdOfHoldAmountTransaction` | `VARCHAR(20)` | YES | |
+| `reason_for_block` | `reasonForBlock` | `VARCHAR` | YES | |
+| `is_reversal` | `isReversalTransaction` | `BOOLEAN` | NO | |
+| `original_transaction_id` | `originalTxnId` | `BIGINT` | YES | Self-FK for reversal links |
+| `is_lien_transaction` | `lienTransaction` | `BOOLEAN` | YES | |
+| `ref_no` | `refNo` | `VARCHAR` | YES | |
+
+### Collections
+
+| Mapping | Target | Cascade | Fetch |
+| --- | --- | --- | --- |
+| `@OneToMany(mappedBy="savingsAccountTransaction", orphanRemoval=true)` | `Set<SavingsAccountChargePaidBy>` | ALL | EAGER |
+| `@OneToMany(mappedBy="savingsAccountTransaction", orphanRemoval=true)` | `Set<SavingsAccountTransactionTaxDetails>` (where applicable) | ALL | EAGER |
+
+## `SavingsAccountCharge` — `m_savings_account_charge`
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountCharge.java`
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `savings_account_id` | `savingsAccount` → `SavingsAccount` | `BIGINT` | NO |
+| `charge_id` | `charge` → `Charge` | `BIGINT` | NO |
+| `charge_time_enum` | `chargeTime` | `INT` | NO |
+| `charge_due_date` | `dueDate` | `DATE` | YES |
+| `fee_on_month` | `feeOnMonth` | `INT` | YES |
+| `fee_on_day` | `feeOnDay` | `INT` | YES |
+| `fee_interval` | `feeInterval` | `INT` | YES |
+| `charge_calculation_enum` | `chargeCalculation` | `INT` | YES |
+| `free_withdrawal_count` | `freeWithdrawalCount` | `INT` | YES |
+| `charge_reset_date` | `resetChargeDate` | `DATE` | YES |
+| `calculation_percentage` | `percentage` | `DECIMAL(19,6)` | YES |
+| `calculation_on_amount` | `amountPercentageAppliedTo` | `DECIMAL(19,6)` | YES |
+| `amount` | `amount` | `DECIMAL(19,6)` | NO |
+| `amount_paid_derived` | `amountPaid` | `DECIMAL(19,6)` | YES |
+| `amount_waived_derived` | `amountWaived` | `DECIMAL(19,6)` | YES |
+| `amount_writtenoff_derived` | `amountWrittenOff` | `DECIMAL(19,6)` | YES |
+| `amount_outstanding_derived` | `amountOutstanding` | `DECIMAL(19,6)` | NO |
+| `is_penalty` | `penaltyCharge` | `BOOLEAN` | NO |
+| `is_paid_derived` | `paid` | `BOOLEAN` | NO |
+| `waived` | `waived` | `BOOLEAN` | NO |
+| `is_active` | `status` | `BOOLEAN` | NO |
+| `inactivated_on_date` | `inactivationDate` | `DATE` | YES |
+
+## Indexes and constraints
+
+| Table | Constraint | Columns |
+| --- | --- | --- |
+| `m_savings_account` | `sa_account_no_UNIQUE` (unique) | `account_no` |
+| `m_savings_account` | `sa_external_id_UNIQUE` (unique) | `external_id` |
+
+The single-table inheritance discriminator `deposit_type_enum` is **not** unique but is the column the
+JPA provider reads to instantiate the right subclass (`SavingsAccount`, `FixedDepositAccount`,
+`RecurringDepositAccount`).
+
+## JPA inheritance summary
+
+```java
+@Entity
+@Table(name = "m_savings_account", ...)
+@Inheritance(strategy = InheritanceType.SINGLE_TABLE)
+@DiscriminatorColumn(name = "deposit_type_enum", discriminatorType = DiscriminatorType.INTEGER)
+@DiscriminatorValue("100")
+public class SavingsAccount extends AbstractPersistableCustom<Long> { ... }
+```
+
+| `deposit_type_enum` | Class |
+| --- | --- |
+| 100 | `SavingsAccount` |
+| 200 | `FixedDepositAccount` |
+| 300 | `RecurringDepositAccount` |
+
+`FixedDepositAccount` and `RecurringDepositAccount` add their own columns to the same table; their
+mappings are documented on the [Fixed deposit entities](/models/fixed-deposit-entities) and
+[Recurring deposit entities](/models/recurring-deposit-entities) pages.
+
+## Cross-references
+
+- The product configuration: [Savings product entities](/models/savings-product-entities)
+- Guarantor on-hold transactions: [Guarantor entities](/models/guarantor-entities)
+- Domain narrative: [Savings domain](/savings/savings-domain-model)
+- REST API: [Savings accounts](/api/savings-accounts),
+  [Savings account transactions](/api/savings-account-transactions),
+  [Savings account charges](/api/savings-account-charges)

@@ -1,0 +1,99 @@
+---
+title: "Recurring deposit transactions API"
+sidebarTitle: "RD transactions"
+description: "List, deposit, withdraw, undo and modify transactions on Apache Fineract recurring deposit accounts via /v1/recurringdepositaccounts/{id}/transactions."
+---
+
+The recurring deposit transactions sub‑resource at `/v1/recurringdepositaccounts/{recurringDepositAccountId}/transactions` is served by `RecurringDepositAccountTransactionsApiResource`. It mirrors the fixed‑deposit transactions shape: only `deposit` and `withdrawal` for creation, and `undo` / `modify` for adjustment. Interest posting and maturity flows happen via the RD account command endpoint.
+
+See [RD accounts](/api/recurring-deposit-accounts) and the entity model in [models/recurring‑deposit‑entities](/models/recurring-deposit-entities).
+
+## Sequence — recurring deposit
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as RecurringDepositAccountTransactionsApiResource
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant H as DepositRecurringDepositAccountCommandHandler
+    Client->>API: POST /v1/recurringdepositaccounts/5/transactions?command=deposit
+    API->>Cmd: depositToRecurringDepositAccount(5) + JSON body
+    Cmd->>H: dispatch (matches against scheduled installment if any)
+    H-->>Client: { resourceId, savingsId: 5, changes }
+```
+
+## Source
+
+| File | Notes |
+| :--- | :--- |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/RecurringDepositAccountTransactionsApiResource.java` | JAX‑RS resource. |
+| `RecurringDepositAccountTransactionsApiResourceSwagger.java` | DTOs. |
+| Constants: `DepositsApiConstants.COMMAND_UNDO_TRANSACTION` (`undo`), `COMMAND_ADJUST_TRANSACTION` (`modify`). |
+
+Tag: `Recurring Deposit Account Transactions`. Permission resource name: `RECURRINGDEPOSITACCOUNT`.
+
+## Endpoints
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/recurringdepositaccounts/{recurringDepositAccountId}/transactions/template?command=deposit|withdrawal` | `retrieveTemplateRecurringDepositAccountTransaction` | `READ_RECURRINGDEPOSITACCOUNT` | UI helper. `command` is required (validated). |
+| GET | `/v1/recurringdepositaccounts/{recurringDepositAccountId}/transactions/{transactionId}` | `retrieveOneRecurringDepositAccountTransaction` | `READ_RECURRINGDEPOSITACCOUNT` | Single. |
+| POST | `/v1/recurringdepositaccounts/{recurringDepositAccountId}/transactions?command=…` | `transactionRecurringDepositAccountTransaction` | varies | `deposit` or `withdrawal`. |
+| POST | `/v1/recurringdepositaccounts/{recurringDepositAccountId}/transactions/{transactionId}?command=…` | (adjust) | varies | `undo` or `modify`. |
+
+## Create command verbs
+
+| `command` value | CommandWrapperBuilder | Effect |
+| :--- | :--- | :--- |
+| `deposit` | `depositToRecurringDepositAccount(accountId)` | Credit; the engine matches the deposit against the next due installment, or stores it as advance per product configuration (`adjustAdvanceTowardsFuturePayments`). |
+| `withdrawal` | `withdrawFromRecurringDepositAccount(accountId)` | Debit; allowed only when the product `allowWithdrawal` flag is on or the account is being closed. |
+
+The `template` endpoint requires `command=deposit` or `command=withdrawal`; any other value raises `UnrecognizedQueryParamException`.
+
+## Adjust command verbs
+
+| `command` value | Constant | CommandWrapperBuilder | Effect |
+| :--- | :--- | :--- | :--- |
+| `undo` | `COMMAND_UNDO_TRANSACTION` | `undoRecurringDepositAccountTransaction(accountId, transactionId)` | Soft‑delete and recompute balances. |
+| `modify` | `COMMAND_ADJUST_TRANSACTION` | `adjustRecurringDepositAccountTransaction(accountId, transactionId)` | Replace amount or date. |
+
+## POST `?command=deposit` body
+
+```json
+{
+  "transactionDate": "01 February 2025",
+  "transactionAmount": 250,
+  "paymentTypeId": 1,
+  "accountNumber": "acc123",
+  "checkNumber": "che123",
+  "routingCode": "rou123",
+  "receiptNumber": "rec123",
+  "bankNumber": "ban123",
+  "note": "Monthly installment",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+If `transactionAmount` matches `mandatoryRecommendedDepositAmount` and the date aligns with the next due installment, the installment is marked completed; otherwise the excess is held per the product's `adjustAdvanceTowardsFuturePayments` flag.
+
+## GET response
+
+`GetRecurringDepositAccountTransactionsResponse` per row mirrors the FD transaction shape — `id`, `transactionType`, `accountId`, `accountNo`, `date`, `currency`, `paymentDetailData`, `amount`, `runningBalance`, `reversed`, `submittedOnDate`.
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | Unknown command, validation errors, withdrawal disallowed by product config. |
+| 401 | Not authenticated. |
+| 403 | Permission missing — `RECURRINGDEPOSITACCOUNT`. |
+| 404 | Account or transaction not found. |
+
+## Related
+
+- [RD accounts](/api/recurring-deposit-accounts)
+- [RD products](/api/recurring-deposit-products)
+- [Savings overview / RD](/savings/recurring-deposit)
+- [Entity model](/models/recurring-deposit-entities)

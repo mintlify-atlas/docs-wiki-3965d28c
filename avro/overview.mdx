@@ -1,0 +1,299 @@
+---
+title: "Avro Event Schemas — Overview"
+sidebarTitle: "Overview"
+description: "How fineract-avro-schemas organises ~80 .avsc files into per-aggregate subfolders, how a custom Gradle pipeline preprocesses 'bigdecimal' into a decimal logical type and runs the davidmc24 plugin to generate Java SpecificRecords, and how the envelope MessageV1/BulkMessagePayloadV1 wraps every business-event payload."
+---
+
+The `fineract-avro-schemas` module is the **schema registry** for every business event Fineract
+emits. It defines ~80 Avro records in a fixed directory layout, runs them through a Gradle
+preprocessing step that substitutes a custom `bigdecimal` placeholder with a real
+`decimal` logical type, and then uses the
+[davidmc24 avro-gradle-plugin](https://github.com/davidmc24/gradle-avro-plugin) to generate one
+Java `SpecificRecord` per `.avsc`. The generated sources are compiled into the same JAR and shipped
+as a stand-alone artefact that consumers (Kafka subscribers, audit pipelines, BI ETL) can use
+without pulling in the rest of Fineract.
+
+## What's in the box
+
+```text
+fineract-avro-schemas/src/main/avro/
+├── MessageV1.avsc                ← envelope wrapping a single event
+├── BulkMessageItemV1.avsc        ← one item inside a bulk envelope
+├── BulkMessagePayloadV1.avsc     ← envelope wrapping many events
+├── client/v1/                    (3 schemas)
+├── document/v1/                  (1 schema)
+├── fixeddeposit/v1/              (1 schema)
+├── generic/v1/                   (6 reusable building blocks)
+├── gl/v1/                        (1 schema)
+├── group/v1/                     (2 schemas)
+├── loan/v1/                      (37 schemas)
+├── office/v1/                    (1 schema)
+├── payment/v1/                   (2 schemas)
+├── portfolio/v1/                 (3 schemas)
+├── recurringdeposit/v1/          (1 schema)
+├── savings/v1/                   (12 schemas)
+├── share/v1/                     (7 schemas)
+└── workingcapitalloan/v1/        (1 schema)
+```
+
+77 domain-specific records + 3 envelope records. The per-domain pages walk each `.avsc`:
+
+<CardGroup cols={2}>
+  <Card title="Loan events" icon="hand-holding-dollar" href="/avro/loan-events">
+    37 schemas under `loan/v1/` — the largest cluster.
+  </Card>
+  <Card title="Savings & deposit" icon="piggy-bank" href="/avro/savings-and-deposit-events">
+    `savings/v1/` (12), `fixeddeposit/v1/` (1) and `recurringdeposit/v1/` (1).
+  </Card>
+  <Card title="Client, group, office" icon="users" href="/avro/client-group-office-events">
+    `client/v1/` (3), `group/v1/` (2), `office/v1/` (1).
+  </Card>
+  <Card title="Payment, document, share" icon="receipt" href="/avro/payment-document-share-events">
+    `payment/v1/` (2), `document/v1/` (1), `share/v1/` (7).
+  </Card>
+  <Card title="Working capital loan" icon="briefcase" href="/avro/working-capital-loan-events">
+    `workingcapitalloan/v1/` (1).
+  </Card>
+</CardGroup>
+
+The shared `generic/`, `gl/` and `portfolio/` packages are not their own pages — they are
+referenced from across the model:
+
+- `generic/v1/` — `EnumOptionDataV1`, `StringEnumOptionDataV1`, `CodeValueDataV1`,
+  `CurrencyDataV1`, `CalendarDataV1`, `CommandProcessingResultV1`.
+- `gl/v1/` — `GLAccountDataV1` (used by accounting-side events).
+- `portfolio/v1/` — `ChargeDataV1`, `PortfolioAccountDataV1`, `RateDataV1`.
+
+## The namespace convention
+
+Every record sets `"namespace": "org.apache.fineract.avro.<domain>.v1"`:
+
+```json
+{
+    "name": "LoanAccountDataV1",
+    "namespace": "org.apache.fineract.avro.loan.v1",
+    "type": "record",
+    ...
+}
+```
+
+That gives a generated Java FQN of `org.apache.fineract.avro.loan.v1.LoanAccountDataV1`. The
+trailing `v1` is intentional: when a record needs a breaking change, the next major version will
+land under `v2/` with a new namespace, leaving `v1` consumers untouched. Today every record is at
+`v1`.
+
+## The envelope — `MessageV1`
+
+Every event published by Fineract is wrapped in a single envelope record:
+
+```json
+{
+    "name": "MessageV1",
+    "namespace": "org.apache.fineract.avro",
+    "type": "record",
+    "fields": [
+        { "name": "id",         "doc": "The ID of the message to be sent", "type": "long" },
+        { "name": "source",     "doc": "A unique identifier of the source service", "type": "string" },
+        { "name": "type",       "doc": "The type of event the payload refers to. For example LoanApprovedBusinessEvent", "type": "string" },
+        { "name": "category",   "doc": "The category of event the payload refers to. For example LOAN", "type": "string" },
+        { "name": "createdAt",  "doc": "The UTC time of when the event has been raised; in ISO_LOCAL_DATE_TIME format. For example 2011-12-03T10:15:30", "type": "string" },
+        { "name": "tenantId",   "type": "string" },
+        { "name": "idempotencyKey", "type": "string" },
+        { "name": "dataschema", "doc": "The fully qualified name of the schema of the event payload. For example org.apache.fineract.avro.loan.v1.LoanAccountDataV1", "type": "string" },
+        { "name": "data",       "doc": "The payload data serialized into Avro bytes", "type": "bytes" }
+    ]
+}
+```
+
+The crucial design choice is that **`data` is `bytes`, not a union of every payload type**. The
+envelope is stable across all event types because the payload is sent as opaque Avro-serialised
+bytes; the consumer reads `dataschema` to know how to decode them. That way adding a new event
+type does not require updating the envelope record — important because Avro evolution of a 70-way
+union is painful.
+
+## Bulk envelopes
+
+The bulk variant lets the broker queue many events into one Avro container:
+
+```json
+{
+    "name": "BulkMessagePayloadV1",
+    "namespace": "org.apache.fineract.avro",
+    "type": "record",
+    "fields": [{
+        "name": "datas",
+        "doc": "The individual messages within this bulk message",
+        "type": {
+            "type": "array",
+            "items": "org.apache.fineract.avro.BulkMessageItemV1"
+        }
+    }]
+}
+```
+
+Where each `BulkMessageItemV1` is a flattened sub-envelope (`id`, `type`, `category`,
+`dataschema`, `data`) without the per-event audit fields — those live on the outer message.
+
+The events module's bulk-event support (see [Events overview](/events/overview)) is what produces
+these payloads on the `bulk` channel.
+
+## The custom `bigdecimal` placeholder
+
+Avro 1.11 supports a `decimal` *logical type* but Avro's IDL does not — you have to inline a
+full block of JSON every time you want a decimal field. Fineract works around this by writing
+fields as:
+
+```json
+{
+    "default": null,
+    "name": "transactionAmount",
+    "type": [ "null", "bigdecimal" ]
+}
+```
+
+…where `"bigdecimal"` is *not* a real Avro type. The Gradle task `PreprocessAvroSchemasTask` (in
+`fineract-avro-schemas/build.gradle`) walks every file under `src/main/avro`, reads the contents,
+and **string-replaces** every occurrence of `"bigdecimal"` with the template at
+`src/main/resources/avro-templates/bigdecimal.avsc`:
+
+```json
+{
+    "logicalType": "decimal",
+    "precision": 27,
+    "scale": 8,
+    "type": "bytes"
+}
+```
+
+The preprocessed files land in `$buildDir/generated/avro/src/main/avro` and are then fed to the
+`GenerateAvroJavaTask` from the davidmc24 plugin. The generated Java types use
+`java.math.BigDecimal` for these fields with a custom conversion (configured by an
+`avro-generator-templates/` velocity override that the same Gradle config registers).
+
+```mermaid
+flowchart LR
+    A[src/main/avro/*.avsc<br/>uses 'bigdecimal'] --> B[PreprocessAvroSchemasTask]
+    B --> C[generated/avro<br/>'bigdecimal' replaced with decimal logical type]
+    C --> D[GenerateAvroJavaTask<br/>davidmc24 plugin]
+    D --> E[generated/java/<br/>SpecificRecord subclasses]
+    E --> F[fineract-avro-schemas.jar]
+```
+
+The Gradle wiring lives in `build.gradle`:
+
+```groovy
+tasks.register('preprocessAvroSchemas', PreprocessAvroSchemasTask) {
+    inputDir = file("$projectDir/src/main/avro")
+    bigDecimalTemplate = file("$projectDir/src/main/resources/avro-templates/bigdecimal.avsc")
+    outputDir = file("$buildDir/generated/avro/src/main/avro")
+}
+
+task buildJavaSdk(type: GenerateAvroJavaTask) {
+    source("$buildDir/generated/avro/src/main/avro")
+    outputDir = file("$buildDir/generated/java/src/main/java")
+    templateDirectory = "$projectDir/src/main/resources/avro-generator-templates/"
+}
+
+buildJavaSdk.dependsOn(preprocessAvroSchemas, spotlessJsonApply)
+```
+
+`spotless` is configured to format every `.avsc` as plain JSON — that's what keeps the field-order
+consistent so the generated `SpecificRecord` getter ordering does not drift between PRs.
+
+## Java 8 target
+
+The module compiles to **Java 8** bytecode (`sourceCompatibility = VERSION_1_8`) even though the
+rest of Fineract is on Java 17+. The reason is mechanical: consumers of the schemas — bank ETL
+jobs, BI tools, Kafka Streams pipelines — frequently run on older JVMs, and keeping the SDK at
+Java 8 preserves compatibility:
+
+```groovy
+java {
+    // keep this at Java 8, not 17
+    sourceCompatibility = JavaVersion.VERSION_1_8
+    targetCompatibility = JavaVersion.VERSION_1_8
+}
+```
+
+ErrorProne is also disabled for this module since it operates on generated code.
+
+## How a Fineract event flows out
+
+```mermaid
+sequenceDiagram
+    participant Domain as Loan aggregate
+    participant Bus as BusinessEventNotifierService
+    participant Mapper as Avro mapper
+    participant Out as External event store
+    participant Sub as Subscriber (Kafka/HTTP/JMS)
+
+    Domain->>Bus: notifyPostBusinessEvent(LoanApprovedBusinessEvent)
+    Bus->>Mapper: serialise to LoanAccountDataV1
+    Mapper->>Mapper: write MessageV1 envelope<br/>type=LoanApprovedBusinessEvent<br/>dataschema=org.apache.fineract.avro.loan.v1.LoanAccountDataV1<br/>data=Avro bytes
+    Mapper->>Out: persist row in m_external_event
+    Out->>Sub: poll/push via SendAsynchronousEvents job<br/>(emits MessageV1 bytes)
+```
+
+The Avro `MessageV1.data` field is what consumers see on the wire; the `dataschema` field tells
+them which payload schema to decode against. See
+[Events overview](/events/overview) for the
+publisher side (job, table, retry semantics).
+
+## Generic, reusable building blocks (`generic/v1/`)
+
+Six lightweight records that show up as field types across every domain:
+
+| Schema                          | Fields                                                  | Used by                       |
+|---------------------------------|---------------------------------------------------------|-------------------------------|
+| `EnumOptionDataV1`              | `id`, `code`, `value`                                   | every status / type enum      |
+| `StringEnumOptionDataV1`        | `code`, `value`, `description`                          | string-keyed enums            |
+| `CodeValueDataV1`               | `id`, `name`, `position`, `description`, `isMandatory`, `isActive` | code-value FKs       |
+| `CurrencyDataV1`                | `code`, `name`, `decimalPlaces`, `inMultiplesOf`, `displaySymbol`, `nameCode`, `displayLabel` | every monetary record |
+| `CalendarDataV1`                | 32 fields — full calendar config (recurrence, frequency, …) | group meetings, loan repayment schedules |
+| `CommandProcessingResultV1`     | 13 fields — `commandId`, `officeId`, `clientId`, `loanId`, etc. | every wrapper around a write command |
+
+## Top-level inventory
+
+| File                                                | Record                       | Fields | Notes / Doc                                                                 |
+|-----------------------------------------------------|------------------------------|--------|------------------------------------------------------------------------------|
+| `MessageV1.avsc`                                    | `MessageV1`                  | 10     | The standard outer envelope                                                  |
+| `BulkMessageItemV1.avsc`                            | `BulkMessageItemV1`          | 5      | One entry in a `BulkMessagePayloadV1`                                        |
+| `BulkMessagePayloadV1.avsc`                         | `BulkMessagePayloadV1`       | 1      | `array<BulkMessageItemV1>`                                                   |
+| `generic/v1/EnumOptionDataV1.avsc`                  | `EnumOptionDataV1`           | 3      | reusable enum payload                                                        |
+| `generic/v1/StringEnumOptionDataV1.avsc`            | `StringEnumOptionDataV1`     | 3      | reusable string-keyed enum                                                   |
+| `generic/v1/CodeValueDataV1.avsc`                   | `CodeValueDataV1`            | 6      | code-value reference                                                         |
+| `generic/v1/CurrencyDataV1.avsc`                    | `CurrencyDataV1`             | 7      | currency info                                                                |
+| `generic/v1/CalendarDataV1.avsc`                    | `CalendarDataV1`             | 32     | calendar / recurrence config                                                 |
+| `generic/v1/CommandProcessingResultV1.avsc`         | `CommandProcessingResultV1`  | 13     | command result envelope                                                      |
+| `gl/v1/GLAccountDataV1.avsc`                        | `GLAccountDataV1`            | 12     | accounting GL account                                                        |
+| `portfolio/v1/ChargeDataV1.avsc`                    | `ChargeDataV1`               | 22     | charge / fee / penalty                                                       |
+| `portfolio/v1/PortfolioAccountDataV1.avsc`          | `PortfolioAccountDataV1`     | 13     | generic loan/savings account reference                                       |
+| `portfolio/v1/RateDataV1.avsc`                      | `RateDataV1`                 | 5      | configurable rate row                                                        |
+
+## Building the JAR locally
+
+```bash
+./gradlew :fineract-avro-schemas:build
+```
+
+That runs `spotlessJsonApply`, `preprocessAvroSchemas`, `buildJavaSdk`, `compileJava` and
+packages the resulting JAR. The generated Java sources end up under
+`fineract-avro-schemas/build/generated/java/src/main/java/org/apache/fineract/avro/...` — useful
+to inspect if you're chasing an evolution issue.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Events overview" icon="bolt" href="/events/overview">
+    The Fineract event subsystem that produces these messages.
+  </Card>
+  <Card title="Loan events (Avro)" icon="hand-holding-dollar" href="/avro/loan-events">
+    37 schemas, the largest cluster.
+  </Card>
+  <Card title="Savings & deposit events" icon="piggy-bank" href="/avro/savings-and-deposit-events">
+    Savings, fixed deposit and recurring deposit payloads.
+  </Card>
+  <Card title="Loans subsystem" icon="hand-holding-dollar" href="/loans/overview">
+    The domain that the loan/v1/ schemas serialise.
+  </Card>
+</CardGroup>

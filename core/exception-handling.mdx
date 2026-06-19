@@ -1,0 +1,248 @@
+---
+title: "Exception Handling in fineract-core: Platform Exceptions and Mappers"
+sidebarTitle: "Exceptions"
+description: "The AbstractPlatformException family, GeneralPlatformDomainRuleException, ErrorHandler, ApiGlobalErrorResponse, and every JAX-RS ExceptionMapper that turns a throwable into a structured JSON response."
+---
+
+Fineract's error model centres on one base class — `AbstractPlatformException` — and a set of `@Provider`-annotated JAX-RS `ExceptionMapper`s that translate every thrown exception into a uniform JSON body. The exceptions live in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/exception/`; the mappers live next door in `infrastructure/core/exceptionmapper/`. The bridge for non-JAX-RS contexts (batch sub-requests, scheduler jobs) is `ErrorHandler` in the `exception/` package.
+
+## The exception hierarchy
+
+`AbstractPlatformException` in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/exception/AbstractPlatformException.java` is internationalised and unchecked:
+
+```java
+public abstract class AbstractPlatformException extends RuntimeException {
+
+    private static final Object[] NO_ARGS = new Object[0];
+
+    private final String globalisationMessageCode;
+    private final String defaultUserMessage;
+    private final Object[] defaultUserMessageArgs;
+
+    protected AbstractPlatformException(String globalisationMessageCode, String defaultUserMessage) { ... }
+    protected AbstractPlatformException(String globalisationMessageCode, String defaultUserMessage, Throwable cause) { ... }
+    protected AbstractPlatformException(String globalisationMessageCode, String defaultUserMessage, Object[] defaultUserMessageArgs) { ... }
+
+    public final String getGlobalisationMessageCode() { return this.globalisationMessageCode; }
+    public final String getDefaultUserMessage() { return this.defaultUserMessage; }
+    public final Object[] getDefaultUserMessageArgs() { return this.defaultUserMessageArgs; }
+}
+```
+
+Three fields carry the meaning of every Fineract error:
+
+| Field | Example | Used for |
+| --- | --- | --- |
+| `globalisationMessageCode` | `error.msg.client.identifier.duplicate` | Stable identifier; clients use this for localisation lookup, telemetry, or programmatic handling. |
+| `defaultUserMessage` | `"Client identifier value is already used."` | Fallback English message embedded in the response. |
+| `defaultUserMessageArgs` | `["John Doe", "PASSPORT"]` | Placeholder substitution values when the client localises the code. |
+
+The constructor walks `defaultUserMessageArgs` for the first `Throwable`, promotes it to `cause`, and filters it out of the args array. That lets call sites pass the originating exception inline.
+
+### The four abstract subclasses
+
+| Abstract subclass | Defined in | Maps to HTTP status |
+| --- | --- | --- |
+| `AbstractPlatformDomainRuleException` | `exception/AbstractPlatformDomainRuleException.java` | 403 Forbidden — a valid request that violates a business rule. |
+| `AbstractPlatformResourceNotFoundException` | `exception/AbstractPlatformResourceNotFoundException.java` | 404 Not Found. |
+| `AbstractPlatformServiceUnavailableException` | `exception/AbstractPlatformServiceUnavailableException.java` | 503 Service Unavailable. |
+| `AbstractIdempotentCommandException` | `exception/AbstractIdempotentCommandException.java` | Special-cased — replays cached response (see below). |
+
+### Concrete exceptions in `infrastructure/core/exception/`
+
+| Class | Parent | Purpose |
+| --- | --- | --- |
+| `GeneralPlatformDomainRuleException` | `AbstractPlatformDomainRuleException` | Catch-all when you need a domain-rule violation without defining a new class. |
+| `PlatformApiDataValidationException` | `AbstractPlatformException` | Holds a `List<ApiParameterError>` produced by `DataValidatorBuilder`. |
+| `PlatformDataIntegrityException` | `AbstractPlatformException` | Wraps `DataIntegrityViolationException` (unique-key collisions, FK violations). |
+| `PlatformInternalServerException` | `AbstractPlatformException` | Truly unexpected internal error. |
+| `PlatformServiceUnavailableException` | `AbstractPlatformServiceUnavailableException` | Downstream system unreachable. |
+| `PlatformRequestBodyItemLimitValidationException` | `RuntimeException` | Triggered when an array in the body exceeds `fineract.api.body-item-size-limit.*`. |
+| `ResourceNotFoundException` | `AbstractPlatformResourceNotFoundException` | Generic 404. |
+| `ImageDataURLNotValidException`, `ImageUploadException` | `AbstractPlatformDomainRuleException` | Profile image handling. |
+| `JobIsNotFoundOrNotEnabledException` | `AbstractPlatformException` | Scheduler API. |
+| `InvalidJsonException` | `RuntimeException` | Body could not be parsed. |
+| `UnsupportedParameterException` | `RuntimeException` | Body contains keys not in the allowed set. |
+| `UnrecognizedQueryParamException` | `RuntimeException` | Query string contained unknown keys. |
+| `IdempotentCommandProcessSucceedException` | `AbstractIdempotentCommandException` | Replay of a successful idempotent request. |
+| `IdempotentCommandProcessFailedException` | `AbstractIdempotentCommandException` | Replay of a previously-failed idempotent request. |
+| `IdempotentCommandProcessUnderProcessingException` | `AbstractIdempotentCommandException` | A concurrent retry arrived while the first call is still in flight. |
+| `MultiException` | `Exception` | Aggregates multiple causes (used in batch processing). |
+
+## The mappers — full table
+
+Each mapper is annotated `@Provider @Component @Scope("singleton")` so `JerseyConfig` picks it up by `getBeansWithAnnotation(Provider.class)` (see [API platform & Jersey](/core/api-platform-jersey)). All mappers live in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/exceptionmapper/`.
+
+| Mapper class | Maps exception | HTTP status | Notes |
+| --- | --- | --- | --- |
+| `PlatformDomainRuleExceptionMapper` | `AbstractPlatformDomainRuleException` | 403 FORBIDDEN | Body: `ApiGlobalErrorResponse.domainRuleViolation(...)`. |
+| `PlatformResourceNotFoundExceptionMapper` | `AbstractPlatformResourceNotFoundException` | 404 NOT_FOUND | |
+| `PlatformServiceUnavailableExceptionMapper` | `AbstractPlatformServiceUnavailableException` | 503 SERVICE_UNAVAILABLE | |
+| `PlatformInternalServerExceptionMapper` | `PlatformInternalServerException` | 500 INTERNAL_SERVER_ERROR | |
+| `PlatformDataIntegrityExceptionMapper` | `PlatformDataIntegrityException` | 403 FORBIDDEN | |
+| `PlatformApiDataValidationExceptionMapper` | `PlatformApiDataValidationException` | 400 BAD_REQUEST | Body includes `errors[]` array. |
+| `PlatformRequestBodyItemLimitValidationExceptionMapper` | `PlatformRequestBodyItemLimitValidationException` | 400 BAD_REQUEST | |
+| `InvalidJsonExceptionMapper` | `InvalidJsonException` | 400 BAD_REQUEST | |
+| `InvalidTenantIdentifierExceptionMapper` | `InvalidTenantIdentifierException` | 401 UNAUTHORIZED | Body: `ApiGlobalErrorResponse.invalidTenantIdentifier()`. |
+| `InvalidInstanceTypeMethodExceptionMapper` | `InvalidInstanceTypeMethodException` | 403 FORBIDDEN | Mode (read-only/write/batch) mismatch. |
+| `UnsupportedParameterExceptionMapper` | `UnsupportedParameterException` | 400 BAD_REQUEST | |
+| `UnrecognizedQueryParamExceptionMapper` | `UnrecognizedQueryParamException` | 400 BAD_REQUEST | |
+| `UnsupportedCommandExceptionMapper` | `UnsupportedCommandException` | 400 BAD_REQUEST | Unknown actionName for a resource. |
+| `UnsupporterOperationExceptionMapper` | `UnsupportedOperationException` | 501 NOT_IMPLEMENTED | (Filename intentionally misspelled in source.) |
+| `UnAuthenticatedUserExceptionMapper` | `UnAuthenticatedUserException` | 401 UNAUTHORIZED | Body: `ApiGlobalErrorResponse.unAuthenticated()`. |
+| `NoAuthorizationExceptionMapper` | `NoAuthorizationException` | 403 FORBIDDEN | |
+| `BadCredentialsExceptionMapper` | Spring Security `BadCredentialsException` | 401 UNAUTHORIZED | |
+| `AccessDeniedExceptionMapper` | Spring Security `AccessDeniedException` | 403 FORBIDDEN | |
+| `IdempotentCommandExceptionMapper` | `AbstractIdempotentCommandException` | 200 OK *or* 500 | Replays the cached HTTP body and adds header `X-Idempotent-Cache: true`. |
+| `JpaOptimisticLockExceptionMapper` | `JpaOptimisticLockingFailureException` | 409 CONFLICT | |
+| `JakartaOptimisticLockExceptionMapper` | `jakarta.persistence.OptimisticLockException` | 409 CONFLICT | |
+| `OptimisticLockExceptionMapper` | EclipseLink `OptimisticLockException` | 409 CONFLICT | |
+| `ConcurrencyFailureExceptionMapper` | Spring `ConcurrencyFailureException` | 409 CONFLICT | |
+| `RollbackTransactionNotApprovedExceptionMapper` | `RollbackTransactionNotApprovedException` | 200 OK | Returns the (un-committed) command result so maker-checker can show the preview. |
+| `JsonSyntaxExceptionMapper` | Gson `JsonSyntaxException` | 400 BAD_REQUEST | |
+| `MalformedJsonExceptionMapper` | Gson `MalformedJsonException` | 400 BAD_REQUEST | |
+| `JsonPathExceptionMapper` | `JsonPathException` | 400 BAD_REQUEST | |
+| `JakartaValidationExceptionMapper` | `jakarta.validation.ConstraintViolationException` | 400 BAD_REQUEST | Built by `ValidationFeature` in `JerseyConfig`. |
+| `JobIsNotFoundOrNotEnabledExceptionMapper` | `JobIsNotFoundOrNotEnabledException` | 404 NOT_FOUND | |
+| `DefaultExceptionMapper` | `RuntimeException` (last resort) | 500 INTERNAL_SERVER_ERROR | Body: `ApiGlobalErrorResponse.serverSideError(...)`. |
+| `HttpMessageNotReadableErrorController` (in `exception/`) | Spring `HttpMessageNotReadableException` | 400 BAD_REQUEST | Sits in `exception/` rather than `exceptionmapper/` for legacy reasons. |
+
+Two additional interfaces shape the mapper contract:
+
+- **`ExceptionMapper<T>`** — standard JAX-RS interface from `jakarta.ws.rs.ext`.
+- **`FineractExceptionMapper`** — Fineract's own interface; declares `int errorCode()` so the batch API can produce structured error metadata from a thrown exception even when it never reaches the HTTP layer.
+
+## The canonical mapper
+
+`PlatformDomainRuleExceptionMapper.java` is representative — it's worth reading in full:
+
+```java
+@Provider
+@Component
+@Scope("singleton")
+@Slf4j
+public class PlatformDomainRuleExceptionMapper implements FineractExceptionMapper, ExceptionMapper<AbstractPlatformDomainRuleException> {
+
+    @Override
+    public Response toResponse(final AbstractPlatformDomainRuleException exception) {
+        log.warn("Exception occurred", ErrorHandler.findMostSpecificException(exception));
+        final ApiGlobalErrorResponse notFoundErrorResponse = ApiGlobalErrorResponse.domainRuleViolation(
+                exception.getGlobalisationMessageCode(),
+                exception.getDefaultUserMessage(),
+                exception.getDefaultUserMessageArgs());
+        // request understood but not carried out due to it violating some domain/business logic
+        return Response.status(Status.FORBIDDEN).entity(notFoundErrorResponse).type(MediaType.APPLICATION_JSON).build();
+    }
+
+    @Override
+    public int errorCode() {
+        return 9999;
+    }
+}
+```
+
+The body type is always `ApiGlobalErrorResponse` (in `infrastructure/core/data/`), which has static factories for each shape:
+
+- `ApiGlobalErrorResponse.domainRuleViolation(code, msg, args)`
+- `ApiGlobalErrorResponse.notFound(code, msg, args)`
+- `ApiGlobalErrorResponse.dataValidationError(errors)`
+- `ApiGlobalErrorResponse.serverSideError(code, msg, args)`
+- `ApiGlobalErrorResponse.invalidTenantIdentifier()`
+- `ApiGlobalErrorResponse.unAuthenticated()`
+
+## The `ErrorHandler` — non-HTTP path
+
+For batch sub-calls and the scheduler, exceptions don't pass through Jersey, so no `ExceptionMapper` runs. `infrastructure/core/exception/ErrorHandler.java` is the bridge. It is a `@Component` annotated `@AllArgsConstructor`, holds a Gson built from `GoogleGsonSerializerHelper`, and inspects the Spring `ApplicationContext` for `FineractExceptionMapper` beans matching the exception type:
+
+```java
+@Component
+@Slf4j
+@AllArgsConstructor
+public final class ErrorHandler {
+
+    private static final Gson JSON_HELPER = GoogleGsonSerializerHelper.createGsonBuilder().create();
+
+    private enum PessimisticLockingFailureCode {
+        ROLLBACK("40"),
+        DEADLOCK("60"),
+        HY00("HY", "Lock wait timeout exceeded"),
+        ;
+        // ...
+    }
+
+    @Autowired
+    private final ApplicationContext context;
+    // ... handle(Exception) returns ErrorInfo for batch
+}
+```
+
+Notable behaviours of `ErrorHandler`:
+
+- Looks up the *most specific* `FineractExceptionMapper` bean (it iterates exception class hierarchy until it finds a match, falling back to `DefaultExceptionMapper`).
+- Classifies SQL exceptions by their `SQLState` prefix (`40` for rollback, `60` for Oracle deadlock, `HY` for MySQL "Lock wait timeout") and surfaces them as `PessimisticLockingFailureException`.
+- Unwraps `NestedRuntimeException`, `PersistenceException`, and `NonTransientDataAccessException` to find the originating cause.
+- Used by `BatchCallHandler` (in `infrastructure/core/filters/`) to populate `Header[]` and `ErrorInfo` for each batch sub-result.
+
+## The idempotency special case
+
+`IdempotentCommandExceptionMapper` is unusual: it returns the cached HTTP status of the *original* call rather than a single fixed status. Excerpt:
+
+```java
+public class IdempotentCommandExceptionMapper implements FineractExceptionMapper, ExceptionMapper<AbstractIdempotentCommandException> {
+    // ...
+    int status = (exception instanceof IdempotentCommandProcessSucceedException) ? SC_OK : SC_INTERNAL_SERVER_ERROR;
+    return Response.status(status).entity(exception.getResponse()).header(IDEMPOTENT_CACHE_HEADER, "true")
+            .type(MediaType.APPLICATION_JSON).build();
+}
+```
+
+So a client retrying with the same `Idempotency-Key` gets the same body and the same status as the first call, plus an `X-Idempotent-Cache: true` header to make replays observable.
+
+## Throwing in services
+
+The convention across read/write services:
+
+<Steps>
+<Step title="Wrap collected validation errors">
+After running `DataValidatorBuilder` chains, call `throwExceptionIfValidationWarningsExist(...)` which raises `PlatformApiDataValidationException(errors)`.
+</Step>
+<Step title="Throw domain-specific subclass">
+When a business rule is violated define a subclass extending `AbstractPlatformDomainRuleException` with a meaningful `globalisationMessageCode`. Don't reuse `GeneralPlatformDomainRuleException` for new code paths unless the violation is truly one-off.
+</Step>
+<Step title="Catch DB exceptions explicitly">
+Catch `DataIntegrityViolationException` from JPA, inspect the constraint name, and re-throw a `PlatformDataIntegrityException` with the right code and a friendly message.
+</Step>
+<Step title="Let everything else propagate">
+The `DefaultExceptionMapper` catches anything you forgot and produces a 500 — useful as a safety net but a signal that you should add a more specific mapper.
+</Step>
+</Steps>
+
+## Full error flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Svc as Service
+    participant Jersey
+    participant Mapper as @Provider mapper
+    participant EH as ErrorHandler
+    participant Client
+
+    Svc->>Jersey: throw GeneralPlatformDomainRuleException("error.msg.x", "...", arg1)
+    Jersey->>Mapper: PlatformDomainRuleExceptionMapper.toResponse(ex)
+    Mapper->>Mapper: ApiGlobalErrorResponse.domainRuleViolation(code, msg, args)
+    Mapper-->>Client: HTTP 403 + JSON body
+
+    Note over EH: Batch sub-request path
+    Svc->>EH: ErrorHandler.handle(ex)
+    EH->>EH: scan ApplicationContext for FineractExceptionMapper
+    EH-->>Svc: ErrorInfo{ statusCode, errorCode, message }
+```
+
+## Cross-references
+
+- [Serialization and JSON](/core/serialization-and-json) — `ApiGlobalErrorResponse` is serialised with `ExcludeNothingWithPrettyPrintingOffJsonSerializerGoogleGson`.
+- [API platform & Jersey](/core/api-platform-jersey) — `JerseyConfig` registers every `@Provider` mapper automatically.
+- [Command pattern overview](/command/overview) — `RollbackTransactionNotApprovedExceptionMapper` is how maker-checker previews work.
+- [Multi-tenancy](/core/multi-tenancy) — `InvalidTenantIdentifierException` flow.
+- [Security overview](/security/overview) — Spring Security exceptions captured by `BadCredentials*` and `AccessDenied*` mappers.

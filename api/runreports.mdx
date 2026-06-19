@@ -1,0 +1,120 @@
+---
+title: "Run Reports — execute reports with dynamic parameters"
+sidebarTitle: "Run Reports"
+description: "Execute a registered SQL, Pentaho or Jasper report by name with R_ parameters and choose CSV, Excel, PDF or HTML output."
+---
+
+`/v1/runreports/{reportName}` is the **execution endpoint** for everything registered through [/v1/reports](/api/reports). It is the same endpoint the Fineract Community App, Mifos Mobile, and the [Report Mailing Job scheduler](/api/report-mailing-jobs) call internally. The path segment is the **case-sensitive report name** (e.g. `Client Listing`, `Expected Payments By Date`). All report parameters are passed as query parameters with the conventional `R_` prefix (`R_officeId`, `R_fromDate`, `R_toDate`, `R_currencyId`, …). The platform resolves the report's type via [`ReportingProcessServiceProvider`](#source) and dispatches to the matching engine — SQL/Table reports return JSON or CSV, Pentaho reports return PDF/XLS, JasperReports may return any supported media type.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant API as /v1/runreports
+    participant Provider as ReportingProcessServiceProvider
+    participant Engine as ReportingProcessService
+    App->>API: GET /v1/runreports/Client Listing?R_officeId=1
+    API->>API: checkUserPermissionForReport
+    API->>Provider: findReportingProcessService("Table")
+    Provider-->>API: SqlReportingProcessService
+    API->>Engine: processRequest(reportName, queryParams)
+    Engine-->>API: Response (JSON/CSV/XLS/PDF)
+    API-->>App: 200 OK
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/dataqueries/api/RunreportsApiResource.java` | `fineract-provider` |
+| `ReportingProcessServiceProvider` | resolves `reportType` → engine |
+| `RunreportsApiResourceSwagger` | response shape |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/runreports/{reportName}` | Run a predefined report (`runReport`) | `READ_<reportName>` (per-report) | Accepts `R_*` params + `output-type`, `exportCSV`. Default `parameterType=false`. |
+| GET | `/v1/runreports/availableExports/{reportName}` | Return available export types (`retrieveAllAvailableExports`) | open | Lists export formats supported by the report's engine. |
+
+### Path parameters
+
+| Name | Example | Description |
+|------|---------|-------------|
+| `reportName` | `Client Listing` | Case-sensitive registered name. URL-encode spaces. |
+
+### Common query parameters
+
+| Name | Default | Description |
+|------|---------|-------------|
+| `parameterType` | `false` | If `true`, return the **possible parameter values** instead of running the report — used by UIs to populate dropdowns. No per-report permission required for this case. |
+| `output-type` | `HTML` | `HTML` / `XLS` / `CSV` / `PDF`. Pentaho/Jasper only. |
+| `exportCSV` | `false` | Convenience flag for SQL reports — equivalent to `output-type=CSV`. |
+| `R_officeId` | — | Office filter; conventional parameter name. |
+| `R_loanOfficerId` | — | Loan officer filter. |
+| `R_fromDate` | — | `yyyy-MM-dd` from-date. |
+| `R_toDate` | — | `yyyy-MM-dd` to-date. |
+| `R_currencyId` | — | E.g. `USD`. |
+| `R_accountNo` | — | Account number filter. |
+
+Any additional `R_*` parameters defined by the report SQL are also accepted and substituted into the query.
+
+### GET /v1/runreports/Client Listing — JSON response (SQL/Table report)
+
+```json
+{
+  "columnHeaders": [
+    { "columnName": "Client Id", "columnType": "BIGINT", "columnDisplayType": "INTEGER" },
+    { "columnName": "Client Name", "columnType": "VARCHAR" },
+    { "columnName": "Status", "columnType": "VARCHAR" }
+  ],
+  "data": [
+    { "row": ["1", "Jane Doe", "Active"] },
+    { "row": ["2", "John Smith", "Active"] }
+  ]
+}
+```
+
+### GET /v1/runreports/Client Listing?parameterType=true
+
+Returns the parameter dropdown values instead of a result set — permission-free:
+
+```json
+{
+  "columnHeaders": [
+    { "columnName": "officeId" }, { "columnName": "officeName" }
+  ],
+  "data": [
+    { "row": ["1", "Head Office"] },
+    { "row": ["2", "Branch A"] }
+  ]
+}
+```
+
+### GET /v1/runreports/Client Listing?output-type=CSV
+
+Returns `text/csv` with the rows.
+
+### GET /v1/runreports/availableExports/{reportName}
+
+```json
+[ "HTML", "XLS", "CSV", "PDF" ]
+```
+
+## Permissions
+
+`checkUserPermissionForReport` requires the calling user to hold the per-report permission unless `parameterType=true`. Per-report permissions are stored as `READ_<reportName>` (e.g. `READ_Client Listing`) and granted via the [User Administration](/useradmin) APIs.
+
+## Errors
+
+- **400** — missing required `R_*` parameter; invalid `reportName`.
+- **401** — caller lacks the per-report permission and `parameterType` is not `true`.
+- **500** — reporting engine for the report's type is not deployed (`err.msg.report.service.implementation.missing`).
+
+## Related
+
+- [Reports](/api/reports) — register and manage report metadata.
+- [Report Mailing Jobs](/api/report-mailing-jobs) — schedule reports for email distribution.
+- [Mix Reports](/api/mix-report) — XBRL/Mix Market reporting variant.
+- [Reports subsystem](/reports/overview)

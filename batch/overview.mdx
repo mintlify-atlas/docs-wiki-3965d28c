@@ -1,0 +1,240 @@
+---
+title: "Batch API — Overview"
+description: "Apache Fineract Batch API: compose many HTTP calls into a single request, with optional transactional enclosing, parent/child reference dependencies, and JSON-Path substitution."
+---
+
+The Batch API is one of Fineract's distinctive features: a single `POST /v1/batches` that takes an array of logical HTTP requests, dispatches them in dependency order, substitutes values from earlier responses into later requests, and returns the consolidated array of responses — optionally inside a single database transaction so the whole batch rolls back on any failure.
+
+It exists for two main reasons:
+
+<CardGroup cols={2}>
+  <Card title="Throughput" icon="bolt">
+    A mobile app that needs to create a client, open a loan, approve it, disburse it, and record the first repayment can do all five in *one* HTTPS round-trip instead of five.
+  </Card>
+  <Card title="Atomicity" icon="lock">
+    With `enclosingTransaction=true`, the five operations either all succeed (commit) or all fail (rollback). The Batch API turns a series of independent REST calls into a single ACID unit.
+  </Card>
+</CardGroup>
+
+## Two implementation modules
+
+Code is split between `fineract-core` (the framework: resource, service, dependency resolver, domain objects, `CommandStrategy` interface) and `fineract-provider/batch/command/internal/` (the concrete strategies — one per supported batch operation).
+
+```
+fineract-core/.../batch/
+  api/BatchApiResource.java                ── /v1/batches POST endpoint
+  domain/BatchRequest.java                 ── { requestId, relativeUrl, method, headers, reference, body }
+  domain/BatchResponse.java                ── { requestId, statusCode, headers, body }
+  domain/Header.java                       ── { name, value }
+  command/CommandStrategy.java             ── interface execute(BatchRequest, UriInfo) : BatchResponse
+  command/CommandContext.java              ── { resource, method } regex matcher
+  command/CommandStrategyProvider.java     ── registry of regex → bean name
+  command/CommandStrategyUtils.java        ── path helpers
+  command/CommandHandlerRegistry.java      ── lookups
+  command/internal/UnknownCommandStrategy.java ── fallback (501)
+  service/BatchApiService.java             ── public interface
+  service/BatchApiServiceImpl.java         ── dependency tree, JSON-path resolution, transaction
+  service/ResolutionHelper.java            ── builds parent→child request tree, substitutes $.path
+  serialization/BatchRequestJsonHelper.java
+  exception/BatchReferenceInvalidException.java
+  exception/ErrorInfo.java
+
+fineract-provider/.../batch/command/internal/
+  CreateClientCommandStrategy.java
+  UpdateClientCommandStrategy.java
+  ActivateClientCommandStrategy.java
+  ApplyLoanCommandStrategy.java
+  ApproveLoanCommandStrategy.java
+  DisburseLoanCommandStrategy.java
+  ... ~ 50 strategies, listed in batch/handlers
+```
+
+## End-to-end view
+
+```mermaid
+flowchart TB
+  C[Client]
+  C -->|POST /v1/batches?enclosingTransaction=true<br/>JSON array of BatchRequest| API[BatchApiResource]
+  API -->|read-only mode check| RO{ReadOnly?}
+  RO -->|yes & any non-GET| EX1[InvalidInstanceTypeMethodException]
+  RO -->|no| SVC[BatchApiServiceImpl]
+
+  SVC --> RH[ResolutionHelper.buildNodesTree]
+  RH --> Tree[Root list of BatchRequestNode<br/>parent → children by reference]
+  Tree --> EX[BatchApiServiceImpl.handleRequestNodes]
+  EX -->|for each root| CALL[callRequestRecursive]
+
+  CALL --> CS[CommandStrategyProvider.getCommandStrategy<br/>regex match on relativeUrl + method]
+  CS --> STRAT["CommandStrategy.execute(BatchRequest, UriInfo)"]
+  STRAT --> RES[BatchResponse]
+  RES --> SUCC{status == 200?}
+  SUCC -->|yes| CHILD[ResolutionHelper.resolveRequest<br/>substitute $. paths from parent response]
+  SUCC -->|no| FAIL[mark children 409 'Parent erroneous']
+  CHILD --> CALL
+
+  EX --> SORT[sort by requestId]
+  SORT --> OUT[List of BatchResponse]
+  OUT -->|enclosing transaction wraps all| C
+```
+
+## What a BatchRequest looks like
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/batch/domain/BatchRequest.java
+@NoArgsConstructor @Data @Accessors(chain = true)
+public class BatchRequest {
+    private Long requestId;            // client-assigned, used to wire dependencies
+    private String relativeUrl;        // e.g. "clients" or "loans/$.loanId?command=approve"
+    private String method;             // "GET" | "POST" | "PUT" | "DELETE"
+    private Set<Header> headers;       // optional
+    private Long reference;            // requestId of the parent this depends on
+    private String body;               // request body as a JSON string
+}
+```
+
+And the response:
+
+```java
+@NoArgsConstructor @Data @Accessors(chain = true)
+public class BatchResponse {
+    private Long requestId;
+    private Integer statusCode;
+    private Set<Header> headers;
+    private String body;
+}
+```
+
+The full mechanics — how `relativeUrl` is matched to a strategy, how `$.path` substitutions work, how dependency cycles fail fast — are covered in [Batch API & commands](/batch/batch-api-and-commands).
+
+## Atomic vs non-atomic
+
+The query param `enclosingTransaction` (default `false`) flips between two execution modes:
+
+<Tabs>
+  <Tab title="enclosingTransaction=false (default)">
+    Each *root* request runs in its own Spring-managed transaction. Children inherit their parent's request context but each strategy decides its own transactional boundary (typically through the command bus and `@Transactional` on the underlying service).
+
+    A failure in request 3 does **not** roll back request 1 or 2. The response array contains a mix of 2xx and error status codes.
+  </Tab>
+  <Tab title="enclosingTransaction=true">
+    The entire batch is wrapped in a single `TransactionTemplate.execute(...)` at `ISOLATION_REPEATABLE_READ`. Any non-200 response triggers `BatchRequestContextHolder.getTransaction().setRollbackOnly()` and throws a `BatchExecutionException`. The whole batch returns a single error response describing the first failure:
+
+    > "Transaction is being rolled back. First erroneous request: …"
+
+    Optimistic concurrency conflicts (`TransactionSystemException`) trigger a Resilience4j retry: the entire batch is replayed. The retry config comes from `RetryConfigurationAssembler.getRetryConfigurationForBatchApiWithEnclosingTransaction()`.
+  </Tab>
+</Tabs>
+
+The choice happens in the resource:
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/batch/api/BatchApiResource.java
+return enclosingTransaction
+    ? service.handleBatchRequestsWithEnclosingTransaction(requestList, uriInfo)
+    : service.handleBatchRequestsWithoutEnclosingTransaction(requestList, uriInfo);
+```
+
+And the read-only-instance guard refuses any non-GET batch when the node is running in read-only mode:
+
+```java
+private void validateRequestMethodsAllowedOnInstanceType(final List<BatchRequest> requestList) {
+    if (fineractProperties.getMode().isReadOnlyMode()) {
+        final Optional<BatchRequest> nonGetRequest = requestList.stream()
+                .filter(batchRequest -> !HttpMethod.GET.equals(batchRequest.getMethod())).findFirst();
+        if (nonGetRequest.isPresent()) {
+            throw new InvalidInstanceTypeMethodException(nonGetRequest.get().getMethod());
+        }
+    }
+}
+```
+
+## A minimal example
+
+Create a client, then immediately apply for a loan referencing that client:
+
+```bash
+curl -u mifos:password \
+  -H "Fineract-Platform-TenantId: default" \
+  -H "Content-Type: application/json" \
+  -X POST "https://fineract.example.org/fineract-provider/api/v1/batches?enclosingTransaction=true" \
+  -d '[
+    {
+      "requestId": 1,
+      "relativeUrl": "clients",
+      "method": "POST",
+      "headers": [{"name":"Content-Type","value":"application/json"}],
+      "body": "{\"officeId\":1,\"firstname\":\"Ada\",\"lastname\":\"Lovelace\",\"active\":true,\"locale\":\"en\",\"dateFormat\":\"yyyy-MM-dd\",\"activationDate\":\"2024-01-15\"}"
+    },
+    {
+      "requestId": 2,
+      "relativeUrl": "loans",
+      "method": "POST",
+      "reference": 1,
+      "headers": [{"name":"Content-Type","value":"application/json"}],
+      "body": "{\"clientId\":$.clientId,\"productId\":1, ...}"
+    }
+  ]'
+```
+
+The `$.clientId` placeholder in request 2's `body` is resolved against the JSON body of request 1's response before request 2 is dispatched. The substitution mechanism is JSON-Path (`com.jayway.jsonpath`). Details in [Batch API & commands](/batch/batch-api-and-commands).
+
+Response (both successful):
+
+```json
+[
+  {
+    "requestId": 1,
+    "statusCode": 200,
+    "headers": [{"name":"Content-Type","value":"application/json"}],
+    "body": "{\"officeId\":1,\"clientId\":42,\"resourceId\":42}"
+  },
+  {
+    "requestId": 2,
+    "statusCode": 200,
+    "headers": [{"name":"Content-Type","value":"application/json"}],
+    "body": "{\"loanId\":17,\"resourceId\":17}"
+  }
+]
+```
+
+The response array is sorted by `requestId` regardless of execution order (`responseList.sort(Comparator.comparing(BatchResponse::getRequestId))`).
+
+## Execution semantics
+
+<Steps>
+  <Step title="Build the dependency tree">
+    `ResolutionHelper.buildNodesTree(requestList)` walks the list. Requests with `reference == null` become root nodes; everything else is attached under its parent. An unknown `reference` throws `BatchReferenceInvalidException` immediately — no requests are executed.
+  </Step>
+  <Step title="Run roots, then descendants">
+    `handleRequestNodes` iterates the root list and calls `callRequestRecursive` for each. A child only runs if its parent's `statusCode == 200`. Otherwise children get an auto-synthesised 409 response: `"Parent request with id N was erroneous!"`.
+  </Step>
+  <Step title="Resolve dependencies">
+    Just before a child executes, `ResolutionHelper.resolveRequest(child, parentResponse)` walks the child's `body` (JSON) and `relativeUrl` looking for `$.someField` tokens and replaces them via `JsonPath.parse(parent.body).read(token)`. Deeply nested JSON paths are supported.
+  </Step>
+  <Step title="Dispatch via CommandStrategy">
+    `CommandStrategyProvider.getCommandStrategy(CommandContext.resource(url).method(method).build())` returns the right strategy bean. Each strategy is a thin wrapper that calls into the equivalent regular REST resource (e.g. `ClientsApiResource.create(body)`). The result is wrapped in a `BatchResponse`.
+  </Step>
+  <Step title="Filters & preprocessors">
+    Before the strategy runs, the request flows through registered `BatchRequestPreprocessor`s (transform the request) and then a `BatchCallHandler` chain of `BatchFilter`s (intercept around the call). These hooks live in `infrastructure/core/filters/` and let extensions inject auth headers, mutate URLs, or short-circuit calls.
+  </Step>
+  <Step title="Sort responses">
+    Final `responseList.sort(Comparator.comparing(BatchResponse::getRequestId))` so the caller's array order is preserved on the way back.
+  </Step>
+</Steps>
+
+## Failure handling matrix
+
+| Scenario | Non-atomic mode | Atomic mode (`enclosingTransaction=true`) |
+| --- | --- | --- |
+| Request 1 succeeds, request 2 fails | 1 → 200, 2 → 4xx/5xx, sibling roots continue | Single response: 4xx/5xx with body describing the first failure; all DB writes rolled back |
+| Bad `reference` (no such requestId) | Whole batch aborts before any execution | Same — same code path |
+| Child fails | Child returns error, its descendants get 409 "Parent erroneous" | Same, plus enclosing transaction rolls back |
+| `TransactionSystemException` (optimistic locking) | Bubbles up as the per-root response error | Triggers Resilience4j retry of the entire batch |
+| Read-only instance + any non-GET | `InvalidInstanceTypeMethodException` (400) | Same |
+
+## Where to next
+
+- [Batch API & commands](/batch/batch-api-and-commands) — `BatchRequest` field semantics, JSON-Path syntax, dependency tree construction, transaction details
+- [Batch handlers](/batch/handlers) — the full catalogue of `CommandStrategy` implementations
+- [Batch API reference (REST)](/api/batch) — endpoint + payload examples
+- [Command bus overview](/command/overview) — the command-source pipeline that strategies ultimately invoke

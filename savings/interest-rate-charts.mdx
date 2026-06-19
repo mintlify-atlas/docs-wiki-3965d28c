@@ -1,0 +1,336 @@
+---
+title: "Interest rate charts"
+description: "InterestRateChart with period/amount slabs and per-attribute incentives — how Fineract picks the effective annual rate for a fixed or recurring deposit."
+---
+
+A fixed or recurring deposit's headline rate is rarely a single number. It typically depends on the
+**term** ("12 months: 6.5%"), the **principal amount** ("over 1M: 7.0%"), and a stack of **client
+attribute incentives** ("women: +0.25%", "senior citizens: +0.5%"). Fineract models this with the
+`InterestRateChart` aggregate, which lives in `fineract-savings` under
+`org.apache.fineract.portfolio.interestratechart`.
+
+## Aggregate map
+
+```mermaid
+classDiagram
+    class InterestRateChart {
+      +InterestRateChartFields chartFields (embedded)
+      +Set~InterestRateChartSlab~ chartSlabs
+    }
+    class InterestRateChartFields {
+      +String name
+      +String description
+      +LocalDate fromDate
+      +LocalDate endDate
+      +boolean isPrimaryGroupingByAmount
+    }
+    class InterestRateChartSlab {
+      +InterestRateChartSlabFields slabFields (embedded)
+      +Set~InterestIncentives~ interestIncentives
+    }
+    class InterestRateChartSlabFields {
+      +String description
+      +Integer periodType
+      +Integer fromPeriod
+      +Integer toPeriod
+      +BigDecimal amountRangeFrom
+      +BigDecimal amountRangeTo
+      +BigDecimal annualInterestRate
+      +String currencyCode
+    }
+    class InterestIncentives {
+      +InterestIncentivesFields fields (embedded)
+    }
+    class InterestIncentivesFields {
+      +Integer entityType
+      +Integer attributeName
+      +Integer conditionType
+      +String  attributeValue
+      +Integer incentiveType
+      +BigDecimal amount
+    }
+
+    InterestRateChart "1" --> "1" InterestRateChartFields
+    InterestRateChart "1" --> "*" InterestRateChartSlab
+    InterestRateChartSlab "1" --> "1" InterestRateChartSlabFields
+    InterestRateChartSlab "1" --> "*" InterestIncentives
+    InterestIncentives "1" --> "1" InterestIncentivesFields
+```
+
+## `InterestRateChart`
+
+```java
+// fineract-savings/.../portfolio/interestratechart/domain/InterestRateChart.java
+@Entity
+@Table(name = "m_interest_rate_chart")
+public class InterestRateChart extends AbstractPersistableCustom<Long> {
+
+    @Embedded
+    private InterestRateChartFields chartFields;
+
+    @OneToMany(mappedBy = "interestRateChart",
+               cascade = CascadeType.ALL, orphanRemoval = true, fetch = FetchType.EAGER)
+    private Set<InterestRateChartSlab> chartSlabs = new HashSet<>();
+}
+```
+
+A chart is the **header** — a name, description, validity window (`fromDate`, `endDate`) and a flag
+telling the engine which axis is the primary grouping for slabs:
+
+```java
+@Column(name = "name",                          nullable = false) private String     name;
+@Column(name = "description")                                       private String     description;
+@Column(name = "from_date",                     nullable = false) private LocalDate  fromDate;
+@Column(name = "end_date")                                          private LocalDate  endDate;
+@Column(name = "is_primary_grouping_by_amount", nullable = false) private boolean    isPrimaryGroupingByAmount;
+```
+
+`isPrimaryGroupingByAmount` is a small but important switch:
+
+- `false` (period-primary) — slabs are bucketed by **term first** (e.g. 0-6 m, 6-12 m, 12-24 m), with
+  an optional amount tier inside each term bucket.
+- `true` (amount-primary) — slabs are bucketed by **principal first** (e.g. 0-100k, 100k-1M, 1M+),
+  with optional period tiers inside each amount bucket.
+
+Validation distinguishes the two modes when checking for overlap and gaps — see
+`InterestRateChart.validateChartSlabs(...)`.
+
+## `InterestRateChartSlab`
+
+```java
+// fineract-savings/.../portfolio/interestratechart/domain/InterestRateChartSlab.java
+@Entity
+@Table(name = "m_interest_rate_slab")
+public class InterestRateChartSlab extends AbstractPersistableCustom<Long> {
+
+    @Embedded private InterestRateChartSlabFields slabFields;
+
+    @ManyToOne @JoinColumn(name = "interest_rate_chart_id", nullable = false)
+    private InterestRateChart interestRateChart;
+
+    @OneToMany(mappedBy = "interestRateChartSlab", cascade = CascadeType.ALL,
+               orphanRemoval = true, fetch = FetchType.EAGER)
+    private Set<InterestIncentives> interestIncentives = new HashSet<>();
+}
+```
+
+A slab is the row that carries a rate; it lives in `m_interest_rate_slab` and embeds:
+
+```java
+@Column(name = "period_type_enum")   private Integer    periodType;
+@Column(name = "from_period")        private Integer    fromPeriod;
+@Column(name = "to_period")          private Integer    toPeriod;
+@Column(name = "amount_range_from")  private BigDecimal amountRangeFrom;
+@Column(name = "amount_range_to")    private BigDecimal amountRangeTo;
+@Column(name = "annual_interest_rate", nullable = false) private BigDecimal annualInterestRate;
+@Column(name = "currency_code",        nullable = false) private String     currencyCode;
+```
+
+`periodType` is a `SavingsPeriodFrequencyType` (days/weeks/months/years) and applies uniformly to
+every slab in the chart — the chart-level validator enforces that all slabs use the **same** period
+type.
+
+### Chart validation
+
+The header runs a strict consistency check before persisting any change:
+
+```java
+public void validateChartSlabs(DataValidatorBuilder baseDataValidator) {
+    Collection<InterestRateChartSlab> chartSlabs = this.setOfChartSlabs();
+    Integer tmpPeriodType = null;
+    List<InterestRateChartSlab> chartSlabsList = new ArrayList<>(chartSlabs);
+    boolean isPrimaryGroupingByAmount = this.chartFields.isPrimaryGroupingByAmount();
+    chartSlabsList.sort(new InterestRateChartSlabComparator<>(isPrimaryGroupingByAmount));
+    boolean isPeriodChart = !isPrimaryGroupingByAmount;
+    boolean isAmountChart =  isPrimaryGroupingByAmount;
+
+    for (int i = 0; i < chartSlabsList.size(); i++) {
+        InterestRateChartSlab iSlabs = chartSlabsList.get(i);
+        // 1. is slab valid in the chosen primary mode?
+        // 2. does each slab share a period type?
+        // 3. checks for overlap and gaps between adjacent slabs
+        // 4. proper start/end semantics per primary mode
+    }
+}
+```
+
+If a slab overlaps another, the validator raises `chart.slabs.overlap`; if there is a gap, it raises
+`chart.slabs.gap`; if the start/end of a period or amount tier is wrong, it raises one of
+`chart.slabs.period.range.*` or `chart.slabs.amount.range.*`. The resource for these errors is
+`savings.interestRateChart`.
+
+## `InterestIncentives`
+
+Each slab can stack any number of incentives that adjust the slab's rate based on **client
+attributes** at chart-application time:
+
+```java
+// fineract-savings/.../portfolio/interestratechart/domain/InterestIncentives.java
+@Entity
+@Table(name = "m_interest_incentives")
+public class InterestIncentives extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne @JoinColumn(name = "interest_rate_slab_id", nullable = false)
+    private InterestRateChartSlab interestRateChartSlab;
+
+    @Embedded
+    private InterestIncentivesFields interestIncentivesFields;
+}
+```
+
+The embeddable carries:
+
+- `entityType` — `InterestIncentiveEntityType` (currently `CLIENT`).
+- `attributeName` — `InterestIncentiveAttributeName`:
+  ```java
+  GENDER(2, "InterestIncentiveAttributeName.gender"),
+  AGE(3,    "InterestIncentiveAttributeName.age"),
+  CLIENT_TYPE(4,           "InterestIncentiveAttributeName.clientType"),
+  CLIENT_CLASSIFICATION(5, "InterestIncentiveAttributeName.clientClassification");
+  ```
+- `conditionType` — a `ConditionType` (e.g. `EQUAL`, `NOT_EQUAL`, `GREATER_THAN`, …).
+- `attributeValue` — either a numeric value (age) or a code value id (gender, classification).
+- `incentiveType` — `InterestIncentiveType`:
+  ```java
+  FIXED(2,     "InterestIncentiveType.fixed"),
+  INCENTIVE(3, "InterestIncentiveType.incentive");
+  ```
+  `FIXED` replaces the rate; `INCENTIVE` adds to it.
+- `amount` — the rate delta or replacement.
+
+### Incentive evaluation
+
+`AttributeIncentiveCalculationFactory` returns the right `AttributeIncentiveCalculation` for the
+attribute name. The current implementations live under
+`fineract-savings/.../portfolio/interestratechart/incentive/`:
+
+- `ClientAttributeIncentiveCalculation` — looks up the attribute value on the client and runs a
+  `ConditionType` comparison:
+
+  ```java
+  public boolean applyIncentive(ConditionType conditionType, Long attributeValue, Long actualValue) {
+      // EQUAL / NOT_EQUAL / GREATER_THAN / LESS_THAN ...
+  }
+  ```
+
+`IncentiveDTO` carries the client snapshot (`age`, `gender code value`, `client type code value`,
+`client classification code value`) into the calculation, so the chart engine does not need to query
+the client at every evaluation.
+
+## Picking the effective rate
+
+For a fixed deposit, the rate flows through
+`FixedDepositAccount.getEffectiveInterestRateAsFraction(...)`:
+
+```java
+BigDecimal applicableInterestRate = this.nominalAnnualInterestRate;
+if (this.chart != null) {
+    // depositCloseDate is the deposit's maturity (or, on premature close,
+    // the close date / period-end depending on PreClosurePenalInterestOnType)
+    // 1) chart.getApplicableInterestRate(depositCloseDate, depositAmount, ...)
+    //    → finds the slab whose [fromPeriod, toPeriod] (or amount range) covers
+    //      depositCloseDate / depositAmount, returns its annualInterestRate.
+    // 2) walk slab.interestIncentives and apply each one whose condition matches
+    //    the client snapshot (replace for FIXED, add for INCENTIVE).
+    // 3) subtract preClosurePenalInterest if isPreMatureClosure.
+}
+return applicableInterestRate; // caller divides by 100
+```
+
+The relevant lookup sits on `InterestRateChart` (`getApplicableInterestRate(...)`) and uses the
+`isPrimaryGroupingByAmount` flag to pick the matching slab.
+
+```mermaid
+sequenceDiagram
+    participant FDA as FixedDepositAccount
+    participant CHART as DepositAccountInterestRateChart
+    participant SLAB as Slab matching (period, amount)
+    participant INC as InterestIncentives
+    FDA->>CHART: getApplicableInterestRate(depositCloseDate, amount, client)
+    CHART->>SLAB: pick slab where fromPeriod ≤ period ≤ toPeriod (and amount range)
+    SLAB-->>CHART: annualInterestRate
+    CHART->>INC: for each incentive { evaluate against client attrs }
+    INC-->>CHART: rate delta (or replacement)
+    CHART-->>FDA: effective annual rate
+    Note over FDA: subtract preClosurePenalInterest if pre-mature
+```
+
+## Pinning a chart to a deposit account
+
+When a fixed or recurring deposit is approved, the assembler copies the product's chart into a
+**snapshot** so future product edits do not move the goal posts:
+
+- `DepositAccountInterestRateChart` (in `fineract-savings/.../portfolio/savings/api/`) — the
+  account-side header. Wires the chart to the `SavingsAccount` instead of the product.
+- `DepositAccountInterestRateChartSlabs` — the per-account slab snapshots.
+- `DepositAccountInterestIncentive` / `DepositAccountInterestIncentives` — the per-account
+  incentive snapshots.
+
+These mirror `InterestRateChart` / `InterestRateChartSlab` / `InterestIncentives` 1:1, but their
+foreign key is the account, not the product.
+
+`InterestRateChartAssembler` (in
+`fineract-savings/.../portfolio/interestratechart/service/InterestRateChartAssembler.java`) is the
+factory used by both write services and the deposit assemblers.
+
+## Validity windows
+
+A chart has a `fromDate` and optional `endDate`. The same product can list multiple charts
+(seasonal): the deposit assembler picks the one valid for the application date and snapshots it.
+After `endDate`, the chart is no longer applicable to **new** applications — existing accounts that
+already snapshot it continue using their copy.
+
+## REST surface
+
+### `InterestRateChartsApiResource` (`/v1/interestratecharts`)
+
+```java
+@Path("/v1/interestratecharts")
+public class InterestRateChartsApiResource {
+    @GET    @Path("template")            // form bootstrap (period types)
+    @GET    /                            // list charts
+    @GET    @Path("{chartId}")           // retrieve one chart with its slabs and incentives
+    @POST   /                            // create chart
+    @PUT    @Path("{chartId}")           // update chart
+    @DELETE @Path("{chartId}")           // delete chart
+}
+```
+
+The retrieve/list responses return `InterestRateChartData` with embedded slab data. The create/update
+endpoints use modern request DTOs — `InterestRateChartCreateRequest`,
+`InterestRateChartUpdateRequest` — and the corresponding `*Response` types.
+
+### `InterestRateChartSlabsApiResource` (`/v1/interestratecharts/{chartId}/chartslabs`)
+
+```java
+@Path("/v1/interestratecharts/{chartId}/chartslabs")
+public class InterestRateChartSlabsApiResource {
+    @GET    @Path("template")             // form bootstrap (incentive options, period types)
+    @GET    /                             // list slabs for the chart
+    @GET    @Path("{chartSlabId}")        // retrieve one slab (with incentives)
+    @POST   /                             // create a slab (optionally with embedded incentives)
+    @PUT    @Path("{chartSlabId}")        // update a slab
+    @DELETE @Path("{chartSlabId}")        // delete a slab
+}
+```
+
+There is currently **no dedicated REST resource for incentives** — incentives are nested inside the
+slab create/update payload (`InterestRateChartSlabsCreateRequest.chartSlabIncentives`).
+
+## Where charts get applied
+
+| Place                                                    | Notes                                                                                           |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `FixedDepositAccount.getEffectiveInterestRateAsFraction` | Looks up the slab for the maturity (or close) date, walks incentives, subtracts penalty.        |
+| `RecurringDepositAccount` (inherits FD effective-rate)   | Same logic, applied to the projected installment schedule's maturity.                           |
+| `DepositAccountPreMatureCalculationPlatformService`      | Re-runs the calculation in "pre-mature" mode for the `calculate-fd-interest` endpoint.          |
+| Product list / template endpoints                        | The product retrieve endpoint embeds its chart so the UI can render the rate matrix.            |
+
+## See also
+
+- [Fixed deposit](/savings/fixed-deposit) and [Recurring deposit](/savings/recurring-deposit) — the
+  account types that consume the effective rate.
+- [Savings products](/savings/savings-products) — how charts are attached to FD/RD products.
+- [Savings REST API](/savings/savings-api) — the full method matrix for the chart resources.
+- [Clients](/portfolio/client) — the source of incentive attributes (age, gender, client type,
+  client classification).

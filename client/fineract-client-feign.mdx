@@ -1,0 +1,511 @@
+---
+title: "fineract-client-feign (OpenFeign SDK)"
+sidebarTitle: "fineract-client-feign"
+description: "OpenFeign variant of the Fineract Java SDK: Jackson encoder/decoder, Apache HC5 or OkHttp transport, FineractErrorDecoder for Fineract's error envelope, FineractFeignClient builder, and differences from the Retrofit fineract-client."
+---
+
+`fineract-client-feign` is the **OpenFeign-based** Java SDK for the Fineract REST API. It targets the same OpenAPI specification as the [Retrofit `fineract-client`](/client/fineract-client) but uses [OpenFeign](https://github.com/OpenFeign/feign) instead — with Jackson rather than Gson, a choice of Apache HC5 / OkHttp transports, a Fineract-specific error decoder, and a thicker connection-pool configuration model.
+
+If you are starting a new project today: pick the Feign client if your stack is already on Jackson and Spring Boot, pick the Retrofit client if you need a small dependency footprint or you are deploying on Android. Both can coexist on the same classpath — the generated code lives in a different package (`org.apache.fineract.client.feign.services.*` vs `org.apache.fineract.client.services.*`).
+
+## What is in the box
+
+```
+fineract-client-feign/
+├── build.gradle               (OpenAPI Generator, library='feign')
+├── dependencies.gradle        (Feign + Jackson + HC5/OkHttp)
+└── src/main/
+    ├── java/org/apache/fineract/client/
+    │   ├── adapter/ExternalIdAdapter.java
+    │   └── feign/
+    │       ├── FineractFeignClient.java          (entry point)
+    │       ├── FineractFeignClientConfig.java    (builder + HTTP client factory)
+    │       ├── BasicAuthRequestInterceptor.java
+    │       ├── TenantIdRequestInterceptor.java
+    │       ├── FineractErrorDecoder.java         (decodes Fineract error envelope)
+    │       ├── FeignException.java               (custom exception type)
+    │       ├── FineractMultipartEncoder.java
+    │       ├── ObjectMapperFactory.java
+    │       ├── services/                         (hand-written overrides)
+    │       │   ├── DocumentsApiFixed.java
+    │       │   ├── ImagesApi.java
+    │       │   ├── InternalWorkingCapitalLoansApi.java
+    │       │   └── RunReportsApi.java
+    │       ├── support/ApiResponseDecoder.java
+    │       └── util/{CallFailedRuntimeException,FeignCalls}.java
+    └── resources/templates/java/api.mustache
+```
+
+## The entry point — `FineractFeignClient`
+
+`FineractFeignClient` exposes a method per API grouping, the same way [`FineractClient`](/client/fineract-client) exposes a public field per grouping. The naming style is different (methods instead of fields, and one Feign proxy per method call by default), but the surface area is identical.
+
+```java
+// fineract-client-feign/.../FineractFeignClient.java
+public final class FineractFeignClient {
+
+    private final FineractFeignClientConfig config;
+
+    private FineractFeignClient(Builder builder) {
+        this.config = builder.configBuilder.build();
+    }
+
+    public static Builder builder() { return new Builder(); }
+
+    public <T> T create(Class<T> apiType) {
+        return config.createClient(apiType);
+    }
+
+    public ClientApi clients() { return create(ClientApi.class); }
+    public LoansApi loans() { return create(LoansApi.class); }
+    public SavingsAccountApi savingsAccount() { return create(SavingsAccountApi.class); }
+    // ... ~150 more groupings, identical to the Retrofit SDK
+}
+```
+
+Use the `create(Class<T>)` back door to instantiate custom Feign interfaces that you have generated against your own extension endpoints — same pattern as `FineractClient.createService(Class<T>)`.
+
+## A worked example
+
+```java
+import org.apache.fineract.client.feign.FineractFeignClient;
+import org.apache.fineract.client.feign.services.ClientApi;
+import org.apache.fineract.client.models.PostClientsRequest;
+import org.apache.fineract.client.models.PostClientsResponse;
+import java.util.concurrent.TimeUnit;
+
+public class FetchClient {
+    public static void main(String[] args) {
+        FineractFeignClient client = FineractFeignClient.builder()
+            .baseUrl("https://localhost:8443/fineract-provider/api/v1")
+            .credentials("mifos", "password")
+            .tenantId("default")
+            .disableSslVerification(true)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .maxConnections(200)
+            .maxConnectionsPerRoute(20)
+            .connectionTimeToLive(5, TimeUnit.MINUTES)
+            .idleConnectionEvictionTime(30, TimeUnit.SECONDS)
+            .httpClientType(FineractFeignClientConfig.HttpClientType.APACHE)
+            .build();
+
+        ClientApi clients = client.clients();
+
+        PostClientsResponse resp = clients.createClient(new PostClientsRequest()
+            .officeId(1L)
+            .firstname("Grace")
+            .lastname("Hopper")
+            .active(true)
+            .activationDate("2024-02-09")
+            .dateFormat("yyyy-MM-dd")
+            .locale("en"));
+
+        System.out.println("Created clientId=" + resp.getClientId());
+    }
+}
+```
+
+The call style is synchronous and direct — Feign returns the deserialised model object, not a wrapping `Call<T>` / `Response<T>`. Errors surface as `FeignException` (see below).
+
+## The builder — `Builder`
+
+```java
+public static class Builder {
+    private final FineractFeignClientConfig.Builder configBuilder = FineractFeignClientConfig.builder();
+
+    public Builder baseUrl(String baseUrl) { ... }
+    public Builder credentials(String username, String password) { ... }
+    public Builder tenantId(String tenantId) { ... }
+    public Builder connectTimeout(int timeout, TimeUnit unit) { ... }
+    public Builder readTimeout(int timeout, TimeUnit unit) { ... }
+    public Builder debug(boolean enabled) { ... }
+    public Builder disableSslVerification(boolean disable) { ... }
+    public Builder connectionTimeToLive(long ttl, TimeUnit unit) { ... }
+    public Builder idleConnectionEvictionTime(long time, TimeUnit unit) { ... }
+    public Builder maxConnections(int max) { ... }
+    public Builder maxConnectionsPerRoute(int max) { ... }
+    public Builder httpClientType(FineractFeignClientConfig.HttpClientType clientType) { ... }
+    public FineractFeignClient build() { return new FineractFeignClient(this); }
+}
+```
+
+Compared to the Retrofit SDK's `Builder`, the Feign builder adds:
+
+- **Connection pool sizing** — `maxConnections`, `maxConnectionsPerRoute`, `connectionTimeToLive`, `idleConnectionEvictionTime`. Defaults are 200 total, 20 per route, with a 30-second idle eviction.
+- **HTTP transport choice** — `httpClientType(APACHE | OKHTTP)`. Defaults to `APACHE`.
+- **`debug(boolean)`** — switches Feign's `Slf4jLogger` between `BASIC` and `FULL` levels.
+
+The required fields are validated at `build()`:
+
+```java
+public FineractFeignClientConfig build() {
+    if (baseUrl == null || baseUrl.trim().isEmpty()) {
+        throw new IllegalStateException("baseUrl is required");
+    }
+    if (username == null || username.trim().isEmpty()) {
+        throw new IllegalStateException("username is required");
+    }
+    if (password == null) {
+        throw new IllegalStateException("password is required");
+    }
+    return new FineractFeignClientConfig(this);
+}
+```
+
+Note that `tenantId` defaults to `"default"` rather than throwing — that's a deliberate choice for single-tenant deployments. Override if you have multiple tenants.
+
+## The HTTP stack — `FineractFeignClientConfig`
+
+`FineractFeignClientConfig.createClient(Class<T>)` is where everything is wired:
+
+```java
+public <T> T createClient(Class<T> apiType) {
+    JacksonEncoder jacksonEncoder = new JacksonEncoder(ObjectMapperFactory.getShared());
+    Encoder multipartEncoder = new FineractMultipartEncoder(jacksonEncoder);
+
+    return Feign.builder()
+            .client(getOrCreateHttpClient())
+            .encoder(multipartEncoder)
+            .decoder(new ApiResponseDecoder(new JacksonDecoder(ObjectMapperFactory.getShared())))
+            .errorDecoder(new FineractErrorDecoder())
+            .options(new Request.Options(connectTimeout, TimeUnit.MILLISECONDS,
+                                          readTimeout, TimeUnit.MILLISECONDS, true))
+            .retryer(Retryer.NEVER_RETRY)
+            .requestInterceptor(new BasicAuthRequestInterceptor(username, password))
+            .requestInterceptor(new TenantIdRequestInterceptor(tenantId))
+            .logger(new Slf4jLogger(apiType))
+            .logLevel(debugEnabled ? feign.Logger.Level.FULL : feign.Logger.Level.BASIC)
+            .target(apiType, baseUrl);
+}
+```
+
+Decisions baked in here:
+
+| Component                     | Choice                                                | Rationale                                                                                       |
+|-------------------------------|-------------------------------------------------------|-------------------------------------------------------------------------------------------------|
+| Encoder                       | `FineractMultipartEncoder` (Jackson + multipart)      | Handles both JSON bodies and multipart upload bodies via a single encoder.                      |
+| Decoder                       | `ApiResponseDecoder` wrapping `JacksonDecoder`        | Shared `ObjectMapper` with JSR-310 and JDK8 modules registered for `LocalDate` / `Optional`.    |
+| Error decoder                 | `FineractErrorDecoder`                                | Decodes Fineract's `{developerMessage, userMessage, errors[]}` envelope into a typed exception. |
+| Retryer                       | `Retryer.NEVER_RETRY`                                 | Conservative default — your application owns the retry policy.                                  |
+| Interceptors                  | `BasicAuth` + `TenantId`                              | Always applied in that order; Tenant interceptor also sets `Content-Type` / `Accept` headers.   |
+| Logger                        | `Slf4jLogger` at `BASIC` (or `FULL` with `debug(true)`) | Logs through your application's SLF4J binding.                                                 |
+
+### The HTTP client
+
+```java
+private Client createApacheHttpClient() {
+    PoolingHttpClientConnectionManagerBuilder connManagerBuilder = PoolingHttpClientConnectionManagerBuilder.create()
+            .setMaxConnTotal(maxConnTotal)
+            .setMaxConnPerRoute(maxConnPerRoute);
+
+    if (disableSslVerification) {
+        SSLContext sslContext = createTrustAllSslContext();
+        SSLConnectionSocketFactory sslSocketFactory = SSLConnectionSocketFactoryBuilder.create()
+                .setSslContext(sslContext).build();
+        connManagerBuilder.setSSLSocketFactory(sslSocketFactory);
+    }
+
+    if (connectionTimeToLive > 0) {
+        connManagerBuilder.setConnectionTimeToLive(TimeValue.of(connectionTimeToLive, connectionTimeToLiveUnit));
+    }
+
+    PoolingHttpClientConnectionManager connectionManager = connManagerBuilder.build();
+
+    CloseableHttpClient httpClient = HttpClients.custom()
+            .setConnectionManager(connectionManager)
+            .setDefaultRequestConfig(RequestConfig.custom()
+                    .setConnectTimeout(Timeout.ofMilliseconds(connectTimeout))
+                    .setResponseTimeout(Timeout.ofMilliseconds(readTimeout))
+                    .build())
+            .evictIdleConnections(TimeValue.of(idleConnectionEvictionTime, idleConnectionEvictionTimeUnit))
+            .evictExpiredConnections()
+            .build();
+
+    return new ApacheHttp5Client(httpClient);
+}
+```
+
+The HC5 client is cached on the config object (`cachedHttpClient`) with a double-checked lock, so reusing the same `FineractFeignClient` for repeated calls reuses the same connection pool. The OkHttp branch:
+
+```java
+private Client createOkHttpClient() {
+    okhttp3.OkHttpClient.Builder builder = new okhttp3.OkHttpClient.Builder()
+            .connectTimeout(connectTimeout, TimeUnit.MILLISECONDS)
+            .readTimeout(readTimeout, TimeUnit.MILLISECONDS)
+            .connectionPool(new okhttp3.ConnectionPool(maxConnTotal,
+                    connectionTimeToLive > 0 ? connectionTimeToLive : 5,
+                    connectionTimeToLive > 0 ? connectionTimeToLiveUnit : TimeUnit.MINUTES));
+
+    if (disableSslVerification) {
+        SSLContext sslContext = createTrustAllSslContext();
+        builder.sslSocketFactory(sslContext.getSocketFactory(), createTrustAllManager());
+        builder.hostnameVerifier((hostname, session) -> true);
+    }
+
+    return new feign.okhttp.OkHttpClient(builder.build());
+}
+```
+
+Pick `APACHE` for higher-concurrency server-to-server calls (HC5 has a richer pool model); pick `OKHTTP` if you are running inside an app server that already uses OkHttp and want to share the connection pool. Either way, **disable SSL verification only in tests**.
+
+## Interceptors
+
+### TenantIdRequestInterceptor
+
+```java
+public class TenantIdRequestInterceptor implements RequestInterceptor {
+    private final String tenantId;
+    public TenantIdRequestInterceptor(String tenantId) { this.tenantId = tenantId; }
+
+    @Override
+    public void apply(RequestTemplate template) {
+        template.header("Fineract-Platform-TenantId", tenantId);
+        if (!template.headers().containsKey("Content-Type")) {
+            template.header("Content-Type", "application/json");
+        }
+        if (!template.headers().containsKey("Accept")) {
+            template.header("Accept", "application/json");
+        }
+    }
+}
+```
+
+Note this interceptor also injects default `Content-Type` and `Accept` headers — the Retrofit SDK leaves those to Retrofit itself. It is the right place to look if you ever need to negotiate a non-JSON response.
+
+### BasicAuthRequestInterceptor
+
+Pre-encodes the credentials in the constructor so the per-call cost is just a header lookup:
+
+```java
+public BasicAuthRequestInterceptor(String username, String password) {
+    if (username == null || password == null) {
+        throw new IllegalArgumentException("Username and password cannot be null");
+    }
+    String auth = username + ":" + password;
+    this.credentials = Base64.getEncoder().encodeToString(auth.getBytes(StandardCharsets.UTF_8));
+}
+
+@Override
+public void apply(RequestTemplate template) {
+    if (!template.headers().containsKey(AUTHORIZATION_HEADER)) {
+        template.header(AUTHORIZATION_HEADER, BASIC_AUTH_PREFIX + credentials);
+    }
+}
+```
+
+The `if (!template.headers().containsKey(...))` guard lets you override the Authorization header in a custom interceptor — useful for OAuth2 / bearer flows.
+
+## Errors — `FineractErrorDecoder`
+
+The single biggest functional difference between this SDK and the Retrofit one is error handling. The Retrofit SDK lets you read `errorBody().string()`; the Feign SDK **decodes** Fineract's error envelope and throws a typed `FeignException` with `userMessage`, `developerMessage`, and a stringified `errors[]` already parsed:
+
+```java
+public class FineractErrorDecoder implements ErrorDecoder {
+
+    private final ErrorDecoder defaultDecoder = new Default();
+    private final ObjectMapper objectMapper = ObjectMapperFactory.getShared();
+
+    @Override
+    public Exception decode(String methodKey, Response response) {
+        try {
+            if (response.body() != null) {
+                byte[] bodyData = readResponseBody(response);
+                try {
+                    JsonNode rootNode = objectMapper.readTree(bodyData);
+                    String developerMessage = extractField(rootNode, "developerMessage");
+                    String userMessage = extractField(rootNode, "userMessage");
+                    String validationErrors = extractValidationErrors(rootNode);
+
+                    if (developerMessage != null || userMessage != null || validationErrors != null) {
+                        String enhancedDeveloperMessage = developerMessage;
+                        if (validationErrors != null) {
+                            enhancedDeveloperMessage = validationErrors;
+                        }
+                        return new FeignException(response.status(),
+                                userMessage != null ? userMessage : enhancedDeveloperMessage,
+                                response.request(), bodyData, enhancedDeveloperMessage, userMessage);
+                    }
+                } catch (IOException e) {
+                    return defaultDecoder.decode(methodKey, response);
+                }
+            }
+        } catch (IOException e) {
+            return defaultDecoder.decode(methodKey, response);
+        }
+        return defaultDecoder.decode(methodKey, response);
+    }
+}
+```
+
+The validation-array branch produces messages like:
+
+```
+Validation errors: [firstname] firstname is required; [activationDate] activationDate must be a valid date
+```
+
+Catch `FeignException` (the SDK's own type, not `feign.FeignException`) to read the fields:
+
+```java
+try {
+    clientApi.createClient(req);
+} catch (org.apache.fineract.client.feign.FeignException e) {
+    log.error("HTTP {} userMessage='{}' developerMessage='{}'",
+              e.getStatus(), e.getUserMessage(), e.getDeveloperMessage());
+    throw e;
+}
+```
+
+See [`/api/error-model`](/api/error-model) for the full envelope contract.
+
+## Dependencies
+
+```groovy
+// fineract-client-feign/dependencies.gradle
+dependencies {
+    implementation(
+            'io.github.openfeign:feign-core:13.6',
+            'io.github.openfeign:feign-jackson:13.6',
+            'io.github.openfeign:feign-slf4j:13.6',
+            'io.github.openfeign:feign-hc5:13.6',
+            'io.github.openfeign:feign-okhttp:13.6',
+            'io.github.openfeign.form:feign-form:3.8.0',
+            'org.apache.httpcomponents.client5:httpclient5:5.2.1',
+            'com.squareup.okhttp3:okhttp:4.12.0',
+            'com.fasterxml.jackson.core:jackson-databind',
+            'com.fasterxml.jackson.datatype:jackson-datatype-jsr310',
+            'com.fasterxml.jackson.datatype:jackson-datatype-jdk8',
+            'jakarta.annotation:jakarta.annotation-api:3.0.0',
+            'io.swagger.core.v3:swagger-annotations-jakarta:2.2.15',
+            'org.apache.commons:commons-lang3:3.12.0',
+            'org.projectlombok:lombok'
+    )
+    testImplementation(
+            'org.junit.jupiter:junit-jupiter-api:5.11.3',
+            'org.junit.jupiter:junit-jupiter-engine:5.11.3',
+            'org.mockito:mockito-core:5.14.2',
+            'org.assertj:assertj-core:3.26.3',
+            'org.wiremock:wiremock-standalone'
+    )
+}
+```
+
+Notable differences from [`fineract-client`](/client/fineract-client):
+
+- **Jackson 2 + JSR-310 + JDK8 modules** instead of Gson — `LocalDate`, `Optional<T>`, and `OffsetDateTime` round-trip natively.
+- **Both HC5 *and* OkHttp on the classpath** — the user picks at runtime via `httpClientType(...)`.
+- **`feign-form`** for multipart support (`FineractMultipartEncoder` wraps both Jackson and form encoders).
+- **Lombok** is allowed in this module; the Retrofit SDK avoids it because that JAR ships at Java 8.
+- The build is on the regular Java toolchain (Java 17+ via the parent build), so you can use modern source features in any extension you add.
+
+## The OpenAPI Generator pipeline
+
+```groovy
+// fineract-client-feign/build.gradle
+tasks.register('buildJavaSdk', org.openapitools.generator.gradle.plugin.tasks.GenerateTask) {
+    generatorName = 'java'
+    library = 'feign'
+    inputSpec = "file:///$swaggerFile"
+    outputDir = "$buildDir/generated/temp-java".toString()
+    templateDir = "$projectDir/src/main/resources/templates/java"
+    groupId = 'org.apache.fineract'
+    apiPackage = 'org.apache.fineract.client.feign.services'
+    invokerPackage = 'org.apache.fineract.client.feign'
+    modelPackage = 'org.apache.fineract.client.models'
+    configOptions = [
+        dateLibrary                : 'java8',
+        library                    : 'feign',
+        feignVersion               : '13.6',
+        feignApacheHttpClient      : 'true',
+        useFeign13                 : 'true',
+        useFeignApacheHttpClient   : 'true',
+        hideGenerationTimestamp    : 'true',
+        containerDefaultToNull     : 'true',
+        oauth2Implementation       : 'none',
+        useJakartaEe               : 'true'
+    ]
+    dependsOn(':fineract-provider:resolve')
+}
+```
+
+Differences from the Retrofit pipeline ([`/client/fineract-client`](/client/fineract-client#the-openapi-generator-pipeline)):
+
+| Aspect              | Retrofit                                  | Feign                                                                  |
+|---------------------|-------------------------------------------|------------------------------------------------------------------------|
+| Library             | `library: 'retrofit2'`                    | `library: 'feign'`                                                     |
+| Date library        | `dateLibrary: 'java8'`                    | `dateLibrary: 'java8'` (same)                                          |
+| JSON annotations    | `javax.annotation.*` (legacy)             | `useJakartaEe: 'true'` → `jakarta.annotation.*`                        |
+| API package         | `org.apache.fineract.client.services`     | `org.apache.fineract.client.feign.services`                            |
+| Invoker package     | `org.apache.fineract.client`              | `org.apache.fineract.client.feign`                                     |
+| Model package       | `org.apache.fineract.client.models`       | `org.apache.fineract.client.models` (shared!)                          |
+
+The shared model package is what makes coexistence possible — the model classes (`PostClientsRequest`, `LoanScheduleData`, …) are the same Java classes regardless of which SDK you use to invoke them.
+
+## Maven / Gradle import
+
+Same Maven Central caveat as [`/client/fineract-client`](/client/fineract-client#maven--gradle-import) — the artifact is consumed from source or from Apache Nexus snapshots. The coordinates are `org.apache.fineract:fineract-client-feign`.
+
+## Side-by-side comparison
+
+```mermaid
+flowchart TB
+    subgraph rt[" "]
+        direction TB
+        rt1["FineractClient.builder()<br/>baseURL / tenant / basicAuth"]
+        rt2["Retrofit2 + OkHttp"]
+        rt3["Gson + LocalDateTypeAdapter"]
+        rt4["Call&lt;T&gt; / Response&lt;T&gt;"]
+        rt5["Read errorBody.string()"]
+        rt6["Java 8 source level"]
+        rt1 --> rt2 --> rt3 --> rt4 --> rt5
+        rt2 --> rt6
+    end
+    subgraph fg[" "]
+        direction TB
+        fg1["FineractFeignClient.builder()<br/>baseUrl / tenantId / credentials"]
+        fg2["OpenFeign + HC5 or OkHttp"]
+        fg3["Jackson + JSR-310 + JDK8"]
+        fg4["Direct return value (T)"]
+        fg5["throws FeignException with parsed envelope"]
+        fg6["Standard toolchain"]
+        fg1 --> fg2 --> fg3 --> fg4 --> fg5
+        fg2 --> fg6
+    end
+```
+
+| Concern                  | [`fineract-client`](/client/fineract-client)             | `fineract-client-feign`                                                        |
+|--------------------------|-----------------------------------------------------------|--------------------------------------------------------------------------------|
+| Generator library        | `retrofit2`                                              | `feign`                                                                        |
+| HTTP stack               | OkHttp                                                   | Apache HC5 (default) or OkHttp                                                 |
+| JSON                     | Gson + `gson-fire`                                       | Jackson + `jsr310` + `jdk8`                                                    |
+| Annotation API           | `javax.annotation` (1.3.5 compat shim)                   | `jakarta.annotation`                                                           |
+| Source level             | Java 8                                                   | Standard project toolchain                                                     |
+| Call style               | `Call<T>` → `.execute()` or `.enqueue()`                  | Direct synchronous return                                                      |
+| Date format constant     | `FineractClient.DATE_FORMAT = "yyyy-MM-dd"`              | Use `"yyyy-MM-dd"` directly; Jackson honours JSR-310 automatically            |
+| Error model              | Raw `errorBody()` → up to caller                          | `FineractErrorDecoder` → `FeignException(status, user, dev, validation)`       |
+| Retry policy             | None (caller's job)                                      | `Retryer.NEVER_RETRY` (caller's job)                                           |
+| Connection pool sizing   | Defaults from OkHttp                                     | Explicit `maxConnections`, `maxConnectionsPerRoute`, TTL, idle eviction        |
+| Tenant header            | `ApiKeyAuth("header", "fineract-platform-tenantid")`     | `TenantIdRequestInterceptor` (also sets Content-Type / Accept)                 |
+| Multipart                | Hand-written services + `Parts`                          | `FineractMultipartEncoder` + hand-written services + `FeignParts`              |
+| Demo binary              | `FineractClientDemo`                                     | Integration tests in `src/test/java/.../integration/`                          |
+
+The two SDKs are interchangeable for most workloads. Prefer Feign if:
+
+- You already use Jackson elsewhere and want a single ObjectMapper.
+- You need the typed error envelope without writing custom parsing.
+- You want explicit connection-pool controls.
+
+Prefer Retrofit if:
+
+- You target Android or otherwise need Java 8 byte code.
+- You want a smaller transitive dependency footprint.
+- You want callback / RxJava2 / coroutine adapters.
+
+## See also
+
+- [`/client/fineract-client`](/client/fineract-client) — the Retrofit2 SDK.
+- [`/api/overview`](/api/overview) — REST surface that both SDKs target.
+- [`/api/error-model`](/api/error-model) — the envelope `FineractErrorDecoder` decodes.
+- [`/api/authentication-endpoints`](/api/authentication-endpoints) — basic-auth and two-factor flows.
+- [`/security/basic-and-oauth2`](/security/basic-and-oauth2) — server-side auth.
+- [`/core/multi-tenancy`](/core/multi-tenancy) — what the `Fineract-Platform-TenantId` header drives.

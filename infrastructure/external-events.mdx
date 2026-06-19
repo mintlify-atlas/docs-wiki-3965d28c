@@ -1,0 +1,281 @@
+---
+title: "External events (Kafka / JMS / outbox)"
+sidebarTitle: "External events"
+description: "ExternalEvent outbox table, the Avro-typed BusinessEventSerializer chain, the JMS and Kafka producer beans, SEND_ASYNCHRONOUS_EVENTS / PURGE_EXTERNAL_EVENTS Spring Batch jobs, and the configuration + internal REST resources."
+---
+
+External events are the *durable, asynchronous* projection of in-process [BusinessEvents](/core/messaging-and-events). Whenever a domain operation notifies `BusinessEventNotifierService`, the platform serialises the event into Avro and inserts a row into `m_external_event`. A Spring Batch tasklet (`SEND_ASYNCHRONOUS_EVENTS`) drains the table on a cron and pushes batches to either Kafka or ActiveMQ. A second tasklet (`PURGE_EXTERNAL_EVENTS`) deletes old rows older than `purge-external-events-older-than-days`.
+
+The split between modules:
+
+- **`fineract-core/.../infrastructure/event/external/`** owns the API resources, repository, configuration entity, Spring Batch jobs, default `NoopExternalEventProducer`, and the serializer registry.
+- **`fineract-provider/.../infrastructure/event/external/`** ships the concrete **JMS** and **Kafka** producer implementations and the `application.properties` gating beans.
+
+## File inventory
+
+### Provider (`fineract-provider`)
+
+```
+event/external/
+├── config/
+│   ├── ExternalEventJMSConfiguration.java            (@ConditionalOnProperty fineract.events.external.producer.jms.enabled)
+│   ├── ExternalEventKafkaConfiguration.java          (@ConditionalOnProperty fineract.events.external.producer.kafka.enabled)
+│   ├── ExternalEventsKafkaTopicAutoCreateCondition.java
+│   └── KafkaExternalEventTopicConfig.java
+├── producer/
+│   ├── jms/JMSMultiExternalEventProducer.java
+│   └── kafka/KafkaExternalEventProducer.java
+└── service/serialization/                           (Avro serializers + DTO mappers)
+    ├── mapper/
+    │   ├── client/        ClientDataMapper
+    │   ├── document/      DocumentDataMapper
+    │   ├── fixeddeposit/  FixedDepositAccountDataMapper
+    │   ├── loan/          LoanAccountDataMapper, LoanChargeDataMapper, LoanTransactionDataMapper, LoanProductDataMapper, LoanDelinquencyRangeDataMapper, LoanDelinquencyPausePeriodMapper, LoanRepaymentPastDueDataMapper, LoanAccountsStayedLockedDataMapper, UnpaidChargeDataMapper
+    │   ├── recurringdeposit/   RecurringDepositAccountDataMapper
+    │   ├── savings/       SavingsAccountDataMapper, SavingsAccountTransactionDataMapper, SavingsAccountsStayedLockedDataMapper
+    │   ├── share/         ShareAccountDataMapper, ShareProductDataMapper
+    │   └── workingcapitalloan/  WorkingCapitalLoanTransactionDataMapper
+    └── serializer/                                  (one per BusinessEvent)
+        client/, document/, fixeddeposit/, group/, loan/, recurringdeposit/,
+        savings/, share/, workingcapitalloan/
+```
+
+### Core (`fineract-core`)
+
+```
+event/external/
+├── api/
+│   ├── ExternalEventConfigurationApiResource.java   (/v1/externalevents/configuration)
+│   └── InternalExternalEventsApiResource.java       (/v1/internal/externalevents)
+├── command/ExternalConfigurationsUpdateCommand.java
+├── config/
+│   ├── EnableExternalEventQueueCondition.java
+│   ├── EnableExternalEventTopicCondition.java
+│   ├── EventTaskExecutorConfig.java
+│   ├── ExternalBusinessEventConfiguration.java
+│   └── TaskExecutorConstant.java
+├── data/
+│   ├── ExternalEventConfigurationItemResponse.java
+│   ├── ExternalEventConfigurationResponse.java
+│   ├── ExternalEventConfigurationUpdateRequest.java
+│   ├── ExternalEventConfigurationUpdateResponse.java
+│   └── ExternalEventResponse.java
+├── handler/ExternalEventConfigurationUpdateHandler.java
+├── jobs/
+│   ├── PurgeExternalEventsConfig.java               (Spring Batch Job → JobName.PURGE_EXTERNAL_EVENTS)
+│   ├── PurgeExternalEventsTasklet.java
+│   ├── SendAsynchronousEventsConfig.java            (Spring Batch Job → JobName.SEND_ASYNCHRONOUS_EVENTS)
+│   └── SendAsynchronousEventsTasklet.java
+├── producer/
+│   ├── ExternalEventProducer.java                   (SPI)
+│   ├── NoopExternalEventEnabled.java
+│   └── NoopExternalEventProducer.java
+├── repository/
+│   ├── CustomExternalEventConfigurationRepository(Impl)
+│   ├── ExternalEventConfigurationRepository.java
+│   ├── ExternalEventRepository.java
+│   └── domain/{ExternalEvent, ExternalEventConfiguration, ExternalEventStatus, ExternalEventView}.java
+└── service/
+    ├── ExternalEventConfigurationReadPlatformService(Impl)
+    ├── ExternalEventConfigurationWritePlatformService(Impl)
+    ├── ExternalEventService.java                    (called from the notifier)
+    ├── InternalExternalEventService.java
+    ├── ExternalEventsConfigurationMapper.java
+    ├── ExternalEventConfigurationValidationService.java
+    ├── idempotency/{Default,*}ExternalEventIdempotencyKeyGenerator.java
+    ├── message/                                     (BulkMessage / MessageData domain primitives)
+    ├── serialization/
+    │   ├── mapper/{generic, support}
+    │   ├── serializer/AbstractBusinessEventWithCustomDataSerializer
+    │   ├── serializer/BusinessEventSerializer.java
+    │   ├── serializer/BusinessEventSerializerFactory.java
+    │   └── serializer/ExternalEventCustomDataSerializer.java
+    └── support/ByteBufferConverter.java
+```
+
+## Entities
+
+### `ExternalEvent` (`m_external_event`)
+
+```java
+@Entity @Table(name = "m_external_event")
+public class ExternalEvent extends AbstractPersistableCustom<Long> {
+    @Column(name = "type",     nullable = false) private String type;          // e.g. "LoanApprovedBusinessEvent"
+    @Column(name = "category", nullable = false) private String category;      // e.g. "Loan"
+    @Column(name = "schema",   nullable = false) private String schema;        // Avro schema fingerprint
+    @Basic(fetch = LAZY)
+    @Column(name = "data",     nullable = false) private byte[] data;          // Avro-serialized payload
+    @Column(name = "created_at", nullable = false) private OffsetDateTime createdAt;
+    @Enumerated(STRING)
+    @Column(name = "status",   nullable = false) private ExternalEventStatus status;     // TO_BE_SENT / SENT
+    @Column(name = "sent_at")                    private OffsetDateTime sentAt;
+    @Column(name = "idempotency_key", nullable = false) private String idempotencyKey;
+    @Column(name = "business_date",  nullable = false) private LocalDate businessDate;
+    @Column(name = "aggregate_root_id")          private Long aggregateRootId;
+}
+```
+
+### `ExternalEventConfiguration` (`m_external_event_configuration`)
+
+```java
+@Entity @Table(name = "m_external_event_configuration")
+public class ExternalEventConfiguration {
+    @Id @Column(name = "type", nullable = false) private String type;
+    @Column(name = "enabled", nullable = false)  private boolean enabled = false;
+}
+```
+
+Pre-seeded with every supported business-event type. Operators flip rows on/off via the configuration API — the notifier checks this row before it inserts into the outbox, so disabled events skip the entire pipeline.
+
+### `ExternalEventStatus`
+
+```java
+public enum ExternalEventStatus {
+    TO_BE_SENT,
+    SENT;
+}
+```
+
+### `ExternalEventView`
+
+A read-only JPA `@Entity` mapped to a database view that lets downstream consumers tail the outbox in bulk without touching the `data` blob until pull-time.
+
+## REST endpoints
+
+### `/v1/externalevents/configuration` — `ExternalEventConfigurationApiResource`
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `GET` | `/v1/externalevents/configuration` | List every `(type, enabled)` row. |
+| `PUT` | `/v1/externalevents/configuration` | Bulk toggle — body `{ "externalEventConfigurations": { "LoanApprovedBusinessEvent": true, … } }`. |
+
+The `PUT` is routed through the new-style `CommandDispatcher` (not the legacy maker-checker bus) via `ExternalConfigurationsUpdateCommand` and `ExternalEventConfigurationUpdateHandler`.
+
+### `/v1/internal/externalevents` — `InternalExternalEventsApiResource`
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `GET` | `/v1/internal/externalevents` | Test-only — list raw `m_external_event` rows for assertions. |
+| `DELETE` | `/v1/internal/externalevents` | Test-only — wipe the outbox between cases. |
+
+Both endpoints exist purely for the e2e/integration test harness ([build/integration-tests](/build/integration-tests)).
+
+## Producer SPI
+
+```java
+public interface ExternalEventProducer {
+    void sendEvents(Map<Long, List<byte[]>> partitions) throws AcknowledgementTimeoutException;
+}
+```
+
+Three implementations are present:
+
+| Implementation | Class | Gating condition |
+| --- | --- | --- |
+| No-op (logs only) | `NoopExternalEventProducer` | `NoopExternalEventEnabled` — when neither JMS nor Kafka is enabled. |
+| JMS / ActiveMQ | `JMSMultiExternalEventProducer` | `fineract.events.external.producer.jms.enabled=true` |
+| Kafka | `KafkaExternalEventProducer` | `fineract.events.external.producer.kafka.enabled=true` |
+
+The JMS producer also distinguishes *queue* vs *topic* mode via `EnableExternalEventQueueCondition` / `EnableExternalEventTopicCondition` and creates a `CachingConnectionFactory` over `ActiveMQConnectionFactory`:
+
+```java
+@Configuration
+@ConditionalOnProperty(value = "fineract.events.external.producer.jms.enabled", havingValue = "true")
+public class ExternalEventJMSConfiguration {
+
+    @Bean("externalEventConnectionFactory")
+    public CachingConnectionFactory connectionFactory() {
+        FineractExternalEventsProducerJmsProperties jmsProps = fineractProperties.getEvents().getExternal().getProducer().getJms();
+        ActiveMQConnectionFactory connectionFactory = new ActiveMQConnectionFactory();
+        connectionFactory.setBrokerURL(jmsProps.getBrokerUrl());
+        connectionFactory.setUseAsyncSend(jmsProps.isAsyncSendEnabled());
+        connectionFactory.setTrustAllPackages(true);
+        if (jmsProps.isBrokerPasswordProtected()) {
+            connectionFactory.setUserName(jmsProps.getBrokerUsername());
+            connectionFactory.setPassword(jmsProps.getBrokerPassword());
+        }
+        CachingConnectionFactory cachingConnectionFactory = new CachingConnectionFactory();
+        cachingConnectionFactory.setSessionCacheSize(jmsProps.getProducerCount());
+        cachingConnectionFactory.setReconnectOnException(true);
+        cachingConnectionFactory.setTargetConnectionFactory(connectionFactory);
+        return cachingConnectionFactory;
+    }
+}
+```
+
+## Spring Batch jobs
+
+### `SEND_ASYNCHRONOUS_EVENTS`
+
+Defined in `SendAsynchronousEventsConfig.sendAsynchronousEventsJob()`:
+
+```java
+@Bean
+public Job sendAsynchronousEventsJob() {
+    return new JobBuilder(JobName.SEND_ASYNCHRONOUS_EVENTS.name(), jobRepository)
+            .start(sendAsynchronousEventsStep())
+            .incrementer(new RunIdIncrementer())
+            .build();
+}
+```
+
+The single step delegates to `SendAsynchronousEventsTasklet`, which:
+
+1. Pages `m_external_event` for `status = TO_BE_SENT` using `external-event-batch-size` rows per page.
+2. Groups events by `aggregate_root_id` so that one consumer key gets a strictly ordered stream.
+3. Calls `ExternalEventProducer.sendEvents(...)`.
+4. Updates `status = SENT` and `sent_at` for every successful row.
+5. On `AcknowledgementTimeoutException` the loop short-circuits — events stay `TO_BE_SENT` and the next tick retries.
+
+### `PURGE_EXTERNAL_EVENTS`
+
+Removes `status = SENT` rows older than `purge-external-events-older-than-days`. Defined symmetrically in `PurgeExternalEventsConfig`.
+
+## End-to-end pipeline
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant H as Domain handler
+  participant N as BusinessEventNotifier
+  participant CFG as ExternalEventConfiguration
+  participant S as BusinessEventSerializerFactory
+  participant DB as m_external_event
+  participant Q as SEND_ASYNCHRONOUS_EVENTS<br/>(Spring Batch)
+  participant P as ExternalEventProducer
+  participant K as Kafka / JMS
+
+  H->>N: notify(LoanApprovedBusinessEvent)
+  N->>CFG: enabled("LoanApprovedBusinessEvent")?
+  CFG-->>N: true
+  N->>S: pick serializer
+  S->>S: build Avro payload
+  N->>DB: insert ExternalEvent(status=TO_BE_SENT)
+  Note over Q: cron tick
+  Q->>DB: page TO_BE_SENT rows
+  Q->>P: sendEvents({rootId → bytes})
+  P->>K: publish
+  K-->>P: ack
+  P-->>Q: ok
+  Q->>DB: update status=SENT, sent_at
+```
+
+## Configuration
+
+| Source | Key | Effect |
+| --- | --- | --- |
+| `application.properties` | `fineract.events.external.producer.jms.enabled` | Activate JMS producer. |
+| `application.properties` | `fineract.events.external.producer.kafka.enabled` | Activate Kafka producer. |
+| `application.properties` | `fineract.events.external.producer.jms.broker-url`, `…broker-username`, `…producer-count`, `…async-send-enabled` | JMS broker tunables. |
+| `application.properties` | `fineract.events.external.producer.kafka.bootstrap-servers`, `…topic-name`, `…acks`, `…compression`, `…retries` | Kafka tunables. |
+| Global config (`m_configuration`) | `external-event-batch-size` | Page size for `SEND_ASYNCHRONOUS_EVENTS`. |
+| Global config | `purge-external-events-older-than-days` | TTL for `PURGE_EXTERNAL_EVENTS`. |
+| Per-type | `m_external_event_configuration.enabled` | Gate per business-event type. |
+
+## Cross-references
+
+- [Core: messaging & events](/core/messaging-and-events) — in-process side and `BusinessEvent<T>` interface.
+- [Events overview](/events/overview) — the supported business-event catalogue.
+- [Flow: external event publishing](/flows/external-event-publishing) — sequence diagram annotated with serializer choices.
+- [Jobs & scheduler](/infrastructure/jobs-and-scheduler) — `SEND_ASYNCHRONOUS_EVENTS` and `PURGE_EXTERNAL_EVENTS` registration.
+- [Spring Batch](/infrastructure/spring-batch) — manager/worker shape.

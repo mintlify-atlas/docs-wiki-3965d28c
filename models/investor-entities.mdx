@@ -1,0 +1,175 @@
+---
+title: "ExternalAssetOwner & loan-transfer entities"
+sidebarTitle: "External Asset Owner"
+description: "Persistent model for selling loans to an external investor: m_external_asset_owner owners, m_external_asset_owner_transfer records each ownership move, m_external_asset_owner_transfer_details captures the outstanding-balance snapshot, and the mapping tables wire loans and journal entries to the transfers."
+---
+
+The *investor* module lets a Fineract tenant sell (or buy back) loans to an **external asset
+owner** — useful for securitization, factoring or fronting arrangements. Every transfer is a
+typed row with a settlement date, captured balances, and links back to the loan and journal
+entries it affected.
+
+The persistent model is concentrated in `fineract-investor` under
+`org.apache.fineract.investor.domain` and every entity extends
+`AbstractAuditableWithUTCDateTimeCustom<Long>`.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_external_asset_owner ||--o{ m_external_asset_owner_transfer : "owner_id"
+    m_external_asset_owner ||--o{ m_external_asset_owner_transfer : "previous_owner_id"
+    m_external_asset_owner_transfer ||--|| m_external_asset_owner_transfer_details : "asset_owner_transfer_id"
+    m_external_asset_owner_transfer ||--o{ m_external_asset_owner_transfer_loan_mapping : "owner_transfer_id"
+    m_loan ||..o{ m_external_asset_owner_transfer_loan_mapping : "loan_id"
+    m_external_asset_owner ||--o{ m_external_asset_owner_journal_entry_mapping : "owner_id"
+    acc_gl_journal_entry ||--o| m_external_asset_owner_journal_entry_mapping : "journal_entry_id"
+    m_external_asset_owner_transfer ||--o{ m_external_asset_owner_transfer_journal_entry_mapping : "owner_transfer_id"
+    acc_gl_journal_entry ||--o| m_external_asset_owner_transfer_journal_entry_mapping : "journal_entry_id"
+    m_product_loan ||..o{ m_external_asset_owner_loan_product_configurable_attributes : "loan_product_id"
+```
+
+## `ExternalAssetOwner` — `m_external_asset_owner`
+
+- Source: `fineract-investor/src/main/java/org/apache/fineract/investor/domain/ExternalAssetOwner.java`
+
+The owner is intentionally minimal — just an `ExternalId` you can reference from the outside.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `external_id` | `externalId` | `VARCHAR(100)` | NO, unique | Caller-supplied identifier of the external party |
+
+## `ExternalAssetOwnerTransfer` — `m_external_asset_owner_transfer`
+
+- Source: `fineract-investor/src/main/java/org/apache/fineract/investor/domain/ExternalAssetOwnerTransfer.java`
+
+One row per ownership move on a single loan. The transfer goes through workflow states defined in
+`ExternalTransferStatus` (`PENDING`, `BUYBACK`, `ACTIVE`, `CANCELLED`, …) and sub-states from
+`ExternalTransferSubStatus`.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `owner_id` | `owner` → `ExternalAssetOwner` | `BIGINT` | NO | New owner |
+| `previous_owner_id` | `previousOwner` → `ExternalAssetOwner` | `BIGINT` | YES | Owner being sold from; `null` for the first sale out of the tenant |
+| `external_id` | `externalId` | `VARCHAR(100)` | NO | Caller-supplied transfer identifier |
+| `status` | `status` | `VARCHAR(50)` (enum `ExternalTransferStatus`) | NO | Stored with `@Enumerated(STRING)` |
+| `sub_status` | `subStatus` | `VARCHAR(50)` (enum `ExternalTransferSubStatus`) | YES | |
+| `purchase_price_ratio` | `purchasePriceRatio` | `VARCHAR(50)` | NO | E.g. `0.95` — applied to outstanding to get the cash price |
+| `settlement_date` | `settlementDate` | `DATE` | NO | When the transfer cashes out |
+| `effective_date_from` | `effectiveDateFrom` | `DATE` | NO | Window the new owner books interest from |
+| `effective_date_to` | `effectiveDateTo` | `DATE` | NO | Window end |
+| `loan_id` | `loanId` | `BIGINT` | NO | Loan being transferred (plain `Long`, not a `@ManyToOne`) |
+| `external_loan_id` | `externalLoanId` | `VARCHAR(100)` | YES | Mirror of `m_loan.external_id` at transfer time |
+| `external_group_id` | `externalGroupId` | `VARCHAR(100)` | YES | |
+
+### One-to-one details
+
+`@OneToOne(mappedBy = "externalAssetOwnerTransfer", cascade = ALL)` holds the snapshot of
+outstanding balances at the moment the transfer was struck.
+
+## `ExternalAssetOwnerTransferDetails` — `m_external_asset_owner_transfer_details`
+
+- Source: `fineract-investor/src/main/java/org/apache/fineract/investor/domain/ExternalAssetOwnerTransferDetails.java`
+
+Captured **once** when the transfer transitions to `ACTIVE` — these numbers freeze the loan's
+state for the accounting handoff.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `asset_owner_transfer_id` | `externalAssetOwnerTransfer` → `ExternalAssetOwnerTransfer` | `BIGINT` | NO | Back-reference (`@OneToOne`) |
+| `total_outstanding_derived` | `totalOutstanding` | `DECIMAL(19,6)` | NO | Sum of the four below |
+| `principal_outstanding_derived` | `totalPrincipalOutstanding` | `DECIMAL(19,6)` | NO | |
+| `interest_outstanding_derived` | `totalInterestOutstanding` | `DECIMAL(19,6)` | NO | |
+| `fee_charges_outstanding_derived` | `totalFeeChargesOutstanding` | `DECIMAL(19,6)` | NO | |
+| `penalty_charges_outstanding_derived` | `totalPenaltyChargesOutstanding` | `DECIMAL(19,6)` | NO | |
+| `total_overpaid_derived` | `totalOverpaid` | `DECIMAL(19,6)` | NO | |
+
+The four `set*Outstanding(...)` mutators each call `updateTotalOutstanding()` so
+`totalOutstanding` is always the recomputed sum (`MathUtil.add(...)`).
+
+## `ExternalAssetOwnerTransferLoanMapping` — `m_external_asset_owner_transfer_loan_mapping`
+
+- Source: `fineract-investor/src/main/java/org/apache/fineract/investor/domain/ExternalAssetOwnerTransferLoanMapping.java`
+
+A loan can have many historical transfers; this mapping resolves *"which transfer currently owns
+loan N"*.
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `loan_id` | `loanId` | `BIGINT` | Foreign key to `m_loan` (plain `Long`) |
+| `owner_transfer_id` | `ownerTransfer` → `ExternalAssetOwnerTransfer` | `BIGINT` | The active transfer |
+
+Active mapping is replaced (delete + insert) when a buyback transfer goes `ACTIVE`. The history
+of past transfers stays in `m_external_asset_owner_transfer`.
+
+## `ExternalAssetOwnerLoanProductAttributes` — `m_external_asset_owner_loan_product_configurable_attributes`
+
+- Source: `fineract-investor/src/main/java/org/apache/fineract/investor/domain/ExternalAssetOwnerLoanProductAttributes.java`
+
+Per-loan-product overrides applied when a transfer involves a loan of that product. The columns
+are deliberately schema-less (key/value strings) so new options can be added without migrations.
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `loan_product_id` | `loanProductId` | `BIGINT` | FK to `m_product_loan` (plain `Long`) |
+| `attribute_key` | `attributeKey` | `VARCHAR` | E.g. `OUTSTANDING_INTEREST_STRATEGY` |
+| `attribute_value` | `attributeValue` | `VARCHAR` | E.g. `TOTAL_OUTSTANDING` or `PAYABLE_OUTSTANDING` |
+
+### Recognised keys
+
+`ExternalAssetOwnerLoanProductAttribute` (singular — the `AttributeKey` strategy class, not an
+entity) declares the canonical pairs:
+
+| Key | Value | Description |
+| --- | --- | --- |
+| `OUTSTANDING_INTEREST_STRATEGY` | `TOTAL_OUTSTANDING` | "Total (due + not yet due + projected) interest participates in the transfer" |
+| `OUTSTANDING_INTEREST_STRATEGY` | `PAYABLE_OUTSTANDING` | "Total (due + not yet due) interest participates" |
+
+Both literal constants live on
+`org.apache.fineract.investor.domain.ExternalAssetOwnerLoanProductAttribute`.
+
+## Journal-entry mappings
+
+Both kinds of journal-entry side-effects (owner-level and per-transfer) get their own join table —
+this is what lets accounting reports answer *"show every journal entry that flowed because of
+external owner X"* or *"show the journal entries booked by transfer T"*.
+
+### `ExternalAssetOwnerJournalEntryMapping` — `m_external_asset_owner_journal_entry_mapping`
+
+- Source: `fineract-investor/src/main/java/org/apache/fineract/investor/domain/ExternalAssetOwnerJournalEntryMapping.java`
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `journal_entry_id` | `journalEntry` → `JournalEntry` | `@OneToOne` |
+| `owner_id` | `owner` → `ExternalAssetOwner` | `@ManyToOne` |
+
+### `ExternalAssetOwnerTransferJournalEntryMapping` — `m_external_asset_owner_transfer_journal_entry_mapping`
+
+- Source: `fineract-investor/src/main/java/org/apache/fineract/investor/domain/ExternalAssetOwnerTransferJournalEntryMapping.java`
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `journal_entry_id` | `journalEntry` → `JournalEntry` | `@OneToOne` |
+| `owner_transfer_id` | `ownerTransfer` → `ExternalAssetOwnerTransfer` | `@ManyToOne` |
+
+## Lifecycle
+
+1. Operator creates an `ExternalAssetOwner` for the buyer via [the investor API](/api/investor#owners).
+2. A sale is posted: `ExternalAssetOwnerTransfer` row inserted with status `PENDING` and a
+   `settlement_date`.
+3. On the COB step (or settlement date), the engine:
+   - snapshots the loan's outstanding balances into `ExternalAssetOwnerTransferDetails`;
+   - upserts the active `ExternalAssetOwnerTransferLoanMapping`;
+   - posts the accounting and tags the resulting `JournalEntry` rows through the two mapping
+     tables above;
+   - flips the transfer status to `ACTIVE`.
+4. Buybacks mirror the same flow with `previous_owner_id` set, and end up replacing the loan
+   mapping.
+
+## Related pages
+
+- [External Asset Owner overview](/investor/external-asset-owner)
+- [Selling & buying loans](/investor/transfers)
+- [Loan entities](/models/loan-entities) — `m_external_asset_owner_transfer.loan_id` resolves here
+- [Journal entry entities](/models/journal-entry-entities) — both mapping tables point here
+- [Investor API](/api/investor)

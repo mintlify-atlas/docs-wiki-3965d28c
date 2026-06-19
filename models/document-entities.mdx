@@ -1,0 +1,132 @@
+---
+title: "Document, Image entities"
+sidebarTitle: "Documents & Images"
+description: "Persistent model for the document-management subsystem — attachments hanging off any domain entity, and the smaller profile-image pointer table used by clients and staff."
+---
+
+The document-management cluster is intentionally tiny. Two tables, both managed by Spring Data
+JDBC (not JPA), backing a storage abstraction that can route the actual bytes to local disk or
+Amazon S3:
+
+- `m_document` — generic attachments. Every row points at a host entity (client, loan, group, …)
+  by *type name + id* and at a stored blob (path or S3 key).
+- `m_image` — a smaller, single-purpose table for profile images. `m_client.image_id` and
+  `m_staff.image_id` are soft FKs into this table.
+
+Both entities are `Serializable` and use Spring Data JDBC's `@Table` / `@Column` (`org.springframework.data.relational.core.mapping`), not JPA. They are persisted through Spring Data
+`CrudRepository`-style repositories rather than `EntityManager`.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_document {
+        bigint id PK
+        string parent_entity_type
+        bigint parent_entity_id
+        string name
+        string file_name
+        bigint size
+        string type
+        string description
+        string location
+        int storage_type_enum
+    }
+    m_image {
+        bigint id PK
+        string location
+        int storage_type_enum
+    }
+    m_client }o..|| m_image : "image_id (soft FK)"
+    m_staff }o..|| m_image : "image_id (soft FK)"
+```
+
+The `parent_entity_type` / `parent_entity_id` pair on `m_document` is polymorphic — the value of
+`parent_entity_type` decides which table `parent_entity_id` refers to. There is no DB-level FK.
+
+## `Document` — `m_document`
+
+- Source: `fineract-document/src/main/java/org/apache/fineract/infrastructure/documentmanagement/domain/Document.java`
+- Spring Data JDBC; `@Table("m_document")`, `@Id @Column("id") private Long id`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | NO | Surrogate PK |
+| `parent_entity_type` | `parentEntityType` | `VARCHAR` | NO | One of `clients`, `loans`, `savings`, `groups`, `centers`, `offices`, `staff`, `image` (legacy) — matches the URL path |
+| `parent_entity_id` | `parentEntityId` | `BIGINT` | NO | The id within that host table |
+| `name` | `name` | `VARCHAR` | NO | Logical document name (user-facing title) |
+| `file_name` | `fileName` | `VARCHAR` | NO | Original filename as uploaded |
+| `size` | `size` | `BIGINT` | YES | Byte count |
+| `type` | `type` | `VARCHAR` | YES | MIME type (e.g. `application/pdf`) |
+| `description` | `description` | `VARCHAR` | YES | Free text |
+| `location` | `location` | `VARCHAR` | YES | For `FILE_SYSTEM` storage: absolute path. For `S3` storage: object key |
+| `storage_type_enum` | `storageType` | `INT` | YES | `StorageType.value` — see below |
+
+### `StorageType` enum
+
+Resolved at the service layer; values are:
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `FILE_SYSTEM` | 1 | Local filesystem under a tenant-rooted directory |
+| `S3` | 2 | Amazon S3; bucket name comes from `c_external_service_properties` (see [Configuration entities](/models/configuration-entities)) |
+
+The choice of storage is global per tenant — the system property `fineract.content.regex-whitelist`
+together with the `S3` external service block controls which path the write service takes.
+
+### Behaviour
+
+`Document` is a plain data class — no business methods. The pertinent logic is in
+`DocumentWritePlatformServiceJpaRepositoryImpl` and the `ContentRepository` strategy:
+
+```text
+client upload  ──► DocumentWritePlatformService
+                    ├─ resolves StorageType from tenant config
+                    ├─ writes bytes via ContentRepository (FS or S3)
+                    └─ inserts m_document row with the returned location
+```
+
+## `Image` — `m_image`
+
+- Source: `fineract-document/src/main/java/org/apache/fineract/infrastructure/documentmanagement/domain/Image.java`
+- Spring Data JDBC; `@Table("m_image")`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | NO | Surrogate PK |
+| `location` | `location` | `VARCHAR` | YES | Path or S3 key — same convention as `m_document.location` |
+| `storage_type_enum` | `storageType` | `INT` | YES | Same `StorageType.value` |
+
+`m_image` is deliberately stripped down — it carries no parent reference, no MIME type, no
+filename. The row is reached *only* via `m_client.image_id` or `m_staff.image_id`. There is at
+most one image per client/staff; reuploading replaces the row in place.
+
+## Lifecycle and cross-links
+
+- The legacy path stored client profile photos in `m_document` with `parent_entity_type =
+  'image'` — newer code uses `m_image` directly.
+- Storage backends are interchangeable but **deletion is delegated to the backend**. Switching
+  a tenant from `FILE_SYSTEM` to `S3` does not migrate existing files; `location` strings keep
+  pointing at the old backend.
+- The cluster does not own any soft-delete flag. Deleting a `Document` row in the API also
+  deletes the underlying blob (best effort — S3 deletes are not retried).
+- The REST surface lives at `/{entityType}/{entityId}/documents` (e.g.
+  `/clients/123/documents`) and `/{entityType}/{entityId}/images` for profile photos. See the
+  [Documents API reference](/api/documents) and [Images API reference](/api/images).
+- Operational view: [Documents › Storage backends](/documents/storage) and
+  [Documents › Image handling](/documents/images).
+- The [Office & Staff cluster](/models/office-and-staff-entities) carries the soft FK
+  `m_staff.image_id`; the [Client cluster](/models/client-entities) carries `m_client.image_id`.
+
+## Schema reminders
+
+- Spring Data JDBC entities **do not participate in JPA flush** — the application writes them
+  through dedicated repositories. They cannot be eagerly joined from a JPA entity; reads happen
+  through explicit lookups.
+- The polymorphism on `m_document.parent_entity_type` is **string-matched** against URL path
+  segments — any typo (`client` vs `clients`) silently misses the row.
+- `m_document.location` is a `VARCHAR` whose length is not declared on the entity — the schema
+  migration sets the column to `VARCHAR(500)` which is the practical bound on S3 keys and
+  filesystem paths.
+- Documents are not versioned. Uploading a new file with the same name creates a new `id`
+  row alongside the old one; cleanup is the caller's responsibility.

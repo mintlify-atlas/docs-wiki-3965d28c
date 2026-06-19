@@ -1,0 +1,73 @@
+---
+title: "Cashiers — top-level cashier directory across tellers"
+sidebarTitle: "Cashiers"
+description: "Read-only directory listing cashiers active on a given date, filterable by office, teller and staff, for branch dashboards."
+---
+
+`/v1/cashiers` is a **read-only convenience view** over the cashier assignments managed under [/v1/tellers/{tellerId}/cashiers](/api/tellers). Where the teller-scoped endpoints answer "who is scheduled on this teller?", `/v1/cashiers` answers the inverse — "who is on duty today across the whole organisation (or a specific office, or a specific staff member)?" It returns the same `CashierData` shape, defaulting to the current business date when no `date` query parameter is supplied. This is the endpoint a branch dashboard polls every few minutes to populate the "Cashiers on duty" widget.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant UI
+    participant API as /v1/cashiers
+    participant Read as TellerManagementReadPlatformService
+    UI->>API: GET /v1/cashiers?officeId=1&date=20240110
+    API->>Read: getCashierData(1, null, null, 2024-01-10)
+    Read-->>API: Collection<CashierData>
+    API-->>UI: 200 [ CashierData ]
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/api/CashierApiResource.java` | `fineract-branch` |
+| `TellerManagementReadPlatformService#getCashierData` | `organisation.teller.service` |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/cashiers` | List Cashiers (`retrieveAllCashiers`) | `CASHIER_READ` | Query params filter by office, teller, staff and date. |
+
+### Query parameters
+
+| Name | Type | Default | Description |
+|------|------|---------|-------------|
+| `officeId` | `Long` | — | Restrict to one office. |
+| `tellerId` | `Long` | — | Restrict to a single teller. |
+| `staffId` | `Long` | — | Restrict to one staff member. |
+| `date` | `String` (BASIC_ISO_DATE, `YYYYMMDD`) | current **business** date | Day filter. |
+
+### GET /v1/cashiers
+
+```json
+[
+  {
+    "id": 55,
+    "tellerId": 12,
+    "tellerName": "Main Branch Counter A",
+    "staffId": 7,
+    "staffName": "Jane Doe",
+    "description": "Morning shift",
+    "startDate": "2024-01-10",
+    "endDate": "2024-01-10",
+    "isFullDay": false,
+    "startTime": "08:30",
+    "endTime": "12:30"
+  }
+]
+```
+
+## Errors
+
+- **400** — `date` not in `YYYYMMDD` (BASIC_ISO_DATE) format.
+- **403** — `CASHIER_READ` permission missing.
+
+## Related
+
+- [Tellers](/api/tellers) — full cashier write API lives there.
+- [Teller journal feed](/api/teller-journal)
+- [`CashierData`](/models/teller)

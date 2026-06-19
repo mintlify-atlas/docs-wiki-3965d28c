@@ -1,0 +1,177 @@
+---
+title: "Scheduler Jobs API"
+sidebarTitle: "Scheduler Jobs"
+description: "SchedulerJobApiResource — list jobs, inspect run history, manually execute a job (sync or via the Batch Manager), and update its cron expression at /v1/jobs."
+---
+
+`SchedulerJobApiResource` (`fineract-provider/.../infrastructure/jobs/api/SchedulerJobApiResource.java`) administers the **per-job** view of the Quartz scheduler. The on/off switch for the whole scheduler is `/v1/scheduler`; this resource is where you tune individual jobs.
+
+```java
+@Path("/v1/jobs")
+@Produces({ MediaType.APPLICATION_JSON })
+@Component
+@RequiredArgsConstructor
+@Tag(name = "SCHEDULER JOB",
+     description = "Batch jobs ... The scheduler status can be either \"Active\" or \"Standby\" ...")
+public class SchedulerJobApiResource {
+
+    private final SchedulerJobRunnerReadService schedulerJobRunnerReadService;
+    private final JobRegisterService jobRegisterService;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    private final FineractProperties fineractProperties;
+```
+
+Jobs are addressed by **numeric id** (`/v1/jobs/{jobId}`) or by **short name** (`/v1/jobs/short-name/{shortName}`) — `SA_PINT`, `LOAN_COB`, `EMAIL_SEND`, etc.
+
+```mermaid
+flowchart LR
+    Quartz[Quartz Scheduler] --> Trigger
+    Trigger -->|cron fires| Job[(m_scheduled_job)]
+    Job --> Run[JobRunHistoryRow]
+    Run --> Hist[(m_scheduled_job_run_history)]
+
+    UI -->|GET /v1/jobs| Read[SchedulerJobRunnerReadService] --> Job
+    UI -->|POST /v1/jobs/5?command=executeJob| Cmd[PortfolioCommandSource]
+    Cmd --> Q[Quartz triggerNow]
+```
+
+Manual execution is **only** allowed when `FineractProperties.mode.batchManagerEnabled = true`. On a non-batch node the resource returns `405 Method Not Allowed`.
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../jobs/api/SchedulerJobApiResource.java` | JAX-RS resource. |
+| `.../jobs/api/SchedulerJobApiConstants.java` | Path & param constants. |
+| `.../jobs/data/JobDetailData.java` | `{ jobId, displayName, shortName, nextRunTime, initializingError, cronExpression, active, currentlyRunning, lastRunHistory }`. |
+| `.../jobs/data/JobDetailHistoryData.java` | `{ version, jobRunStartTime, jobRunEndTime, status, jobRunErrorMessage, triggerType, jobRunErrorLog }`. |
+| `.../jobs/service/SchedulerJobRunnerReadService.java` | JDBC reader. |
+| `.../jobs/service/JobRegisterService.java` | Quartz wrapper (reschedule, triggerNow, pause). |
+
+## Endpoint summary
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| `GET` | `/v1/jobs` | `retrieveAllSchedulerJobs` | `READ_SCHEDULER` |
+| `GET` | `/v1/jobs/{jobId}` | `retrieveOneSchedulerJob` | `READ_SCHEDULER` |
+| `GET` | `/v1/jobs/short-name/{shortName}` | by short name | `READ_SCHEDULER` |
+| `GET` | `/v1/jobs/{jobId}/runhistory` | `retrieveHistory` | `READ_SCHEDULER` |
+| `GET` | `/v1/jobs/short-name/{shortName}/runhistory` | history by short name | `READ_SCHEDULER` |
+| `POST` | `/v1/jobs/{jobId}?command=executeJob` | `executeJob` | `EXECUTEJOB_SCHEDULER` (batch manager only) |
+| `POST` | `/v1/jobs/short-name/{shortName}?command=executeJob` | by short name | `EXECUTEJOB_SCHEDULER` |
+| `PUT` | `/v1/jobs/{jobId}` | `updateJobDetail` | `UPDATE_SCHEDULER` |
+| `PUT` | `/v1/jobs/short-name/{shortName}` | update by short name | `UPDATE_SCHEDULER` |
+
+## `GET /v1/jobs`
+
+```json
+[
+  {
+    "jobId":       5,
+    "displayName": "Add Accrual Transactions",
+    "shortName":   "ACCRUAL_ADD",
+    "cronExpression": "0 0 22 1/1 * ? *",
+    "active":          true,
+    "currentlyRunning": false,
+    "nextRunTime":  "2024-01-02T22:00:00Z",
+    "initializingError": null,
+    "lastRunHistory": {
+      "version":         103,
+      "jobRunStartTime": "2024-01-01T22:00:00.143Z",
+      "jobRunEndTime":   "2024-01-01T22:00:02.811Z",
+      "status":          "success",
+      "triggerType":     "cron",
+      "jobRunErrorMessage": null,
+      "jobRunErrorLog":     null
+    }
+  },
+  {
+    "jobId":       17,
+    "displayName": "Loan COB",
+    "shortName":   "LOAN_COB",
+    "cronExpression": "0 0 0 1/1 * ? *",
+    "active": true,
+    "currentlyRunning": false
+  }
+]
+```
+
+## `GET /v1/jobs/{jobId}/runhistory`
+
+Query params: `offset`, `limit`, `orderBy`, `sortOrder`.
+
+```json
+{
+  "totalFilteredRecords": 30,
+  "pageItems": [
+    {
+      "version": 103,
+      "jobRunStartTime": "2024-01-01T22:00:00.143Z",
+      "jobRunEndTime":   "2024-01-01T22:00:02.811Z",
+      "status":   "success",
+      "triggerType": "cron",
+      "jobRunErrorMessage": null,
+      "jobRunErrorLog": null
+    },
+    {
+      "version": 102,
+      "jobRunStartTime": "2023-12-31T22:00:00.012Z",
+      "jobRunEndTime":   "2023-12-31T22:00:00.998Z",
+      "status":   "fail",
+      "triggerType": "cron",
+      "jobRunErrorMessage": "Loan 17 missing schedule",
+      "jobRunErrorLog":     "org.apache...\n\tat ...\n"
+    }
+  ]
+}
+```
+
+## `POST /v1/jobs/{jobId}?command=executeJob`
+
+```
+POST /v1/jobs/17?command=executeJob
+```
+
+Body is optional — when present, it is the JSON payload of the `executeSchedulerJob` command (job-specific parameters).
+
+Response: `202 Accepted`, no body.
+
+```
+POST /v1/jobs/short-name/LOAN_COB?command=executeJob
+{ "BusinessDate": "2024-01-01" }
+```
+
+## `PUT /v1/jobs/{jobId}`
+
+```json
+{
+  "displayName":    "Loan COB",
+  "cronExpression": "0 30 0 1/1 * ? *",
+  "active":         true
+}
+```
+
+Response: `200 OK`.
+
+```json
+{ "jobId": 17, "changes": { "cronExpression": "0 30 0 1/1 * ? *" } }
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.invalid.queryparam` | `command` other than `executeJob`. |
+| 400 | `error.msg.invalid.cron.expression` | Cron expression rejected by Quartz. |
+| 403 | `User has no authority to execute scheduler jobs` | Missing `EXECUTEJOB_SCHEDULER`. |
+| 404 | `error.msg.scheduler.job.not.found` | Unknown id / short name. |
+| 405 | `error.msg.invalid.instance.type.method` | Not running as a Batch Manager node. |
+
+## See also
+
+- [Scheduler API](/api/scheduler) — global start/pause.
+- [Inline Jobs API](/api/inline-jobs) — synchronous execution.
+- [Business Step Configuration API](/api/business-step-config) — steps inside `LOAN_COB`.
+- [COB → Business date & conditions](/cob/business-date-and-conditions).
+- [Infrastructure → Scheduler & jobs](/infrastructure/scheduler-and-jobs).
+- [Maker-Checker](/command/maker-checker) — `executeSchedulerJob` and `UPDATE_JOB` flow through the command source.

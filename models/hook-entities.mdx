@@ -1,0 +1,187 @@
+---
+title: "Hook, HookConfiguration, HookTemplate, HookResource, Schema entities"
+sidebarTitle: "Hooks"
+description: "Persistent model for Fineract's outbound webhook framework — the hook registration, its event subscriptions, the template that describes the delivery mechanism, and the per-template field schema."
+---
+
+A **hook** in Fineract is an outbound notification: when a certain command finishes (e.g. a
+loan disbursal), Fineract POSTs a payload to a configured endpoint. The cluster is built around
+a *template* (the delivery mechanism — `Web`, `SMS Bridge`, …), per-instance *configuration*
+(URL, auth token, content type) and the list of *events* the hook listens to.
+
+There are five entities, organised in two layers:
+
+- **Template layer** — `HookTemplate` plus its `Schema` rows describe a kind of hook (what
+  config fields it accepts).
+- **Instance layer** — `Hook` is the registered instance, with `HookConfiguration` rows
+  (field values) and `HookResource` rows (subscribed events).
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_hook_templates ||--o{ m_hook_schema : "hook_template_id"
+    m_hook_templates ||--o{ m_hook : "template_id"
+    m_hook ||--o{ m_hook_configuration : "hook_id"
+    m_hook ||--o{ m_hook_registered_events : "hook_id"
+    m_hook }o..o| m_templates : "ugd_template_id (User-Generated Document template)"
+```
+
+- A `Hook` is bound to exactly one `HookTemplate` (mandatory) and optionally to a `Template`
+  from the User-Generated Document subsystem (`ugd_template_id`) for payload formatting.
+- `HookConfiguration` mirrors the `Schema` rows of the template — one row per filled field.
+- `HookResource` lists `(entity_name, action_name)` pairs the hook subscribes to.
+
+## `HookTemplate` — `m_hook_templates`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/hooks/domain/HookTemplate.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR(100)` | NO | Built-ins are `Web`, `SMS Bridge`, `Elastic Search`. Custom values are allowed |
+
+### Relationships
+
+```java
+@OneToMany(cascade = ALL, mappedBy = "template", orphanRemoval = true, fetch = EAGER)
+private Set<Schema> fields = new HashSet<>();
+```
+
+`fields` describes the configuration form the UI should render when creating a hook of this
+template. Loaded EAGER so the template view always carries its schema.
+
+### Builder
+
+```java
+public static HookTemplate fromJson(final JsonCommand command) {
+    final String name = command.stringValueOfParameterNamed("name");
+    return new HookTemplate(name);
+}
+```
+
+The private constructor trims whitespace.
+
+## `Schema` — `m_hook_schema`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/hooks/domain/Schema.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `hook_template_id` | `template` → `HookTemplate` | `BIGINT` | NO | Owner template |
+| `field_type` | `fieldType` | `VARCHAR(20)` | NO | `string`, `number`, `boolean` — drives input rendering |
+| `field_name` | `fieldName` | `VARCHAR(100)` | NO | The form field name (e.g. `payload_url`, `content_type`) |
+| `placeholder` | `placeholder` | `VARCHAR(100)` | YES | UI placeholder |
+| `optional` | `optional` | `BOOLEAN` | NO | Defaults `false` |
+
+For the `Web` template the canonical schema rows are: `Payload URL` (string, required),
+`Content Type` (string, required, often defaults to `json`), `Authorization Key`
+(string, optional).
+
+## `Hook` — `m_hook`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/hooks/domain/Hook.java`
+- Extends `AbstractAuditableCustom` (so it carries created/lastmodified by/on columns)
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR(100)` | NO | Display name |
+| `is_active` | `isActive` | `BOOLEAN` | NO | Inactive hooks are skipped at dispatch |
+| `template_id` | `template` → `HookTemplate` | `BIGINT` | NO | Mandatory template |
+| `ugd_template_id` | `ugdTemplate` → `Template` | `BIGINT` | YES | Optional UGD template for payload formatting |
+| audit columns | (from `AbstractAuditableCustom`) | | | `createdby_id`, `created_date`, `lastmodifiedby_id`, `lastmodified_date` |
+
+### Relationships
+
+```java
+@OneToMany(cascade = ALL, mappedBy = "hook", orphanRemoval = true, fetch = EAGER)
+private Set<HookResource> events = new HashSet<>();
+
+@OneToMany(cascade = ALL, mappedBy = "hook", orphanRemoval = true, fetch = EAGER)
+private Set<HookConfiguration> config = new HashSet<>();
+```
+
+Both collections are EAGER and cascade-all — saving the hook persists its events and config
+in one transaction, and deleting the hook removes them.
+
+### Builder
+
+```java
+public static Hook fromJson(final JsonCommand command,
+        final HookTemplate template,
+        final Set<HookConfiguration> config,
+        final Set<HookResource> events,
+        final Template ugdTemplate) {
+    final String displayName = command.stringValueOfParameterNamed("displayName");
+    Boolean isActive = command.booleanObjectValueOfParameterNamed("isActive");
+    if (isActive == null) isActive = false;
+    return new Hook(template, displayName, isActive, config, events, ugdTemplate);
+}
+```
+
+Note the defaulting: a hook created without `isActive` is born inactive.
+
+## `HookConfiguration` — `m_hook_configuration`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/hooks/domain/HookConfiguration.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `hook_id` | `hook` → `Hook` | `BIGINT` | NO | Owner |
+| `field_type` | `fieldType` | `VARCHAR(20)` | NO | Mirrors `Schema.fieldType` |
+| `field_name` | `fieldName` | `VARCHAR(100)` | NO | Mirrors `Schema.fieldName` |
+| `field_value` | `fieldValue` | `VARCHAR(100)` | NO | The value the operator entered |
+
+There are two builders:
+
+```java
+HookConfiguration.createNewWithoutHook(fieldType, fieldName, fieldValue);  // before save, hook is set later
+HookConfiguration.createNew(hook, fieldType, fieldName, fieldValue);
+```
+
+The "without hook" variant is used during `fromJson` because the parent `Hook` is not yet
+persisted when its config rows are built; the cascade glues them together at flush.
+
+## `HookResource` — `m_hook_registered_events`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/hooks/domain/HookResource.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `hook_id` | `hook` → `Hook` | `BIGINT` | NO | Owner |
+| `entity_name` | `entityName` | `VARCHAR(45)` | NO | The resource name (e.g. `client`, `loan`, `savingsaccount`) |
+| `action_name` | `actionName` | `VARCHAR(45)` | NO | The verb (e.g. `CREATE`, `APPROVE`, `DISBURSE`, `WITHDRAWAL`, `UPDATE`) |
+
+`HookResource.createNewWithoutHook(entityName, actionName)` is the standard builder used while
+building the hook from JSON; the cascade attaches the parent.
+
+The set of valid `(entity_name, action_name)` pairs is the cross-product of the command
+dispatch registry — anything that flows through `CommandWrapper` can be subscribed to. The
+canonical reference is the values surfaced at `/hooks/template`.
+
+## Lifecycle and cross-links
+
+- Hook dispatch happens after a command commits: the platform inspects the resource/action pair,
+  finds active hooks subscribed to it, and serialises the command's payload to the hook's URL.
+- The `Web` template uses `field_name = payload_url` as the destination. The `SMS Bridge`
+  template wires into the SMS gateway. The `Elastic Search` template indexes the payload.
+- Hook delivery itself is fire-and-forget; failures are logged but not retried by this cluster.
+- See the runtime view at [Infrastructure › Hooks](/infrastructure/hooks) and the REST surface
+  at [Hooks API reference](/api/hooks).
+- The User-Generated Document `Template` (in `org.apache.fineract.template.domain`) provides the
+  optional `ugdTemplate` payload formatter — see [Templates entities](/models/template-entities)
+  (separate cluster) for that side.
+
+## Schema reminders
+
+- `m_hook_configuration` and `m_hook_registered_events` cascade on `Hook` delete; you cannot
+  delete `m_hook` rows directly without going through JPA or the API.
+- `HookTemplate.fields` is EAGER — every template fetch pulls the full schema. The set is small
+  (3-5 rows per template) so this is not a performance concern.
+- `m_hook` inherits the audit columns from `AbstractAuditableCustom`; the read API exposes
+  them under `createdBy`, `createdDate`, etc.
+- The unique-constraint shape is intentionally loose — there is no DB-level uniqueness on hook
+  name; two hooks can share a display name. The API rejects duplicates at the service layer.

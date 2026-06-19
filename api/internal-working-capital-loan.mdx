@@ -1,0 +1,109 @@
+---
+title: "Internal working capital loan — Test helpers for WCL lifecycle"
+sidebarTitle: "Internal working capital loan"
+description: "Apache Fineract /v1/internal/working-capital-loans — TEST-PROFILE-ONLY endpoints to generate amortization schedules, activate loans, force delinquency periods and post payments."
+---
+
+<Warning>
+`@Profile(FineractProfiles.TEST)` only. Tag description from the source:
+*"Internal WCL testing API. This API should be disabled in production!"*. Provides
+shortcuts around the real WCL lifecycle (approval, disbursement, COB) so integration
+tests can set up specific states deterministically.
+</Warning>
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Test
+    participant API as InternalWorkingCapitalLoanApiResource
+    participant Sched as AmortizationScheduleWriteService
+    participant Delq as DelinquencyRangeScheduleService
+    participant Pay as InternalWorkingCapitalLoanPaymentService
+    Test->>API: POST /v1/internal/working-capital-loans/14/amortization-schedule { ... }
+    API->>Sched: generateAndSaveAmortizationSchedule(14, request)
+    Test->>API: POST /v1/internal/working-capital-loans/14/activate?disbursementDate=2024-04-12
+    API->>Delq: generateInitialPeriod(loan)
+    Test->>API: POST /v1/internal/working-capital-loans/14/generate-next-delinquency-period?businessDate=2024-05-13
+    API->>Delq: generateNextPeriodIfNeeded(loan, businessDate)
+    Test->>API: POST /v1/internal/working-capital-loans/14/internalMakePayment { amount, transactionDate }
+    API->>Pay: makePayment(14, ...)
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-working-capital-loan/.../portfolio/workingcapitalloan/api/InternalWorkingCapitalLoanApiResource.java` | fineract-working-capital-loan |
+| `fineract-working-capital-loan/.../portfolio/workingcapitalloan/domain/WorkingCapitalLoan.java` | fineract-working-capital-loan |
+| `fineract-working-capital-loan/.../portfolio/workingcapitalloan/service/...` | fineract-working-capital-loan |
+
+Class: `org.apache.fineract.portfolio.workingcapitalloan.api.InternalWorkingCapitalLoanApiResource`,
+`@Path("v1/internal/working-capital-loans")`, `@Tag(name = "Working Capital Loans")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| POST | `/v1/internal/working-capital-loans/{loanId}/amortization-schedule` | `generateAmortizationSchedule` | Body: `ProjectedAmortizationScheduleGenerateRequest` |
+| POST | `/v1/internal/working-capital-loans/{loanId}/activate` | `activateLoan` | `?disbursementDate=yyyy-MM-dd` (defaults to business date) |
+| POST | `/v1/internal/working-capital-loans/{loanId}/generate-next-delinquency-period` | `generateNextDelinquencyPeriod` | `?businessDate=yyyy-MM-dd` |
+| POST | `/v1/internal/working-capital-loans/{loanId}/internalMakePayment` | `payment` | Body: `{ amount, transactionDate }` |
+
+## Generate projected amortization schedule
+
+```
+POST /v1/internal/working-capital-loans/14/amortization-schedule
+Content-Type: application/json
+
+{
+  "principal":             10000.00,
+  "nominalAnnualInterest": 12.0,
+  "termInDays":            90,
+  "startDate":             "2024-04-12"
+}
+```
+
+Bypasses the normal "schedule on approval/disbursement" flow — used to set up edge
+cases (zero interest, irregular term, etc.).
+
+## Activate
+
+```
+POST /v1/internal/working-capital-loans/14/activate?disbursementDate=2024-04-12
+```
+
+Sets `LoanStatus = ACTIVE`, inserts a disbursement-details row, and if a delinquency
+bucket is configured, generates the initial delinquency-range period. Use the
+`disbursementDate` query parameter or omit it to use the current business date.
+
+## Force next delinquency period
+
+```
+POST /v1/internal/working-capital-loans/14/generate-next-delinquency-period?businessDate=2024-05-13
+```
+
+Calls `rangeScheduleService.generateNextPeriodIfNeeded(loan, businessDate)` directly
+— normally COB does this, but tests need to drive it on demand.
+
+## Internal payment
+
+```
+POST /v1/internal/working-capital-loans/14/internalMakePayment
+Content-Type: application/json
+
+{
+  "amount":          250.00,
+  "transactionDate": "2024-05-15"
+}
+```
+
+Posts a payment without going through the standard repayment command. Useful for
+seeding payment-allocation test cases.
+
+## See also
+
+- [Working capital loan API](/api/working-capital-loan)
+- [WCL amortization schedule](/api/working-capital-loan-amortization-schedule)
+- [WCL delinquency](/api/working-capital-loan-delinquency)
+- [WCL COB catchup](/api/working-capital-loan-cob-catchup)
+- [Internal COB API](/api/internal-cob)

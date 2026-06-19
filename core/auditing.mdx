@@ -1,0 +1,287 @@
+---
+title: "JPA Auditing in fineract-core: createdBy, modifiedBy, and UTC Timestamps"
+sidebarTitle: "Auditing"
+description: "AuditorAwareImpl, JpaAuditingHandlerRegistrar, CustomAuditingHandler, CustomDateTimeProvider, and how @CreatedBy/@LastModifiedBy populate AbstractAuditableCustom fields."
+---
+
+Every entity that extends `AbstractAuditableCustom` (or the UTC-aware variant) gets four columns filled in automatically: `createdby_id`, `created_date`, `lastmodifiedby_id`, `lastmodified_date`. Fineract relies on Spring Data JPA's `@EnableJpaAuditing` infrastructure for the lifecycle hook, but supplies its own `AuditorAware`, `AuditingHandler`, and `DateTimeProvider` so the values reflect Fineract's `AppUser`/`SecurityContext` and tenant-aware date/time semantics. The wiring lives across `fineract-core/.../infrastructure/core/domain/` (entity superclasses + `AuditorAwareImpl`) and `fineract-provider/.../infrastructure/core/auditing/` (handler + provider + registrar).
+
+## Audit columns on `AbstractAuditableCustom`
+
+```java
+@MappedSuperclass
+public abstract class AbstractAuditableCustom extends AbstractPersistableCustom<Long>
+        implements Auditable<Long, Long, LocalDateTime> {
+
+    @Column(name = "createdby_id")
+    private Long createdBy;
+
+    @Column(name = "created_date")
+    private LocalDateTime createdDate;
+
+    @Column(name = "lastmodifiedby_id")
+    private Long lastModifiedBy;
+
+    @Column(name = "lastmodified_date")
+    private LocalDateTime lastModifiedDate;
+
+    @Override public Optional<Long> getCreatedBy() { return Optional.ofNullable(this.createdBy); }
+    @Override public void setCreatedBy(final Long createdBy) { this.createdBy = createdBy; }
+    @Override public Optional<LocalDateTime> getCreatedDate() { return Optional.ofNullable(this.createdDate); }
+    @Override public void setCreatedDate(final LocalDateTime createdDate) { this.createdDate = createdDate; }
+    @Override public Optional<Long> getLastModifiedBy() { return Optional.ofNullable(this.lastModifiedBy); }
+    @Override public void setLastModifiedBy(final Long lastModifiedBy) { this.lastModifiedBy = lastModifiedBy; }
+    @Override public Optional<LocalDateTime> getLastModifiedDate() { return Optional.ofNullable(this.lastModifiedDate); }
+    @Override public void setLastModifiedDate(final LocalDateTime lastModifiedDate) { this.lastModifiedDate = lastModifiedDate; }
+}
+```
+
+Implementing Spring Data's `Auditable<Long, Long, LocalDateTime>` interface is what makes the framework recognise the four properties. Notice the *column names* don't follow Spring's defaults (`created_by`, `created_date`) — they keep the legacy Mifos naming `createdby_id`/`lastmodifiedby_id` to preserve schema compatibility.
+
+## The UTC variant
+
+For newer entities use `AbstractAuditableWithUTCDateTimeCustom<T>` (in `infrastructure/core/domain/`). It implements `Auditable<Long, T, OffsetDateTime>` and pulls column names from constants:
+
+```java
+@MappedSuperclass
+public abstract class AbstractAuditableWithUTCDateTimeCustom<T extends Serializable>
+        extends AbstractPersistableCustom<T> implements Auditable<Long, T, OffsetDateTime> {
+
+    @Column(name = CREATED_BY_DB_FIELD, updatable = false, nullable = false)
+    private Long createdBy;
+
+    @Column(name = CREATED_DATE_DB_FIELD, updatable = false, nullable = false)
+    private OffsetDateTime createdDate;
+
+    @Column(name = LAST_MODIFIED_BY_DB_FIELD, nullable = false)
+    private Long lastModifiedBy;
+
+    @Column(name = LAST_MODIFIED_DATE_DB_FIELD, nullable = false)
+    private OffsetDateTime lastModifiedDate;
+    // ...
+}
+```
+
+The constants are defined in `AuditableFieldsConstants.java`:
+
+```java
+public static final String CREATED_BY              = "createdBy";
+public static final String CREATED_DATE            = "createdDate";
+public static final String LAST_MODIFIED_BY        = "lastModifiedBy";
+public static final String LAST_MODIFIED_DATE      = "lastModifiedDate";
+
+public static final String CREATED_BY_DB_FIELD          = "created_by";
+public static final String CREATED_DATE_DB_FIELD        = "created_on_utc";
+public static final String LAST_MODIFIED_BY_DB_FIELD    = "last_modified_by";
+public static final String LAST_MODIFIED_DATE_DB_FIELD  = "last_modified_on_utc";
+```
+
+So the UTC-aware variant uses the newer schema (`created_on_utc`, `last_modified_on_utc`). New tables added to the schema should use these names; old tables keep the legacy ones.
+
+| Base class | Time type | Audit columns |
+| --- | --- | --- |
+| `AbstractAuditableCustom` | `LocalDateTime` | `createdby_id`, `created_date`, `lastmodifiedby_id`, `lastmodified_date` |
+| `AbstractAuditableWithUTCDateTimeCustom<T>` | `OffsetDateTime` (UTC) | `created_by`, `created_on_utc`, `last_modified_by`, `last_modified_on_utc` |
+
+## `AuditorAwareImpl`: who is the current user?
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/domain/AuditorAwareImpl.java`:
+
+```java
+public class AuditorAwareImpl implements AuditorAware<Long> {
+
+    @Override
+    public Optional<Long> getCurrentAuditor() {
+        Optional<Long> currentUserId;
+        final SecurityContext securityContext = SecurityContextHolder.getContext();
+        if (securityContext != null) {
+            final Authentication authentication = securityContext.getAuthentication();
+            if (authentication != null && authentication.getPrincipal() instanceof AppUser) {
+                currentUserId = Optional.ofNullable(((AppUser) authentication.getPrincipal()).getId());
+            } else {
+                currentUserId = retrieveSuperUser();
+            }
+        } else {
+            currentUserId = retrieveSuperUser();
+        }
+        return currentUserId;
+    }
+
+    private Optional<Long> retrieveSuperUser() {
+        return Optional.of(ADMIN_USER_ID); // TODO change to SYSTEM_USER_ID and add rights
+    }
+}
+```
+
+Three branches:
+
+1. **`AppUser` principal** — the request was authenticated by `TenantAwareBasicAuthenticationFilter` (or its OAuth2 sibling) and `AppUser` is on the security context. Audit-by id is the user's row in `m_appuser`.
+2. **Non-`AppUser` principal** — happens for OAuth2 client-credentials flows or anonymous access. Falls back to the admin id.
+3. **No `SecurityContext`** — usually a Spring Batch worker that hasn't restored the context. Falls back to the admin id.
+
+This bean is registered in `JPAConfig`:
+
+```java
+@Bean
+public AuditorAware<Long> auditorAware() {
+    return new AuditorAwareImpl();
+}
+```
+
+<Note>
+`SpringConfig` in `fineract-provider/.../infrastructure/core/config/SpringConfig.java` forces `SecurityContextHolder.MODE_INHERITABLETHREADLOCAL`. Without it, async event handlers and batch tasklets would see the fallback admin id rather than the requesting user. See [Boot & Spring configuration](/core/boot-and-spring-config).
+</Note>
+
+## `CustomDateTimeProvider`: who picks the timestamp?
+
+Spring Data's `DateTimeProvider` decides what value to write into `@CreatedDate` and `@LastModifiedDate`. Fineract supplies an enum with two strategies:
+
+```java
+public enum CustomDateTimeProvider implements DateTimeProvider {
+
+    INSTANCE, //
+    UTC;      //
+
+    @NotNull
+    @Override
+    public Optional<TemporalAccessor> getNow() {
+        switch (this) {
+            case INSTANCE -> { return Optional.of(DateUtils.getLocalDateTimeOfSystem()); }
+            case UTC      -> { return Optional.of(DateUtils.getAuditOffsetDateTime()); }
+        }
+        throw new UnsupportedOperationException(this + " is not supported!");
+    }
+}
+```
+
+- `INSTANCE` — `DateUtils.getLocalDateTimeOfSystem()` returns the system clock time as a `LocalDateTime`. Used by the legacy `AbstractAuditableCustom`.
+- `UTC` — `DateUtils.getAuditOffsetDateTime()` returns the current `OffsetDateTime` in UTC. Used by `AbstractAuditableWithUTCDateTimeCustom`.
+
+The selection happens in `CustomAuditingHandler`:
+
+```java
+private DateTimeProvider fetchDateTimeProvider(Object bean) {
+    if (bean instanceof AbstractAuditableWithUTCDateTimeCustom) {
+        return CustomDateTimeProvider.UTC;
+    } else {
+        return CustomDateTimeProvider.INSTANCE;
+    }
+}
+
+@Override
+public <T> T markCreated(@NonNull T source) {
+    Assert.notNull(source, "Source entity must not be null");
+    setDateTimeProvider(fetchDateTimeProvider(source));
+    return super.markCreated(source);
+}
+
+@Override
+public <T> T markModified(@NonNull T source) {
+    Assert.notNull(source, "Source entity must not be null");
+    setDateTimeProvider(fetchDateTimeProvider(source));
+    return super.markModified(source);
+}
+```
+
+So each individual `markCreated`/`markModified` call dynamically picks the right provider based on which base class the entity extends — this is the trick that lets two timestamp styles coexist without two separate `AuditingHandler` beans.
+
+## Registering the handler: `JpaAuditingHandlerRegistrar`
+
+Spring Data normally registers a `jpaAuditingHandler` automatically when `@EnableJpaAuditing` is present. Fineract replaces it with its custom handler via `ImportBeanDefinitionRegistrar`:
+
+```java
+public class JpaAuditingHandlerRegistrar implements ImportBeanDefinitionRegistrar {
+
+    @Override
+    public void registerBeanDefinitions(AnnotationMetadata importingClassMetadata, BeanDefinitionRegistry registry) {
+        registry.registerBeanDefinition("jpaAuditingHandler",
+                BeanDefinitionBuilder.rootBeanDefinition(CustomAuditingHandler.class)
+                        .addConstructorArgReference("jpaMappingContext")
+                        .addConstructorArgReference("auditorAware")
+                        .setScope("prototype")
+                        .getBeanDefinition());
+    }
+}
+```
+
+`JPAConfig` imports it with `@Import(JpaAuditingHandlerRegistrar.class)`. The bean name **`jpaAuditingHandler`** is what Spring Data Commons looks up internally — replacing it is enough to swap the implementation.
+
+Two constructor args:
+
+- `jpaMappingContext` — automatically created by Spring Data; describes which fields are auditable.
+- `auditorAware` — the `AuditorAwareImpl` bean defined in `JPAConfig`.
+
+## End-to-end persist flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Code as service.save(entity)
+    participant Repo as JpaRepository
+    participant EM as EntityManager
+    participant SpringAudit as Spring Data Auditing
+    participant CAH as CustomAuditingHandler
+    participant AA as AuditorAwareImpl
+    participant DTP as CustomDateTimeProvider
+    participant SC as SecurityContextHolder
+
+    Code->>Repo: repo.save(client)
+    Repo->>SpringAudit: AuditingEntityListener detects @PrePersist
+    SpringAudit->>CAH: markCreated(entity)
+    CAH->>CAH: fetchDateTimeProvider(entity) ← chooses INSTANCE or UTC
+    CAH->>DTP: getNow()
+    DTP-->>CAH: LocalDateTime or OffsetDateTime
+    CAH->>AA: getCurrentAuditor()
+    AA->>SC: getContext().getAuthentication()
+    SC-->>AA: AppUser principal
+    AA-->>CAH: Optional<Long> userId
+    CAH->>EM: set createdBy / createdDate
+    EM->>EM: INSERT INTO m_client (..., createdby_id, created_date, ...)
+```
+
+For `@LastModifiedBy`/`@LastModifiedDate` the only difference is `markModified` being called from `@PreUpdate`.
+
+## What if `SecurityContextHolder` is empty?
+
+In Spring Batch and inline COB tasklets, the `SecurityContext` is restored from the captured `FineractContext` (see `ThreadLocalContextUtil` in [Multi-tenancy](/core/multi-tenancy)). If you spawn a thread without restoring it, `AuditorAwareImpl` falls back to `ADMIN_USER_ID` (constant `AppUserConstants.ADMIN_USER_ID`). The TODO comment in the source admits this is a workaround:
+
+```java
+private Optional<Long> retrieveSuperUser() {
+    return Optional.of(ADMIN_USER_ID); // TODO change to SYSTEM_USER_ID and add rights
+}
+```
+
+A cleaner approach is to seed a dedicated `SYSTEM_USER_ID` for jobs; the codebase isn't there yet.
+
+## Things that aren't audited automatically
+
+`AbstractAuditableCustom` covers row-level audit only. The richer audit log — every accepted command, the changes payload, maker/checker user ids, timestamps with timezone — is the responsibility of the **command source** infrastructure in `fineract-core/src/main/java/org/apache/fineract/commands/`. That writes to `m_portfolio_command_source`. The two systems are complementary:
+
+| What | Where it's stored | Granularity |
+| --- | --- | --- |
+| Row last touched by/at | The entity's own audit columns | Per row, latest state only |
+| Full command history with payload + maker/checker workflow | `m_portfolio_command_source` | Per write API call |
+
+See [Command pattern overview](/command/overview) for the latter.
+
+## Common pitfalls
+
+<Accordion title="`createdBy` is null after a fresh insert">
+The entity must implement `Auditable<...>` (which `AbstractAuditableCustom` does). If you instead extend `AbstractPersistableCustom` directly, no audit happens. Choose the right base class.
+</Accordion>
+
+<Accordion title="`AppUser` cannot be resolved when running from a unit test">
+Unit tests that bypass `TenantAwareBasicAuthenticationFilter` need to manually push a test `AppUser` into `SecurityContextHolder.getContext().setAuthentication(...)` before exercising the repository. Otherwise everything is attributed to `ADMIN_USER_ID`.
+</Accordion>
+
+<Accordion title="UTC drift when mixing legacy and UTC entities">
+The handler dispatch is correct — but if you store a `LocalDateTime` row and later promote the column to UTC by changing the base class, existing rows won't move. Run a migration to add the new columns rather than swapping types in place.
+</Accordion>
+
+## Cross-references
+
+- [JPA and persistence](/core/jpa-and-persistence) — the entity base classes.
+- [Boot and Spring configuration](/core/boot-and-spring-config) — `SecurityContextHolder.MODE_INHERITABLETHREADLOCAL` choice in `SpringConfig`.
+- [Security overview](/security/overview) — `AppUser` and `PlatformSecurityContext`.
+- [Command pattern overview](/command/overview) — richer audit via `m_portfolio_command_source`.
+- [Utilities](/core/utilities) — `DateUtils.getAuditOffsetDateTime()` and the rest.

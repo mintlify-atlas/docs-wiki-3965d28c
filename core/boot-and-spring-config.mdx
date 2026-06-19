@@ -1,0 +1,325 @@
+---
+title: "Boot and Spring Configuration in fineract-core"
+sidebarTitle: "Boot & config"
+description: "Walkthrough of FineractWebApplicationConfiguration, FineractProfiles, and every @Configuration class under infrastructure/core/config that wires the Spring context."
+---
+
+Fineract bootstraps as a Spring Boot 3 application but deliberately disables several auto-configurations so it can wire its own `DataSource`, JPA factory, and Jersey servlet. The boot wiring lives in two packages: `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/boot/` for profile constants, and `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/boot/` plus `.../config/` for the concrete `@Configuration` classes.
+
+## Application modes and conditions
+
+`FineractProfiles` (in `fineract-core/.../infrastructure/core/boot/FineractProfiles.java`) names the three Spring profiles:
+
+```java
+public static final String LIQUIBASE_ONLY = "liquibase-only";
+public static final String DIAGNOSTICS = "diagnostics";
+public static final String TEST = "test";
+```
+
+The provider module pairs these with two conditions under `infrastructure/core/condition/`:
+
+| Condition class | Activates when | Used by |
+| --- | --- | --- |
+| `FineractWebApplicationCondition` | Normal startup (profile `liquibase-only` is *not* active). | `FineractWebApplicationConfiguration` |
+| `FineractLiquibaseOnlyApplicationCondition` | Profile `liquibase-only` is active. | `FineractLiquibaseOnlyApplicationConfiguration` |
+| `FineractValidationCondition` | Aggregates startup validator failures. | `FineractStartupValidationConfig` |
+| `StatementLoggingCustomizerCondition` | When JPA SQL logging is requested. | `StatementLoggingCustomizer` |
+
+### `FineractWebApplicationConfiguration`
+
+This is the entry point. Read it at `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/boot/FineractWebApplicationConfiguration.java`:
+
+```java
+@Configuration
+@EnableAutoConfiguration(exclude = { DataSourceAutoConfiguration.class, HibernateJpaAutoConfiguration.class,
+        DataSourceTransactionManagerAutoConfiguration.class, GsonAutoConfiguration.class, JdbcTemplateAutoConfiguration.class,
+        LiquibaseAutoConfiguration.class })
+@EnableTransactionManagement
+@EnableWebSecurity
+@EnableConfigurationProperties({ FineractProperties.class, LiquibaseProperties.class })
+@ComponentScan(basePackages = "org.apache.fineract.**")
+@IntegrationComponentScan(basePackages = "org.apache.fineract.**")
+@Conditional(FineractWebApplicationCondition.class)
+public abstract class FineractWebApplicationConfiguration implements InitializingBean {
+    @Override
+    public void afterPropertiesSet() throws Exception {
+        log.warn("Fineract is running in web application mode");
+    }
+}
+```
+
+Two things are notable. First, six Spring Boot auto-configurations are excluded so Fineract can supply its own; this includes Hibernate, because Fineract uses **EclipseLink** (configured in `JPAConfig`). Second, the class is abstract — the actual boot class extends it (`ServerApplication`) — so unit tests can swap behaviour.
+
+### `FineractLiquibaseOnlyApplicationConfiguration`
+
+When started with `--spring.profiles.active=liquibase-only` the alternative configuration (`.../boot/FineractLiquibaseOnlyApplicationConfiguration.java`) loads. It imports only `HikariCpConfig` and `JdbcConfig` and restricts the component scan to migration and tenant packages so the JVM can run schema upgrades without booting Jersey or JPA.
+
+## Property binding: `FineractProperties`
+
+All `fineract.*` keys defined in `fineract-provider/src/main/resources/application.properties` are bound onto `FineractProperties` (in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/config/FineractProperties.java`). Examples from the application properties file:
+
+```properties
+fineract.node-id=${FINERACT_NODE_ID:1}
+fineract.security.basicauth.enabled=${FINERACT_SECURITY_BASICAUTH_ENABLED:true}
+fineract.security.oauth2.enabled=${FINERACT_SECURITY_OAUTH_ENABLED:false}
+fineract.tenant.host=${FINERACT_DEFAULT_TENANTDB_HOSTNAME:localhost}
+fineract.tenant.port=${FINERACT_DEFAULT_TENANTDB_PORT:3306}
+fineract.tenant.identifier=${FINERACT_DEFAULT_TENANTDB_IDENTIFIER:default}
+fineract.mode.read-enabled=${FINERACT_MODE_READ_ENABLED:true}
+fineract.mode.write-enabled=${FINERACT_MODE_WRITE_ENABLED:true}
+fineract.mode.batch-worker-enabled=${FINERACT_MODE_BATCH_WORKER_ENABLED:true}
+fineract.correlation.enabled=${FINERACT_LOGGING_HTTP_CORRELATION_ID_ENABLED:false}
+fineract.ip-tracking.enabled=${FINERACT_CLIENT_IP_TRACKING_ENABLED:false}
+fineract.query.in-clause-parameter-size-limit=${FINERACT_QUERY_PARAMETER_SIZE:1000}
+```
+
+`AbstractFineractModuleProperties` and `ExplicitConfigurationPropertiesFactory` (both in the same `config/` package) provide hooks for modules to plug their own typed property classes into the same binding pipeline.
+
+## The configuration classes — at a glance
+
+Every class below lives at `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/`.
+
+| Class | Active when | Beans / role |
+| --- | --- | --- |
+| `HikariCpConfig` | `fineract_tenants_driver` env var is *not* set. | Defines `hikariTenantDataSource` — the master `tenants` DB pool (prefix `spring.datasource.hikari`). |
+| `CompatibilityConfig` | Legacy mode: `fineract_tenants_driver` env var is set. | Deprecated Tomcat JDBC-based equivalent to `HikariCpConfig`. Slated for removal. |
+| `JdbcConfig` | Profile `liquibase-only` is *not* active. | `JdbcTemplate` and `NamedParameterJdbcTemplate` over the routing `DataSource`; enables Spring Data JDBC repositories under `org.apache.fineract.**.domain`. |
+| `SecurityConfig` | Always. | Builds the Spring Security `SecurityFilterChain` (basic vs OAuth2 selected via properties), CORS, HSTS, method security. |
+| `SecurityValidationConfig` | Always. | Fails fast in `@PostConstruct` if both `fineract.security.basicauth.enabled` and `fineract.security.oauth2.enabled` are true, or both false. |
+| `SpringConfig` | Always. | `fineractEventExecutor` thread pool, `SimpleApplicationEventMulticaster` with `DelegatingSecurityContextAsyncTaskExecutor`, and `SecurityContextHolder.MODE_INHERITABLETHREADLOCAL`. |
+| `TaskExecutorConfig` | Always. | Two thread pools: a default singleton and a prototype-scoped one configured by `fineract.task-executor.*`. Bean names in `TaskExecutorConstant`. |
+| `MetricsConfig` | Always. | Wires Micrometer's `TimedAspect` (`@EnableAspectJAutoProxy`) so `@Timed` annotations record metrics. |
+| `OkHttp3Config` | Always. | Builds the `OkHttpClient` used by webhook/external integrations; supports `fineract.insecure-http-client` flag for trust-all. |
+| `ContentS3Config` | `fineract.content.s3.enabled=true`. | Builds an `S3Client` from `fineract.content.s3.*` properties (region, endpoint, access keys, path-style addressing). |
+| `FineractStartupValidationConfig` | `FineractValidationCondition` triggers (one of the startup validators failed). | `@Order(HIGHEST_PRECEDENCE)` `InitializingBean` that calls `ConfigurableApplicationContext.close()` so the JVM exits cleanly when a fatal startup check fails. |
+| `MapstructMapperConfig` | Always (in `fineract-core`). | MapStruct component model config. |
+| `config/jpa/JPAConfig` | Profile `liquibase-only` is *not* active. | Extends `JpaBaseConfiguration`; creates the `LocalContainerEntityManagerFactoryBean` for persistence unit `jpa-pu`, sets EclipseLink properties (static weaving, shared cache off). |
+| `config/jpa/EntityManagerFactoryCustomizer` | Strategy hook. | Modules implement this to push extra EclipseLink properties. |
+| `config/cache/CacheConfig` | Always. | JCache (`Eh107Configuration`) cache manager that scans `@Cacheable` annotations and builds Ehcache regions. |
+| `config/cache/SpecifiedCacheSupportingCacheManager` / `TransactionBoundCacheManager` | Always. | Cache managers that respect Fineract's tenant-aware semantics. |
+
+## Bean wiring — the master `DataSource`
+
+`HikariCpConfig` is short but central:
+
+```java
+@Configuration
+@ConditionalOnExpression("#{ systemEnvironment['fineract_tenants_driver'] == null }")
+public class HikariCpConfig {
+
+    @Bean(initMethod = "getConnection", destroyMethod = "close")
+    @ConfigurationProperties(prefix = "spring.datasource.hikari")
+    public HikariDataSource hikariTenantDataSource() {
+        return new HikariDataSource();
+    }
+}
+```
+
+Notes:
+
+- `initMethod = "getConnection"` forces the pool to validate eagerly at boot.
+- `@ConfigurationProperties(prefix = "spring.datasource.hikari")` binds all standard Hikari keys from `application.properties`.
+- The bean qualifier `hikariTenantDataSource` is what `JdbcTenantDetailsService` (in `infrastructure/core/service/tenant/`) and `TomcatJdbcDataSourcePerTenantService` (in `infrastructure/core/service/database/`) auto-wire to look up tenant rows.
+
+## `JdbcConfig` — `JdbcTemplate` over the routing pool
+
+```java
+@Profile("!liquibase-only")
+@Configuration
+@EnableJdbcRepositories(basePackages = { "org.apache.fineract.**.domain" })
+public class JdbcConfig {
+
+    @Bean
+    public JdbcTemplate jdbcTemplate(RoutingDataSource dataSource) {
+        return new JdbcTemplate(dataSource);
+    }
+
+    @Bean
+    public NamedParameterJdbcTemplate namedParameterJdbcTemplate(RoutingDataSource dataSource) {
+        return new NamedParameterJdbcTemplate(dataSource);
+    }
+}
+```
+
+`RoutingDataSource` is registered as `@Service("dataSource") @Primary` in `infrastructure/core/service/database/RoutingDataSource.java`. So *all* `JdbcTemplate` and `EntityManager` traffic goes through the tenant-aware router. See [Multi-tenancy](/core/multi-tenancy) for the resolution logic.
+
+## `SpringConfig` — event executor and security strategy
+
+`SpringConfig` defines the `fineractEventExecutor` `ThreadPoolTaskExecutor` and uses it for the application event multicaster:
+
+```java
+@Bean(name = "fineractEventExecutor")
+public ThreadPoolTaskExecutor fineractEventExecutor(ThreadPoolTaskExecutorBuilder builder,
+        @Value("${spring.task.execution.pool.core-size:-1}") int configuredCore,
+        @Value("${spring.task.execution.pool.max-size:-1}") int configuredMax,
+        @Value("${spring.task.execution.pool.queue-capacity:-1}") int configuredQueueCapacity) {
+    int cpus = Runtime.getRuntime().availableProcessors();
+    int smartCore = cpus * 2;
+    int smartMax  = cpus * 5;
+    int coreSize  = configuredCore > 0 ? configuredCore : smartCore;
+    int rawMaxSize = configuredMax > 0 ? configuredMax : smartMax;
+    int queueCapacity = configuredQueueCapacity >= 0 ? configuredQueueCapacity : DEFAULT_QUEUE_CAPACITY;
+    int finalMaxSize = Math.max(rawMaxSize, coreSize);
+    ThreadPoolTaskExecutor executor = builder.threadNamePrefix("FineractEvent-")
+            .corePoolSize(coreSize).maxPoolSize(finalMaxSize).queueCapacity(queueCapacity).build();
+    executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+    executor.setWaitForTasksToCompleteOnShutdown(true);
+    executor.setAwaitTerminationSeconds(AWAIT_TERMINATION_SECONDS);
+    return executor;
+}
+```
+
+It also forces Spring Security's holder to `MODE_INHERITABLETHREADLOCAL` so child threads inherit the authentication. That single line is what allows async listeners and `@Async` event publication (see [Messaging and events](/core/messaging-and-events)) to keep the authenticated user.
+
+```java
+@Bean
+public MethodInvokingFactoryBean overrideSecurityContextHolderStrategy() {
+    MethodInvokingFactoryBean factoryBean = new MethodInvokingFactoryBean();
+    factoryBean.setTargetClass(SecurityContextHolder.class);
+    factoryBean.setTargetMethod("setStrategyName");
+    factoryBean.setArguments(SecurityContextHolder.MODE_INHERITABLETHREADLOCAL);
+    return factoryBean;
+}
+```
+
+## `TaskExecutorConfig`
+
+```java
+@Configuration
+public class TaskExecutorConfig {
+    @Bean(TaskExecutorConstant.DEFAULT_TASK_EXECUTOR_BEAN_NAME)
+    public ThreadPoolTaskExecutor fineractDefaultThreadPoolTaskExecutor() { ... }
+
+    @Bean(TaskExecutorConstant.CONFIGURABLE_TASK_EXECUTOR_BEAN_NAME)
+    @Scope(scopeName = ConfigurableBeanFactory.SCOPE_PROTOTYPE)
+    public ThreadPoolTaskExecutor fineractConfigurableThreadPoolTaskExecutor() { ... }
+}
+```
+
+`TaskExecutorConstant.DEFAULT_TASK_EXECUTOR_BEAN_NAME` and `CONFIGURABLE_TASK_EXECUTOR_BEAN_NAME` are the canonical qualifiers used in batch and inline COB code.
+
+## `SecurityValidationConfig` — fail-fast assertion
+
+```java
+@PostConstruct
+public void validate() {
+    if (!Boolean.TRUE.equals(basicAuthEnabled) && !Boolean.TRUE.equals(oauthEnabled)) {
+        throw new IllegalArgumentException("No authentication scheme selected. ...");
+    }
+    if (basicAuthEnabled && oauthEnabled) {
+        throw new IllegalArgumentException("Too many authentication schemes selected. ...");
+    }
+}
+```
+
+This rejects ambiguous configuration at startup rather than letting one auth strategy silently win.
+
+## `OkHttp3Config` — shared HTTP client
+
+`OkHttp3Config` reads `fineract.client-connect-timeout`, `fineract.client-read-timeout`, `fineract.client-write-timeout`, and the `fineract.insecure-http-client` boolean. The bean is shared by external event publishers, webhook posters, and report integrations:
+
+```java
+@Bean
+public OkHttpClient okHttpClient() throws Exception {
+    var okBuilder = new OkHttpClient.Builder()
+            .connectTimeout(Duration.ofSeconds(fineractProperties.getClientConnectTimeout()))
+            .readTimeout(Duration.ofSeconds(fineractProperties.getClientReadTimeout()))
+            .writeTimeout(Duration.ofSeconds(fineractProperties.getClientWriteTimeout()));
+    if (Boolean.TRUE.equals(fineractProperties.getInsecureHttpClient())) {
+        // installs trust-all TrustManager — DO NOT use in production
+    }
+    return okBuilder.build();
+}
+```
+
+## `ContentS3Config` — optional document storage
+
+`ContentS3Config` defines an `S3Client` only when `fineract.content.s3.enabled=true`:
+
+```java
+@Bean
+@ConditionalOnProperty("fineract.content.s3.enabled")
+public S3Client contentS3Client(FineractProperties fineractProperties) {
+    S3ClientBuilder builder = S3Client.builder().credentialsProvider(getCredentialProvider(...));
+    if (!Strings.isNullOrEmpty(fineractProperties.getContent().getS3().getRegion())) {
+        builder.region(Region.of(fineractProperties.getContent().getS3().getRegion()));
+    }
+    if (!Strings.isNullOrEmpty(fineractProperties.getContent().getS3().getEndpoint())) {
+        builder.endpointOverride(URI.create(fineractProperties.getContent().getS3().getEndpoint()))
+               .forcePathStyle(fineractProperties.getContent().getS3().getPathStyleAddressingEnabled());
+    }
+    return builder.build();
+}
+```
+
+The credential provider falls back to AWS `DefaultCredentialsProvider` when access keys aren't supplied — so IAM-role-based EC2/ECS deployments need no explicit secrets.
+
+## `MetricsConfig` — Micrometer aspect
+
+```java
+@Configuration
+@EnableAspectJAutoProxy
+public class MetricsConfig {
+    @Bean
+    public TimedAspect timedAspect(MeterRegistry registry) {
+        return new TimedAspect(registry);
+    }
+}
+```
+
+The aspect powers `@Timed` annotations sprinkled across services. The actual `MeterRegistry` is contributed by Spring Boot Actuator. See [Cache and metrics](/core/cache-and-metrics) for the Prometheus endpoint.
+
+## `FineractStartupValidationConfig` — fail-fast shutdown
+
+`FineractStartupValidationConfig` runs only if `FineractValidationCondition` matches (i.e. one of the registered startup validators has flagged a problem). It logs at `ERROR` level and closes the application context:
+
+```java
+@Override
+public void afterPropertiesSet() throws Exception {
+    terminateApplication();
+}
+
+private void terminateApplication() {
+    log.error("The application startup fails on validations. Please check the log above for the details");
+    ((ConfigurableApplicationContext) applicationContext).close();
+}
+```
+
+This combined with `@Order(Ordered.HIGHEST_PRECEDENCE)` guarantees an early, clean exit.
+
+## Putting it together — boot order
+
+```mermaid
+sequenceDiagram
+    participant JVM
+    participant SB as Spring Boot
+    participant FC as FineractWebApplicationConfiguration
+    participant Cfg as @Configuration classes
+    participant DS as Hikari/Routing DS
+    participant JPA as JPAConfig
+    participant Web as JerseyConfig
+
+    JVM->>SB: ServerApplication.main()
+    SB->>FC: load @EnableAutoConfiguration (with exclusions)
+    FC->>Cfg: @ComponentScan org.apache.fineract.**
+    Cfg->>DS: HikariCpConfig builds hikariTenantDataSource
+    Cfg->>DS: RoutingDataSource @Primary "dataSource"
+    Cfg->>JPA: JPAConfig builds LocalContainerEntityManagerFactoryBean
+    JPA->>DS: depends-on tenantDatabaseUpgradeService
+    Cfg->>Web: JerseyConfig scans @Path + @Provider beans
+    SB-->>JVM: ready (Tomcat listens)
+```
+
+`JPAConfig` carries `@DependsOn("tenantDatabaseUpgradeService")` so Liquibase finishes before the EntityManagerFactory tries to introspect any table. The migration service itself lives at `fineract-core/.../infrastructure/core/service/migration/TenantDataSourceFactory.java`.
+
+<Note>
+The exclusion of `HibernateJpaAutoConfiguration` is critical. Fineract's entities use EclipseLink-specific annotations and static weaving (see [JPA and persistence](/core/jpa-and-persistence)); adding Hibernate back via classpath would silently break weaving.
+</Note>
+
+## Cross-links
+
+- [Multi-tenancy](/core/multi-tenancy) — what `RoutingDataSource` does next.
+- [JPA and persistence](/core/jpa-and-persistence) — the full `JPAConfig` walkthrough.
+- [Cache and metrics](/core/cache-and-metrics) — `CacheConfig` and `MetricsConfig` in detail.
+- [Security overview](/security/overview) — `SecurityConfig`, OAuth2 vs basic auth wiring.
+- [Runtime and entry points](/overview/runtime-and-entry-points) — the JVM-level boot flow.

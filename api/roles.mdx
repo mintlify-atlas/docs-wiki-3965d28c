@@ -1,0 +1,125 @@
+---
+title: "Roles — Manage application roles and their permissions"
+sidebarTitle: "Roles"
+description: "Apache Fineract /v1/roles — create, list, update, enable, disable, and assign permissions to roles used by user administration."
+---
+
+A **role** in Fineract is a named bundle of permissions (`maker-checker` codes, read
+flags, write actions) that gets granted to one or more `m_appuser` rows. Every API call
+walks through `PlatformSecurityContext.authenticatedUser().validateHasPermissionTo(...)`,
+and that check reads the role-permission graph maintained by these endpoints.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Admin as Admin user
+    participant API as RolesApiResource
+    participant Cmd as Command bus
+    participant DB as m_role / m_role_permission
+    Admin->>API: POST /v1/roles { name, description }
+    API->>Cmd: createRole command
+    Cmd->>DB: INSERT m_role
+    Admin->>API: PUT /v1/roles/{id}/permissions { permissions: { READ_CLIENT: true } }
+    API->>Cmd: updateRolePermissions command
+    Cmd->>DB: INSERT/DELETE m_role_permission
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../useradministration/api/RolesApiResource.java` | fineract-provider |
+| `fineract-provider/.../useradministration/data/RoleData.java` | fineract-provider |
+| `fineract-provider/.../useradministration/service/RoleReadPlatformService.java` | fineract-provider |
+
+Class: `org.apache.fineract.useradministration.api.RolesApiResource`, `@Path("/v1/roles")`,
+`@Tag(name = "Roles")`. Permission resource name: `ROLE`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/roles` | `retrieveAllRoles` | `READ_ROLE` | Supports `?fields=name` projection |
+| POST | `/v1/roles` | `createRole` | `CREATE_ROLE` | Mandatory: `name`, `description` |
+| GET | `/v1/roles/{roleId}` | `retrieveRole` | `READ_ROLE` | |
+| PUT | `/v1/roles/{roleId}` | `updateRole` | `UPDATE_ROLE` | |
+| POST | `/v1/roles/{roleId}?command=enable\|disable` | `actionsOnRoles` | `ENABLE_ROLE` / `DISABLE_ROLE` | Disable requires no users attached |
+| DELETE | `/v1/roles/{roleId}` | `deleteRole` | `DELETE_ROLE` | Only if role has no users |
+| GET | `/v1/roles/{roleId}/permissions` | `retrieveRolePermissions` | `READ_PERMISSION` | |
+| PUT | `/v1/roles/{roleId}/permissions` | `updateRolePermissions` | `PERMISSIONS_ROLE` | Body is a map of permission code → boolean |
+
+## List roles
+
+```
+GET /v1/roles
+```
+
+```json
+[
+  { "id": 1, "name": "Super user", "description": "This role provides all application permissions.", "disabled": false },
+  { "id": 2, "name": "Loan Officer", "description": "Approves and disburses loans.", "disabled": false }
+]
+```
+
+## Create role
+
+```
+POST /v1/roles
+Content-Type: application/json
+
+{ "name": "Branch manager", "description": "Manages a branch office" }
+```
+
+Response:
+
+```json
+{ "resourceId": 7 }
+```
+
+## Enable / disable
+
+```
+POST /v1/roles/7?command=disable
+```
+
+```
+POST /v1/roles/7?command=enable
+```
+
+The `disable` action fails with `409 error.msg.role.associated.with.users` if any
+`m_appuser_role` rows still reference the role.
+
+## Update role permissions
+
+```
+PUT /v1/roles/7/permissions
+Content-Type: application/json
+
+{
+  "permissions": {
+    "READ_CLIENT": true,
+    "CREATE_CLIENT": true,
+    "UPDATE_CLIENT": true,
+    "DELETE_CLIENT": false
+  }
+}
+```
+
+Each key must be a valid permission code from [`/v1/permissions`](/api/permissions).
+The handler computes the diff and inserts/deletes `m_role_permission` rows in a single
+transaction.
+
+## Delete role
+
+```
+DELETE /v1/roles/7
+```
+
+Fails if the role is associated with any user — detach users first or disable the role.
+
+## See also
+
+- [Permissions API](/api/permissions) — catalog of permission codes
+- [Users, roles & permissions](/useradmin/users-roles-permissions) — domain model
+- [Password preferences](/api/password-preferences) — password policy controls
+- [Security overview](/security/overview)

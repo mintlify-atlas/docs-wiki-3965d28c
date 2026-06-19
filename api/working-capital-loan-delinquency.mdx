@@ -1,0 +1,136 @@
+---
+title: "WCL delinquency actions API"
+sidebarTitle: "WCL delinquency"
+description: "Create pause/reschedule actions and read the range‑schedule and tag history for an Apache Fineract Working Capital Loan delinquency cycle."
+---
+
+Working Capital Loan delinquency in Apache Fineract is split across **three** read/write surfaces, each on a separate JAX‑RS resource:
+
+1. **Delinquency actions** (`POST/GET .../delinquency-actions`) — operator‑initiated pauses and reschedules that suspend or restructure the delinquency tracking for a loan. Served by `WorkingCapitalLoanDelinquencyActionApiResource` under the dedicated permission `WC_DELINQUENCY_ACTION`.
+2. **Delinquency range schedule** (`GET .../delinquency-range-schedule`) — the per‑period range bands the loan is being scored against. Served by `WorkingCapitalLoanDelinquencyRangeScheduleApiResource` under `WORKINGCAPITALLOAN`.
+3. **Delinquency range tag history** (`GET .../delinquencyrangetags`) — the historical record of when a range was added or lifted. Lives on `WorkingCapitalLoanApiResource` itself and uses the cross‑module `DELINQUENCY_TAGS` permission so the history is reusable from collections dashboards.
+
+For the conceptual model and COB behaviour see [WCL breach + delinquency](/wcl/breach-and-delinquency) and [WCL COB business steps](/wcl/cob-business-steps).
+
+## Create pause action sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as WorkingCapitalLoanDelinquencyActionApiResource
+    participant Sec as PlatformSecurityContext
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant H as CreateWCLoanDelinquencyActionCommandHandler
+    Client->>API: POST /v1/working-capital-loans/1/delinquency-actions { action: "pause", startDate, endDate }
+    API->>Sec: validateHasCreatePermission("WC_DELINQUENCY_ACTION")
+    API->>Cmd: createWorkingCapitalLoanDelinquencyAction(1) + JSON
+    Cmd->>H: dispatch
+    H-->>Client: { officeId, clientId, resourceId }
+```
+
+## Source
+
+| File | Lines | Notes |
+| :--- | :---: | :--- |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloan/api/WorkingCapitalLoanDelinquencyActionApiResource.java` | 135 | Pause / reschedule + list. |
+| `WorkingCapitalLoanDelinquencyActionApiResourceSwagger.java` | 68 | Request/response DTOs. |
+| `WorkingCapitalLoanDelinquencyRangeScheduleApiResource.java` | 65 | Range schedule. |
+| `WorkingCapitalLoanApiResource.java` (`/delinquencyrangetags`) | n/a | History; permission `DELINQUENCY_TAGS`. |
+
+## Endpoints
+
+### Delinquency actions (`/delinquency-actions`)
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| POST | `/v1/working-capital-loans/{loanId}/delinquency-actions` | `createDelinquencyAction` | `CREATE_WC_DELINQUENCY_ACTION` | Body schema: `PostWorkingCapitalLoansDelinquencyActionRequest`. |
+| POST | `/v1/working-capital-loans/external-id/{loanExternalId}/delinquency-actions` | `createDelinquencyActionByExternalId` | `CREATE_WC_DELINQUENCY_ACTION` | Resolves external id; 404 on miss. |
+| GET | `/v1/working-capital-loans/{loanId}/delinquency-actions` | `retrieveDelinquencyActions` | `READ_WC_DELINQUENCY_ACTION` | Returns `List<WorkingCapitalLoanDelinquencyActionData>`. |
+| GET | `/v1/working-capital-loans/external-id/{loanExternalId}/delinquency-actions` | `retrieveDelinquencyActionsByExternalId` | `READ_WC_DELINQUENCY_ACTION` | Same. |
+
+#### POST body
+
+```json
+{
+  "action": "pause",
+  "startDate": "2026-03-05",
+  "endDate": "2026-03-12",
+  "minimumPayment": 2,
+  "minimumPaymentType": "PERCENTAGE",
+  "frequency": 30,
+  "frequencyType": "DAYS",
+  "dateFormat": "yyyy-MM-dd",
+  "locale": "en"
+}
+```
+
+| Field | Required when | Notes |
+| :--- | :--- | :--- |
+| `action` | always | `pause` or `reschedule`. |
+| `startDate`, `endDate` | `pause` | The interval during which delinquency tracking is suspended. |
+| `minimumPayment` + `minimumPaymentType` | `reschedule` | `minimumPaymentType` is `PERCENTAGE` or `FLAT`. |
+| `frequency` + `frequencyType` | `reschedule` | `frequencyType` is `DAYS`, `WEEKS`, `MONTHS`, `YEARS`. |
+
+Response:
+
+```json
+{ "officeId": 1, "clientId": 1, "resourceId": 1 }
+```
+
+### Delinquency range schedule (`/delinquency-range-schedule`)
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/working-capital-loans/{loanId}/delinquency-range-schedule` | (none — `retrieveDelinquencyRangeSchedule`) | `READ_WORKINGCAPITALLOAN` | Returns `List<WorkingCapitalLoanDelinquencyRangeScheduleData>` — one row per period with `periodNumber`, `fromDate`, `toDate`, `delinquencyRange`, current `delinquentDays`, `delinquentAmount`. |
+
+### Delinquency range tag history (`/delinquencyrangetags`)
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/working-capital-loans/{loanId}/delinquencyrangetags` | `getDelinquencyRangeScheduleTagHistoryById` | `READ_DELINQUENCY_TAGS` | History of range tag adds/lifts. |
+| GET | `/v1/working-capital-loans/external-id/{externalId}/delinquencyrangetags` | `getDelinquencyRangeScheduleTagHistoryById` | `READ_DELINQUENCY_TAGS` | Same. |
+
+Response row (`GetWorkingCapitalLoanDelinquencyRangeScheduleTagHistoryResponse`):
+
+```json
+{
+  "id": 1,
+  "loanId": 10,
+  "delinquencyRange": { "id": 1, "classification": "Range 1", "minimumAgeDays": 1, "maximumAgeDays": 15 },
+  "addedOnDate": [2013, 1, 2],
+  "liftedOnDate": [2013, 2, 20],
+  "delinquentDays": 10,
+  "rangeId": 1,
+  "periodNumber": 2,
+  "delinquentAmount": 123.45
+}
+```
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | Action body validation (missing fields per action type), illegal `action` value. |
+| 401 | Not authenticated. |
+| 403 | Permission missing — note the **separate** `WC_DELINQUENCY_ACTION` and `DELINQUENCY_TAGS` permissions. |
+| 404 | Working Capital Loan not found. |
+
+## Test‑only helpers
+
+In the `test` profile, `InternalWorkingCapitalLoanApiResource` exposes:
+
+```
+POST /v1/internal/working-capital-loans/{loanId}/generate-next-delinquency-period?businessDate=yyyy-MM-dd
+```
+
+…which calls `WorkingCapitalLoanDelinquencyRangeScheduleService#generateNextPeriodIfNeeded`. Disable in production; in real deployments the next period is generated by the WCL delinquency COB business step.
+
+## Related
+
+- [WCL accounts](/api/working-capital-loan)
+- [WCL breach schedule](/api/working-capital-loan-breach-schedule)
+- [WCL transactions](/api/working-capital-loan-transactions)
+- [WCL breach + delinquency narrative](/wcl/breach-and-delinquency)
+- [WCL COB business steps](/wcl/cob-business-steps)
+- [Entity model](/models/working-capital-loan-entities)

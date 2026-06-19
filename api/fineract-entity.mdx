@@ -1,0 +1,153 @@
+---
+title: "Fineract Entity Mapping API"
+sidebarTitle: "Fineract Entity"
+description: "FineractEntityApiResource — declare which offices/roles can use which loan products / savings products / charges via dated entity-to-entity mappings at /v1/entitytoentitymapping."
+---
+
+`FineractEntityApiResource` (`fineract-provider/.../infrastructure/entityaccess/api/FineractEntityApiResource.java`) administers a **generic many-to-many access matrix** between two entity types. It powers cross-cutting policies such as *"office X can sell loan-product Y"*, *"role Z can sell savings-product W"*, *"office X can apply charge Y"*. Each row pair `(fromId, toId)` lives in `f_entity_to_entity_mapping` with optional `startDate`/`endDate`.
+
+Out of the box six **relation types** ship in `f_entity_relation`:
+
+| relId | Mapping type | From entity | To entity |
+| --- | --- | --- | --- |
+| 1 | `office_access_to_loan_products` | Office | Loan product |
+| 2 | `office_access_to_savings_products` | Office | Savings product |
+| 3 | `office_access_to_fees/charges` | Office | Charge |
+| 4 | `role_access_to_loan_products` | Role | Loan product |
+| 5 | `role_access_to_savings_products` | Role | Savings product |
+| 6 | `role_access_to_fees/charges` | Role | Charge |
+
+```java
+@Path("/v1/entitytoentitymapping")
+@Produces({ MediaType.APPLICATION_JSON })
+@Component
+@Tag(name = "Fineract Entity", description = "")
+@RequiredArgsConstructor
+public class FineractEntityApiResource {
+
+    private final FineractEntityAccessReadService readPlatformService;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+```
+
+```mermaid
+flowchart LR
+    Admin -->|GET /v1/entitytoentitymapping| API
+    API --> RT[f_entity_relation]
+    Admin -->|POST /v1/entitytoentitymapping/1| API
+    API --> M[(f_entity_to_entity_mapping)]
+    L[Loan creation] -->|enforced by| Access[FineractEntityAccessUtil]
+    Access --> M
+```
+
+When the global config flag `office-specific-products-enabled` is on, the loan-product write services consult this table and reject products that are not mapped to the user's home office.
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../entityaccess/api/FineractEntityApiResource.java` | JAX-RS resource. |
+| `.../entityaccess/api/FineractEntityApiResourceConstants.java` | `FINERACT_ENTITY_RESOURCE_NAME = "FineractEntity"`. Mapping-type constants. |
+| `.../entityaccess/data/FineractEntityRelationData.java` | `{ id, fromEntityType, toEntityType, mappingTypes }`. |
+| `.../entityaccess/data/FineractEntityToEntityMappingData.java` | `{ mapId, relationId, fromId, toId, startDate, endDate, fromEntity, toEntity }`. |
+| `.../entityaccess/data/FineractEntityDataValidator.java` | JSON validation. |
+| `.../entityaccess/domain/FineractEntityType.java` | Enumerates the high-level entity types. |
+| `.../entityaccess/domain/FineractEntityToEntityMapping.java` | JPA entity. |
+| `.../entityaccess/service/FineractEntityAccessUtil.java` | Runtime enforcer used by loan/savings creation. |
+
+## Endpoint summary
+
+| Method | Path | Purpose | Permission |
+| --- | --- | --- | --- |
+| `GET` | `/v1/entitytoentitymapping` | List all relation **types** (`f_entity_relation`). | `READ_FineractEntity` |
+| `GET` | `/v1/entitytoentitymapping/{mapId}` | Read a single mapping. | `READ_FineractEntity` |
+| `GET` | `/v1/entitytoentitymapping/{relId}/{fromId}/{toId}` | Read mappings that match the triple. | `READ_FineractEntity` |
+| `POST` | `/v1/entitytoentitymapping/{relId}` | Create a mapping under a relation type. | `CREATE_FineractEntity` |
+| `PUT` | `/v1/entitytoentitymapping/{mapId}` | Update dates on an existing mapping. | `UPDATE_FineractEntity` |
+| `DELETE` | `/v1/entitytoentitymapping/{mapId}` | Remove a mapping. | `DELETE_FineractEntity` |
+
+## `GET /v1/entitytoentitymapping`
+
+Returns the catalogue of relation types.
+
+```json
+[
+  { "id": 1, "fromEntityType": 1, "toEntityType": 4, "mappingTypes": "office_access_to_loan_products" },
+  { "id": 2, "fromEntityType": 1, "toEntityType": 5, "mappingTypes": "office_access_to_savings_products" },
+  { "id": 3, "fromEntityType": 1, "toEntityType": 6, "mappingTypes": "office_access_to_fees/charges" },
+  { "id": 4, "fromEntityType": 2, "toEntityType": 4, "mappingTypes": "role_access_to_loan_products" },
+  { "id": 5, "fromEntityType": 2, "toEntityType": 5, "mappingTypes": "role_access_to_savings_products" },
+  { "id": 6, "fromEntityType": 2, "toEntityType": 6, "mappingTypes": "role_access_to_fees/charges" }
+]
+```
+
+## `GET /v1/entitytoentitymapping/{mapId}`
+
+```json
+[
+  {
+    "mapId": 17,
+    "relationId": 1,
+    "fromId": 1,  "fromEntity": "Head Office",
+    "toId":   7,  "toEntity":   "Microloan",
+    "startDate": "2024-01-01",
+    "endDate":   null
+  }
+]
+```
+
+## `GET /v1/entitytoentitymapping/{relId}/{fromId}/{toId}`
+
+Same shape as above, filtered to the triple.
+
+## `POST /v1/entitytoentitymapping/{relId}`
+
+```json
+{
+  "fromId": 1,
+  "toId":   7,
+  "startDate": "01 January 2024",
+  "endDate":   "31 December 2025",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+### Response
+
+```json
+{ "resourceId": 17 }
+```
+
+## `PUT /v1/entitytoentitymapping/{mapId}`
+
+```json
+{ "endDate": "31 December 2026", "locale": "en", "dateFormat": "dd MMMM yyyy" }
+```
+
+```json
+{
+  "resourceId": 17,
+  "changes": { "endDate": "31 December 2026" }
+}
+```
+
+## `DELETE /v1/entitytoentitymapping/{mapId}`
+
+```json
+{ "resourceId": 17 }
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.entity.mapping.start.date.after.end.date` | `startDate > endDate`. |
+| 400 | `error.msg.entity.mapping.duplicate` | Overlapping date range with an existing row. |
+| 404 | `error.msg.fineract.entity.relation.not.found` | Unknown `relId`. |
+| 404 | `error.msg.fineract.entity.to.entity.mapping.not.found` | Unknown `mapId`. |
+
+## See also
+
+- [Loan Products API](/api/loan-products), [Savings Products API](/api/savings-products), [Charges API](/api/charges) — the things being mapped.
+- [Offices API](/api/offices), [Users / Roles](/useradmin/permissions) — the *from* side.
+- [Maker-Checker](/command/maker-checker) — writes flow through the command source.

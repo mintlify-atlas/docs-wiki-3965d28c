@@ -1,0 +1,304 @@
+---
+title: "Tax subsystem overview"
+description: "TaxComponent and TaxGroup — how Fineract models VAT / GST / withholding rules and applies them on charges, interest and savings."
+---
+
+The `fineract-tax` module owns two simple JPA aggregates and a tiny utility class. Together they let an MFI
+configure VAT, GST, service tax, withholding tax — any percentage-based tax — and have it applied
+automatically wherever a charge is collected or interest is credited.
+
+| Concept | Mapped to | Purpose |
+| --- | --- | --- |
+| **`TaxComponent`** | `m_tax_component` | A single rate that is in force for a date range. E.g. "VAT 18 %". |
+| **`TaxComponentHistory`** | `m_tax_component_history` | The audit trail of past rates for the same component. |
+| **`TaxGroup`** | `m_tax_group` | A named bundle of components that move together (e.g. "Indian GST" = CGST + SGST). |
+| **`TaxGroupMappings`** | `m_tax_group_mappings` | The bridge row linking one `TaxGroup` to one `TaxComponent`, with its own start/end dates. |
+
+The tax model is **time-aware end-to-end** — every component, every history row and every group mapping has
+its own `startDate` (and, for mappings and history rows, an `endDate`). At runtime, the only thing the
+splitting code needs is the `LocalDate` of the event being taxed, plus the `TaxGroup`. See
+`TaxUtils.splitTax` below.
+
+## Module shape
+
+```
+fineract-tax/
+└── src/main/java/org/apache/fineract/portfolio/tax/
+    ├── api/                TaxComponentApiResource, TaxGroupApiResource, Swagger schemas, TaxApiConstants
+    ├── domain/             TaxComponent, TaxComponentHistory, TaxGroup, TaxGroupMappings + repository wrappers
+    ├── exception/          TaxComponentNotFoundException, TaxGroupNotFoundException, TaxMappingNotFoundException
+    ├── handler/            Create / Update command handlers for TaxComponent and TaxGroup
+    ├── mapper/             RowMappers for the JDBC read path
+    ├── serialization/      TaxValidator helpers
+    └── service/            TaxReadPlatformService, TaxWritePlatformService, TaxUtils
+```
+
+## Aggregate map
+
+```mermaid
+graph TD
+    TG[TaxGroup<br/>m_tax_group]
+    TC[TaxComponent<br/>m_tax_component]
+    TCH[TaxComponentHistory<br/>m_tax_component_history]
+    TGM[TaxGroupMappings<br/>m_tax_group_mappings]
+    GLD[GLAccount<br/>m_gl_account]
+
+    TG -->|mappedBy:taxGroup| TGM
+    TGM -->|tax_component_id| TC
+    TC -->|@OneToMany| TCH
+    TC -->|debit_account_id| GLD
+    TC -->|credit_account_id| GLD
+
+    CHG[Charge.taxGroup] --> TG
+    SAVP[SavingsProduct.taxGroup] --> TG
+    LP[LoanProduct.taxGroup] --> TG
+    SAV[SavingsAccount.taxGroup] --> TG
+```
+
+- `TaxGroup` owns a `Set<TaxGroupMappings>` (cascade ALL, orphan removal, eager).
+- `TaxComponent` owns a `Set<TaxComponentHistory>` (cascade ALL, orphan removal, eager) and is referenced by
+  many `TaxGroupMappings`.
+- `Charge`, `SavingsAccount`, `SavingsProduct` and `LoanProduct` each hold an optional `@ManyToOne` to
+  `TaxGroup`.
+
+## Where tax applies
+
+There are exactly three runtime entry points:
+
+<CardGroup cols={3}>
+  <Card title="On a charge" icon="receipt">
+    `Charge.taxGroup` is set. When the loan or savings transaction collects the charge, the gross amount is
+    split into income and per-component tax using `TaxUtils.splitTax(amount, date, group.taxGroupMappings)`.
+  </Card>
+  <Card title="On interest credited" icon="percent">
+    `SavingsAccount.taxGroup` (inherited from the savings product) drives per-posting tax on interest. The
+    `SavingsAccountPostInterestCalculation` and `SavingsAccountTaxDetails` machinery uses `TaxUtils` to
+    deduct the tax before crediting the customer.
+  </Card>
+  <Card title="On loan interest (where configured)" icon="hand-holding-dollar">
+    `LoanProduct.taxGroup` plus the per-installment tax columns on `m_loan_repayment_schedule`
+    (`fee_charges_tax_amount`, `penalty_charges_tax_amount`, `interest_tax_amount`) let loans pre-compute the
+    tax portion of every installment.
+  </Card>
+</CardGroup>
+
+## How the math works
+
+`TaxUtils.splitTax` is the only place the calculation lives:
+
+```java
+public static Map<TaxComponent, BigDecimal> splitTax(final BigDecimal amount, final LocalDate date,
+        final Set<TaxGroupMappings> taxGroupMappings, final int scale) {
+    Map<TaxComponent, BigDecimal> map = new HashMap<>(3);
+    if (amount != null) {
+        final double amountVal = amount.doubleValue();
+        double cent_percentage = Double.parseDouble("100.0");
+        for (TaxGroupMappings groupMappings : taxGroupMappings) {
+            if (groupMappings.occursOnDayFromAndUpToAndIncluding(date)) {
+                TaxComponent component = groupMappings.getTaxComponent();
+                BigDecimal percentage = component.getApplicablePercentage(date);
+                if (percentage != null) {
+                    double percentageVal = percentage.doubleValue();
+                    double tax = amountVal * percentageVal / cent_percentage;
+                    map.put(component, BigDecimal.valueOf(tax)
+                        .setScale(scale, MoneyHelper.getRoundingMode()));
+                }
+            }
+        }
+    }
+    return map;
+}
+```
+
+Two date filters apply in sequence:
+
+1. **Mapping window.** `TaxGroupMappings.occursOnDayFromAndUpToAndIncluding(date)` checks whether the
+   component is part of the group on the event date.
+2. **Component rate.** `TaxComponent.getApplicablePercentage(date)` returns either the current
+   `percentage` (if `date > startDate`) or walks `taxComponentHistories` to find the historical rate that
+   was active on `date`.
+
+The companion helpers:
+
+```java
+public static BigDecimal incomeAmount(BigDecimal amount, Map<TaxComponent, BigDecimal> map);
+public static BigDecimal totalTaxAmount(Map<TaxComponent, BigDecimal> map);
+public static BigDecimal addTax(BigDecimal amount, LocalDate date,
+                                List<TaxGroupMappings> mappings, int scale);
+```
+
+- `splitTax` + `incomeAmount` together implement **inclusive tax** (the configured amount already includes
+  tax, peel it off).
+- `addTax` implements **exclusive tax** (the configured amount is net, gross it up).
+
+Which mode is used at a given call site is controlled by the `chargeIncludesTax` flag on the charge or
+account product — see `TaxApiConstants.chargeIncludesTaxParamName`.
+
+## End-to-end example: VAT on a loan processing fee
+
+Suppose the MFI configures:
+
+```
+TaxComponent  "VAT"  18 %      startDate=2020-01-01   creditAccount=GL 410001 (Tax Payable)
+TaxGroup      "Std Tax Group"  -> [VAT, mappingStart=2020-01-01]
+Charge        "Processing fee" amount=100 USD  FLAT  taxGroup="Std Tax Group"
+```
+
+A loan is disbursed on 2025-03-04 and incurs the 100 USD fee. The collection path runs:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant LWS as LoanWritePlatformService
+    participant LCA as LoanChargeAssembler
+    participant T as TaxUtils.splitTax
+    participant J as JournalEntryWritePlatformService
+
+    LWS->>LCA: assemble LoanCharge for charge=14
+    LCA->>LCA: amount=100, dueDate=2025-03-04
+    LCA->>T: splitTax(100, 2025-03-04, group.mappings, scale=2)
+    T-->>LCA: { VAT -> 18.00 }
+    LCA->>LCA: incomeAmount = 100 - 18 = 82.00
+    LCA->>J: post income 82.00 to Charge.account
+    LCA->>J: post tax    18.00 to VAT.creditAccount
+```
+
+Result:
+
+| Journal line | Debit | Credit | Amount |
+| --- | --- | --- | --- |
+| Loan suspense | ✓ | | 100.00 |
+| Fee income | | ✓ | 82.00 |
+| Tax payable (VAT credit account) | | ✓ | 18.00 |
+
+When VAT goes up to 20 % on 2026-01-01, the admin calls `PUT /v1/taxes/component/{id}` with the new
+percentage and start date. The old 18 % rate is automatically moved into a `TaxComponentHistory` row, so
+loans disbursed before 2026-01-01 keep collecting 18 % even if they're paid afterwards.
+
+## Time-travel semantics in detail
+
+`TaxComponent.getApplicablePercentage(date)`:
+
+```java
+public BigDecimal getApplicablePercentage(final LocalDate date) {
+    BigDecimal percentage = null;
+    if (occursOnDayFrom(date)) {
+        percentage = getPercentage();
+    } else {
+        for (TaxComponentHistory componentHistory : taxComponentHistories) {
+            if (componentHistory.occursOnDayFromAndUpToAndIncluding(date)) {
+                percentage = componentHistory.getPercentage();
+                break;
+            }
+        }
+    }
+    return percentage;
+}
+
+private boolean occursOnDayFrom(final LocalDate target) {
+    return DateUtils.isAfter(target, startDate());
+}
+```
+
+And the update path on `TaxComponent.update`:
+
+```java
+if (command.isChangeInBigDecimalParameterNamed(percentageParamName, this.percentage)) {
+    final BigDecimal newValue = command.bigDecimalValueOfParameterNamed(percentageParamName);
+    changes.put(percentageParamName, newValue);
+
+    LocalDate oldStartDate = this.startDate;
+    updateStartDate(command, changes, true);
+    LocalDate newStartDate = this.startDate;
+
+    TaxComponentHistory history =
+        TaxComponentHistory.createTaxComponentHistory(this.percentage, oldStartDate, newStartDate);
+    this.taxComponentHistories.add(history);
+    this.percentage = newValue;
+}
+```
+
+So updating a rate always:
+
+1. Snapshots the previous `(percentage, oldStart, newStart)` into a new history row, **and**
+2. Rolls forward the current `percentage` and `startDate` to the new values.
+
+`TaxComponentApiResource` warns in its OpenAPI description:
+
+> Updates Tax component. Debit and credit account details cannot be modified. All the future tax components
+> would be replaced with the new percentage.
+
+That's why the GL account columns are read-only after creation — splitting a journal entry between two
+different GL accounts mid-life would be impossible to back out.
+
+## TaxGroup mapping windows
+
+A `TaxGroupMappings` row has its own `startDate` and `endDate`. Together they let you say "VAT is part of the
+'Indian GST' group from 2020-01-01 until 2022-06-30; from 2022-07-01 the group uses CGST + SGST instead".
+`TaxGroup.update` adds new component rows and tightens the `endDate` of existing rows; it never removes a
+mapping, so historical events keep producing the same journal entries.
+
+```java
+for (TaxGroupMappings groupMappings : taxGroupMappings) {
+    TaxGroupMappings mappings = findOneBy(groupMappings);
+    if (mappings == null) {
+        this.taxGroupMappings.add(groupMappings);   // new mapping
+        taxComponentList.add(groupMappings.getTaxComponent().getId());
+    } else {
+        mappings.update(groupMappings.getEndDate(), modifications);
+    }
+}
+```
+
+## REST surface
+
+| Resource | Base path | Endpoints |
+| --- | --- | --- |
+| `TaxComponentApiResource` | `/v1/taxes/component` | `GET` list, `GET {id}`, `GET template`, `POST`, `PUT {id}` |
+| `TaxGroupApiResource` | `/v1/taxes/group` | `GET` list, `GET {id}`, `GET template`, `POST`, `PUT {id}` |
+
+No `DELETE` is exposed on either resource — tax components and groups can only be retired by closing the
+mapping window or by editing the rate. Deleting them would orphan historical journal entries.
+
+See [Tax component & group reference](/tax/tax-component-and-group) for the entity-level details and the
+full API payloads.
+
+## Permissions
+
+| Permission code | Resource |
+| --- | --- |
+| `READ_TAXCOMPONENT` / `CREATE_TAXCOMPONENT` / `UPDATE_TAXCOMPONENT` (+ `_CHECKER` variants) | `m_tax_component` |
+| `READ_TAXGROUP` / `CREATE_TAXGROUP` / `UPDATE_TAXGROUP` (+ `_CHECKER` variants) | `m_tax_group` |
+
+The resources call `PlatformSecurityContext.authenticatedUser().validateHasReadPermission("TAXCOMPONENT")`
+(or `"TAXGROUP"`) on every read.
+
+## Cross-module pointers
+
+| From | Field | How |
+| --- | --- | --- |
+| `Charge` | `taxGroup` | `@ManyToOne` on `m_charge.tax_group_id`. Set via `POST /v1/charges`. |
+| `LoanProduct` | `taxGroup` | Same mechanism. |
+| `SavingsProduct` | `taxGroup` | Same mechanism. |
+| `SavingsAccount` | `taxGroup` | Copied from product at activation, may be overridden per account. |
+
+When a loan is disbursed, `LoanChargeAssembler` reads the product's tax group; when a savings account posts
+interest, `SavingsAccountWritePlatformServiceJpaRepositoryImpl` reads the account's tax group; when a fee
+is collected, the per-account charge row's tax group (initially copied from `Charge.taxGroup`) is consulted.
+
+## Related reading
+
+<CardGroup cols={2}>
+  <Card title="Tax component & group reference" href="/tax/tax-component-and-group">
+    Every column, full API contract, and the deserializer rules.
+  </Card>
+  <Card title="Charges overview" href="/charges/overview">
+    Where `Charge.taxGroup` is set, and how it interacts with the calculation type.
+  </Card>
+  <Card title="Savings overview" href="/savings/overview">
+    Interest posting and per-savings tax tracking.
+  </Card>
+  <Card title="Accounting overview" href="/accounting/overview">
+    How the per-component credit / debit accounts produce the final journal entries.
+  </Card>
+</CardGroup>

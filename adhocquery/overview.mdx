@@ -1,0 +1,317 @@
+---
+title: "Ad-hoc Query — Overview"
+description: "Stored SQL queries with frequency-based scheduling that materialise into Fineract tables via a Spring Batch tasklet."
+---
+
+The Ad-hoc Query subsystem is a small but powerful slot for "managed SQL": administrators define an SQL `SELECT` statement, a target table, target column list, an optional execution frequency, and a job runs periodically to `INSERT INTO target (...) SELECT ...` the rows. It's used to materialise reporting tables — schedules of upcoming events, custom client lists, denormalised projections — without having to write a Java handler or a scheduled job.
+
+Think of it as a stored, parameterised reporting query that gets cron-driven into a Fineract-managed table.
+
+<CardGroup cols={2}>
+  <Card title="Stored definition" icon="database">
+    A row in `m_adhoc` carrying the query text, the target table/columns, an email, and a frequency code.
+  </Card>
+  <Card title="Scheduled materialisation" icon="clock">
+    The `GENERATE_ADHOC_CLIENT_SCHEDULE` Spring Batch job iterates every active definition and runs the insert when the frequency window has elapsed.
+  </Card>
+</CardGroup>
+
+## Module layout
+
+```
+fineract-provider/.../adhocquery/
+  api/AdHocApiResource.java          ── /v1/adhocquery (REST CRUD)
+  api/AdHocJsonInputParams.java      ── input field name constants
+  data/AdHocData.java                ── read DTO
+  data/AdHocRequest.java             ── write DTO
+  domain/AdHoc.java                  ── @Entity m_adhoc
+  domain/AdHocRepository.java        ── Spring Data repo
+  domain/ReportRunFrequency.java     ── DAILY/WEEKLY/MONTHLY/YEARLY/CUSTOM
+  exception/AdHocNotFoundException.java
+  handler/CreateAdHocCommandHandler.java     ── @CommandType ADHOC/CREATE
+  handler/UpdateAdHocCommandHandler.java     ── @CommandType ADHOC/UPDATE
+  handler/DeleteAdHocCommandHandler.java     ── @CommandType ADHOC/DELETE
+  service/AdHocDataValidator.java
+  service/AdHocReadPlatformServiceImpl.java
+  service/AdHocWritePlatformServiceJpaRepositoryImpl.java
+  starter/AdhocQueryConfiguration.java
+```
+
+The Spring Batch job that *runs* the queries lives outside the module (it's bundled with savings jobs but is generic):
+
+```
+fineract-provider/.../portfolio/savings/jobs/generateadhocclientschhedule/
+  GenerateAdhocClientScheduleConfig.java
+  GenerateAdhocClientScheduleTasklet.java
+```
+
+## Data model
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/adhocquery/domain/AdHoc.java
+@Entity
+@Table(name = "m_adhoc")
+public class AdHoc extends AbstractAuditableCustom {
+
+    @Column(name = "name", length = 100)           private String name;
+    @Column(name = "query", length = 2000)         private String query;
+    @Column(name = "table_name", length = 100)     private String tableName;
+    @Column(name = "table_fields", length = 2000)  private String tableFields;
+    @Column(name = "email", length = 500)          private String email;
+    @Column(name = "report_run_frequency_code")    private Long reportRunFrequency;
+    @Column(name = "report_run_every")             private Long reportRunEvery;
+    @Column(name = "is_active", nullable = false)  private boolean active;
+}
+```
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `name` | varchar(100) | Display name; unique constraint `unq_name` |
+| `query` | varchar(2000) | The `SELECT` SQL — *no semicolon*; will be appended after `INSERT INTO target(fields) ` |
+| `table_name` | varchar(100) | Target table name |
+| `table_fields` | varchar(2000) | Comma-separated column list matching the SELECT projection |
+| `email` | varchar(500) | Free-form email (delivery is *not* implemented by the runner; field is read by external integrations) |
+| `report_run_frequency_code` | bigint | `ReportRunFrequency` ordinal (1=DAILY, 2=WEEKLY, 3=MONTHLY, 4=YEARLY, 5=CUSTOM) |
+| `report_run_every` | bigint | For `CUSTOM` frequency, days between runs |
+| `is_active` | boolean | Inactive rows are skipped by the tasklet |
+| `last_run` | datetime | Updated by the tasklet after a successful insert |
+
+`AbstractAuditableCustom` adds `created_by`, `created_date`, `last_modified_by`, `last_modified_date` automatically.
+
+### Frequencies
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/adhocquery/domain/ReportRunFrequency.java
+public enum ReportRunFrequency {
+    DAILY(1,   "reportRunFrequency.daily"),
+    WEEKLY(2,  "reportRunFrequency.weekly"),
+    MONTHLY(3, "reportRunFrequency.monthly"),
+    YEARLY(4,  "reportRunFrequency.yearly"),
+    CUSTOM(5,  "reportRunFrequency.custom");
+}
+```
+
+`CUSTOM` is the only one that consults `report_run_every`. The other four hard-code the interval.
+
+## Architecture
+
+```mermaid
+flowchart TD
+  subgraph API
+    R[AdHocApiResource<br/>/v1/adhocquery]
+  end
+  R -->|POST/PUT/DELETE| CMD[CommandWrapperBuilder<br/>+ logCommandSource]
+  R -->|GET| RPS[AdHocReadPlatformService]
+  CMD --> CB[Command bus]
+  CB --> H1[CreateAdHocCommandHandler<br/>@CommandType ADHOC/CREATE]
+  CB --> H2[UpdateAdHocCommandHandler<br/>@CommandType ADHOC/UPDATE]
+  CB --> H3[DeleteAdHocCommandHandler<br/>@CommandType ADHOC/DELETE]
+  H1 & H2 & H3 --> WPS[AdHocWritePlatformService]
+  WPS --> V[AdHocDataValidator]
+  WPS --> SQL[SqlValidator]
+  WPS --> REPO[(m_adhoc)]
+
+  subgraph Scheduled
+    JOB[Job GENERATE_ADHOC_CLIENT_SCHEDULE]
+    TASK[GenerateAdhocClientScheduleTasklet]
+    JOB --> TASK
+    TASK -->|retrieveAllActiveAdHocQuery| RPS
+    TASK -->|INSERT INTO target SELECT ...| TGT[(target_table)]
+    TASK -->|UPDATE last_run| REPO
+  end
+```
+
+## REST surface
+
+`AdHocApiResource` mounts at `/v1/adhocquery`:
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/adhocquery/api/AdHocApiResource.java
+@Path("/v1/adhocquery")
+public class AdHocApiResource {
+
+    @GET           List<AdHocData> retrieveAll();               // List all definitions
+    @GET @Path("template") AdHocData template();                // New form template
+    @GET @Path("{adHocId}") AdHocData retrieveAdHocQuery(...);  // Single definition
+    @POST          CommandProcessingResult createAdHocQuery(AdHocRequest);
+    @PUT @Path("{adHocId}") CommandProcessingResult update(Long, AdHocRequest);
+    @DELETE @Path("{adHocId}") CommandProcessingResult deleteAdHocQuery(Long);
+}
+```
+
+Writes go through the command bus:
+
+```java
+@POST
+public CommandProcessingResult createAdHocQuery(final AdHocRequest adHocRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().createAdHoc()
+            .withJson(toApiJsonSerializer.serialize(adHocRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+So an audit row in `m_portfolio_command_source` is written, the maker-checker workflow applies, and the appropriate `@CommandType` handler eventually runs `AdHocWritePlatformService`. See [Handlers & jobs](/adhocquery/handlers-and-jobs).
+
+## The runner — what actually executes the SQL
+
+`GenerateAdhocClientScheduleTasklet` (in `portfolio/savings/jobs/generateadhocclientschhedule/`) is the Spring Batch `Tasklet` registered under the job name `GENERATE_ADHOC_CLIENT_SCHEDULE`:
+
+```java
+@Override
+public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) {
+    final Collection<AdHocData> adhocs = adHocReadPlatformService.retrieveAllActiveAdHocQuery();
+    if (!adhocs.isEmpty()) {
+        adhocs.forEach(adhoc -> {
+            boolean run = true;
+            LocalDate next = null;
+            if (adhoc.getReportRunFrequency() != null) {
+                if (adhoc.getLastRun() != null) {
+                    LocalDate start = adhoc.getLastRun().toLocalDate();
+                    LocalDate end = ZonedDateTime.now(DateUtils.getDateTimeZoneOfTenant()).toLocalDate();
+                    switch (ReportRunFrequency.fromId(adhoc.getReportRunFrequency())) {
+                        case DAILY  -> { next = start.plusDays(1);  run = DateUtils.getExactDifferenceInDays(start, end) >= 1; }
+                        case WEEKLY -> { next = start.plusDays(7);  run = DateUtils.getExactDifferenceInDays(start, end) >= 7; }
+                        case MONTHLY-> { next = start.plusMonths(1);run = DateUtils.getExactDifference(start, end, ChronoUnit.MONTHS) >= 1; }
+                        case YEARLY -> { next = start.plusYears(1); run = DateUtils.getExactDifference(start, end, ChronoUnit.YEARS) >= 1; }
+                        case CUSTOM -> { next = start.plusDays((long) adhoc.getReportRunEvery());
+                                         run = DateUtils.getExactDifferenceInDays(start, end) >= adhoc.getReportRunEvery(); }
+                    }
+                }
+            }
+
+            if (run) {
+                final StringBuilder insertSqlBuilder = new StringBuilder(900);
+                insertSqlBuilder.append("INSERT INTO ").append(adhoc.getTableName()).append("(").append(adhoc.getTableFields())
+                        .append(") ").append(adhoc.getQuery());
+                if (!insertSqlBuilder.isEmpty()) {
+                    final int result = jdbcTemplate.update(insertSqlBuilder.toString());
+                    log.debug("{}: Records affected by generateClientSchedule: {}", ThreadLocalContextUtil.getTenant().getName(), result);
+                    jdbcTemplate.update("UPDATE m_adhoc SET last_run=? WHERE id=?", new Date(), adhoc.getId());
+                }
+            } else {
+                log.debug("{}: Skipping execution of {}, scheduled for execution on {}", ThreadLocalContextUtil.getTenant().getName(),
+                        adhoc.getName(), next);
+            }
+        });
+    }
+    return RepeatStatus.FINISHED;
+}
+```
+
+A few important behaviours:
+
+<Steps>
+  <Step title="A null lastRun runs immediately">
+    Inside the `if (adhoc.getLastRun() != null)` block. If a definition has never been executed, `run` stays `true` (the initial value) and the insert fires on the next scheduler tick.
+  </Step>
+  <Step title="Tenant timezone">
+    `ZonedDateTime.now(DateUtils.getDateTimeZoneOfTenant())` means the frequency window is computed in tenant-local time. A "daily" job per tenant runs once per *tenant day*, not once per UTC day.
+  </Step>
+  <Step title="No rollback on per-query failure">
+    The `forEach` lambda doesn't catch exceptions; a syntax error in one query will fail the whole batch step and prevent subsequent definitions from running. Validate queries before saving.
+  </Step>
+  <Step title="last_run is updated unconditionally on success">
+    Even an `INSERT` that affected zero rows updates `last_run`. Use this to control next-run timing rather than as an "did anything happen?" flag.
+  </Step>
+</Steps>
+
+## SQL safety
+
+The query text is validated on save by `SqlValidator`:
+
+```java
+// AdHocWritePlatformServiceJpaRepositoryImpl.createAdHocQuery
+String commandQuery = command.stringValueOfParameterNamed(AdHocJsonInputParams.QUERY.getValue());
+sqlValidator.validate("adhoc", commandQuery);
+```
+
+`SqlValidator` rejects multi-statements, comments, and dangerous keywords (DDL, DML other than SELECT). Even so, ad-hoc queries are a privileged feature and only users with `CREATE_ADHOC` / `UPDATE_ADHOC` / `DELETE_ADHOC` permissions can manage them.
+
+<Warning>
+The tasklet uses `jdbcTemplate.update(insertSqlBuilder.toString())` — the assembled `INSERT INTO <tableName>(<tableFields>) <query>` is not parameterised. The validator's safelisting is the only defence. Treat the entire ad-hoc query catalogue as part of your privileged change-control: anything that lands in `m_adhoc` runs as the application database user with whatever privileges that user has.
+</Warning>
+
+## DTOs
+
+```java
+// AdHocRequest.java — input
+public class AdHocRequest implements Serializable {
+    private Long id;
+    private String name;
+    private String query;
+    private String tableName;
+    private String tableFields;
+    private String email;
+    private Long reportRunFrequency;
+    private Long reportRunEvery;
+    private Boolean isActive;
+}
+
+// AdHocData.java — output (includes audit & enum option list)
+public class AdHocData {
+    private Long id;
+    private String name;
+    private String query;
+    private String tableName;
+    private String tableFields;
+    private String email;
+    @JsonProperty("isActive") private boolean isActive;
+    private ZonedDateTime createdOn;
+    private Long createdById;
+    private Long updatedById;
+    private ZonedDateTime updatedOn;
+    private String createdBy;
+    private List<EnumOptionData> reportRunFrequencies;   // template only
+    private Long reportRunFrequency;
+    private Long reportRunEvery;
+    private ZonedDateTime lastRun;
+}
+```
+
+The `template()` endpoint just calls `AdHocData.template()`:
+
+```java
+public static AdHocData template() {
+    List<EnumOptionData> reportRunFrequencies = Arrays.stream(ReportRunFrequency.values())
+        .map(rrf -> new EnumOptionData(rrf.getValue(), rrf.getCode(), rrf.getCode()))
+        .collect(Collectors.toList());
+    return new AdHocData().setReportRunFrequencies(reportRunFrequencies);
+}
+```
+
+## Example definition
+
+```bash
+curl -u mifos:password \
+  -H "Fineract-Platform-TenantId: default" -H "Content-Type: application/json" \
+  -X POST "https://fineract.example.org/fineract-provider/api/v1/adhocquery" \
+  -d '{
+    "name": "DailyArrearsSummary",
+    "query": "SELECT NOW(), client_id, principal_amount FROM m_loan WHERE loan_status_id=300",
+    "tableName": "report_arrears_summary",
+    "tableFields": "snapshot_at, client_id, principal_amount",
+    "email": "ops@example.org",
+    "reportRunFrequency": 1,
+    "reportRunEvery": 0,
+    "isActive": true
+  }'
+```
+
+After the next run of `GENERATE_ADHOC_CLIENT_SCHEDULE`, `report_arrears_summary` gets a fresh batch of rows and `m_adhoc.last_run` is bumped.
+
+## When to use ad-hoc vs reports vs custom jobs
+
+| Need | Use |
+| --- | --- |
+| One-shot report generated on user click | [Reports](/reports/overview) (`/v1/reports/{name}`) |
+| Periodic materialisation into a Fineract table | **Ad-hoc query** |
+| Custom Java logic, non-trivial post-processing, external system calls | A bespoke Spring Batch job under `infrastructure/jobs/` |
+| Notifications based on events | [Notifications](/notifications/overview) |
+
+## See also
+
+- [Handlers & jobs](/adhocquery/handlers-and-jobs) — command handlers + Spring Batch job in detail
+- [Reports overview](/reports/overview) — interactive reporting
+- [Jobs & scheduler](/infrastructure/jobs-and-scheduler) — how `GENERATE_ADHOC_CLIENT_SCHEDULE` gets triggered
+- [Command bus overview](/command/overview) — what `logCommandSource` does behind the API
+- [Users, roles & permissions](/security/users-roles-permissions) — `CREATE_ADHOC`, `READ_ADHOC`, etc.

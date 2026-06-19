@@ -1,0 +1,254 @@
+---
+title: "Batch — Command Strategies"
+description: "Complete catalogue of CommandStrategy implementations in batch/command/internal/, grouped by domain, mapped to their URL regex and underlying ApiResource."
+---
+
+Every entry in `CommandStrategyProvider.commandStrategies` (in `fineract-core`) points to a Spring bean implementing `CommandStrategy` (in `fineract-provider/batch/command/internal/`). Each strategy is a thin adapter from the batch shape (`BatchRequest` / `BatchResponse`) onto the corresponding JAX-RS resource method. This page lists the entire catalogue grouped by domain.
+
+## Adapter shape
+
+A typical strategy is two dozen lines:
+
+```java
+@Component
+@RequiredArgsConstructor
+public class CreateClientCommandStrategy implements CommandStrategy {
+
+    private final ClientsApiResource clientsApiResource;
+
+    @Override
+    public BatchResponse execute(final BatchRequest request, UriInfo uriInfo) {
+        final BatchResponse response = new BatchResponse();
+        response.setRequestId(request.getRequestId());
+        response.setHeaders(request.getHeaders());
+
+        final String responseBody = clientsApiResource.create(request.getBody());
+
+        response.setStatusCode(HttpStatus.SC_OK);
+        response.setBody(responseBody);
+        return response;
+    }
+}
+```
+
+For URL-bearing operations, the strategy parses path / query parameters from `request.getRelativeUrl()` (often via `Splitter.on('/').splitToList(relativeUrlWithoutVersion(request))`) before calling the resource. See `ApproveLoanCommandStrategy` in [Batch API & commands](/batch/batch-api-and-commands#commandstrategy-interface) for the parsing pattern.
+
+```mermaid
+flowchart LR
+  REQ[BatchRequest] --> S[CommandStrategy.execute]
+  S -->|parse path/query<br/>extract id| ID[ids]
+  S -->|forward body| BODY[request body]
+  S --> R[ApiResource method]
+  R -->|JSON| RESP[response body]
+  S --> BR[BatchResponse]
+  BR --> OUT[Batch service]
+```
+
+## Catalogue by domain
+
+The tables below pair each strategy with the URL regex that triggers it (`v1\\/` prefix elided), the HTTP method, and the underlying resource. Regex tokens are: `\d+` (numeric id), `[\w\d-]+` (UUID/external-id), `[a-zA-Z0-9_]*` (datatable name).
+
+### Clients
+
+| Strategy | Method | URL pattern | Calls |
+| --- | --- | --- | --- |
+| `CreateClientCommandStrategy` | POST | `clients` | `ClientsApiResource.create(body)` |
+| `UpdateClientCommandStrategy` | PUT | `clients/{id}` | `ClientsApiResource.update(id, body)` |
+| `ActivateClientCommandStrategy` | POST | `clients/{id}?command=activate` | `ClientsApiResource.activate(id, "activate", body)` |
+
+### Loans — applications & state transitions
+
+| Strategy | Method | URL pattern | Calls |
+| --- | --- | --- | --- |
+| `ApplyLoanCommandStrategy` | POST | `loans` | `LoansApiResource.calculateLoanScheduleOrSubmitLoanApplication(...)` |
+| `ModifyLoanApplicationCommandStrategy` | PUT | `loans/{id}` | `LoansApiResource.modifyLoanApplication(...)` |
+| `ModifyLoanApplicationByExternalIdCommandStrategy` | PUT | `loans/external-id/{uuid}` | same, by external id |
+| `GetLoanByIdCommandStrategy` | GET | `loans/{id}` (optional query params) | `LoansApiResource.retrieveLoan(...)` |
+| `GetLoanByExternalIdCommandStrategy` | GET | `loans/external-id/{uuid}` | as above |
+| `ApproveLoanCommandStrategy` | POST | `loans/{id}?command=approve` | `LoansApiResource.stateTransitions(id, "approve", body)` |
+| `DisburseLoanCommandStrategy` | POST | `loans/{id}?command=disburse` | `LoansApiResource.stateTransitions(id, "disburse", body)` |
+| `DisburseToSavingsCommandStrategy` | POST | `loans/{id}?command=disburseToSavings` | as above |
+| `LoanStateTransistionsByExternalIdCommandStrategy` | POST | `loans/external-id/{uuid}?command=...` | external-id variant of the above three |
+
+### Loans — charges
+
+| Strategy | Method | URL pattern | Calls |
+| --- | --- | --- | --- |
+| `CreateChargeCommandStrategy` | POST | `loans/{id}/charges` | `LoanChargesApiResource.executeLoanCharge(...)` |
+| `CreateChargeByLoanExternalIdCommandStrategy` | POST | `loans/external-id/{uuid}/charges` | as above |
+| `CollectChargesCommandStrategy` | GET | `loans/{id}/charges` | `LoanChargesApiResource.retrieveAllLoanCharges(...)` |
+| `CollectChargesByLoanExternalIdCommandStrategy` | GET | `loans/external-id/{uuid}/charges` | as above |
+| `GetChargeByIdCommandStrategy` | GET | `loans/{id}/charges/{chargeId}` | as above |
+| `GetChargeByChargeExternalIdCommandStrategy` | GET | `loans/external-id/{uuid}/charges/external-id/{uuid}` | as above |
+| `AdjustChargeCommandStrategy` | POST | `loans/{id}/charges/{chargeId}?command=...` | adjust charge |
+| `AdjustChargeByChargeExternalIdCommandStrategy` | POST | `loans/external-id/{uuid}/charges/external-id/{uuid}?command=...` | as above |
+
+### Loans — transactions
+
+| Strategy | Method | URL pattern | Calls |
+| --- | --- | --- | --- |
+| `CreateTransactionLoanCommandStrategy` | POST | `loans/{id}/transactions?command=...` | `LoanTransactionsApiResource.executeLoanTransaction(...)` |
+| `CreateTransactionByLoanExternalIdCommandStrategy` | POST | `loans/external-id/{uuid}/transactions?command=...` | as above |
+| `AdjustLoanTransactionCommandStrategy` | POST | `loans/{id}/transactions/{txnId}` | `LoanTransactionsApiResource.adjustLoanTransaction(...)` |
+| `AdjustLoanTransactionByExternalIdCommandStrategy` | POST | `loans/external-id/{uuid}/transactions/external-id/{uuid}` | as above |
+| `GetLoanTransactionByIdCommandStrategy` | GET | `loans/{id}/transactions/{txnId}` | `LoanTransactionsApiResource.retrieveTransaction(...)` |
+| `GetLoanTransactionByExternalIdCommandStrategy` | GET | `loans/external-id/{uuid}/transactions/external-id/{uuid}` | as above |
+| `GetReagePreviewByLoanIdCommandStrategy` | GET | `loans/{id}/transactions/reage-preview` | reage preview |
+| `GetReagePreviewByLoanExternalIdCommandStrategy` | GET | `loans/external-id/{uuid}/transactions/reage-preview` | as above |
+
+### Loans — interest pauses
+
+| Strategy | Method | URL pattern | Calls |
+| --- | --- | --- | --- |
+| `GetLoanInterestPausesByLoanIdCommandStrategy` | GET | `loans/{id}/interest-pauses` | `LoanInterestPauseApiResource.getLoanInterestPauses(...)` |
+| `GetLoanInterestPausesByExternalIdCommandStrategy` | GET | `loans/external-id/{uuid}/interest-pauses` | as above |
+| `CreateLoanInterestPauseByLoanIdCommandStrategy` | POST | `loans/{id}/interest-pauses` | create |
+| `CreateLoanInterestPauseByExternalIdCommandStrategy` | POST | `loans/external-id/{uuid}/interest-pauses` | create |
+| `UpdateLoanInterestPauseByLoanIdCommandStrategy` | PUT | `loans/{id}/interest-pauses/{pauseId}` | update |
+| `UpdateLoanInterestPauseByExternalIdCommandStrategy` | PUT | `loans/external-id/{uuid}/interest-pauses/{pauseId}` | update |
+
+### Loan reschedules
+
+| Strategy | Method | URL pattern | Calls |
+| --- | --- | --- | --- |
+| `CreateLoanRescheduleRequestCommandStrategy` | POST | `rescheduleloans` | `RescheduleLoansApiResource.createLoanRescheduleRequest(body)` |
+| `ApproveLoanRescheduleCommandStrategy` | POST | `rescheduleloans/{id}?command=approve` | `RescheduleLoansApiResource.updateLoanRescheduleRequest(id, "approve", body)` |
+
+### Savings accounts
+
+| Strategy | Method | URL pattern | Calls |
+| --- | --- | --- | --- |
+| `ApplySavingsCommandStrategy` | POST | `savingsaccounts` | `SavingsAccountsApiResource.submitApplication(body)` |
+| `GetSavingsAccountByIdCommandStrategy` | GET | `savingsaccounts/{id}` | `SavingsAccountsApiResource.retrieveOne(...)` |
+| `SavingsAccountTransactionCommandStrategy` | POST | `savingsaccounts/{id}/transactions?command=...` | `SavingsAccountTransactionsApiResource.transaction(...)` |
+| `SavingsAccountAdjustTransactionCommandStrategy` | POST | `savingsaccounts/{id}/transactions/{txnId}?command=...` | adjust |
+| `CreateSavingsAccountChargeCommandStrategy` | POST | `savingsaccounts/{id}/charges` | `SavingsAccountChargesApiResource.create(...)` |
+| `PaySavingsAccountChargeCommandStrategy` | POST | `savingsaccounts/{id}/charges/{chargeId}?command=...` | pay charge |
+
+### Account transfers
+
+| Strategy | Method | URL pattern | Calls |
+| --- | --- | --- | --- |
+| `CreateAccountTransferCommandStrategy` | POST | `accounttransfers` | `AccountTransfersApiResource.create(body)` |
+
+### Datatables
+
+Datatables get a relatively rich set of strategies because their URL grammar is unique (`/datatables/{name}/{appTableId}/...`):
+
+| Strategy | Method | URL pattern | Operation |
+| --- | --- | --- | --- |
+| `CreateDatatableEntryCommandStrategy` | POST | `datatables/{name}/{appTableId}` | Create a row |
+| `UpdateDatatableEntryOneToOneCommandStrategy` | PUT | `datatables/{name}/{appTableId}` | Update single-row datatable |
+| `UpdateDatatableEntryOneToManyCommandStrategy` | PUT | `datatables/{name}/{appTableId}/{datatableId}` | Update specific row |
+| `DeleteDatatableEntryOneToOneCommandStrategy` | DELETE | `datatables/{name}/{appTableId}` | Delete single-row |
+| `DeleteDatatableEntryOneToManyCommandStrategy` | DELETE | `datatables/{name}/{appTableId}/{datatableId}` | Delete specific row |
+| `GetDatatableEntryByAppTableIdCommandStrategy` | GET | `datatables/{name}/{appTableId}` | Fetch all rows |
+| `GetDatatableEntryByAppTableIdAndDataTableIdCommandStrategy` | GET | `datatables/{name}/{appTableId}/{datatableId}` | Fetch specific row |
+| `GetDatatableEntryByQueryCommandStrategy` | GET | `datatables/{name}/query?...` | Ad-hoc query |
+
+### Fallback
+
+| Strategy | Behaviour |
+| --- | --- |
+| `UnknownCommandStrategy` (in `fineract-core`) | Returned by `CommandStrategyProvider.internalGetCommandStrategy(...)` when no entry matches. Yields `BatchResponse` with status `501 Not Implemented` and body `"Could not find any strategy for this request"`. The batch as a whole continues; only that single request fails. |
+
+## Parsing helpers used by strategies
+
+Several strategies parse path / query parameters before delegating:
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/batch/command/CommandStrategyUtils.java
+public static String relativeUrlWithoutVersion(BatchRequest request) {
+    // strips leading "v1/" so Splitter.on('/') yields "clients", "42" etc.
+}
+
+public static boolean isResourceVersioned(CommandContext ctx) {
+    // true if relativeUrl starts with v1/, v2/, ...
+}
+```
+
+Combined with Guava's `Splitter`:
+
+```java
+final List<String> pathParameters = Splitter.on('/').splitToList(relativeUrlWithoutVersion(request));
+final Long loanId = Long.parseLong(pathParameters.get(1).substring(0, pathParameters.get(1).indexOf("?")));
+```
+
+For query parameters that carry `?command=approve`, the strategy is typically already specific to that command (the regex in `CommandStrategyProvider` makes that match unambiguous), so it just passes a string literal:
+
+```java
+loansApiResource.stateTransitions(loanId, "approve", request.getBody());
+```
+
+## How to add a new strategy
+
+<Steps>
+  <Step title="Implement CommandStrategy">
+    Create a `@Component` class in `fineract-provider/src/main/java/org/apache/fineract/batch/command/internal/` that implements `CommandStrategy`. Inject the target `ApiResource`. Return `BatchResponse` with the right status code and the resource response body.
+  </Step>
+  <Step title="Register it">
+    Add an entry to `CommandStrategyProvider.init()` mapping a `CommandContext.resource(regex).method(verb).build()` to the bean name (Spring's default camel-case lowercase of the class name).
+  </Step>
+  <Step title="Verify the regex">
+    `commandContext.resource` is a regex matched against the *literal* `relativeUrl` (after the optional `v1/` prefix). Test with overlapping patterns — first-match-wins via `Map<CommandContext, String>` iteration order (which is undefined for `ConcurrentHashMap`). Prefer non-overlapping regexes; the registry maps `equals()` matches first before the regex loop runs:
+
+    ```java
+    if (commandStrategies.containsKey(commandContext)) {
+        return (CommandStrategy) this.applicationContext.getBean(commandStrategies.get(commandContext));
+    }
+    for (Map.Entry<CommandContext, String> entry : commandStrategies.entrySet()) {
+        if (commandContext.matcher(entry.getKey())) {
+            return (CommandStrategy) applicationContext.getBean(commandStrategies.get(entry.getKey()));
+        }
+    }
+    ```
+
+    The exact-match shortcut never fires in practice because incoming URLs are concrete (`v1/clients`) and registry keys are regexes (`v1\\/clients`).
+  </Step>
+  <Step title="Test in atomic mode">
+    Run the request twice inside `enclosingTransaction=true` to catch JPA flush issues. Strategies that read after write should not need an explicit flush — the executor flushes between calls.
+  </Step>
+</Steps>
+
+## Resource overlap matrix
+
+Many strategies pair an integer-id endpoint with an external-id sibling. The pattern is consistent: pick a strategy from the left column when callers pass numeric ids; from the right when they use the UUID-shaped external id. Both delegate into the same underlying resource method — the only difference is the URL parsing.
+
+| Numeric id strategy | External-id strategy |
+| --- | --- |
+| `GetLoanByIdCommandStrategy` | `GetLoanByExternalIdCommandStrategy` |
+| `ModifyLoanApplicationCommandStrategy` | `ModifyLoanApplicationByExternalIdCommandStrategy` |
+| `CreateChargeCommandStrategy` | `CreateChargeByLoanExternalIdCommandStrategy` |
+| `CollectChargesCommandStrategy` | `CollectChargesByLoanExternalIdCommandStrategy` |
+| `GetChargeByIdCommandStrategy` | `GetChargeByChargeExternalIdCommandStrategy` |
+| `AdjustChargeCommandStrategy` | `AdjustChargeByChargeExternalIdCommandStrategy` |
+| `CreateTransactionLoanCommandStrategy` | `CreateTransactionByLoanExternalIdCommandStrategy` |
+| `AdjustLoanTransactionCommandStrategy` | `AdjustLoanTransactionByExternalIdCommandStrategy` |
+| `GetLoanTransactionByIdCommandStrategy` | `GetLoanTransactionByExternalIdCommandStrategy` |
+| `GetReagePreviewByLoanIdCommandStrategy` | `GetReagePreviewByLoanExternalIdCommandStrategy` |
+| `GetLoanInterestPausesByLoanIdCommandStrategy` | `GetLoanInterestPausesByExternalIdCommandStrategy` |
+| `CreateLoanInterestPauseByLoanIdCommandStrategy` | `CreateLoanInterestPauseByExternalIdCommandStrategy` |
+| `UpdateLoanInterestPauseByLoanIdCommandStrategy` | `UpdateLoanInterestPauseByExternalIdCommandStrategy` |
+| `ApproveLoanCommandStrategy`, `DisburseLoanCommandStrategy`, `DisburseToSavingsCommandStrategy` | `LoanStateTransistionsByExternalIdCommandStrategy` (single class handles all transitions when given an external id) |
+
+## What's not yet batchable
+
+Several Fineract write operations have no batch strategy. A request for one of these in a `BatchRequest` will hit `UnknownCommandStrategy` and come back as `501`. Examples observed from the registry:
+
+- Users, roles, permissions (`/v1/users`, `/v1/roles`, `/v1/permissions`)
+- Group / center CRUD (`/v1/groups`, `/v1/centers`)
+- Office / staff CRUD
+- Reports
+- Most "infrastructure" endpoints (jobs, codes, hooks, etc.)
+- Interoperation (`/v1/interoperation/*`)
+- Ad-hoc query (`/v1/adhocquery`)
+
+The bar for adding a new strategy is low (see the "How to add" steps above), but the typical reason a strategy doesn't exist is simply that no real-world batch caller has needed it yet. Loans, clients, charges, transactions, savings and datatables cover the bulk of the high-throughput composition use cases.
+
+## See also
+
+- [Batch overview](/batch/overview)
+- [Batch API & commands](/batch/batch-api-and-commands) — request format, JSON-Path, transaction handling
+- [Command bus handlers & annotations](/command/handlers-and-annotations) — the `@CommandType` registry that ultimately processes most strategies' calls
+- [Batch API (REST)](/api/batch) — endpoint reference
+- [Clients API](/api/clients-groups-centers), [Loans API](/api/loans), [Savings API](/api/savings-deposits) — the resources each strategy targets

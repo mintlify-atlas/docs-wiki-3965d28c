@@ -1,0 +1,409 @@
+---
+title: "Constraints reference"
+description: "Per-constraint walk-through of every annotation in fineract-validation — DateFormat, EnumValue, LocalDate, Locale — with the exact validator implementation pinned to the source."
+---
+
+This page is the bottom-up reference for each constraint shipped by `fineract-validation`. Every section
+quotes both the `@interface` declaration and its `ConstraintValidator`, then explains the validation rule
+and shows a minimal use-site.
+
+For the big-picture wiring — message keys, JAX-RS hookup, ordering — see the
+[validation overview](/validation/overview).
+
+## @DateFormat
+
+A simple string-check: is the value a `DateTimeFormatter`-compatible pattern?
+
+### Annotation
+
+```java title="fineract-validation/.../constraints/DateFormat.java"
+@Documented
+@Constraint(validatedBy = DateFormatValidator.class)
+@Target({ ElementType.FIELD, ElementType.PARAMETER })
+@Retention(RetentionPolicy.RUNTIME)
+public @interface DateFormat {
+
+    String message() default "{org.apache.fineract.validation.date-format}";
+
+    Class<?>[] groups() default {};
+
+    Class<? extends Payload>[] payload() default {};
+}
+```
+
+Two targets — `FIELD` (most DTOs) and `PARAMETER` (REST resource method parameters). Nothing surprising
+beyond that.
+
+### Validator
+
+```java title="fineract-validation/.../constraints/DateFormatValidator.java"
+public class DateFormatValidator implements ConstraintValidator<DateFormat, String> {
+
+    @Override
+    public boolean isValid(String value, ConstraintValidatorContext context) {
+        if (StringUtils.isBlank(value)) {
+            return true; // blank is allowed; use @NotBlank if required
+        }
+        return isValidPattern(value);
+    }
+
+    /**
+     * Checks whether the given string is a valid {@link DateTimeFormatter} pattern. Can be used by validators that are
+     * not annotation-based (e.g. when validating JSON commands that do not bind to a DTO).
+     *
+     * @param pattern
+     *            the candidate pattern string
+     * @return {@code true} if the pattern is valid, {@code false} otherwise
+     */
+    public static boolean isValidPattern(String pattern) {
+        if (StringUtils.isBlank(pattern)) {
+            return true;
+        }
+        try {
+            DateTimeFormatter.ofPattern(pattern);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+}
+```
+
+Two important properties:
+
+- **Blank passes.** If the application wants the value to be present, combine the annotation with
+  `@NotBlank` (or `@NotNull`). The validator explicitly comments this: *"blank is allowed; use @NotBlank
+  if required"*.
+- **Static helper.** `isValidPattern(String)` is exposed as a `static` so the rest of the codebase (the
+  legacy `DataValidatorBuilder`-based code that runs against raw JSON, not bound DTOs) can call into the
+  same logic without having to instantiate the validator.
+
+The check itself is a `try/catch` around `DateTimeFormatter.ofPattern(value)`. Any
+`IllegalArgumentException` thrown by malformed pattern letters (`"yyyy-Q-dd"` for example) becomes
+`false`.
+
+### Use
+
+```java
+public class StretchyReportParamRequest {
+    @NotBlank
+    private String paramName;
+
+    @DateFormat
+    private String dateFormat;     // "yyyy-MM-dd", "MM/dd/yyyy", …
+}
+```
+
+## @EnumValue
+
+Stamps a `String` field whose value must be the case-insensitive name of a constant in the supplied
+enum class.
+
+### Annotation
+
+```java title="fineract-validation/.../constraints/EnumValue.java"
+@Documented
+@Constraint(validatedBy = EnumValueValidator.class)
+@Target({ ElementType.FIELD })
+@Retention(RetentionPolicy.RUNTIME)
+public @interface EnumValue {
+
+    String message() default "{org.apache.fineract.validation.enum}";
+
+    Class<?>[] groups() default {};
+
+    Class<? extends Payload>[] payload() default {};
+
+    Class<? extends Enum<?>> enumClass();
+}
+```
+
+The only mandatory attribute is `enumClass`. The validator initialiser snapshots the enum's constants
+into an internal set.
+
+### Validator
+
+```java title="fineract-validation/.../constraints/EnumValueValidator.java"
+public class EnumValueValidator implements ConstraintValidator<EnumValue, String> {
+
+    private Set<String> acceptedValues;
+
+    @Override
+    public void initialize(EnumValue annotation) {
+        acceptedValues = Arrays.stream(annotation.enumClass().getEnumConstants()).map(e -> e.name().toLowerCase(java.util.Locale.ROOT))
+                .collect(Collectors.toSet());
+    }
+
+    @Override
+    public boolean isValid(String value, ConstraintValidatorContext context) {
+        return value != null && acceptedValues.contains(value.toLowerCase(java.util.Locale.ROOT));
+    }
+}
+```
+
+Behaviour:
+
+- **Initialisation happens once per validator instance.** Hibernate Validator caches validator instances
+  per `ConstraintDescriptor`, so the `Set<String>` is built once per `@EnumValue(enumClass = …)` site.
+- **Case-insensitive.** Both the enum names and the candidate are lower-cased through
+  `java.util.Locale.ROOT` to avoid Turkish-`I` style surprises.
+- **Null is rejected.** Unlike `@DateFormat`, blank/null fails — the explicit `value != null` short-
+  circuit before the set lookup. Combine with `@Nullable` semantics by leaving the field unstamped if it
+  may be absent.
+
+### Use
+
+```java
+public class CreateNotificationRequest {
+    @EnumValue(enumClass = NotificationChannel.class)
+    private String channel;        // "EMAIL", "SMS", "PUSH", any case
+}
+
+enum NotificationChannel { EMAIL, SMS, PUSH }
+```
+
+Valid: `"EMAIL"`, `"email"`, `"Email"`. Invalid: `null`, `""`, `"webhook"`.
+
+## @LocalDate
+
+A class-level constraint that ties three string fields together — a date, its format, and its locale —
+and checks that the three values agree under a **strict** lenient-then-strict parser.
+
+### Annotation
+
+```java title="fineract-validation/.../constraints/LocalDate.java"
+@Documented
+@Constraint(validatedBy = LocalDateValidator.class)
+@Target({ ElementType.TYPE })
+@Retention(RetentionPolicy.RUNTIME)
+public @interface LocalDate {
+
+    String message() default "{org.apache.fineract.validation.local-date}";
+
+    String dateField();
+
+    String formatField();
+
+    String localeField();
+
+    Class<?>[] groups() default {};
+
+    Class<? extends Payload>[] payload() default {};
+}
+```
+
+Three mandatory attributes name the three fields on the target class. `@Target({ ElementType.TYPE })` —
+the annotation goes on the class declaration, not on a single field.
+
+### Validator
+
+```java title="fineract-validation/.../constraints/LocalDateValidator.java"
+@Slf4j
+public class LocalDateValidator implements ConstraintValidator<LocalDate, Object> {
+
+    private String dateField;
+    private String formatField;
+    private String localeField;
+
+    @Override
+    public void initialize(LocalDate annotation) {
+        this.dateField = annotation.dateField();
+        this.formatField = annotation.formatField();
+        this.localeField = annotation.localeField();
+    }
+
+    @Override
+    public boolean isValid(Object value, ConstraintValidatorContext context) {
+        try {
+            var dateAttr = value.getClass().getDeclaredField(dateField);
+            var formatAttr = value.getClass().getDeclaredField(formatField);
+            var localeAttr = value.getClass().getDeclaredField(localeField);
+
+            dateAttr.setAccessible(true);
+            formatAttr.setAccessible(true);
+            localeAttr.setAccessible(true);
+
+            var date = (String) dateAttr.get(value);
+            var format = (String) formatAttr.get(value);
+            var locale = (String) localeAttr.get(value);
+
+            if (StringUtils.isBlank(date) || StringUtils.isBlank(format) || StringUtils.isBlank(locale)) {
+                return false;
+            }
+
+            toLocalDate(date, format, locale);
+
+            return true;
+        } catch (IllegalAccessException | NoSuchFieldException e) {
+            throw new RuntimeException("Invalid configuration for @LocalDate", e);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void toLocalDate(String date, String format, String locale) {
+        var formatter = new DateTimeFormatterBuilder().parseCaseInsensitive().parseLenient().appendPattern(format.replace("y", "u"))
+                .optionalStart().appendPattern(" HH:mm:ss").optionalEnd().parseDefaulting(ChronoField.HOUR_OF_DAY, 0)
+                .parseDefaulting(ChronoField.MINUTE_OF_HOUR, 0).parseDefaulting(ChronoField.SECOND_OF_MINUTE, 0)
+                .toFormatter(Locale.forLanguageTag(locale)).withResolverStyle(ResolverStyle.STRICT);
+
+        parse(date, formatter);
+    }
+}
+```
+
+The validator is intentionally reflective so the same constraint can be reused across any DTO that
+follows the date/format/locale convention. Three notable behaviours:
+
+1. **Configuration vs. value errors.** Missing/inaccessible fields throw a `RuntimeException("Invalid
+   configuration for @LocalDate")` — i.e. they are programmer errors, not validation failures. Any **other**
+   exception (e.g. `DateTimeParseException`) is swallowed and turned into `false`.
+2. **`y` → `u`.** The pattern's year letter `y` is replaced with `u`. In `DateTimeFormatter`, `u` is the
+   proleptic year (always signed, always strict), whereas `y` is the year-of-era which requires an era
+   field. The substitution lets users pass the familiar `yyyy-MM-dd` while still parsing under
+   `ResolverStyle.STRICT`.
+3. **Optional time-of-day, sane defaults.** A trailing ` HH:mm:ss` is appended as optional. Missing time
+   components default to `00:00:00`. This means the same constraint validates both `"2024-03-21"` and
+   `"2024-03-21 09:30:00"` against a `"yyyy-MM-dd"` format — the time portion is just ignored.
+4. **Strict resolver.** `ResolverStyle.STRICT` means `2024-02-31` is rejected (not silently shifted to
+   March), and the lenient `parseLenient()` flag is only about whitespace and case, not about calendar
+   arithmetic.
+
+### Use
+
+```java
+@LocalDate(dateField = "transactionDate", formatField = "dateFormat", localeField = "locale")
+public class TransactionRequest {
+    private String transactionDate;     // "2024-03-21"
+    private String dateFormat;          // "yyyy-MM-dd"
+    private String locale;              // "en"
+    private BigDecimal amount;
+}
+```
+
+A typical DTO will also stamp `@DateFormat` on `dateFormat` and `@Locale` on `locale` so that the
+individual constraints get a specific, locally-attributed violation each.
+
+## @Locale
+
+A string-level check for "is this a `java.util.Locale` that the JVM actually knows about?".
+
+### Annotation
+
+```java title="fineract-validation/.../constraints/Locale.java"
+@Documented
+@Constraint(validatedBy = LocaleValidator.class)
+@Target({ ElementType.FIELD, ElementType.PARAMETER })
+@Retention(RetentionPolicy.RUNTIME)
+public @interface Locale {
+
+    String message() default "{org.apache.fineract.validation.locale}";
+
+    Class<?>[] groups() default {};
+
+    Class<? extends Payload>[] payload() default {};
+}
+```
+
+### Validator
+
+```java title="fineract-validation/.../constraints/LocaleValidator.java"
+public class LocaleValidator implements ConstraintValidator<Locale, String> {
+
+    @Override
+    public boolean isValid(String value, ConstraintValidatorContext context) {
+        if (StringUtils.isBlank(value)) {
+            return false; // empty string is invalid
+        }
+
+        // Normalize input to use BCP 47 format (e.g., "en-US")
+        String languageTag = value.replace('_', '-');
+
+        java.util.Locale inputLocale = java.util.Locale.forLanguageTag(languageTag);
+
+        // If language is empty, it's not a valid locale
+        if (inputLocale.getLanguage().isEmpty()) {
+            return false;
+        }
+
+        // Check if it matches any available locale
+        return Arrays.stream(java.util.Locale.getAvailableLocales())
+                .anyMatch(available -> available.toLanguageTag().equalsIgnoreCase(inputLocale.toLanguageTag()));
+    }
+}
+```
+
+Three checks, in order:
+
+1. **Blank fails.** Unlike `@DateFormat`, the locale validator rejects blank — the JVM's locale handling
+   is too lenient (`Locale.forLanguageTag("")` returns `ROOT`), so silently passing blank would let
+   callers omit the field entirely.
+2. **Underscore normalisation.** `"en_US"` is rewritten to `"en-US"` so the validator accepts both Java's
+   `toString()` form and BCP-47 form.
+3. **Two-stage validation.** The parsed locale must have a non-empty language **and** match (case-
+   insensitively, by language tag) one of the JVM's `getAvailableLocales()` entries. This catches
+   syntactically-valid-but-meaningless tags like `"zz-ZZ"`.
+
+Note that the *exact* set of available locales depends on the JVM and OS — a tag accepted on the build
+machine may be rejected on a stripped-down container image. Operators standardising on a small set of
+locales should pin them in their integration tests.
+
+### Use
+
+```java
+public class CreateClientRequest {
+    @NotBlank
+    private String firstname;
+
+    @Locale
+    private String locale;     // "en", "en-US", "fr_FR"
+}
+```
+
+## Combining the four
+
+The richest combination — a date-bearing DTO — looks like this:
+
+```java
+@LocalDate(dateField = "startDate", formatField = "dateFormat", localeField = "locale")
+public class ScheduleRequest {
+
+    @NotBlank
+    private String startDate;
+
+    @NotBlank
+    @DateFormat
+    private String dateFormat;
+
+    @NotBlank
+    @Locale
+    private String locale;
+
+    @EnumValue(enumClass = FrequencyType.class)
+    private String frequency;
+}
+```
+
+When a client posts `{ "startDate": "2024-02-31", "dateFormat": "yyyy-MM-dd", "locale": "en",
+"frequency": "MONTHLY" }`, Hibernate Validator:
+
+- ✅ `@NotBlank` on `startDate`, `dateFormat`, `locale` — all populated.
+- ✅ `@DateFormat` on `dateFormat` — `"yyyy-MM-dd"` is a valid pattern.
+- ✅ `@Locale` on `locale` — `"en"` is in `getAvailableLocales()`.
+- ✅ `@EnumValue` on `frequency` — `"MONTHLY"` matches `FrequencyType.MONTHLY`.
+- ❌ `@LocalDate` on the class — `2024-02-31` fails strict parsing.
+
+The response carries exactly one violation, scoped to the class, with the
+`{org.apache.fineract.validation.local-date}` message key.
+
+## Cross-links
+
+<CardGroup cols={2}>
+  <Card title="Validation overview" icon="check" href="/validation/overview">
+    Module layout, error-handling flow, and how Jersey hooks into Hibernate Validator.
+  </Card>
+  <Card title="Core data-validator builder" icon="hammer" href="/core/overview">
+    The imperative validator used by command-source pipelines that work against raw JSON instead of
+    bound DTOs.
+  </Card>
+</CardGroup>

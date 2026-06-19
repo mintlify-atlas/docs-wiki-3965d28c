@@ -1,0 +1,159 @@
+---
+title: "SMS Campaign API"
+sidebarTitle: "SMS Campaign"
+description: "SmsCampaignApiResource — define DIRECT / SCHEDULED / TRIGGERED SMS campaigns, with mustache-templated messages over an ad-hoc report, at /v1/smscampaigns."
+---
+
+`SmsCampaignApiResource` (`fineract-provider/.../infrastructure/campaigns/sms/api/SmsCampaignApiResource.java`) is the **campaign** orchestrator above [SMS API](/api/sms). A campaign binds:
+
+- a **trigger type** (`DIRECT` = run once now, `SCHEDULE` = recurring on a cron-like schedule, `TRIGGERED` = on a business event),
+- an **ad-hoc report** that produces the recipient cohort (one row per recipient),
+- a **mustache template** that renders each row into a personalised message.
+
+```java
+@Path("/v1/smscampaigns")
+@Component
+@Tag(name = "SMS Campaigns", description = "")
+@RequiredArgsConstructor
+public class SmsCampaignApiResource { ... }
+```
+
+```mermaid
+flowchart LR
+    Tmpl[Mustache template] --> C[Campaign]
+    Report[Ad-hoc report] --> C
+    Provider[SMS provider] --> C
+    C -->|ACTIVATE| ACT{trigger type}
+    ACT -->|DIRECT| Send[render & enqueue once]
+    ACT -->|SCHEDULE| Sched[Send SMS scheduler job]
+    ACT -->|TRIGGERED| Evt[Business event listener]
+    Send & Sched & Evt --> Out[(sms_messages_outbound)]
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../campaigns/sms/api/SmsCampaignApiResource.java` | JAX-RS resource. |
+| `.../campaigns/sms/data/SmsCampaignData.java` | Read DTO. |
+| `.../campaigns/sms/data/dto/SmsCampaignCreationDto.java` | Create body. Extends `SmsCampaignDto`. |
+| `.../campaigns/sms/data/dto/SmsCampaignPreviewDto.java` | `record SmsCampaignPreviewDto(SmsCampaignParamReq paramValue, String message)`. |
+| `.../campaigns/sms/data/CampaignPreviewData.java` | `record CampaignPreviewData(String campaignMessage, Integer totalNumberOfMessages)`. |
+| `.../campaigns/sms/constants/SmsCampaignTriggerType.java` | `DIRECT=1`, `SCHEDULE=2`, `TRIGGERED=3`. |
+| `.../campaigns/sms/constants/SmsCampaignStatus.java` | `PENDING=100`, `ACTIVE=300`, `CLOSED=600`. |
+| `.../campaigns/sms/domain/SmsCampaign.java` | JPA entity. |
+| `.../campaigns/sms/service/SmsCampaignWritePlatformServiceImpl.java` | Activate / close / reactivate logic. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/v1/smscampaigns/template` | `retrieveTemplateSmsCampaign` | Pickers (providers, trigger types, business rules). |
+| `GET` | `/v1/smscampaigns` | `retrieveAllSmsCampaigns` | Paged. |
+| `GET` | `/v1/smscampaigns/{id}` | `retrieveOneSmsCampaign` | Single campaign. |
+| `POST` | `/v1/smscampaigns` | `createSmsCampaign` | Body = `SmsCampaignCreationDto`. |
+| `PUT` | `/v1/smscampaigns/{campaignId}` | `updateSmsCampaign` | While PENDING only. |
+| `POST` | `/v1/smscampaigns/{campaignId}?command=activate\|close\|reactivate` | `handleCommandsSmsCampaign` | Lifecycle. |
+| `POST` | `/v1/smscampaigns/preview` | `previewSmsCampaign` | Render template against a sample row, count cohort. |
+| `DELETE` | `/v1/smscampaigns/{campaignId}` | `deleteSmsCampaign` | Closed campaigns only. |
+
+## `POST /v1/smscampaigns`
+
+```json
+{
+  "campaignName":     "Overdue reminder",
+  "campaignType":     1,
+  "triggerType":      2,
+  "providerId":       1,
+  "runReportId":      9,
+  "paramValue":       { "officeId": 1, "loanProductId": 7 },
+  "message":          "Hi {{clientDisplayName}}, your loan {{loanAccountNo}} is {{daysInArrears}} days overdue.",
+  "recurrenceStartDate": "01 January 2024 09:00",
+  "frequency":   "1",
+  "interval":    "1",
+  "repeatsOnDay": "MO",
+  "isNotification": false,
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy HH:mm"
+}
+```
+
+`campaignType=1` is the standard cohort campaign (run report → render → enqueue). `triggerType=1` (DIRECT) ignores the schedule and sends once on activation; `triggerType=3` (TRIGGERED) fires on a business event named in the body.
+
+### Response
+
+```json
+{ "resourceId": 5 }
+```
+
+## `POST /v1/smscampaigns/preview`
+
+```json
+{
+  "paramValue": { "officeId": 1, "loanProductId": 7 },
+  "message":    "Hi {{clientDisplayName}}, your loan {{loanAccountNo}} is {{daysInArrears}} days overdue."
+}
+```
+
+### Response
+
+```json
+{
+  "campaignMessage": "Hi Jane Doe, your loan 000000045 is 12 days overdue.",
+  "totalNumberOfMessages": 87
+}
+```
+
+## `POST /v1/smscampaigns/{campaignId}?command=…`
+
+Supported commands: `activate`, `close`, `reactivate`.
+
+```
+POST /v1/smscampaigns/5?command=activate
+```
+
+```json
+{
+  "officeId": null,
+  "resourceId": 5,
+  "changes": { "status": 300, "activationDate": "01 January 2024" }
+}
+```
+
+## `GET /v1/smscampaigns/{id}`
+
+```json
+{
+  "id": 5,
+  "campaignName": "Overdue reminder",
+  "campaignType":   { "id": 1, "code": "campaignType.sms",      "value": "SMS" },
+  "campaignStatus": { "id": 300, "code": "smsCampaignStatus.active", "value": "Active" },
+  "triggerType":    { "id": 2, "code": "triggerType.schedule",  "value": "Schedule" },
+  "runReportId": 9,
+  "reportName":  "ListOfOverdueLoans",
+  "paramValue":  "{\"officeId\":1,\"loanProductId\":7}",
+  "campaignMessage": "Hi {{clientDisplayName}}, …",
+  "providerId": 1,
+  "recurrence": "FREQ=DAILY;INTERVAL=1;BYDAY=MO",
+  "recurrenceStartDate": "2024-01-01T09:00:00Z",
+  "nextTriggerDate":     "2024-01-08T09:00:00Z",
+  "isNotification": false
+}
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.sms.campaign.must.be.pending.to.update` | PUT on ACTIVE / CLOSED. |
+| 400 | `error.msg.sms.campaign.must.be.closed.to.delete` | DELETE on PENDING / ACTIVE. |
+| 400 | `error.msg.sms.campaign.report.not.found` | Unknown `runReportId`. |
+| 400 | `error.msg.sms.provider.not.found` | Unknown `providerId`. |
+| 404 | `error.msg.sms.campaign.id.invalid` | Unknown id. |
+
+## See also
+
+- [SMS API](/api/sms) — the per-message surface.
+- [Email Campaign API](/api/email-campaign) — sibling for email.
+- [Scheduler Jobs API](/api/scheduler-jobs) — "Update SMS Outbound with Campaign Message" and "Send SMS" jobs.
+- [Maker-Checker](/command/maker-checker) — writes flow through the command source.

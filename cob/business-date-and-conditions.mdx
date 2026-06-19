@@ -1,0 +1,470 @@
+---
+title: "Business date, business steps and CoB conditions"
+sidebarTitle: "Business date & conditions"
+description: "The dual‑time model behind CoB — system clock vs business date — plus the REST surfaces that configure both and the Spring conditionals that decide which CoB beans load."
+---
+
+CoB only makes sense because Fineract keeps two clocks. One is the JVM's wall clock — actual now, in `OffsetDateTime`. The other is the **business date** — the day the accounting system thinks it is, stored per‑thread and per‑request, settable via REST. Most of the time the two agree, but during CoB itself they don't: the worker thread time‑travels backward to the COB date so that business steps see the right state.
+
+This page covers the business‑date model, the REST resource that drives it, the business‑step configuration resource, and the small set of Spring `Condition` classes that decide whether any of this gets wired in at startup.
+
+## The dual‑time model
+
+```java
+@AllArgsConstructor
+@Getter
+public enum BusinessDateType {
+
+    BUSINESS_DATE(1, "Business Date"), //
+    COB_DATE(2, "Close of Business Date"); //
+
+    private final Integer id;
+    private final String description;
+
+    public String getName() {
+        return name();
+    }
+}
+```
+
+Two types — `BUSINESS_DATE` is "today" from the books' point of view; `COB_DATE` is the latest day for which CoB has run (usually `BUSINESS_DATE - 1`). Their relationship is enforced by the build‑execution‑context tasklet (see [Inline CoB](/cob/inline-cob)):
+
+```java
+businessDates.put(BusinessDateType.COB_DATE, businessDate);
+businessDates.put(BusinessDateType.BUSINESS_DATE, businessDate.plusDays(1));
+```
+
+i.e. during a CoB run for date *D*, the worker thread reports `COB_DATE = D` and `BUSINESS_DATE = D+1`.
+
+## `ThreadLocalContextUtil` — the per‑thread store
+
+Business dates live in a `ThreadLocal<HashMap>`:
+
+```java
+// Map is not serializable, but Hashmap is
+public static HashMap<BusinessDateType, LocalDate> getBusinessDates() {
+    Assert.notNull(businessDateContext.get(), "Business dates cannot be null!");
+    return businessDateContext.get();
+}
+
+public static void setBusinessDates(HashMap<BusinessDateType, LocalDate> dates) {
+    Assert.notNull(dates, "Business dates cannot be null!");
+    businessDateContext.set(dates);
+}
+
+public static LocalDate getBusinessDateByType(BusinessDateType businessDateType) {
+    Assert.notNull(businessDateType, "Business date type cannot be null!");
+    LocalDate localDate = getBusinessDates().get(businessDateType);
+    Assert.notNull(localDate, String.format("Business date with type `%s` is not initialised!", businessDateType));
+    return localDate;
+}
+
+public static LocalDate getBusinessDate() {
+    BusinessDateType businessDateType = getActionContext().getBusinessDateType();
+    return getBusinessDateByType(businessDateType);
+}
+```
+
+Four important methods:
+
+| Method                         | Purpose                                                                                          |
+| ------------------------------ | ------------------------------------------------------------------------------------------------ |
+| `getBusinessDates()`           | Both dates, never null after request init.                                                       |
+| `setBusinessDates(...)`        | Replace the whole map atomically — what the inline CoB tasklet uses to time‑travel.              |
+| `getBusinessDateByType(type)`  | Targeted lookup — what business steps use to ask "what's the COB date?".                          |
+| `getBusinessDate()`            | Whichever date the current `ActionContext` says — `DEFAULT` returns `BUSINESS_DATE`, `COB` returns `COB_DATE`. |
+
+The single `getBusinessDate()` accessor with `ActionContext` indirection is why business‑step code can be written without knowing whether it's running inline, in bulk, or in a non‑CoB request: it just calls `ThreadLocalContextUtil.getBusinessDate()` and the action context resolves the type.
+
+### Per‑request initialisation
+
+`FineractContext` carries the date map across the thread‑pool boundary used by Spring Batch and by async catch‑up:
+
+```java
+public static FineractContext getContext() {
+    return new FineractContext(getDataSourceContext(), getTenant(), getAuthToken(), getBusinessDates(), getActionContext());
+}
+```
+
+The other side of the pool calls the symmetric `init(FineractContext)` to re‑seed all five ThreadLocals on the worker thread. This is why `LoanCOBCatchUpServiceImpl.executeLoanCOBCatchUp()` snapshots `ThreadLocalContextUtil.getContext()` before submitting work asynchronously.
+
+## `BusinessDateApiResource`
+
+The REST surface — three endpoints under `/v1/businessdate`:
+
+```java
+@RequiredArgsConstructor
+@Path("/v1/businessdate")
+@Component
+@Tag(name = "Business Date Management", description = "Business date management enables you to set up, fetch and adjust organisation business dates")
+public class BusinessDateApiResource {
+
+    private final BusinessDateReadPlatformService readPlatformService;
+    private final CommandDispatcher dispatcher;
+    private final BusinessDateMapper businessDateMapper;
+
+    @GET
+    @Produces(MediaType.APPLICATION_JSON)
+    @Operation(summary = "List all business dates", description = "")
+    public List<BusinessDateResponse> getBusinessDates() {
+        return businessDateMapper.mapFetchResponse(this.readPlatformService.findAll());
+    }
+
+    @GET
+    @Path("{type}")
+    @Produces(MediaType.APPLICATION_JSON)
+    @Operation(summary = "Retrieve a specific Business date", description = "")
+    public BusinessDateResponse getBusinessDate(@PathParam("type") @Parameter(description = "type") final String type) {
+        return businessDateMapper.mapFetchResponse(this.readPlatformService.findByType(type));
+    }
+
+    @POST
+    @Consumes({ MediaType.APPLICATION_JSON })
+    @Produces({ MediaType.APPLICATION_JSON })
+    @Operation(summary = "Update Business Date", description = "")
+    public BusinessDateUpdateResponse updateBusinessDate(@Valid BusinessDateUpdateRequest request) {
+
+        final BusinessDateUpdateCommand command = new BusinessDateUpdateCommand();
+        command.setPayload(request);
+        final Supplier<BusinessDateUpdateResponse> response = dispatcher.dispatch(command);
+        return response.get();
+    }
+}
+```
+
+| Endpoint                                | Purpose                                                                                       |
+| --------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `GET /v1/businessdate`                  | List both dates plus their persisted values (`m_business_date` table).                        |
+| `GET /v1/businessdate/{type}`           | Fetch a single one — `BUSINESS_DATE` or `COB_DATE`.                                            |
+| `POST /v1/businessdate`                 | Update via `CommandDispatcher`. The dispatcher routes the `BusinessDateUpdateCommand` through the makers/checkers stack before committing. |
+
+<Note>
+The persisted `m_business_date` rows are the *startup source* for the per‑thread map. A filter early in the request chain reads them and calls `ThreadLocalContextUtil.setBusinessDates(...)`. POSTing here changes the persistent value; subsequent requests see the new dates.
+</Note>
+
+See the [Business date API](/api/business-date) for the request/response schemas.
+
+## `ConfigureBusinessStepApiResource`
+
+Sister resource for the business‑step ordering. Operators rearrange the steps that run during CoB without redeploying:
+
+```java
+@Path("/v1/jobs")
+@Component
+@Tag(name = "Business Step Configuration", description = "")
+@RequiredArgsConstructor
+public class ConfigureBusinessStepApiResource {
+
+    private final DefaultToApiJsonSerializer<String> toApiJsonSerializer;
+    private final ConfigJobParameterService configJobParameterService;
+    private final PortfolioCommandSourceWritePlatformService commandWritePlatformService;
+
+    @GET
+    @Path("/names")
+    public ConfiguredJobNamesDTO retrieveAllConfiguredBusinessJobs() {
+        List<String> businessJobNames = configJobParameterService.getAllConfiguredJobNames();
+        return new ConfiguredJobNamesDTO(businessJobNames);
+    }
+
+    @GET
+    @Path("{jobName}/steps")
+    public JobBusinessStepConfigData retrieveAllConfiguredBusinessStep(
+            @PathParam("jobName") final String jobName) {
+        return configJobParameterService.getBusinessStepConfigByJobName(jobName);
+    }
+
+    @PUT
+    @Path("{jobName}/steps")
+    @ApiResponse(responseCode = "204", description = "NO_CONTENT")
+    public Response updateJobBusinessStepConfig(@PathParam("jobName") final String jobName,
+            BusinessStepRequest businessStepRequest) {
+
+        final CommandWrapper commandRequest = new CommandWrapperBuilder().updateBusinessStepConfig(jobName)
+                .withJson(toApiJsonSerializer.serialize(businessStepRequest)).build();
+
+        commandWritePlatformService.logCommandSource(commandRequest);
+        return Response.status(Response.Status.NO_CONTENT).build();
+    }
+
+    @GET
+    @Path("{jobName}/available-steps")
+    public JobBusinessStepDetail retrieveAllAvailableBusinessStep(
+            @PathParam("jobName") final String jobName) {
+        return configJobParameterService.getAvailableBusinessStepsByJobName(jobName);
+    }
+}
+```
+
+Four endpoints rooted at `/v1/jobs`:
+
+<CardGroup cols={2}>
+  <Card title="GET /v1/jobs/names" icon="list">
+    Job names that have *any* configured steps — distinct `job_name` from `m_batch_business_steps`.
+  </Card>
+  <Card title="GET /v1/jobs/{jobName}/steps" icon="list-ol">
+    The currently configured, ordered list of steps for that job.
+  </Card>
+  <Card title="GET /v1/jobs/{jobName}/available-steps" icon="boxes-stacked">
+    Every `COBBusinessStep` bean known to Spring for that category. Used by the UI to populate the picker.
+  </Card>
+  <Card title="PUT /v1/jobs/{jobName}/steps" icon="pen-to-square">
+    Replace the ordering with a new list. Validated against `available-steps`.
+  </Card>
+</CardGroup>
+
+### `BusinessStepCategory` — the enum that binds jobs to step types
+
+```java
+public enum BusinessStepCategory {
+
+    LOAN("LOAN"); //
+
+    private final String name;
+
+    BusinessStepCategory(String name) {
+        this.name = name;
+    }
+
+    public static BusinessStepCategory getCategoryName(String categoryName) {
+        Optional<BusinessStepCategory> optionalCategory = Arrays.stream(BusinessStepCategory.values())
+                .filter(jn -> categoryName.equals(jn.name)).findAny();
+        return optionalCategory.orElseThrow(() -> new IllegalArgumentException("Category not found by name: " + categoryName));
+    }
+
+    @Override
+    public String toString() {
+        return this.name;
+    }
+}
+```
+
+Only `LOAN` is enumerated in fineract‑cob itself — savings and working‑capital‑loan categories are added by their respective modules at SPI level (their `COBBusinessStep` subinterfaces are what `BusinessStepCategoryService.getBusinessStepByCategory(...)` returns).
+
+### `BusinessStepCategoryService`
+
+```java
+public interface BusinessStepCategoryService {
+
+    Class<? extends COBBusinessStep> getBusinessStepByCategory(String category);
+}
+```
+
+The one‑method service that turns a category string into the SPI interface. `ConfigJobParameterServiceImpl.getAvailableBusinessStepsByJobName` calls it, then asks the Spring `ApplicationContext` for every bean of that type:
+
+```java
+@Override
+public JobBusinessStepDetail getAvailableBusinessStepsByJobName(String jobName) {
+    Class<? extends COBBusinessStep> businessStepClass = businessStepCategoryService.getBusinessStepByCategory(jobName);
+    if (businessStepClass == null) {
+        return null;
+    }
+    List<String> businessStepBeanNames = Arrays.stream(applicationContext.getBeanNamesForType(businessStepClass)).toList();
+    JobBusinessStepDetail jobBusinessStepDetail = new JobBusinessStepDetail();
+    List<BusinessStepDetail> availableBusinessSteps = new ArrayList<>();
+    for (String businessStepBean : businessStepBeanNames) {
+        COBBusinessStep businessStep = (COBBusinessStep) applicationContext.getBean(businessStepBean);
+        BusinessStepDetail businessStepDetail = new BusinessStepDetail();
+        businessStepDetail.setStepName(businessStep.getEnumStyledName());
+        businessStepDetail.setStepDescription(businessStep.getHumanReadableName());
+        availableBusinessSteps.add(businessStepDetail);
+    }
+    jobBusinessStepDetail.setJobName(jobName);
+    jobBusinessStepDetail.setAvailableBusinessSteps(availableBusinessSteps);
+    return jobBusinessStepDetail;
+}
+```
+
+This is the *only* place the available‑step set is computed; the UI's "available" picker is precisely "every Spring bean implementing `LoanCOBBusinessStep`".
+
+### `BusinessStepMapper`
+
+The mapper between the persistent `BatchBusinessStep` entity and the DTO shape consumed by the resource:
+
+```java
+@Mapper(config = MapstructMapperConfig.class)
+public interface BusinessStepMapper {
+
+    @Mapping(target = "order", source = "source.stepOrder")
+    BusinessStep map(BatchBusinessStep source);
+
+    List<BusinessStep> map(List<BatchBusinessStep> source);
+}
+```
+
+Only one field actually needs remapping — `stepOrder` → `order` — but having the dedicated mapper isolates DTO churn from entity churn.
+
+### `BatchBusinessStep` — the persistent ordering
+
+```java
+@Entity
+@Table(name = "m_batch_business_steps")
+@NoArgsConstructor
+@Getter
+@Setter
+public class BatchBusinessStep extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "job_name", nullable = false)
+    private String jobName;
+
+    @Column(name = "step_name", nullable = false)
+    private String stepName;
+
+    @Column(name = "step_order", nullable = false)
+    private Long stepOrder;
+}
+```
+
+Three columns — job, step bean's `enumStyledName`, position. The table is the single source of truth read by `COBBusinessStepService.getCOBBusinessSteps(...)` to build the ordered list each CoB run executes. The `PUT` endpoint above translates to a wholesale replacement:
+
+```java
+batchBusinessStepRepository.deleteAllByJobName(jobName);
+businessSteps.forEach(newBusinessStepConfig -> {
+    BatchBusinessStep batchBusinessStep = new BatchBusinessStep();
+    batchBusinessStep.setJobName(jobName);
+    batchBusinessStep.setStepName(newBusinessStepConfig.getStepName());
+    batchBusinessStep.setStepOrder(newBusinessStepConfig.getOrder());
+    batchBusinessStepRepository.save(batchBusinessStep);
+});
+```
+
+(from `ConfigJobParameterServiceImpl.updateStepConfigByJobName`.)
+
+See the [Business step configuration API](/api/business-step-config) for full request bodies.
+
+## The CoB conditions — what controls which beans load
+
+Three `Condition` classes gate large chunks of the CoB configuration. All three extend the same `PropertiesCondition` helper, which means each one reads a single boolean off `FineractProperties` and answers `matches()` with it.
+
+### `LoanCOBEnabledCondition`
+
+```java
+public class LoanCOBEnabledCondition extends PropertiesCondition {
+
+    @Override
+    protected boolean matches(FineractProperties properties) {
+        return properties.getJob().isLoanCobEnabled();
+    }
+}
+```
+
+Property: `fineract.job.loanCobEnabled`. Used as `@Conditional(LoanCOBEnabledCondition.class)` on:
+
+- `LoanInlineCOBConfig` — the entire `INLINE_LOAN_COB` job.
+- `WorkingCapitalLoanInlineCOBConfig` — same for working‑capital loans.
+- `InlineLoanCOBExecutorServiceImpl` — the inline executor (and therefore the inline filter chain).
+- `LoanCOBCatchUpServiceImpl` — the catch‑up service.
+- `LoanCOBFilterHelperImpl` — the servlet filter that decides whether to fire inline CoB on each write request.
+
+In short: this property is the master switch for loan CoB. Set it false and not only does the scheduled job not run, the *entire* inline+catch‑up surface disappears from the Spring context. The REST resources fall back to their `Optional<...>` empty‑branch behaviour and return `JobIsNotFoundOrNotEnabledException`.
+
+### `BatchManagerCondition`
+
+```java
+public class BatchManagerCondition extends PropertiesCondition {
+
+    @Override
+    protected boolean matches(FineractProperties properties) {
+        return properties.getMode().isBatchManagerEnabled();
+    }
+}
+```
+
+Property: `fineract.mode.batchManagerEnabled`. Used on `LoanCOBManagerConfiguration` (and the savings/working‑capital equivalents). The manager configuration owns the partitioned step that *fans out* the job — without it the manager‑side beans aren't created. See [Loan CoB pipeline](/cob/loan-cob-pipeline) for what the manager actually does.
+
+### `BatchWorkerCondition`
+
+```java
+public class BatchWorkerCondition extends PropertiesCondition {
+
+    @Override
+    protected boolean matches(FineractProperties properties) {
+        return properties.getMode().isBatchWorkerEnabled();
+    }
+}
+```
+
+Property: `fineract.mode.batchWorkerEnabled`. Used on `LoanCOBWorkerConfig`. The worker configuration owns the reader/processor/writer beans — without it a node cannot serve a partition.
+
+### Deployment topologies
+
+These three conditions exist because Fineract supports multiple deployment topologies:
+
+<Tabs>
+  <Tab title="Single‑node">
+    All three properties true. The same JVM is manager and worker; the scheduled job runs locally and inline CoB is available.
+
+    ```yaml
+    fineract:
+      mode:
+        batchManagerEnabled: true
+        batchWorkerEnabled: true
+      job:
+        loanCobEnabled: true
+    ```
+  </Tab>
+  <Tab title="Manager + workers">
+    The "scheduler" node has `batchManagerEnabled=true`; worker nodes have `batchWorkerEnabled=true`. `loanCobEnabled` must be true on every node that needs to answer write traffic (so the inline filter loads).
+
+    ```yaml
+    # scheduler node
+    fineract:
+      mode:
+        batchManagerEnabled: true
+        batchWorkerEnabled: false
+      job:
+        loanCobEnabled: true
+    ```
+
+    ```yaml
+    # API + worker node
+    fineract:
+      mode:
+        batchManagerEnabled: false
+        batchWorkerEnabled: true
+      job:
+        loanCobEnabled: true
+    ```
+  </Tab>
+  <Tab title="API‑only (no CoB at all)">
+    All three false. Useful for read‑replica nodes or migration mode. CoB beans don't load; write requests don't run the inline filter; catch‑up endpoints return 503‑equivalent errors.
+
+    ```yaml
+    fineract:
+      mode:
+        batchManagerEnabled: false
+        batchWorkerEnabled: false
+      job:
+        loanCobEnabled: false
+    ```
+  </Tab>
+</Tabs>
+
+## How the three pieces interact
+
+```mermaid
+flowchart LR
+    A[REST PUT /v1/businessdate] -->|CommandDispatcher| B[m_business_date row updated]
+    B -->|next request| C[Filter reads m_business_date]
+    C --> D[ThreadLocalContextUtil.setBusinessDates]
+    D --> E[Request handler / business step]
+    E --> F[ThreadLocalContextUtil.getBusinessDateByType]
+
+    G[REST PUT /v1/jobs/LOAN_CLOSE_OF_BUSINESS/steps] -->|CommandDispatcher| H[m_batch_business_steps rewritten]
+    H -->|next CoB run| I[COBBusinessStepService.getCOBBusinessSteps]
+    I --> J[Processor loops in new order]
+
+    K[Startup] -->|FineractProperties| L{Conditions}
+    L -->|loanCobEnabled| M[Inline + catch-up beans]
+    L -->|batchManagerEnabled| N[Partitioner + manager step]
+    L -->|batchWorkerEnabled| O[Reader/processor/writer beans]
+```
+
+The three lanes are independent at the API level but converge at runtime: every CoB execution reads the current business date from the thread (lane 1), the step ordering from the table (lane 2), and only exists because the conditions said it should (lane 3).
+
+## See also
+
+- [CoB overview](/cob/overview) for where business‑date wrangling sits.
+- [Loan CoB pipeline](/cob/loan-cob-pipeline) for `COBBusinessStepService` and the manager/worker split.
+- [Inline CoB](/cob/inline-cob) for `InlineLoanCOBBuildExecutionContextTasklet` (the canonical `setBusinessDates` caller).
+- [Catch‑up and locking](/cob/catch-up-and-locking) for the lock‑date column that lives parallel to `BUSINESS_DATE` / `COB_DATE`.
+- [Business date API](/api/business-date) · [Business step configuration API](/api/business-step-config) · [Loan jobs and CoB](/loans/loan-jobs-and-cob).

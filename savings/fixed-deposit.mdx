@@ -1,0 +1,363 @@
+---
+title: "Fixed deposit accounts"
+description: "FixedDepositAccount as a SavingsAccount subclass: term, maturity calculation, pre-mature closure, on-closure transfer/reinvest, and the FixedDepositProduct it derives from."
+---
+
+A fixed deposit (also called a term deposit, TD) is a `SavingsAccount` row with a fixed term and a
+single up-front principal that earns a fixed interest rate (or chart-driven rate) until a known
+maturity date. In Fineract the entity is `FixedDepositAccount` and it persists in the same
+`m_savings_account` table as a regular savings account, distinguished only by the JPA discriminator
+`200`.
+
+## Class declaration
+
+```java
+// fineract-provider/.../portfolio/savings/domain/FixedDepositAccount.java
+@Entity
+@DiscriminatorValue("200")
+public class FixedDepositAccount extends SavingsAccount {
+
+    @OneToOne(mappedBy = "account", cascade = CascadeType.ALL)
+    private DepositAccountTermAndPreClosure accountTermAndPreClosure;
+
+    @OneToOne(fetch = FetchType.LAZY, cascade = CascadeType.ALL, mappedBy = "account")
+    protected DepositAccountInterestRateChart chart;
+
+    @Transient
+    protected InterestRateChartAssembler chartAssembler;
+    @Transient
+    private ConfigurationDomainService configurationDomainService;
+}
+```
+
+Two child entities are unique to FD/RD:
+
+- **`DepositAccountTermAndPreClosure`** — deposit amount, period, maturity amount/date, on-closure
+  type and the embedded pre-closure penalty configuration.
+- **`DepositAccountInterestRateChart`** — a private **copy** of the product chart pinned to the
+  account at activation so the rate at maturity does not drift when the product chart is later
+  edited. Slabs and incentives are copied too.
+
+```mermaid
+classDiagram
+    SavingsAccount <|-- FixedDepositAccount
+    FixedDepositAccount "1" --> "1" DepositAccountTermAndPreClosure : accountTermAndPreClosure
+    FixedDepositAccount "1" --> "0..1" DepositAccountInterestRateChart : chart
+    DepositAccountInterestRateChart "1" --> "*" DepositAccountInterestRateChartSlabs
+    DepositAccountInterestRateChartSlabs "1" --> "*" DepositAccountInterestIncentives
+    DepositAccountTermAndPreClosure : +BigDecimal depositAmount
+    DepositAccountTermAndPreClosure : +BigDecimal maturityAmount
+    DepositAccountTermAndPreClosure : +LocalDate maturityDate
+    DepositAccountTermAndPreClosure : +LocalDate expectedFirstDepositOnDate
+    DepositAccountTermAndPreClosure : +Integer depositPeriod
+    DepositAccountTermAndPreClosure : +Integer depositPeriodFrequency
+    DepositAccountTermAndPreClosure : +Integer onAccountClosureType
+    DepositAccountTermAndPreClosure : +DepositPreClosureDetail preClosureDetail (embedded)
+    DepositAccountTermAndPreClosure : +DepositTermDetail depositTermDetail (embedded)
+    DepositAccountTermAndPreClosure : +boolean transferInterestToLinkedAccount
+    DepositAccountTermAndPreClosure : +Long transferToSavingsAccountId
+```
+
+## `DepositAccountTermAndPreClosure`
+
+```java
+// fineract-savings/.../portfolio/savings/domain/DepositAccountTermAndPreClosure.java
+@Entity
+@Table(name = "m_deposit_account_term_and_preclosure")
+public class DepositAccountTermAndPreClosure extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "deposit_amount")                  private BigDecimal depositAmount;
+    @Column(name = "maturity_amount")                 private BigDecimal maturityAmount;
+    @Column(name = "maturity_date")                   private LocalDate  maturityDate;
+    @Column(name = "expected_firstdepositon_date")    private LocalDate  expectedFirstDepositOnDate;
+    @Column(name = "deposit_period")                  private Integer    depositPeriod;
+    @Column(name = "deposit_period_frequency_enum")   private Integer    depositPeriodFrequency;
+    @Column(name = "on_account_closure_enum")         private Integer    onAccountClosureType;
+
+    @Embedded private DepositPreClosureDetail preClosureDetail;
+    @Embedded protected DepositTermDetail     depositTermDetail;
+
+    @OneToOne @JoinColumn(name = "savings_account_id", nullable = false)
+    private SavingsAccount account;
+
+    @Column(name = "transfer_interest_to_linked_account") private boolean transferInterestToLinkedAccount;
+    @Column(name = "transfer_to_savings_account_id")      private Long    transferToSavingsAccountId;
+}
+```
+
+### `DepositPreClosureDetail` (embedded)
+
+Defines the **penalty** taken from interest when an FD is closed before its maturity date:
+
+- `preClosurePenalApplicable` — flag.
+- `preClosurePenalInterest` — penalty rate (in percent points subtracted from the effective rate).
+- `preClosurePenalInterestOnType` — a `PreClosurePenalInterestOnType` value:
+  - `WHOLE_TERM (1)` — penalty applies to the full closed series.
+  - `TILL_PREMATURE_WITHDRAWAL (2)` — penalty applies only up to the close date.
+
+### `DepositTermDetail` (embedded)
+
+Defines the term **bounds** the deposit must respect (copied from
+`DepositProductTermAndPreClosure` on the product):
+
+- `minDepositTerm`, `maxDepositTerm`, type frequencies (`SavingsPeriodFrequencyType`).
+- `inMultiplesOfDepositTerm` — granularity (e.g. only multiples of 3 months).
+
+### `onAccountClosureType`
+
+`DepositAccountOnClosureType` (in `fineract-core`):
+
+```java
+public enum DepositAccountOnClosureType {
+    WITHDRAW_DEPOSIT(100,                   "depositAccountClosureType.withdrawDeposit"),
+    TRANSFER_TO_SAVINGS(200,                "depositAccountClosureType.transferToSavings"),
+    REINVEST_PRINCIPAL_AND_INTEREST(300,    "depositAccountClosureType.reinvestPrincipalAndInterest"),
+    REINVEST_PRINCIPAL_ONLY(400,            "depositAccountClosureType.reinvestPrincipalOnly");
+}
+```
+
+The maturity job (`UPDATE_DEPOSITS_ACCOUNT_MATURITY_DETAILS`) and the close commands consult this
+enum to decide whether to wire-out, transfer to a linked savings, or open a fresh FD (re-invest).
+
+## Lifecycle additions
+
+A fixed deposit walks the same `SavingsAccountStatusType` ladder as a savings account but adds two
+terminal-ish states:
+
+- `MATURED (800)` — set by `UpdateDepositsAccountMaturityDetailsTasklet` once the business date
+  passes `maturityDate`.
+- `PRE_MATURE_CLOSURE (700)` — set by `prematureClosure(...)` when the user closes the deposit
+  before maturity.
+
+Both states still need a close transaction (`WITHDRAW_DEPOSIT`, `TRANSFER_TO_SAVINGS`,
+`REINVEST_*`) to flush the row into `CLOSED (600)`.
+
+## Construction
+
+A new fixed deposit is built by `FixedDepositAccount.createNewApplicationForSubmittal(...)`:
+
+```java
+public static FixedDepositAccount createNewApplicationForSubmittal(final Client client, final Group group,
+        final SavingsProduct product, final Staff fieldOfficer, final String accountNo,
+        final ExternalId externalId, final AccountType accountType, final LocalDate submittedOnDate,
+        final AppUser submittedBy, final BigDecimal interestRate,
+        final SavingsCompoundingInterestPeriodType interestCompoundingPeriodType,
+        final SavingsPostingInterestPeriodType interestPostingPeriodType,
+        final SavingsInterestCalculationType interestCalculationType,
+        final SavingsInterestCalculationDaysInYearType interestCalculationDaysInYearType,
+        final BigDecimal minRequiredOpeningBalance,
+        final Integer lockinPeriodFrequency, final SavingsPeriodFrequencyType lockinPeriodFrequencyType,
+        final boolean withdrawalFeeApplicableForTransfer,
+        final Set<SavingsAccountCharge> savingsAccountCharges,
+        final DepositAccountTermAndPreClosure accountTermAndPreClosure,
+        final DepositAccountInterestRateChart chart, boolean withHoldTax) {
+
+    final SavingsAccountStatusType status = SavingsAccountStatusType.SUBMITTED_AND_PENDING_APPROVAL;
+    final boolean allowOverdraft = false;
+    final BigDecimal overdraftLimit = BigDecimal.ZERO;
+    return new FixedDepositAccount(client, group, product, fieldOfficer, accountNo, externalId, status,
+            accountType, submittedOnDate, submittedBy, interestRate, interestCompoundingPeriodType,
+            interestPostingPeriodType, interestCalculationType, interestCalculationDaysInYearType,
+            minRequiredOpeningBalance, lockinPeriodFrequency, lockinPeriodFrequencyType,
+            withdrawalFeeApplicableForTransfer, savingsAccountCharges, accountTermAndPreClosure, chart,
+            allowOverdraft, overdraftLimit, withHoldTax);
+}
+```
+
+`DepositAccountAssembler`
+(`fineract-provider/.../savings/domain/DepositAccountAssembler.java`) is the JSON-driven factory —
+it loads the `FixedDepositProduct`, copies its preferred `InterestRateChart` to a
+`DepositAccountInterestRateChart`, builds the `DepositAccountTermAndPreClosure`, then calls
+`createNewApplicationForSubmittal`.
+
+`FixedDepositAccountRepository`
+(`fineract-provider/.../savings/domain/FixedDepositAccountRepository.java`) is the Spring Data
+repository. It is used by jobs (maturity / accrual) and the read service for type-specific queries.
+
+## Maturity calculation
+
+```java
+public LocalDate calculateMaturityDate() {
+    final LocalDate startDate = accountSubmittedOrActivationDate();
+    LocalDate maturityDate = null;
+    final Integer depositPeriod = this.accountTermAndPreClosure.depositPeriod();
+    switch (this.accountTermAndPreClosure.depositPeriodFrequencyType()) {
+        case DAYS:   maturityDate = startDate.plusDays(depositPeriod);   break;
+        case WEEKS:  maturityDate = startDate.plusWeeks(depositPeriod);  break;
+        case MONTHS: maturityDate = startDate.plusMonths(depositPeriod); break;
+        case YEARS:  maturityDate = startDate.plusYears(depositPeriod);  break;
+        case INVALID: break;
+    }
+    return maturityDate;
+}
+```
+
+A separate helper, `updateMaturityDateAndAmount(...)`, walks the actual transaction list, runs the
+interest engine over the closed series up to `maturityDate`, and updates both `maturityDate` and
+`maturityAmount` on `accountTermAndPreClosure`. There are two callable forms:
+
+```java
+public void updateMaturityDateAndAmountBeforeAccountActivation(MathContext mc,
+        boolean isPreMatureClosure, boolean isSavingsInterestPostingAtCurrentPeriodEnd,
+        Integer financialYearBeginningMonth);
+
+public void updateMaturityDateAndAmount(MathContext mc, boolean isPreMatureClosure,
+        boolean isSavingsInterestPostingAtCurrentPeriodEnd, Integer financialYearBeginningMonth);
+```
+
+The "before activation" overload is used by the `calculate-fd-interest` endpoint to **project** the
+maturity figure without persisting transactions.
+
+## Effective interest rate
+
+Fixed deposits override `getEffectiveInterestRateAsFraction(...)` to consult the pinned chart:
+
+```java
+protected BigDecimal getEffectiveInterestRateAsFraction(final MathContext mc,
+        final LocalDate interestPostingUpToDate, final boolean isPreMatureClosure) {
+
+    BigDecimal applicableInterestRate = this.nominalAnnualInterestRate;
+    if (this.chart != null) {
+        boolean applyPreMaturePenalty = false;
+        BigDecimal penalInterest = BigDecimal.ZERO;
+        LocalDate depositCloseDate = calculateMaturityDate();
+        if (isPreMatureClosure) {
+            if (this.accountTermAndPreClosure.isPreClosurePenalApplicable()) {
+                applyPreMaturePenalty = true;
+                penalInterest = this.accountTermAndPreClosure.depositPreClosureDetail().preClosurePenalInterest();
+                final PreClosurePenalInterestOnType preClosurePenalInterestOnType = this.accountTermAndPreClosure
+                        .depositPreClosureDetail().preClosurePenalInterestOnType();
+                if (preClosurePenalInterestOnType == PreClosurePenalInterestOnType.WHOLE_TERM) {
+                    depositCloseDate = interestCalculatedUpto();
+                } else if (preClosurePenalInterestOnType == PreClosurePenalInterestOnType.TILL_PREMATURE_WITHDRAWAL) {
+                    depositCloseDate = interestPostingUpToDate;
+                }
+            }
+        }
+        // ... look up the chart's slab for depositCloseDate, subtract penalInterest
+    }
+    return applicableInterestRate; // divided by 100 by caller
+}
+```
+
+The lookup is driven by `DepositAccountInterestRateChart` (which delegates to
+`InterestRateChart` for picking the right slab — see
+[Interest rate charts](/savings/interest-rate-charts)).
+
+## Pre-mature closure
+
+`prematureClosure(currentUser, command, actualChanges)` validates and finalises an early close:
+
+```java
+public void prematureClosure(final AppUser currentUser, final JsonCommand command,
+        final Map<String, Object> actualChanges) {
+
+    final List<ApiParameterError> dataValidationErrors = new ArrayList<>();
+    final DataValidatorBuilder baseDataValidator = new DataValidatorBuilder(dataValidationErrors)
+            .resource(FIXED_DEPOSIT_ACCOUNT_RESOURCE_NAME + DepositsApiConstants.preMatureCloseAction);
+
+    final SavingsAccountStatusType currentStatus = SavingsAccountStatusType.fromInt(this.status);
+    if (!SavingsAccountStatusType.ACTIVE.hasStateOf(currentStatus)) {
+        baseDataValidator.reset().failWithCodeNoParameterAddedToErrorCode("not.in.active.state");
+        // ...
+    }
+    // closedOnDate must be after activation, after lock-in, etc.
+    if (isAccountLocked(closedDate)) {
+        baseDataValidator.reset().parameter(SavingsApiConstants.closedOnDateParamName).value(closedDate)
+                .failWithCode("must.be.after.lockin.period");
+        // ...
+    }
+    // ... applies penalty, recomputes interest with isPreMatureClosure = true,
+    // stamps status = PRE_MATURE_CLOSURE
+}
+```
+
+The flow:
+
+1. Validate state and close-date.
+2. Re-run interest calculation with `isPreMatureClosure = true` so the effective rate engine applies
+   the pre-closure penalty (either `WHOLE_TERM` or `TILL_PREMATURE_WITHDRAWAL`).
+3. Set `status = PRE_MATURE_CLOSURE` and stamp `closedOnDate`.
+4. Settle the principal+interest according to `onAccountClosureType` (withdraw / transfer to savings
+   / re-invest). The settlement transactions are recorded by `DepositAccountDomainServiceJpa` via
+   `AccountTransfersWritePlatformService`.
+
+## Maturity (the happy path)
+
+The `UPDATE_DEPOSITS_ACCOUNT_MATURITY_DETAILS` Spring Batch job
+(`fineract-provider/.../jobs/updatedepositsaccountmaturitydetails/UpdateDepositsAccountMaturityDetailsTasklet.java`)
+walks every active deposit whose maturity date is the current business date and:
+
+1. Marks the account `MATURED` and stamps `maturedOn` data via `updateMaturityDateAndAmount(...)`.
+2. Posts the closing interest period.
+3. Acts on `onAccountClosureType`:
+   - `WITHDRAW_DEPOSIT` — emits the closing withdrawal; the user still needs to receive cash via a
+     payment-detail-bearing transaction.
+   - `TRANSFER_TO_SAVINGS` — uses `AccountTransfersWritePlatformService` to credit
+     `transferToSavingsAccountId`.
+   - `REINVEST_PRINCIPAL_AND_INTEREST` / `REINVEST_PRINCIPAL_ONLY` — opens a fresh FD on the same
+     product with the rolled-over amount.
+
+See [Savings CoB & jobs](/savings/savings-cob-and-jobs#updatedepositsaccountmaturitydetails) for the
+job wiring details.
+
+## FixedDepositProduct
+
+`FixedDepositProduct`
+(`fineract-savings/.../portfolio/savings/domain/FixedDepositProduct.java`) is a `SavingsProduct`
+specialisation:
+
+```java
+@Entity
+@DiscriminatorValue("200")
+public class FixedDepositProduct extends SavingsProduct {
+
+    @ManyToMany
+    @JoinTable(name = "m_deposit_product_interest_rate_chart",
+        joinColumns        = @JoinColumn(name = "deposit_product_id"),
+        inverseJoinColumns = @JoinColumn(name = "interest_rate_chart_id", unique = true))
+    protected Set<InterestRateChart> charts;
+    // + DepositProductTermAndPreClosure productTermAndPreClosure
+}
+```
+
+It carries:
+
+- The set of `InterestRateChart` rows (so an issuer can swap charts seasonally without rewiring
+  accounts).
+- A `DepositProductTermAndPreClosure` — the template `DepositAccountTermAndPreClosure` is cloned
+  from at application time.
+
+## REST surface
+
+| Resource                                      | Path                                      | Notes                                     |
+| --------------------------------------------- | ----------------------------------------- | ----------------------------------------- |
+| `FixedDepositProductsApiResource`             | `/v1/fixeddepositproducts`                | Product CRUD + template                   |
+| `FixedDepositAccountsApiResource`             | `/v1/fixeddepositaccounts`                | Account CRUD + commands (approve, activate, premature close, …) |
+| `FixedDepositAccountTransactionsApiResource`  | `/v1/fixeddepositaccounts/{id}/transactions` | Type-aware transaction endpoints       |
+
+The account resource exposes a calculator that uses the "before activation" overload:
+
+```java
+@GET
+@Path("calculate-fd-interest")
+public String calculateInterestForFixedDeposit(...) { ... }
+```
+
+It also exposes `GET /{accountId}/template` to return the
+"on-closure types + transferable savings accounts" picker for the close dialog.
+
+See [Savings REST API](/savings/savings-api) for the full method matrix.
+
+## See also
+
+- [Savings account domain](/savings/savings-account-domain) — the parent aggregate.
+- [Savings products](/savings/savings-products) — the parent product entity.
+- [Interest rate charts](/savings/interest-rate-charts) — how a slab/incentive picks the effective
+  rate that flows into `getEffectiveInterestRateAsFraction(...)`.
+- [Recurring deposit](/savings/recurring-deposit) — the sibling deposit type with an installment
+  schedule.
+- [Savings CoB & jobs](/savings/savings-cob-and-jobs#updatedepositsaccountmaturitydetails) — the
+  nightly maturity job.
+- [Accounting overview](/accounting/overview) — where the close / transfer / re-invest journal
+  entries land.

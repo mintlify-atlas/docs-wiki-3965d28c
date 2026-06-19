@@ -1,0 +1,301 @@
+---
+title: "Share products & accounts"
+description: "ShareProduct, ShareAccount, ShareAccountTransaction, the dividend pay-out model and the three REST surfaces that serve them — /v1/products/share, /v1/accounts/share and /v1/shareproduct/{id}/dividend."
+---
+
+Share accounts let a MFI's customers buy *equity-like* shares in the institution itself (typical of
+co-operatives). They are not loans and not savings — they are tracked in their own
+`m_share_product` / `m_share_account` / `m_share_account_transactions` tables and have a separate
+dividend computation that posts back into a *savings* account on payout.
+
+## Aggregate map
+
+```mermaid
+graph TB
+    SP[ShareProduct<br/>m_share_product]
+    SA[ShareAccount<br/>m_share_account]
+    SAT[ShareAccountTransaction<br/>m_share_account_transactions]
+    SAC[ShareAccountCharge<br/>m_share_account_charge]
+    SACPB[ShareAccountChargePaidBy<br/>m_share_account_charge_paid_by]
+    SPMP[ShareProductMarketPrice<br/>m_share_product_market_price]
+    SPDPO[ShareProductDividendPayOutDetails<br/>m_share_product_dividend_pay_out]
+    SADD[ShareAccountDividendDetails<br/>m_share_account_dividend_details]
+
+    SP -->|1:N| SA
+    SP -->|N market price| SPMP
+    SA -->|N transactions| SAT
+    SA -->|N charges| SAC
+    SAC --> SACPB
+    SACPB --> SAT
+    SP -->|N payouts| SPDPO
+    SPDPO -->|1:N| SADD
+    SADD -->|savings_transaction_id| ST[SavingsAccountTransaction]
+```
+
+## `ShareProduct`
+
+```java
+// fineract-provider/.../portfolio/shareproducts/domain/ShareProduct.java
+@Entity
+@Table(name = "m_share_product")
+public class ShareProduct extends AbstractAuditableCustom {
+
+    @Column(name = "name",       nullable = false, unique = true) private String productName;
+    @Column(name = "short_name", nullable = false, unique = true) private String shortName;
+    @Column(name = "description")                                 private String description;
+    @Column(name = "start_date")  private LocalDate startDate;
+    @Column(name = "end_date")    private LocalDate endDate;
+    @Column(name = "external_id", length = 100, unique = true)    private String externalId;
+
+    @Column(name = "total_shares",          nullable = false) private Long totalShares;
+    @Column(name = "issued_shares",         nullable = false) private Long totalSharesIssued;
+    @Column(name = "totalsubscribed_shares") private Long totalSubscribedShares;
+    @Column(name = "unit_price",     nullable = false) private BigDecimal unitPrice;
+    @Column(name = "capital_amount", nullable = false) private BigDecimal shareCapital;
+
+    @Column(name = "minimum_client_shares")                private Long minimumShares;
+    @Column(name = "nominal_client_shares", nullable=false) private Long nominalShares;
+    @Column(name = "maximum_client_shares")                private Long maximumShares;
+
+    @Column(name = "allow_dividends_inactive_clients")  private Boolean allowDividendCalculationForInactiveClients;
+
+    @Column(name = "lockin_period_frequency")           private Long lockinPeriod;
+    @Column(name = "lockin_period_frequency_enum")      private PeriodFrequencyType lockPeriodType;
+    @Column(name = "minimum_active_period_frequency")   private Long minimumActivePeriod;
+    @Column(name = "minimum_active_period_frequency_enum") private PeriodFrequencyType minimumActivePeriodType;
+
+    @Column(name = "accounting_type", nullable = false) private Integer accountingRule;
+}
+```
+
+The single fact that *defines* a share is `unitPrice` + `capital_amount`. `total_shares` is the
+ceiling; `issued_shares` and `totalsubscribed_shares` are running counters maintained by the write
+service. Per-client `minimum/nominal/maximum` shares cap subscription bands.
+
+### `ShareProductMarketPrice`
+
+Optional time-dimensioned price history for the product — `from_date + share_value` rows. Used by
+the dividend computation if the market price ever differs from the unit price.
+
+## `ShareAccount` and lifecycle
+
+```java
+@Entity
+@Table(name = "m_share_account")
+public class ShareAccount extends AbstractPersistableCustom<Long> {
+    @Column(name = "status_enum", nullable = false) private Integer status;
+    @Column(name = "submitted_date")                private LocalDate submittedDate;
+    @Column(name = "approved_date")                 private LocalDate approvedDate;
+    @Column(name = "rejected_date")                 private LocalDate rejectedDate;
+    @Column(name = "activated_date")                private LocalDate activatedDate;
+    @Column(name = "closed_date")                   private LocalDate closedDate;
+    @Column(name = "account_no", unique = true, nullable = false, length = 20) private String accountNumber;
+    @Column(name = "total_approved_shares")  private Long totalSharesApproved;
+    @Column(name = "total_pending_shares")   private Long totalSharesPending;
+    @Column(name = "allow_dividends_inactive_clients") private Boolean allowDividendCalculationForInactiveClients;
+    @Column(name = "lockin_period_frequency")          private Integer lockinPeriod;
+    @Column(name = "lockin_period_frequency_enum")     private PeriodFrequencyType lockPeriodType;
+    @Column(name = "minimum_active_period_frequency")  private Integer minimumActivePeriod;
+    @Column(name = "minimum_active_period_frequency_enum") private PeriodFrequencyType minimumActivePeriodType;
+}
+```
+
+### `ShareAccountStatusType`
+
+| Code | State |
+| ---- | ----- |
+| `100` | `SUBMITTED_AND_PENDING_APPROVAL` |
+| `200` | `APPROVED` |
+| `300` | `ACTIVE` |
+| `500` | `REJECTED` |
+| `600` | `CLOSED` |
+
+```mermaid
+stateDiagram-v2
+    [*] --> SUBMITTED : createShareAccount
+    SUBMITTED --> APPROVED : approve
+    APPROVED  --> SUBMITTED : undoapproval
+    SUBMITTED --> REJECTED : reject
+    APPROVED  --> ACTIVE : activate
+    ACTIVE    --> ACTIVE : applyadditionalshares
+    ACTIVE    --> ACTIVE : redeemshares
+    ACTIVE    --> CLOSED : close
+```
+
+## `ShareAccountTransaction` and `PurchasedSharesStatusType`
+
+Every purchase, additional-share request, approval, rejection, redemption and charge payment
+generates a `ShareAccountTransaction`:
+
+```java
+@Entity
+@Table(name = "m_share_account_transactions")
+public class ShareAccountTransaction extends AbstractPersistableCustom<Long> {
+    @Column(name = "transaction_date") private LocalDate purchasedDate;
+    @Column(name = "total_shares")     private Long totalShares;
+    @Column(name = "unit_price")       private BigDecimal unitPrice;
+    @Column(name = "amount")           private BigDecimal amount;
+    @Column(name = "amount_paid")      private BigDecimal amountPaid;
+    @Column(name = "charge_amount")    private BigDecimal chargeAmount;
+    @Column(name = "status_enum")      private Integer status;  // PurchasedSharesStatusType
+    @Column(name = "type_enum")        private Integer type;
+    @Column(name = "is_active")        private boolean active;
+}
+```
+
+`PurchasedSharesStatusType`:
+
+| Code | State |
+| ---- | ----- |
+| `100` | `APPLIED` |
+| `300` | `APPROVED` |
+| `400` | `REJECTED` |
+| `500` | `PURCHASED` |
+| `600` | `REDEEMED` |
+| `700` | `CHARGE_PAYMENT` |
+
+## REST surfaces
+
+### `/v1/products/share` via `ProductsApiResource`
+
+Mounted under the polymorphic `/v1/products/{type}` —
+see [products-and-product-mix](/portfolio/products-and-product-mix). For shares the supported
+verbs are:
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`  | `/v1/products/share/template` | Field defaults + accounting GL options |
+| `GET`  | `/v1/products/share/{productId}` | Retrieve one |
+| `GET`  | `/v1/products/share` | List products |
+| `POST` | `/v1/products/share` | Create |
+| `PUT`  | `/v1/products/share/{productId}` | Update |
+| `POST` | `/v1/products/share/{productId}` | `?command=activate`, `inactivate` |
+
+### `/v1/accounts/share` via `AccountsApiResource`
+
+Mounted under the polymorphic `/v1/accounts/{type}` —
+see [account-details](/portfolio/account-details). The lifecycle commands:
+
+| Verb | Path | `?command=` | Action |
+| ---- | ---- | ----------- | ------ |
+| `POST` | `/v1/accounts/share/{accountId}` | `approve` | move to `APPROVED` |
+| `POST` | `/v1/accounts/share/{accountId}` | `undoapproval` | back to `SUBMITTED` |
+| `POST` | `/v1/accounts/share/{accountId}` | `reject` | `REJECTED` |
+| `POST` | `/v1/accounts/share/{accountId}` | `activate` | `APPROVED → ACTIVE` |
+| `POST` | `/v1/accounts/share/{accountId}` | `close` | `ACTIVE → CLOSED` |
+| `POST` | `/v1/accounts/share/{accountId}` | `applyadditionalshares` | new purchase txn |
+| `POST` | `/v1/accounts/share/{accountId}` | `approveadditionalshares` | move purchase to `APPROVED` |
+| `POST` | `/v1/accounts/share/{accountId}` | `rejectadditionalshares` | reject pending purchase |
+| `POST` | `/v1/accounts/share/{accountId}` | `redeemshares` | `REDEEMED` txn |
+
+### Handlers (in `portfolio.shareaccounts.handler`)
+
+`CreateShareAccountCommandHandler`, `UpdateShareAccountCommandHandler`,
+`ApproveShareAccountCommandHandler`, `UndoApproveShareAccountCommandHandler`,
+`RejectShareAccountCommandHandler`, `ActivateShareAccountCommandHandler`,
+`CloseShareAccountCommandHandler`, `ApplyAddtionalSharesCommandHandler`,
+`ApproveAddtionalSharesCommandHandler`, `RejectAddtionalSharesCommandHandler`,
+`RedeemSharesCommandHandler`.
+
+### `ShareDividendApiResource` — `/v1/shareproduct/{productId}/dividend`
+
+```java
+@Path("/v1/shareproduct/{productId}/dividend")
+@Tag(name = "Self Dividend")
+public class ShareDividendApiResource {
+    public static final String APPROVE = "approve";
+    // …
+}
+```
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `` | List dividend pay-out periods (optional `?status=` filter) |
+| `GET`    | `/{dividendId}` | List per-account dividend details |
+| `POST`   | `` | Initiate dividend computation for the period |
+| `PUT`    | `/{dividendId}` | `?command=approve` posts the dividends |
+| `DELETE` | `/{dividendId}` | Cancel an initiated dividend |
+
+### Dividend domain
+
+```java
+@Entity
+@Table(name = "m_share_product_dividend_pay_out")
+public class ShareProductDividendPayOutDetails extends AbstractAuditableCustom {
+    @Column(name = "product_id")              private Long shareProductId;
+    @Column(name = "amount")                  private BigDecimal amount;
+    @Column(name = "dividend_period_start_date") private LocalDate dividendPeriodStartDate;
+    @Column(name = "dividend_period_end_date")   private LocalDate dividendPeriodEndDate;
+    @Column(name = "status", nullable = false)   private Integer status;     // ShareProductDividendStatusType
+}
+
+@Entity
+@Table(name = "m_share_account_dividend_details")
+public class ShareAccountDividendDetails extends AbstractPersistableCustom<Long> {
+    @Column(name = "account_id", nullable = false) private Long shareAccountId;
+    @Column(name = "amount")                       private BigDecimal amount;
+    @Column(name = "status")                       private Integer status; // ShareAccountDividendStatusType
+    @Column(name = "savings_transaction_id")       private Long savingsTransactionId;
+}
+```
+
+| `ShareProductDividendStatusType` | Code |
+| ---- | ---- |
+| `INITIATED` | `100` |
+| `APPROVED`  | `300` |
+
+| `ShareAccountDividendStatusType` | Code |
+| ---- | ---- |
+| `INITIATED` | `100` |
+| `POSTED`    | `300` |
+
+### Dividend posting job
+
+`portfolio.shareaccounts.jobs.postdividentsforshares` ships a Spring Batch tasklet that walks every
+`INITIATED` `ShareAccountDividendDetails` row, computes the per-account share, and credits the
+linked savings account. The resulting `SavingsAccountTransaction.id` is written back to
+`savings_transaction_id` on the dividend row and the status flips to `POSTED`.
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as ShareDividendApiResource
+    participant SW as ShareProductDividendWriteService
+    participant JOB as PostDividendsForSharesTasklet
+    participant SAW as SavingsAccountWritePlatformService
+
+    Admin->>API: POST /v1/shareproduct/1/dividend {periodStart, periodEnd, amount}
+    API->>SW: initiateDividend(periodAmount)
+    SW->>SW: distribute by (account_active_days × shares) → m_share_account_dividend_details
+    Admin->>API: PUT /v1/shareproduct/1/dividend/12?command=approve
+    API->>SW: approveDividend(12)
+    SW->>SW: SET m_share_product_dividend_pay_out.status=APPROVED
+    Note over JOB: nightly job
+    JOB->>SAW: deposit(linkedSavingsId, amount)
+    SAW-->>JOB: SavingsAccountTransaction.id
+    JOB->>JOB: SET m_share_account_dividend_details.{savings_transaction_id, status=POSTED}
+```
+
+## Write service
+
+`ShareAccountWritePlatformServiceJpaRepositoryImpl` carries every share-account verb. The dividend
+side has `ShareProductDividendWritePlatformService`. Both rely on
+`ShareAccountReadPlatformService` and `ShareProductDividendReadPlatformService` for the underlying
+JDBC mappers.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Accounts dispatcher" icon="layer-group" href="/portfolio/account-details">
+    `/v1/accounts/share` is mounted here.
+  </Card>
+  <Card title="Products dispatcher" icon="boxes-stacked" href="/portfolio/products-and-product-mix">
+    `/v1/products/share` is mounted here.
+  </Card>
+  <Card title="Savings transactions" icon="piggy-bank" href="/savings/savings-transactions">
+    The deposit leg the dividend tasklet posts.
+  </Card>
+  <Card title="Client aggregate" icon="user" href="/portfolio/client">
+    `m_share_account.client_id` and the dividend "active client" eligibility check.
+  </Card>
+</CardGroup>

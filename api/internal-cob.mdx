@@ -1,0 +1,100 @@
+---
+title: "Internal COB — Test-only Close-of-Business helpers"
+sidebarTitle: "Internal COB"
+description: "Apache Fineract /v1/internal/cob — TEST-PROFILE-ONLY endpoints to inspect loan COB partitioning, fast-forward COB date on a loan and reprocess a schedule."
+---
+
+<Warning>
+**This API is enabled only under the `test` Spring profile** (`@Profile(FineractProfiles.TEST)`).
+On startup the resource logs:
+
+```
+DO NOT USE THIS IN PRODUCTION!
+Internal client services mode is enabled
+DO NOT USE THIS IN PRODUCTION!
+```
+
+It exists to give E2E tests deterministic access to the Close-of-Business pipeline.
+**Do not enable it in a production build.**
+</Warning>
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Test as Integration test
+    participant API as InternalCOBApiResource
+    participant Loan as LoanRepositoryWrapper
+    participant Sched as LoanScheduleService
+    Test->>API: GET /v1/internal/cob/partitions/100
+    API->>Loan: retrieveLoanCOBPartitions
+    Test->>API: POST /v1/internal/cob/fast-forward-cob-date-of-loan/14 { lastClosedBusinessDate: "11 April 2024" }
+    API->>Loan: setLastClosedBusinessDate
+    Test->>API: POST /v1/internal/cob/loan-reprocess/14
+    API->>Sched: regenerateScheduleWithReprocessingTransactions
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../cob/api/InternalCOBApiResource.java` | fineract-provider |
+| `fineract-provider/.../cob/service/RetrieveLoanIdService.java` | fineract-provider |
+| `fineract-provider/.../cob/data/COBPartition.java` | fineract-provider |
+
+Class: `org.apache.fineract.cob.api.InternalCOBApiResource`,
+`@Path("/v1/internal/cob")`, `@Tag(name = "Internal COB")`,
+`@Profile(FineractProfiles.TEST)`.
+
+## Endpoint map
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/internal/cob/partitions/{partitionSize}` | `getCobPartitions` | List COB partitions for current business date |
+| POST | `/v1/internal/cob/fast-forward-cob-date-of-loan/{loanId}` | `updateLoanCobLastDate` | Body: `{ "lastClosedBusinessDate": "dd MMMM yyyy" }` |
+| POST | `/v1/internal/cob/loan-reprocess/{loanId}` | `loanReprocess` | Regenerates schedule from transactions |
+
+## List COB partitions
+
+```
+GET /v1/internal/cob/partitions/100
+```
+
+```json
+[
+  { "pageNo": 0, "loanIds": [1, 2, 3] },
+  { "pageNo": 1, "loanIds": [4, 5, 6] }
+]
+```
+
+Internally calls `retrieveLoanCOBPartitions(NUMBER_OF_DAYS_BEHIND, businessDate, false,
+partitionSize)` — exactly the partitioning the [Loan COB pipeline](/cob/loan-cob-pipeline)
+uses.
+
+## Fast-forward a loan's COB date
+
+```
+POST /v1/internal/cob/fast-forward-cob-date-of-loan/14
+Content-Type: application/json
+
+{ "lastClosedBusinessDate": "11 April 2024" }
+```
+
+Sets `m_loan.last_closed_business_date` directly. Used by integration tests to bring a
+loan's COB pointer up to date without running the entire batch.
+
+## Reprocess a loan schedule
+
+```
+POST /v1/internal/cob/loan-reprocess/14
+```
+
+Triggers `loanScheduleService.regenerateScheduleWithReprocessingTransactions(loan)` —
+the same logic used after a back-dated transaction is added — so tests can assert the
+schedule before/after.
+
+## See also
+
+- [Loan account lock](/api/loan-account-lock) — read-only view of COB locks
+- [Internal loan account lock API](/api/internal-loan-account-lock) — test helpers to place locks
+- [Loan COB pipeline](/cob/loan-cob-pipeline)
+- [COB business steps](/cob/business-steps)

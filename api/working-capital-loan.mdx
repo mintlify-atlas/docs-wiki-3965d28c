@@ -1,0 +1,223 @@
+---
+title: "Working Capital Loan accounts API"
+sidebarTitle: "WCL accounts"
+description: "Submit, modify, approve, reject, disburse, undo and update discount on Apache Fineract Working Capital Loan applications via /v1/working-capital-loans."
+---
+
+The Working Capital Loan (WCL) account endpoints are the **aggregate root** of the working‑capital loan lifecycle. They live under `/v1/working-capital-loans` and are served by `WorkingCapitalLoanApiResource` (`fineract-working-capital-loan`). Every state transition flows through a single `POST {loanId}?command=...` dispatcher that routes to one of five command handlers (`approve`, `reject`, `undoapproval`, `disburse`, `undodisbursal`). Submission and modification are separate POST/PUT endpoints. All paths are mirrored at `external-id/{loanExternalId}` so callers can address loans by their globally unique external id without first looking up the numeric id.
+
+For the high‑level lifecycle and amortisation maths, see [WCL overview](/wcl/overview) and the [REST API reference](/wcl/api). The transaction sub‑resource is documented in [working‑capital‑loan transactions](/api/working-capital-loan-transactions); the projected schedule in [amortization schedule](/api/working-capital-loan-amortization-schedule); the related entities in [models/working‑capital‑loan‑entities](/models/working-capital-loan-entities).
+
+## Submit, approve, disburse sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as WorkingCapitalLoanApiResource
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant Svc as WorkingCapitalLoanWritePlatformService
+    Client->>API: POST /v1/working-capital-loans
+    API->>Cmd: createWorkingCapitalLoanApplication
+    Cmd->>Svc: submit (status SUBMITTED_AND_PENDING_APPROVAL)
+    Svc-->>Client: { resourceId, loanId, clientId }
+    Client->>API: POST /v1/working-capital-loans/3?command=approve
+    API->>Cmd: approveWorkingCapitalLoanApplication(3)
+    Cmd->>Svc: approve → regenerate projected schedule
+    Svc-->>Client: { resourceId: 3, changes }
+    Client->>API: POST /v1/working-capital-loans/3?command=disburse
+    API->>Cmd: disburseWorkingCapitalLoanApplication(3)
+    Cmd->>Svc: disburse → status ACTIVE, post disbursement txn, business event
+    Svc-->>Client: { resourceId: 3, changes }
+```
+
+## Source
+
+| File | Lines | Notes |
+| :--- | :---: | :--- |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloan/api/WorkingCapitalLoanApiResource.java` | 349 | JAX‑RS resource. |
+| `WorkingCapitalLoanApiResourceSwagger.java` | 605 | Swagger DTOs (`Post…Request`, `Put…LoanIdRequest`, `GetWorkingCapitalLoansLoanIdResponse`, etc.). |
+| `WorkingCapitalLoanApplicationDataValidator` | n/a | Body validation. |
+| `WorkingCapitalLoanWritePlatformServiceImpl` | n/a | Persists the loan, calls `WorkingCapitalLoanAmortizationScheduleWriteService` on approve/disburse/undo. |
+
+Tag: `Working Capital Loans`. Resource name for permissions: `WORKINGCAPITALLOAN` (constant `WorkingCapitalLoanConstants.WCL_RESOURCE_NAME`).
+
+## Endpoints
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/working-capital-loans/template` | `retrieveWorkingCapitalLoanTemplate` | `READ_WORKINGCAPITALLOAN` | Returns empty loan + `productOptions`, `fundOptions`, `delinquencyBucketOptions`, `periodFrequencyTypeOptions`. Query: `productId`, `clientId`. |
+| GET | `/v1/working-capital-loans` | `retrieveAllWorkingCapitalLoans` | `READ_WORKINGCAPITALLOAN` | Paginated. Spring Data `page`, `size`, `sort=field,asc|desc` (max size 200). Filters: `externalId`, `accountNo`, `clientId`, `status`. |
+| GET | `/v1/working-capital-loans/{loanId}` | `retrieveWorkingCapitalLoanById` | `READ_WORKINGCAPITALLOAN` | Single loan by numeric id. |
+| GET | `/v1/working-capital-loans/external-id/{loanExternalId}` | `retrieveWorkingCapitalLoanByExternalId` | `READ_WORKINGCAPITALLOAN` | Single loan by external id. |
+| POST | `/v1/working-capital-loans` | `submitWorkingCapitalLoanApplication` | `CREATE_WORKINGCAPITALLOAN` | Submit a new application. |
+| PUT | `/v1/working-capital-loans/{loanId}` | `modifyWorkingCapitalLoanApplicationById` | `UPDATE_WORKINGCAPITALLOAN` | Modify; only when status is `SUBMITTED_AND_PENDING_APPROVAL`. |
+| PUT | `/v1/working-capital-loans/external-id/{loanExternalId}` | `modifyWorkingCapitalLoanApplicationByExternalId` | `UPDATE_WORKINGCAPITALLOAN` | Same, by external id. |
+| DELETE | `/v1/working-capital-loans/{loanId}` | `deleteWorkingCapitalLoanApplication` | `DELETE_WORKINGCAPITALLOAN` | Hard delete; only when in `SUBMITTED_AND_PENDING_APPROVAL`. |
+| DELETE | `/v1/working-capital-loans/external-id/{loanExternalId}` | `deleteWorkingCapitalLoanApplicationByExternalId` | `DELETE_WORKINGCAPITALLOAN` | Same. |
+| POST | `/v1/working-capital-loans/{loanId}?command=…` | `stateTransitionWorkingCapitalLoanById` | varies | State transition (see verb table). |
+| POST | `/v1/working-capital-loans/external-id/{loanExternalId}?command=…` | `stateTransitionWorkingCapitalLoanByExternalId` | varies | Same. |
+| PUT | `/v1/working-capital-loans/{loanId}/discount` | `updateWorkingCapitalLoanDiscountById` | `UPDATE_WORKINGCAPITALLOAN` | Update post‑disbursement discount; once, on disbursement date. |
+| PUT | `/v1/working-capital-loans/external-id/{loanExternalId}/discount` | `updateWorkingCapitalLoanDiscountByExternalId` | `UPDATE_WORKINGCAPITALLOAN` | Same. |
+| GET | `/v1/working-capital-loans/{loanId}/delinquencyrangetags` | `getDelinquencyRangeScheduleTagHistoryById` | `READ_DELINQUENCY_TAGS` | History from `m_wc_loan_range_delinquency_tag`. |
+| GET | `/v1/working-capital-loans/external-id/{externalId}/delinquencyrangetags` | `getDelinquencyRangeScheduleTagHistoryById` | `READ_DELINQUENCY_TAGS` | Same. |
+
+## POST `/v1/working-capital-loans` — submit application
+
+Schema: `PostWorkingCapitalLoansRequest` (in `WorkingCapitalLoanApiResourceSwagger`).
+
+```json
+{
+  "clientId": 1,
+  "productId": 1,
+  "fundId": 1,
+  "accountNo": "WCL-1",
+  "externalId": "ext-id-001",
+  "principalAmount": 10000.00,
+  "totalPayment": 10500.00,
+  "submittedOnDate": "15 January 2024",
+  "expectedDisbursementDate": "1 February 2024",
+  "submittedOnNote": "Note when submitting",
+  "periodPaymentRate": 1.0,
+  "repaymentEvery": 30,
+  "repaymentFrequencyType": "DAYS",
+  "discount": 0.0,
+  "breachId": 1,
+  "delinquencyBucketId": 1,
+  "delinquencyGraceDays": 3,
+  "delinquencyStartType": "LOAN_CREATION",
+  "paymentAllocationRules": [
+    {
+      "transactionType": "DEFAULT",
+      "paymentAllocationOrder": [
+        { "paymentAllocationRule": "PENALTY", "order": 1 }
+      ]
+    }
+  ],
+  "locale": "en_GB",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+Required fields: `clientId`, `productId`, `principalAmount`. Allowable `repaymentFrequencyType` values: `DAYS`, `MONTHS`, `YEARS`. Allowable `delinquencyStartType` values: `LOAN_CREATION`, `DISBURSEMENT`.
+
+Response (`PostWorkingCapitalLoansResponse`):
+
+```json
+{ "resourceId": 1, "officeId": 1, "clientId": 1, "loanId": 1 }
+```
+
+## PUT `/v1/working-capital-loans/{loanId}` — modify application
+
+Schema: `PutWorkingCapitalLoansLoanIdRequest`. Same field set as the POST plus immutable fields cannot be changed; only callable while the loan is `SUBMITTED_AND_PENDING_APPROVAL`. Response is `{ "resourceId": 1, "changes": { ... } }`.
+
+## POST `/v1/working-capital-loans/{loanId}?command=…` — state transitions
+
+Mandatory `command` query parameter. The dispatcher (`handleStateTransition`) resolves the loan id (path or external id) and routes to one of five `CommandWrapperBuilder` calls. Unknown commands raise `UnrecognizedQueryParamException` (HTTP 400).
+
+| `command` value | CommandWrapperBuilder method | Effect |
+| :--- | :--- | :--- |
+| `approve` | `approveWorkingCapitalLoanApplication(loanId)` | Sets status `APPROVED`, regenerates projected amortisation schedule. Requires `approvedOnDate` (optional `approvedLoanAmount`, `expectedDisbursementDate`, `discountAmount`, `note`). |
+| `reject` | `rejectWorkingCapitalLoanApplication(loanId)` | Sets status `REJECTED`. Requires `rejectedOnDate`, optional `note`. |
+| `undoapproval` | `undoWorkingCapitalLoanApplicationApproval(loanId)` | Reverts to `SUBMITTED_AND_PENDING_APPROVAL`. |
+| `disburse` | `disburseWorkingCapitalLoanApplication(loanId)` | Sets status `ACTIVE`. Posts disbursement transaction, publishes `WCLoanDisbursalBusinessEvent`. Requires `actualDisbursementDate`, `transactionAmount` (≤ approved principal); optional `classificationId`, `externalId`, `paymentDetails`. |
+| `undodisbursal` | `undoWorkingCapitalLoanApplicationDisbursal(loanId)` | Reverts disbursement, publishes the undo business event. |
+
+Request schema for all five: `PostWorkingCapitalLoansLoanIdRequest`:
+
+```json
+{
+  "approvedOnDate": "15 January 2024",
+  "approvedLoanAmount": 10000.00,
+  "expectedDisbursementDate": "1 February 2024",
+  "discountAmount": 0.0,
+  "rejectedOnDate": "15 January 2024",
+  "note": "Approval/Rejection/Disbursal Note",
+  "locale": "en_GB",
+  "dateFormat": "dd MMMM yyyy",
+  "actualDisbursementDate": "28 June 2024",
+  "transactionAmount": 1000,
+  "classificationId": 1,
+  "externalId": "ext-disburse-001",
+  "paymentDetails": {
+    "paymentTypeId": 1,
+    "accountNumber": "acc123",
+    "checkNumber": "che123",
+    "routingCode": "rou123",
+    "receiptNumber": "rec123",
+    "bankNumber": "ban123"
+  }
+}
+```
+
+Response (`PostWorkingCapitalLoansLoanIdResponse`):
+
+```json
+{
+  "officeId": 2,
+  "clientId": 6,
+  "loanId": 3,
+  "resourceId": 3,
+  "resourceExternalId": "95174ff9-1a75-4d72-a413-6f9b1cb988b7",
+  "changes": { }
+}
+```
+
+## PUT `/v1/working-capital-loans/{loanId}/discount` — update discount
+
+> "Discount can be added one time after disbursement and only on disbursement date."
+
+```json
+{ "discountAmount": 0.0, "note": "Discount update Note", "locale": "en_GB", "dateFormat": "dd MMMM yyyy" }
+```
+
+## GET `/v1/working-capital-loans/{loanId}` — retrieve
+
+Response (`GetWorkingCapitalLoansLoanIdResponse`) carries the full loan view: `id`, `accountNo`, `externalId`, `client`, `fundId`, `fundName`, currency, principal, `periodPaymentRate`, `repaymentEvery`, `discount`, `breach`, `delinquencyGraceDays`, `delinquencyStartType`, `lastClosedBusinessDate`, timeline (submitted/approved/rejected/withdrawn/closed/maturity), running `balances`, payment‑allocation rules, disbursement details, transaction list and a `WorkingCapitalCollection` summary.
+
+## GET `/v1/working-capital-loans/{loanId}/delinquencyrangetags`
+
+Returns a list of `GetWorkingCapitalLoanDelinquencyRangeScheduleTagHistoryResponse`:
+
+```json
+[
+  {
+    "id": 1,
+    "loanId": 10,
+    "delinquencyRange": { },
+    "addedOnDate": [2013, 1, 2],
+    "liftedOnDate": [2013, 2, 20],
+    "delinquentDays": 10,
+    "rangeId": 1,
+    "periodNumber": 2,
+    "delinquentAmount": 123.45
+  }
+]
+```
+
+Requires `READ_DELINQUENCY_TAGS` (not the WCL permission).
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | `UnrecognizedQueryParamException` — unknown `command` value. Validation failures from `WorkingCapitalLoanApplicationDataValidator`. State‑machine rejections (e.g. approving a loan not in `SUBMITTED_AND_PENDING_APPROVAL`). |
+| 401 | Not authenticated. |
+| 403 | Permission missing for the resource. |
+| 404 | `WorkingCapitalLoanNotFoundException` — loan id or external id does not resolve. |
+| 409 | Optimistic locking / duplicate external id. |
+
+## Pagination
+
+GET on the collection uses Spring Data `Pageable` (`@Pagination(maximumSize = 200)`) — pass `page=0&size=50&sort=accountNumber,asc`. Response is `Page<WorkingCapitalLoanData>` with `content`, `totalElements`, `totalPages`, `number`, `size`, `first`, `last`.
+
+## Related
+
+- [Transactions sub‑resource](/api/working-capital-loan-transactions)
+- [Product API](/api/working-capital-loan-product)
+- [Projected amortisation schedule](/api/working-capital-loan-amortization-schedule)
+- [Breach schedule](/api/working-capital-loan-breach-schedule)
+- [Delinquency actions and range‑schedule tag history](/api/working-capital-loan-delinquency)
+- [COB catch‑up](/api/working-capital-loan-cob-catchup)
+- [WCL overview](/wcl/overview), [Resource map](/wcl/api), [Domain + amortisation](/wcl/domain-and-amortization)
+- [Entity model](/models/working-capital-loan-entities)

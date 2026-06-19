@@ -1,0 +1,126 @@
+---
+title: "Collection sheet — Generate and save individual collection sheets"
+sidebarTitle: "Collection sheet"
+description: "Apache Fineract /v1/collectionsheet — fetch a meeting-day collection sheet for an office or persist bulk repayments and mandatory savings."
+---
+
+A **collection sheet** is the operational document a loan officer takes into the field
+on a meeting day: every individual client they expect to see, their loan repayment
+schedule, mandatory savings due, and a column to fill in the actual collected amount.
+This single-endpoint API generates that sheet (read mode) and persists the field-side
+results (write mode), all driven by a `command` query parameter.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant LO as Loan officer
+    participant API as CollectionSheetApiResource
+    participant Read as CollectionSheetReadPlatformService
+    participant Cmd as Command bus
+    LO->>API: POST /v1/collectionsheet?command=generateCollectionSheet { officeId, transactionDate }
+    API->>Read: generateIndividualCollectionSheet(query)
+    Read-->>LO: sheet (clients, dues, schedules)
+    Note over LO: ...field work...
+    LO->>API: POST /v1/collectionsheet?command=saveCollectionSheet { bulkRepaymentTransactions[], bulkDisbursementTransactions[] }
+    API->>Cmd: saveIndividualCollectionSheet
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/collectionsheet/api/CollectionSheetApiResource.java` | fineract-provider |
+| `fineract-provider/.../portfolio/collectionsheet/data/IndividualCollectionSheetData.java` | fineract-provider |
+| `fineract-provider/.../portfolio/collectionsheet/service/CollectionSheetReadPlatformService.java` | fineract-provider |
+| `fineract-provider/.../portfolio/collectionsheet/constants/CollectionSheetConstants.java` | fineract-provider |
+
+Class: `org.apache.fineract.portfolio.collectionsheet.api.CollectionSheetApiResource`,
+`@Path("/v1/collectionsheet")`, `@Tag(name = "Collection Sheet")`. Permission resource:
+`COLLECTIONSHEET`.
+
+## Endpoint
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| POST | `/v1/collectionsheet?command=generateCollectionSheet` | generate | Reads schedules for an office on a date |
+| POST | `/v1/collectionsheet?command=saveCollectionSheet` | save | Persists the bulk repayments & mandatory savings |
+
+Note: there is no GET — both read and write share the same POST with a different
+`command` value, because the read query is structured and benefits from a JSON body.
+
+## Generate sheet
+
+```
+POST /v1/collectionsheet?command=generateCollectionSheet
+Content-Type: application/json
+
+{
+  "officeId":        1,
+  "staffId":         3,
+  "transactionDate": "12 April 2024",
+  "locale":          "en",
+  "dateFormat":      "dd MMMM yyyy"
+}
+```
+
+Response (`IndividualCollectionSheetData`, abbreviated):
+
+```json
+{
+  "dueDate":        "2024-04-12",
+  "transactionDate":"2024-04-12",
+  "currency":       { "code": "USD", "decimalPlaces": 2 },
+  "clients": [
+    {
+      "clientId":   14,
+      "clientName": "Ada Lovelace",
+      "loans": [
+        {
+          "loanId":          107,
+          "accountId":       "000000107",
+          "totalDue":        125.00,
+          "principalDue":    100.00,
+          "interestDue":     25.00,
+          "chargesDue":      0.00,
+          "feeDue":          0.00,
+          "penaltyDue":      0.00
+        }
+      ],
+      "savings": [
+        { "savingsId": 22, "dueAmount": 50.00, "depositAccountType": "Mandatory" }
+      ],
+      "attendanceType": { "id": 1, "code": "present", "value": "Present" }
+    }
+  ]
+}
+```
+
+## Save sheet
+
+```
+POST /v1/collectionsheet?command=saveCollectionSheet
+Content-Type: application/json
+
+{
+  "transactionDate": "12 April 2024",
+  "locale":          "en",
+  "dateFormat":      "dd MMMM yyyy",
+  "bulkRepaymentTransactions": [
+    { "loanId": 107, "transactionAmount": 125.00, "paymentTypeId": 1 }
+  ],
+  "bulkDisbursementTransactions": [],
+  "clientsAttendance": [
+    { "clientId": 14, "attendanceType": 1 }
+  ]
+}
+```
+
+Response is a standard command-processing result with `changes` listing how many
+loan repayments and savings deposits were posted.
+
+## See also
+
+- [Collection sheet portfolio docs](/portfolio/collection-sheet)
+- [Centers](/api/centers) and [Groups](/api/groups) — group collection sheets
+- [Meetings and calendars](/api/meetings-and-calendars) — meeting cycle controls
+- [Loans](/api/loans), [Loan transactions](/api/loan-transactions)

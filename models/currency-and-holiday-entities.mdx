@@ -1,0 +1,193 @@
+---
+title: "ApplicationCurrency, OrganisationCurrency, Holiday, WorkingDays, Money"
+sidebarTitle: "Currencies & Holidays"
+description: "Persistent model for the master currency catalogue, the per-organisation currency allowlist, holiday and working-day calendars that drive schedule rescheduling, and the Money value object."
+---
+
+This cluster covers the calendar and money primitives that every other domain leans on. There are
+two currency tables — `m_currency` is the catalogue of *all* ISO currencies the platform knows
+about (`ApplicationCurrency`), and `m_organisation_currency` is the subset that a given Fineract
+tenant has enabled (`OrganisationCurrency`). They have the same column shape; the application
+copies a row from one to the other when an admin "adds a currency" in the UI.
+
+The calendar half — `Holiday` and `WorkingDays` — feeds the loan and savings schedule generators.
+A loan repayment that falls on a holiday or non-working day is bumped according to the configured
+rescheduling rule.
+
+`Money` is **not an entity**. It is the immutable value object used throughout the domain whenever
+an amount is paired with its currency.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_currency ||..|| m_organisation_currency : "code (copied)"
+    m_holiday ||--o{ m_holiday_office : "holiday_id"
+    m_office ||--o{ m_holiday_office : "office_id"
+    m_working_days {
+        bigint id PK
+        string recurrence
+        int repayment_rescheduling_enum
+    }
+```
+
+`m_working_days` is a singleton table — exactly one row defines the global working-day pattern for
+the tenant. There is no FK from anywhere; the loan schedule generator looks it up by id.
+
+## `ApplicationCurrency` — `m_currency`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/organisation/monetary/domain/ApplicationCurrency.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `code` | `code` | `VARCHAR(3)` | NO | ISO 4217 code (e.g. `USD`, `EUR`, `KES`) |
+| `decimal_places` | `decimalPlaces` | `INT` | NO | Minor-unit digits (2 for USD, 0 for JPY) |
+| `currency_multiplesof` | `inMultiplesOf` | `INT` | YES | If set, amounts round to the nearest multiple (e.g. cash-only currencies that only support `50`-unit notes) |
+| `name` | `name` | `VARCHAR(50)` | NO | Display name |
+| `internationalized_name_code` | `nameCode` | `VARCHAR(50)` | NO | i18n key |
+| `display_symbol` | `displaySymbol` | `VARCHAR(10)` | YES | `$`, `€`, etc. |
+
+### Static factory
+
+```java
+ApplicationCurrency.from(currency, decimalPlaces, inMultiplesOf)
+```
+
+Re-projects a master row with overridden precision — used when a product wants a tighter scale
+than the global default.
+
+`toOrganisationCurrency()` creates the matching `OrganisationCurrency` instance that the admin
+"enable currency" flow persists.
+
+## `OrganisationCurrency` — `m_organisation_currency`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/organisation/monetary/domain/OrganisationCurrency.java`
+- Same column shape as `ApplicationCurrency` (six columns) plus `id` PK.
+
+The schema duplication is intentional: it lets a tenant override the global precision for a
+currency (e.g. force 2-digit USD into a 0-digit tenant) without touching the master catalogue.
+
+`toMonetaryCurrency()` produces the `@Embeddable` `MonetaryCurrency` triple — `(code,
+digitsAfterDecimal, inMultiplesOf)` — that lives inline on dozens of tables (`m_loan`,
+`m_savings_account`, `m_charge`, `m_office_transaction`, …).
+
+## `MonetaryCurrency` (embedded)
+
+Source: `fineract-core/src/main/java/org/apache/fineract/organisation/monetary/domain/MonetaryCurrency.java`
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `currency_code` | `code` | `VARCHAR(3)` | NO |
+| `currency_digits` | `digitsAfterDecimal` | `INT` | NO |
+| `currency_multiplesof` | `inMultiplesOf` | `INT` | YES |
+
+The marker `@Embeddable` lets any owning entity declare `@Embedded MonetaryCurrency currency`
+and get the three columns inline. There is no FK back to `m_currency` — the schema relies on the
+application keeping codes consistent.
+
+## `Money` (value object — not persisted)
+
+Source: `fineract-core/src/main/java/org/apache/fineract/organisation/monetary/domain/Money.java`
+
+`Money` wraps `BigDecimal amount` plus a `CurrencyData` snapshot and a transient `MathContext`.
+Construction rules baked into the constructor:
+
+1. `null` amount is treated as `BigDecimal.ZERO`.
+2. `stripTrailingZeros()` is called first.
+3. If the currency has `decimalPlaces == 0` *and* a positive `inMultiplesOf`, the amount is
+   rounded to the nearest multiple by `roundToMultiplesOf(...)`.
+4. The final `setScale(decimalPlaces, roundingMode)` enforces fixed precision.
+
+Because `Money` is immutable, every arithmetic operation (`plus`, `minus`, `dividedBy`, etc.)
+returns a new instance — this is what the loan and savings posting code relies on to avoid
+in-place mutation bugs.
+
+## `Holiday` — `m_holiday`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/organisation/holiday/domain/Holiday.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint `holiday_name` on `name`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR(100)` | NO | Unique |
+| `from_date` | `fromDate` | `DATE` | NO | First holiday day |
+| `to_date` | `toDate` | `DATE` | NO | Last holiday day (inclusive — a one-day holiday has `from == to`) |
+| `repayments_rescheduled_to` | `repaymentsRescheduledTo` | `DATE` | YES | Only used when `reschedulingType = RESCHEDULETOSPECIFICDATE` |
+| `rescheduling_type` | `reschedulingType` | `INT` | NO | `RescheduleType.value` |
+| `status_enum` | `status` | `INT` | NO | `HolidayStatusType.value` — `PENDING_FOR_ACTIVATION → ACTIVE → DELETED` |
+| `processed` | `processed` | `BOOLEAN` | NO | Flipped to `true` by the `APPLY_HOLIDAYS_TO_LOANS` batch job |
+| `description` | `description` | `VARCHAR(100)` | YES | |
+
+### Many-to-many to offices
+
+```java
+@ManyToMany(fetch = FetchType.EAGER)
+@JoinTable(name = "m_holiday_office",
+    joinColumns = @JoinColumn(name = "holiday_id"),
+    inverseJoinColumns = @JoinColumn(name = "office_id"))
+private Set<Office> offices;
+```
+
+A holiday can be branch-scoped (set of offices that observe it) or global (all offices). The
+joining table `m_holiday_office` has two columns and no extra metadata.
+
+### State machine
+
+| Method | Effect |
+| --- | --- |
+| `Holiday.createNew(offices, command)` | Constructs with `status = PENDING_FOR_ACTIVATION`, `processed = false` |
+| `activate()` | Promotes to `ACTIVE`. Throws if not currently `PENDING_FOR_ACTIVATION` |
+| `delete()` | Soft-delete by setting `status = DELETED`. Idempotent — but logs an error if already deleted |
+| `update(command)` | While `PENDING_FOR_ACTIVATION`, all fields are editable. After activation, *only* name, description and `reschedulingType` are editable; attempts to change dates throw `cannot.edit.holiday.in.active.state` |
+
+The `processed` flag prevents the holiday batch job from re-applying a holiday to the same loan
+twice. It is reset to `false` only when a new holiday is created — the batch job sets it to
+`true` after successfully bumping affected schedules.
+
+## `WorkingDays` — `m_working_days`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/organisation/workingdays/domain/WorkingDays.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Annotated `@FieldNameConstants` so other code can reference `WorkingDays.Fields.recurrence` etc.
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `recurrence` | `recurrence` | `VARCHAR(100)` | YES | iCal `RRULE` listing the working days, e.g. `FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR` |
+| `repayment_rescheduling_enum` | `repaymentReschedulingType` | `INT` | NO | What to do when a repayment lands on a non-working day |
+| `extend_term_daily_repayments` | `extendTermForDailyRepayments` | `BOOLEAN` | NO | If `true`, daily-frequency loans grow their tenure by the skipped days |
+| `extend_term_holiday_repayment` | `extendTermForRepaymentsOnHolidays` | `BOOLEAN` | NO | Same idea, but for holiday hits |
+
+There is intentionally exactly one row in this table per tenant — the entity is treated as a
+singleton by `WorkingDaysWritePlatformServiceJpaRepositoryImpl`.
+
+The valid values of `repayment_rescheduling_enum` (defined by `RepaymentRescheduleType`) include
+`MOVE_TO_NEXT_WORKING_DAY`, `MOVE_TO_NEXT_REPAYMENT_MEETING_DAY`, `MOVE_TO_PREVIOUS_WORKING_DAY`
+and `SAME_DAY` (no reschedule).
+
+## Lifecycle and cross-links
+
+- The currency catalogue is populated by db migration on first boot. Tenants typically enable a
+  handful of `OrganisationCurrency` rows; products then reference those by `code` (not by id).
+- `Holiday` rows are read by the `APPLY_HOLIDAYS_TO_LOANS` job (see
+  [Job & Scheduler entities](/models/job-and-scheduler-entities)) and by ad-hoc rescheduling
+  inside `LoanRepaymentScheduleTransactionProcessor`.
+- `WorkingDays` is consulted by every schedule generator. Changing it does *not* retroactively
+  reshape existing loans — the generator only consults the row when (re)generating a schedule.
+- Currencies feed back into the [Office & Staff cluster](/models/office-and-staff-entities) via
+  `m_office_transaction.currency_*` and into virtually every loan/savings table.
+- See [Configuration › Currencies](/organisation/currencies),
+  [Configuration › Holidays](/organisation/holidays) and
+  [Configuration › Working days](/organisation/working-days) for the operational walkthroughs,
+  and the [Currencies](/api/currencies) and [Holidays](/api/holidays) API references.
+
+## Schema reminders
+
+- There is no FK from `m_organisation_currency.code` back to `m_currency.code`. Enabling a code
+  that is not in the catalogue is technically possible at the SQL level but will break the
+  read-side currency lookup.
+- `Money` round-trips into JPA *only* through the `@Embedded MonetaryCurrency` triple plus a
+  sibling `DECIMAL(19,6)` column on the owning entity. There is no `m_money` table.
+- The `m_holiday_office` join table has no surrogate key; PK is `(holiday_id, office_id)` —
+  removing a holiday cascades to the join rows automatically.

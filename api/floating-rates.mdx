@@ -1,0 +1,197 @@
+---
+title: "Floating Rates API"
+sidebarTitle: "Floating rates"
+description: "FloatingRatesApiResource — variable-rate benchmarks with effective-dated rate periods used by floating-rate loan products at /v1/floatingrates."
+---
+
+`FloatingRatesApiResource` (`fineract-rates/.../portfolio/floatingrates/api/FloatingRatesApiResource.java`) maintains the **floating-rate benchmarks** (`m_floating_rates`). Each row holds a time-series of `ratePeriods` and is referenced by floating-rate loan products to recompute interest as the benchmark moves.
+
+```java
+@Path("/v1/floatingrates")
+@Component
+@Tag(name = "Floating Rates", description = "It lets you create, list, retrieve and upload the floating rates")
+@RequiredArgsConstructor
+public class FloatingRatesApiResource {
+
+    private static final String RESOURCE_NAME = "FLOATINGRATE";
+```
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as FloatingRatesApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateFloatingRateCommandHandler
+    participant Repo as FloatingRateRepository
+
+    Client->>API: POST /v1/floatingrates {name, ratePeriods[]}
+    API->>CB: createFloatingRate().withJson(...)
+    CB-->>API: CommandWrapper(CREATE_FLOATINGRATE)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>Repo: save(FloatingRate + child FloatingRatePeriod[])
+    H-->>Bus: CommandProcessingResult(resourceId=1)
+    API-->>Client: 200 OK { "resourceId": 1 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-rates/.../portfolio/floatingrates/api/FloatingRatesApiResource.java` | JAX-RS resource. |
+| `fineract-rates/.../portfolio/floatingrates/api/FloatingRatesApiResourceSwagger.java` | Schemas. |
+| `fineract-rates/.../portfolio/floatingrates/data/FloatingRateRequest.java` | DTO. |
+| `fineract-rates/.../portfolio/floatingrates/data/FloatingRateData.java` | Response DTO. |
+| `fineract-rates/.../portfolio/floatingrates/service/FloatingRatesReadPlatformService.java` | JDBC reader. |
+| `fineract-rates/.../portfolio/floatingrates/domain/FloatingRate.java` | JPA entity. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `POST` | `/v1/floatingrates` | `createFloatingRate` | `CREATE_FLOATINGRATE` | |
+| `GET` | `/v1/floatingrates` | `retrieveAllFloatingRates` | `READ_FLOATINGRATE` | |
+| `GET` | `/v1/floatingrates/{floatingRateId}` | `retrieveOneFloatingRate` | `READ_FLOATINGRATE` | |
+| `PUT` | `/v1/floatingrates/{floatingRateId}` | `updateFloatingRate` | `UPDATE_FLOATINGRATE` | Only future periods may be modified. |
+
+Floating rates cannot be deleted — once a product references the benchmark, periods accumulate.
+
+## `POST /v1/floatingrates`
+
+```java
+@Operation(summary = "Create a new Floating Rate", operationId = "createFloatingRate",
+    description = "Creates a new Floating Rate\nMandatory Fields: name\nOptional Fields: isBaseLendingRate, isActive, ratePeriods")
+@RequestBody(required = true, content = @Content(schema = @Schema(implementation = FloatingRateRequest.class)))
+public CommandProcessingResult createFloatingRate(@Parameter(hidden = true) final FloatingRateRequest floatingRateRequest) { … }
+```
+
+### Request body
+
+```json
+{
+  "name": "Floating Rate 1",
+  "isBaseLendingRate": true,
+  "isActive": true,
+  "ratePeriods": [
+    {
+      "fromDate": "19 November 2015",
+      "interestRate": 10,
+      "locale": "en",
+      "dateFormat": "dd MMMM yyyy"
+    }
+  ]
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `name` | string | yes | Unique. |
+| `isBaseLendingRate` | bool | no | Only **one** floating rate may be flagged as the base lending rate; other floating rates can be expressed as `BLR + differential` from it. |
+| `isActive` | bool | no | Defaults to true. |
+| `ratePeriods[]` | object[] | no | Time-series of periods. |
+| `ratePeriods[].fromDate` | string | yes (per row) | The first date for which this `interestRate` applies. The previous period implicitly ends one day earlier. |
+| `ratePeriods[].interestRate` | BigDecimal | yes | Annual interest rate %. |
+| `ratePeriods[].isDifferentialToBaseLendingRate` | bool | no | If `true`, the row stores a delta to be applied on top of the current base lending rate. |
+
+### Response
+
+```json
+{ "resourceId": 1 }
+```
+
+## `GET /v1/floatingrates`
+
+### Response
+
+```json
+[
+  {
+    "id": 1,
+    "name": "Floating Rate 1",
+    "isBaseLendingRate": true,
+    "isActive": true,
+    "createdBy": "mifos",
+    "createdOn": "Nov 18, 2015",
+    "modifiedBy": "mifos",
+    "modifiedOn": "Nov 18, 2015"
+  }
+]
+```
+
+## `GET /v1/floatingrates/{floatingRateId}`
+
+Same shape, plus the `ratePeriods` child collection:
+
+```json
+{
+  "id": 1,
+  "name": "Floating Rate 1",
+  "isBaseLendingRate": true,
+  "isActive": true,
+  "ratePeriods": [
+    { "id": 11, "fromDate": [2015, 11, 19], "interestRate": 10.0, "isDifferentialToBaseLendingRate": false, "isActive": true,
+      "createdBy": "mifos", "createdOn": "Nov 18, 2015" }
+  ]
+}
+```
+
+## `PUT /v1/floatingrates/{floatingRateId}`
+
+```java
+@Operation(summary = "Update Floating Rate", operationId = "updateFloatingRate",
+    description = "Updates new Floating Rate. Rate Periods in the past cannot be modified. "
+        + "All the future rateperiods would be replaced with the new ratePeriods data sent.")
+```
+
+### Request body
+
+```json
+{
+  "name": "Floating Rate 1",
+  "isActive": true,
+  "ratePeriods": [
+    { "fromDate": "01 January 2025", "interestRate": 11, "locale": "en", "dateFormat": "dd MMMM yyyy" }
+  ]
+}
+```
+
+The handler keeps every existing `ratePeriod` whose `fromDate` is in the past and replaces the future tail with whatever is in the incoming `ratePeriods[]`. To extend the future without overwriting past data, include only **future** rows.
+
+### Response
+
+```json
+{
+  "resourceId": 1,
+  "changes": { "name": "Floating Rate 1" }
+}
+```
+
+## Effective-date lookup
+
+When a loan product references a floating rate the platform resolves the **applicable rate for any given date** by:
+
+1. Sorting `ratePeriods` by `fromDate` ascending.
+2. Picking the latest row whose `fromDate ≤ targetDate`.
+3. If `isDifferentialToBaseLendingRate = true`, looking up the base lending rate's effective rate for the same date and adding the differential.
+
+This makes it possible to set up scenarios like "BLR + 3%": every change in the BLR automatically propagates to all derived floating rates without rewriting their period tables.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.floatingrate.name.cannot.be.blank` | Missing name. |
+| 400 | `error.msg.floatingrate.ratePeriod.fromDate.must.be.in.future` | New period dated in the past. |
+| 400 | `error.msg.floatingrate.cannot.have.multiple.base.lending.rates` | Second `isBaseLendingRate=true`. |
+| 400 | `error.msg.floatingrate.differential.requires.base.lending.rate` | `isDifferentialToBaseLendingRate=true` without a BLR defined. |
+| 403 | `error.msg.no.permission` | Missing `*_FLOATINGRATE`. |
+| 404 | `error.msg.floatingrate.id.invalid` | Unknown id. |
+| 409 | `error.msg.floatingrate.duplicate.name` | Name collision. |
+
+## See also
+
+- [Rates → Floating rates](/rates/floating-rates) for the long-form domain reference.
+- [Rates → Overview](/rates/overview) for how floating and flat rates compare.
+- [Rates API](/api/rates) — the simpler flat-percentage alternative.
+- [Loan products API](/api/loan-products) — products bind to a floating rate id.

@@ -1,0 +1,127 @@
+---
+title: "Branch Overview"
+description: "What `fineract-branch` provides: the teller and cashier model that layers physical cash handling on top of the organisation hierarchy."
+---
+
+The `fineract-branch` Gradle module is the smallest of the operational sub-systems, but it sits on top of two of the largest: the **organisation hierarchy** (`Office`, `Staff`) and the **general ledger** (`GLAccount`, `JournalEntry`). Its single responsibility is to model the *cash desk* — the place where a member of staff hands cash to a borrower or takes cash from a depositor — and to make sure those movements are tied to a teller's till balance, a cashier's allocated float, and a pair of GL accounts so the books stay balanced.
+
+Everything else about a branch — its name, parent office, opening date, holidays, working days, currencies — lives in `fineract-provider`'s `organisation` package. See [Organisation → Offices](/organisation/offices) for the office hierarchy itself and [Organisation → Staff](/organisation/staff) for the people who get assigned as cashiers.
+
+## What the module owns
+
+```mermaid
+graph LR
+  subgraph fineract-branch
+    Teller[Teller<br/>m_tellers]
+    Cashier[Cashier<br/>m_cashiers]
+    CashierTxn[CashierTransaction<br/>m_cashier_transactions]
+    TellerTxn[TellerTransaction<br/>m_teller_transactions]
+  end
+  subgraph fineract-core / provider
+    Office[Office<br/>m_office]
+    Staff[Staff<br/>m_staff]
+    GL[GLAccount<br/>acc_gl_account]
+  end
+  Teller -- office_id --> Office
+  Teller -- debit/credit account --> GL
+  Cashier -- staff_id --> Staff
+  Cashier -- teller_id --> Teller
+  CashierTxn -- cashier_id --> Cashier
+  TellerTxn -- teller_id --> Teller
+  TellerTxn -- cashier_id --> Cashier
+```
+
+| Concept | Entity | Table | Purpose |
+| --- | --- | --- | --- |
+| Teller (a till) | `Teller` | `m_tellers` | A named cash desk attached to an office, with a debit/credit GL account pair and a status lifecycle. |
+| Cashier (a shift) | `Cashier` | `m_cashiers` | A staff member assigned to a teller for a date range and a daily time window. |
+| Cash allocation/settlement and inflow/outflow | `CashierTransaction` | `m_cashier_transactions` | The journal of cash moving between the teller's vault and the cashier's drawer, plus customer-facing receipts and payments. |
+| Customer-facing teller transaction | `TellerTransaction` | `m_teller_transactions` | Optional record of an individual customer payment/receipt at a teller. |
+
+## Why two transaction tables
+
+Fineract distinguishes between two flows:
+
+1. **Cash management** between the teller's safe and a cashier's drawer — `CashierTransaction` rows, created by the `allocate` and `settle` endpoints. These four `CashierTxnType` values cover the whole life of a shift:
+
+   ```java
+   // org.apache.fineract.organisation.teller.domain.CashierTxnType
+   public static final CashierTxnType ALLOCATE         = new CashierTxnType(101, "Allocate Cash");
+   public static final CashierTxnType SETTLE           = new CashierTxnType(102, "Settle Cash");
+   public static final CashierTxnType INWARD_CASH_TXN  = new CashierTxnType(103, "Cash In");
+   public static final CashierTxnType OUTWARD_CASH_TXN = new CashierTxnType(104, "Cash Out");
+   ```
+
+2. **Customer transactions** at the teller — `TellerTransaction` rows tied to a client, used for ad-hoc receipts that don't flow through the loan or savings portfolios.
+
+Cashier daily summaries — opening balance, closing balance, sum of receipts, sum of payments — are surfaced as `TellerJournalData` rows via the `/v1/tellers/{id}/journals` and `/v1/cashiersjournal` endpoints. There is **no** `TellerJournal` entity table; the journal is a derived view, computed by aggregating `CashierTransaction` rows by day. The `TellerJournal.java` class in the codebase is an empty placeholder kept for namespace reasons:
+
+```java
+// org.apache.fineract.organisation.teller.domain.TellerJournal
+public class TellerJournal {}
+```
+
+## API surface
+
+<CardGroup cols={3}>
+  <Card title="Tellers" href="/api/tellers" icon="cash-register">
+    `/v1/tellers` — CRUD for tellers and the entry point for cashier and transaction sub-resources.
+  </Card>
+  <Card title="Cashiers" href="/api/tellers" icon="user-tie">
+    `/v1/cashiers` — read shortcut for active cashiers in a date range (used by selectors).
+  </Card>
+  <Card title="Cashier Journals" href="/api/tellers" icon="book-open">
+    `/v1/cashiersjournal` — daily roll-up of cashier transactions.
+  </Card>
+</CardGroup>
+
+All three API resources are registered as Spring components in the `fineract-branch` module and are picked up by the Jersey scanner described in [Core → API Platform](/core/api-platform-jersey).
+
+## Relationship to other modules
+
+<AccordionGroup>
+  <Accordion title="Organisation">
+    Every `Teller` belongs to exactly one `Office` (`office_id` not-null). Every `Cashier` belongs to exactly one `Staff` (`staff_id` not-null) **and** exactly one `Teller`. So the branch model is, structurally, a child of the office and staff models. See [Organisation → Offices](/organisation/offices) and [Organisation → Staff](/organisation/staff).
+  </Accordion>
+  <Accordion title="Accounting">
+    `Teller.debitAccount` and `Teller.creditAccount` are `ManyToOne` references to `GLAccount`. When a cashier transaction is committed the corresponding journal entry pair (debit drawer / credit till, or vice-versa) is posted by the calling write-platform service. See [Accounting → GL accounts](/accounting/gl-accounts) and [Accounting → Journal entries](/accounting/journal-entries).
+  </Accordion>
+  <Accordion title="Multi-tenancy">
+    Teller, cashier and transaction rows live in the **tenant** schema, not the platform schema — every tenant has its own branches and tills. See [Core → Multi-tenancy](/core/multi-tenancy).
+  </Accordion>
+  <Accordion title="Security">
+    The branch APIs are guarded by per-action permissions like `CREATE_TELLER`, `UPDATE_CASHIER`, `ALLOCATECASHIER_CASHIER`, `SETTLECASHIER_CASHIER`. They follow the same `CommandWrapper` pattern as the rest of Fineract — see [Security → Users, roles, permissions](/security/users-roles-permissions).
+  </Accordion>
+</AccordionGroup>
+
+## Package layout
+
+The `fineract-branch` Gradle module is small — eight top-level packages under `org.apache.fineract.organisation.teller`:
+
+| Package | Contents |
+| --- | --- |
+| `api/` | `TellerApiResource`, `CashierApiResource`, `TellerJournalApiResource`, plus the Swagger-only `TellerApiResourceSwagger` helper. |
+| `data/` | DTOs returned to callers — `TellerData`, `CashierData`, `CashierTransactionData`, `CashierTransactionsWithSummaryData`, `CashierTransactionTypeTotalsData`, `TellerJournalData`, `TellerTransactionData` — plus the `CashierTransactionDataValidator`. |
+| `domain/` | The persisted entities: `Teller`, `Cashier`, `CashierTransaction`, `TellerTransaction`, the `TellerStatus` enum, the `CashierTxnType` constant class, the two repositories and their `RepositoryWrapper` aliases. Also a placeholder `TellerJournal` class. |
+| `domain/model/` | Sub-package for the typed request/response objects used by the API resources (`TellerRequest`, `CashierRequest`, `CashierTransactionRequest`, `CashiersForTeller`). |
+| `exception/` | Bespoke exceptions thrown by the write services. |
+| `handler/` | The 10 `@CommandType`-annotated handlers listed in [Teller and Cashier](/branch/teller-and-cashier#commands-and-handlers). |
+| `serialization/` | JSON deserializers used by the validators. |
+| `service/` | Read and write platform services: `TellerManagementReadPlatformService`, `TellerWritePlatformService`, `CashierWritePlatformService`, `TellerTransactionWritePlatformService`. |
+| `util/` | Tiny helpers: `DateRange.fromString` (used by `TellerJournalApiResource`). |
+
+The module depends on `fineract-core` (for `Office`, `Staff`, `MonetaryCurrency`), `fineract-command` (for the command bus), `fineract-accounting` (for `GLAccount`) and `fineract-portfolio` (for `Client` on `TellerTransaction`). It is itself depended on by `fineract-provider` so that Spring auto-discovers its `@Component`-annotated resources and handlers.
+
+## Configuration knobs
+
+Branch is configuration-free at runtime. There are no `FineractProperties` keys specific to it — tellers and cashiers are entirely admin-managed via REST.
+
+The one tenant-wide knob that *affects* branch behaviour is the **global configuration** entry `enabled_branch_cash_management` (in `c_configuration`). When it's off, the cash-flow handlers refuse to post journal entries, turning the teller into a pure record-keeping system. The check lives in `CashierWritePlatformService` and is short-circuited via `ConfigurationDomainService`.
+
+## Pages in this section
+
+<CardGroup cols={1}>
+  <Card title="Teller and Cashier" href="/branch/teller-and-cashier" icon="cash-register">
+    The full data model — `Teller`, `Cashier`, `CashierTransaction` — the three API resources, the command-handler wiring, and the cash-management workflow from `ALLOCATE` to `SETTLE`.
+  </Card>
+</CardGroup>

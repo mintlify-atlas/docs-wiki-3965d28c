@@ -1,0 +1,300 @@
+---
+title: "InterestRateChart, slabs and incentive tables in Fineract"
+sidebarTitle: "Interest Rate Charts"
+description: "Persistent model for interest-rate charts: slab rows, embedded chart and slab value objects, attribute-based incentives and per-account chart copy."
+---
+
+`InterestRateChart` is the catalog object that defines tiered interest rates for fixed and recurring
+deposit products. A chart has many `InterestRateChartSlab` rows, each of which can declare zero or
+more attribute-based `InterestIncentives`. When a deposit account is opened the entire chart is
+copied onto the account into a parallel `m_savings_account_interest_rate_*` tree so the rates the
+borrower sees never drift after activation. This page documents the catalog tables, the two
+embeddable value objects they reuse and the account-side copies.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_interest_rate_chart ||--o{ m_interest_rate_slab : "interest_rate_chart_id"
+    m_interest_rate_slab ||--o{ m_interest_incentives : "interest_rate_slab_id"
+    m_savings_product ||--o{ m_deposit_product_interest_rate_chart : "deposit_product_id"
+    m_interest_rate_chart ||--o{ m_deposit_product_interest_rate_chart : "interest_rate_chart_id"
+    m_savings_account ||--o| m_savings_account_interest_rate_chart : "savings_account_id"
+    m_savings_account_interest_rate_chart ||--o{ m_savings_account_interest_rate_slab : "savings_account_interest_rate_chart_id"
+    m_savings_account_interest_rate_slab ||--o{ m_savings_interest_incentives : "deposit_account_interest_rate_slab_id"
+```
+
+## `InterestRateChart` — `m_interest_rate_chart`
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestRateChart.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Embeds `InterestRateChartFields` — the chart-level value object that holds name, description,
+  validity window and the `is_primary_grouping_by_amount` flag.
+
+### Columns (chart-level, all from embeddable)
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | PK | `BIGINT` | NO | Auto-increment |
+| `name` | `chartFields.name` | `VARCHAR(100)` | NO on entity, YES in initial DDL | |
+| `description` | `chartFields.description` | `VARCHAR(200)` | YES | |
+| `from_date` | `chartFields.fromDate` | `DATE` | NO | Start of validity |
+| `end_date` | `chartFields.endDate` | `DATE` | YES | Open-ended when NULL |
+| `is_primary_grouping_by_amount` | `chartFields.isPrimaryGroupingByAmount` | `BOOLEAN` | NO | Default `false` — switches slab matching between "amount first / period second" and the reverse |
+
+### Relations
+
+| Mapping | Target | Notes |
+| --- | --- | --- |
+| `@Embedded` `chartFields` | `InterestRateChartFields` | Five columns above |
+| `@OneToMany(mappedBy = "interestRateChart", cascade = ALL, orphanRemoval = true, fetch = EAGER)` `chartSlabs` | `Set<InterestRateChartSlab>` | Owns the slab rows |
+
+Charts are not joined directly from `m_savings_product`. Instead `FixedDepositProduct.charts` and
+`RecurringDepositProduct.charts` use the `m_deposit_product_interest_rate_chart` link table — see
+[fixed deposit entities](/models/fixed-deposit-entities) for its definition.
+
+### Domain methods of note
+
+`InterestRateChartFields.isOverlapping(...)` and `.isApplicableChartFor(LocalDate)` use the
+`fromDate` / `endDate` interval to enforce that two product charts cannot overlap and to find the
+chart applicable on a given submission date.
+
+## `InterestRateChartFields` — embeddable
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestRateChartFields.java`
+- `@Embeddable` with Lombok `@Getter`/`@Setter`
+- Embedded in **both** `InterestRateChart` (catalog) and `DepositAccountInterestRateChart`
+  (per-account copy), so the same five columns appear in `m_interest_rate_chart` and
+  `m_savings_account_interest_rate_chart`.
+
+| Column | Field |
+| --- | --- |
+| `name` | `name` (`length = 100`, `nullable = false`) |
+| `description` | `description` (`nullable = true`) |
+| `from_date` | `fromDate` (`nullable = false`) |
+| `end_date` | `endDate` (`nullable = true`) |
+| `is_primary_grouping_by_amount` | `isPrimaryGroupingByAmount` (`nullable = false`) |
+
+## `InterestRateChartSlab` — `m_interest_rate_slab`
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestRateChartSlab.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Owning side of the slab → chart `@ManyToOne(optional = false)` via `interest_rate_chart_id`.
+- Embeds `InterestRateChartSlabFields` — the eight slab-value columns.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | PK | `BIGINT` | NO | Auto-increment |
+| `interest_rate_chart_id` | `interestRateChart` → `InterestRateChart` | `BIGINT` | NO | FK; index `FKIRS00000000000001` |
+| `description` | `slabFields.description` | `VARCHAR(200)` | YES | |
+| `period_type_enum` | `slabFields.periodType` | `SMALLINT` | YES | `SavingsPeriodFrequencyType` |
+| `from_period` | `slabFields.fromPeriod` | `INT` | YES | |
+| `to_period` | `slabFields.toPeriod` | `INT` | YES | NULL = open upper bound |
+| `amount_range_from` | `slabFields.amountRangeFrom` | `DECIMAL(19,6)` | YES | |
+| `amount_range_to` | `slabFields.amountRangeTo` | `DECIMAL(19,6)` | YES | NULL = open upper bound |
+| `annual_interest_rate` | `slabFields.annualInterestRate` | `DECIMAL(19,6)` | NO | |
+| `currency_code` | `slabFields.currencyCode` | `VARCHAR(3)` | NO | Must match the product currency |
+
+### Relations
+
+| Mapping | Target | Notes |
+| --- | --- | --- |
+| `@ManyToOne(optional = false)` `interestRateChart` | `InterestRateChart` | `interest_rate_chart_id` |
+| `@OneToMany(mappedBy = "interestRateChartSlab", cascade = ALL, orphanRemoval = true, fetch = EAGER)` `interestIncentives` | `Set<InterestIncentives>` | Attribute-based bonuses |
+
+### Validation
+
+`InterestRateChartSlabFields.validateChartSlabPlatformRules(...)` enforces that `from_period ≤ to_period`
+and `amount_range_from ≤ amount_range_to`. `InterestRateChart.validateChartSlabs(...)` further checks
+that the slab set has no gaps along whichever dimension is primary (period or amount, controlled by
+the chart-level `isPrimaryGroupingByAmount`).
+
+## `InterestRateChartSlabFields` — embeddable
+
+- Source: `fineract-savings/.../InterestRateChartSlabFields.java`
+- `@Embeddable` with Lombok `@Getter`/`@Setter`
+- Embedded in **both** `InterestRateChartSlab` and `DepositAccountInterestRateChartSlabs`, so the
+  same eight columns appear in `m_interest_rate_slab` and `m_savings_account_interest_rate_slab`.
+
+| Column | Java type | Notes |
+| --- | --- | --- |
+| `description` | `String` | |
+| `period_type_enum` | `Integer` | `SavingsPeriodFrequencyType.value` — `null` stored when source value is `INVALID` |
+| `from_period` / `to_period` | `Integer` | |
+| `amount_range_from` / `amount_range_to` | `BigDecimal` (`scale=6, precision=19`) | |
+| `annual_interest_rate` | `BigDecimal` (`scale=6, precision=19`, `nullable = false`) | |
+| `currency_code` | `String` (`nullable = false`) | |
+
+## `InterestIncentives` — `m_interest_incentives`
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestIncentives.java`
+- Extends `AbstractPersistableCustom<Long>`
+- `@ManyToOne` to `InterestRateChartSlab` via `interest_rate_slab_id`.
+- Embeds `InterestIncentivesFields` — the six attribute/condition/amount columns.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | PK | `BIGINT` | NO | Auto-increment |
+| `interest_rate_slab_id` | `interestRateChartSlab` → `InterestRateChartSlab` | `BIGINT` | NO | FK; index `FK_m_interest_incentives_m_interest_rate_slab` |
+| `entiry_type` | `interestIncentivesFields.entityType` | `SMALLINT` | NO | Typo "entiry" preserved from initial DDL; `InterestIncentiveEntityType` |
+| `attribute_name` | `interestIncentivesFields.attributeName` | `SMALLINT` | NO | `InterestIncentiveAttributeName` |
+| `condition_type` | `interestIncentivesFields.conditionType` | `SMALLINT` | NO | `ConditionType` |
+| `attribute_value` | `interestIncentivesFields.attributeValue` | `VARCHAR(50)` | NO | Comparison RHS (e.g. an `m_code_value` id) |
+| `incentive_type` | `interestIncentivesFields.incentiveType` | `SMALLINT` | NO | `InterestIncentiveType` |
+| `amount` | `interestIncentivesFields.amount` | `DECIMAL(19,6)` | NO | Either an absolute add-on or a delta rate, depending on `incentive_type` |
+
+The constructor `InterestIncentives(InterestRateChartSlab, InterestIncentivesFields)` registers the
+incentive with its parent slab via `slab.addInterestIncentive(this)`.
+
+## `InterestIncentivesFields` — embeddable
+
+- Source: `fineract-savings/.../InterestIncentivesFields.java`
+- `@Embeddable` — embedded in both `InterestIncentives` (catalog) and `DepositAccountInterestIncentives`
+  (per-account copy), so the same six columns appear in `m_interest_incentives` and
+  `m_savings_interest_incentives`.
+
+The runtime evaluation logic lives in `org.apache.fineract.portfolio.interestratechart.incentive`
+(see `AttributeIncentiveCalculation` / `AttributeIncentiveCalculationFactory`): the
+`(entityType, attributeName, conditionType, attributeValue)` quadruple is matched against the
+client / account at posting time, and matching incentives mutate the slab's `annualInterestRate`
+either by replacing it (`FIXED`) or by adding to it (`INCENTIVE`).
+
+## Per-account copies
+
+When a deposit account is activated the entire chart graph is snapshotted onto the account into
+parallel tables that share the same embeddables:
+
+| Catalog table | Per-account copy | JPA class |
+| --- | --- | --- |
+| `m_interest_rate_chart` | `m_savings_account_interest_rate_chart` | `DepositAccountInterestRateChart` |
+| `m_interest_rate_slab` | `m_savings_account_interest_rate_slab` | `DepositAccountInterestRateChartSlabs` |
+| `m_interest_incentives` | `m_savings_interest_incentives` | `DepositAccountInterestIncentives` |
+
+The columns and embeddables are identical to the catalog side; only the parent FK changes
+(`savings_account_id` instead of `name`-only headers, and `savings_account_interest_rate_chart_id` /
+`deposit_account_interest_rate_slab_id` for the child FKs). Full per-account tables are documented in
+[fixed deposit entities](/models/fixed-deposit-entities#depositaccountinterestratechart--m_savings_account_interest_rate_chart).
+
+The static factory `DepositAccountInterestRateChart.from(InterestRateChart productChart)` is the
+copy routine — it walks `chartSlabs`, builds `DepositAccountInterestRateChartSlabs.from(slab, null)`
+for each, and for every slab walks `setOfInterestIncentives()` to build
+`DepositAccountInterestIncentives.from(null, incentive.interestIncentivesFields())`.
+
+## Enums
+
+### `InterestIncentiveEntityType`
+
+Source: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/incentive/InterestIncentiveEntityType.java`
+
+| Value | Constant |
+| --- | --- |
+| `1` | `INVALID` |
+| `2` | `CUSTOMER` |
+| `3` | `ACCOUNT` |
+
+### `InterestIncentiveAttributeName`
+
+Source: `fineract-savings/.../InterestIncentiveAttributeName.java`
+
+| Value | Constant |
+| --- | --- |
+| `1` | `INVALID` |
+| `2` | `GENDER` |
+| `3` | `AGE` |
+| `4` | `CLIENT_TYPE` |
+| `5` | `CLIENT_CLASSIFICATION` |
+
+The numeric `GENDER` / `CLIENT_TYPE` / `CLIENT_CLASSIFICATION` values stored in `attribute_value`
+are `m_code_value.id` references.
+
+### `ConditionType`
+
+Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/common/domain/ConditionType.java`
+
+| Value | Constant |
+| --- | --- |
+| `0` | `INVALID` |
+| `1` | `LESSTHAN` |
+| `2` | `EQUAL` |
+| `3` | `GREATERTHAN` |
+| `4` | `NOT_EQUAL` |
+
+### `InterestIncentiveType`
+
+Source: `fineract-savings/.../InterestIncentiveType.java`
+
+| Value | Constant | Meaning |
+| --- | --- | --- |
+| `1` | `INVALID` | — |
+| `2` | `FIXED` | Replace the slab's annual rate with `amount` |
+| `3` | `INCENTIVE` | Add `amount` to the slab's annual rate |
+
+### Period type
+
+Slab `period_type_enum` columns use `SavingsPeriodFrequencyType` — see
+[savings products](/models/savings-product-entities#enums).
+
+## Slab matching at runtime
+
+Slab selection is a two-dimensional lookup along `(period, amount)`. The chart-level
+`is_primary_grouping_by_amount` flag decides which dimension is checked first:
+
+| `is_primary_grouping_by_amount` | Selection order |
+| --- | --- |
+| `false` (period-primary) | Find the slab whose `[from_period, to_period]` window contains the deposit term, then among those pick the slab whose `[amount_range_from, amount_range_to]` window contains the deposit amount |
+| `true` (amount-primary) | Find the slab whose `[amount_range_from, amount_range_to]` window contains the deposit amount, then within that group pick by `[from_period, to_period]` |
+
+`NULL` upper bounds (`to_period`, `amount_range_to`) mean "open ended" — they match anything above
+the lower bound. `InterestRateChartFields.isRateChartHasGap(...)` walks the slab set in either order
+(depending on the flag) and rejects charts with gaps along the primary dimension.
+
+Once a slab is matched, every `InterestIncentives` row attached to it is evaluated against the
+client / account. The factory `AttributeIncentiveCalculationFactory` produces an
+`AttributeIncentiveCalculation` strategy per `InterestIncentiveAttributeName` (one each for
+`GENDER`, `AGE`, `CLIENT_TYPE`, `CLIENT_CLASSIFICATION`). Each matching incentive either replaces
+the slab rate (`FIXED`) or adds to it (`INCENTIVE`); when several incentives match they are
+applied in slab-insertion order.
+
+## Catalog vs per-account snapshot
+
+Two parallel object graphs exist because Fineract must keep the rate that a depositor was promised
+stable even if the catalog chart is later edited or expired:
+
+- **Catalog graph** (`m_interest_rate_chart` → `m_interest_rate_slab` → `m_interest_incentives`) is
+  attached to the product through `m_deposit_product_interest_rate_chart`. Editing here only
+  affects future account submissions.
+- **Snapshot graph** (`m_savings_account_interest_rate_chart` →
+  `m_savings_account_interest_rate_slab` → `m_savings_interest_incentives`) belongs to a single
+  `m_savings_account`. It is created by `DepositAccountInterestRateChart.from(productChart)` at
+  submission and is what the interest-posting engine reads.
+
+Both graphs reuse the same embeddables (`InterestRateChartFields`, `InterestRateChartSlabFields`,
+`InterestIncentivesFields`), which is why their column lists are byte-for-byte identical apart from
+the parent FK names.
+
+## Indexes and constraints (DDL)
+
+From `fineract-provider/src/main/resources/db/changelog/tenant/parts/0001_initial_schema.xml`:
+
+- `m_interest_rate_slab.interest_rate_chart_id` — index `FKIRS00000000000001`,
+  FK → `m_interest_rate_chart(id)`
+- `m_interest_incentives.interest_rate_slab_id` — index
+  `FK_m_interest_incentives_m_interest_rate_slab`, FK → `m_interest_rate_slab(id)`
+- `m_savings_account_interest_rate_slab.savings_account_interest_rate_chart_id` — FK index
+- `m_savings_interest_incentives.deposit_account_interest_rate_slab_id` — FK index
+  `FK_m_savings_interest_incentives_m_savings_interest_rate_slab`
+- `m_deposit_product_interest_rate_chart` — `addUniqueConstraint deposit_product_id_interest_rate_chart_id`
+
+## Cross-references
+
+- **Behavior**: [Interest Rate Charts](/savings/interest-rate-charts),
+  [Fixed Deposits](/savings/fixed-deposit), [Recurring Deposits](/savings/recurring-deposit),
+  [Savings Products](/savings/savings-products)
+- **APIs**: [Interest Rate Charts API](/api/interest-rate-charts),
+  [Fixed Deposit Products API](/api/fixed-deposit-products),
+  [Recurring Deposit Products API](/api/recurring-deposit-products),
+  [Savings Products API](/api/savings-products)
+- **Related models**: [SavingsProduct](/models/savings-product-entities),
+  [FixedDeposit entities](/models/fixed-deposit-entities),
+  [RecurringDeposit entities](/models/recurring-deposit-entities),
+  [SavingsAccount](/models/savings-account-entities)

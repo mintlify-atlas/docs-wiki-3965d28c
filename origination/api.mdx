@@ -1,0 +1,412 @@
+---
+title: "Origination API"
+description: "The two JAX-RS resources that expose loan-originator CRUD and loan↔originator mapping operations, with the permission and identifier-resolution rules each path applies."
+---
+
+`fineract-loan-origination` exposes its functionality through two JAX-RS resources, both gated
+by `@ConditionalOnProperty("fineract.module.loan-origination.enabled", havingValue = "true")`.
+Neither resource bean is registered when the module is off, which means the URL paths simply
+404 — handy for environments that don't use the feature.
+
+```mermaid
+flowchart LR
+    subgraph CAT[Originator catalogue]
+      C1[POST   /v1/loan-originators]
+      C2[GET    /v1/loan-originators]
+      C3[GET    /v1/loan-originators/template]
+      C4[GET    /v1/loan-originators/originatorId]
+      C5[GET    /v1/loan-originators/external-id/externalId]
+      C6[PUT    /v1/loan-originators/originatorId]
+      C7[PUT    /v1/loan-originators/external-id/externalId]
+      C8[DELETE /v1/loan-originators/originatorId]
+      C9[DELETE /v1/loan-originators/external-id/externalId]
+    end
+    subgraph MAP[Loan ↔ originator mapping]
+      M1[GET    /v1/loans/loanId/originators]
+      M2[GET    /v1/loans/external-id/.../originators]
+      M3[POST   /v1/loans/loanId/originators/originatorId]
+      M4[POST   /v1/loans/loanId/originators/external-id/...]
+      M5[POST   /v1/loans/external-id/.../originators/originatorId]
+      M6[POST   /v1/loans/external-id/.../originators/external-id/...]
+      M7[DELETE /v1/loans/loanId/originators/originatorId]
+      M8[DELETE /v1/loans/loanId/originators/external-id/...]
+      M9[DELETE /v1/loans/external-id/.../originators/originatorId]
+      M10[DELETE /v1/loans/external-id/.../originators/external-id/...]
+    end
+```
+
+<Info>
+  For machine-readable details (request/response schemas, examples) see the
+  [Loan Originators REST reference](/api/loan-originators).
+</Info>
+
+## `LoanOriginatorApiResource` — `/v1/loan-originators`
+
+```java
+@Path("/v1/loan-originators")
+@Component
+@ConditionalOnProperty(value = "fineract.module.loan-origination.enabled", havingValue = "true")
+@Tag(name = "Loan Originators",
+     description = "Manage loan originator details for revenue sharing and reporting")
+@RequiredArgsConstructor
+public class LoanOriginatorApiResource {
+
+    private final PlatformSecurityContext context;
+    private final LoanOriginatorReadPlatformService loanOriginatorReadPlatformService;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    // ...
+}
+```
+
+Writes route through `PortfolioCommandSourceWritePlatformService` (the command bus). Reads call
+the read service directly.
+
+### Endpoints
+
+| Verb | Path | Method | Permission | Result type |
+| --- | --- | --- | --- | --- |
+| `POST` | `/v1/loan-originators` | `create` | `CREATE_LOAN_ORIGINATOR` | `CommandProcessingResult` |
+| `GET` | `/v1/loan-originators` | `retrieveAll` | `READ_LOAN_ORIGINATOR` | `List<LoanOriginatorData>` |
+| `GET` | `/v1/loan-originators/template` | `retrieveLoanOriginatorTemplate` | `READ_LOAN_ORIGINATOR` | `LoanOriginatorTemplateData` |
+| `GET` | `/v1/loan-originators/{originatorId}` | `retrieveOne` | `READ_LOAN_ORIGINATOR` | `LoanOriginatorData` |
+| `GET` | `/v1/loan-originators/external-id/{externalId}` | `retrieveByExternalId` | `READ_LOAN_ORIGINATOR` | `LoanOriginatorData` |
+| `PUT` | `/v1/loan-originators/{originatorId}` | `update` | `UPDATE_LOAN_ORIGINATOR` | `CommandProcessingResult` |
+| `PUT` | `/v1/loan-originators/external-id/{externalId}` | `updateByExternalId` | `UPDATE_LOAN_ORIGINATOR` | `CommandProcessingResult` |
+| `DELETE` | `/v1/loan-originators/{originatorId}` | `delete` | `DELETE_LOAN_ORIGINATOR` | `CommandProcessingResult` |
+| `DELETE` | `/v1/loan-originators/external-id/{externalId}` | `deleteByExternalId` | `DELETE_LOAN_ORIGINATOR` | `CommandProcessingResult` |
+
+The resource constants live in `LoanOriginatorApiConstants`:
+
+```java
+public static final String RESOURCE_NAME = "LOAN_ORIGINATOR";
+public static final String RESOURCE_PATH = "/loan-originators";
+
+public static final String ACTION_CREATE = "CREATE";
+public static final String ACTION_UPDATE = "UPDATE";
+public static final String ACTION_DELETE = "DELETE";
+
+public static final String ORIGINATOR_TYPE_CODE_NAME = "LoanOriginatorType";
+public static final String CHANNEL_TYPE_CODE_NAME    = "LoanOriginationChannelType";
+```
+
+### Create
+
+```java
+@POST
+@Consumes({ MediaType.APPLICATION_JSON })
+@Produces({ MediaType.APPLICATION_JSON })
+public CommandProcessingResult create(@Parameter(hidden = true) final String apiRequestBodyAsJson) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder()
+            .createLoanOriginator()
+            .withJson(apiRequestBodyAsJson)
+            .build();
+    return this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+Body fields (whitelisted by `CREATE_REQUEST_PARAMS`):
+
+```json
+{
+  "externalId": "REV-SHARE-001",
+  "name": "Acme Merchant",
+  "status": "ACTIVE",
+  "originatorTypeId": 1,
+  "channelTypeId": 2
+}
+```
+
+- `externalId` is **required** and unique.
+- `name` ≤ 255 chars, optional.
+- `status` defaults to `ACTIVE` when omitted; must be one of `ACTIVE`, `PENDING`, `INACTIVE`.
+- `originatorTypeId` / `channelTypeId` are `CodeValue` ids from the codes `LoanOriginatorType` and
+  `LoanOriginationChannelType`.
+
+### Update
+
+`update` is **diff-based** on the server (see [Handlers & services](/origination/handlers-and-services#update)).
+The `externalId` field is intentionally not in `UPDATE_REQUEST_PARAMS` — it cannot be changed once
+set:
+
+```java
+public static final Set<String> UPDATE_REQUEST_PARAMS =
+        Set.of(NAME_PARAM, STATUS_PARAM, ORIGINATOR_TYPE_ID_PARAM, CHANNEL_TYPE_ID_PARAM);
+```
+
+A body sending `{"name": "New Name"}` is valid; sending `{"externalId": "..."}` produces a
+validation error.
+
+The "by external id" variants resolve the internal id first, then route into the same command:
+
+```java
+public CommandProcessingResult updateByExternalId(@PathParam("externalId") final String externalId,
+        @Parameter(hidden = true) final String apiRequestBodyAsJson) {
+
+    final Long originatorId = this.loanOriginatorReadPlatformService.resolveIdByExternalId(externalId);
+
+    final CommandWrapper commandRequest = new CommandWrapperBuilder()
+            .updateLoanOriginator(originatorId).withJson(apiRequestBodyAsJson).build();
+    return this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+`resolveIdByExternalId` throws `LoanOriginatorNotFoundException` if the external id is unknown,
+so unknown-external-id requests surface as `404` before the command is even built.
+
+### Delete
+
+```java
+@DELETE
+@Path("{originatorId}")
+public CommandProcessingResult delete(@PathParam("originatorId") final Long originatorId) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder()
+            .deleteLoanOriginator(originatorId).build();
+    return this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+Returns `403` (`LoanOriginatorCannotBeDeletedException`) if any `LoanOriginatorMapping` row
+references this originator, even if the loans involved are closed. The "by external id" variant
+mirrors the update pattern.
+
+### Template
+
+```java
+@GET
+@Path("template")
+public LoanOriginatorTemplateData retrieveLoanOriginatorTemplate() {
+    this.context.authenticatedUser().validateHasReadPermission(LoanOriginatorApiConstants.RESOURCE_NAME);
+    return this.loanOriginatorReadPlatformService.retrieveTemplate();
+}
+```
+
+Returns the selectable code-value lists *plus* a freshly minted candidate `externalId`
+(`ExternalId.generate().getValue()`) — UIs can use this as a default for the create form so that
+even non-technical users get a unique identifier.
+
+### Read
+
+`retrieveAll`, `retrieveOne`, `retrieveByExternalId` are straight projections; all use
+`validateHasReadPermission("LOAN_ORIGINATOR")` then call the read service.
+
+## `LoanOriginatorsApiResource` — `/v1/loans/{loanId}/originators`
+
+The mapping resource lives under the loan path because the operations are *about a loan*. The
+permission required is the **loan** permission (`READ_LOAN`), not the originator one — the
+caller must be allowed to see the loan in the first place.
+
+```java
+@Path("/v1/loans")
+@Component
+@ConditionalOnProperty(value = "fineract.module.loan-origination.enabled", havingValue = "true")
+@Tag(name = "Loan Originators", description = "Fetch loan originator details for a specific loan")
+@RequiredArgsConstructor
+public class LoanOriginatorsApiResource {
+    private static final String LOAN_RESOURCE_NAME = "LOAN";
+    // ...
+}
+```
+
+### Endpoints
+
+The endpoints come in **four flavors** of identifier addressing (internal id × external id for
+each of loan and originator). Each row in the table below corresponds to four method variants;
+the behaviour after identifier resolution is identical.
+
+| Verb | Path template | Method (canonical) |
+| --- | --- | --- |
+| `GET` | `/v1/loans/{loanId}/originators` | `retrieveOriginatorsByLoanId` |
+| `GET` | `/v1/loans/external-id/{loanExternalId}/originators` | `retrieveOriginatorsByLoanExternalId` |
+| `POST` | `/v1/loans/{loanId}/originators/{originatorId}` | `attachOriginatorToLoan` |
+| `POST` | `/v1/loans/{loanId}/originators/external-id/{originatorExternalId}` | `attachOriginatorToLoanByOriginatorExternalId` |
+| `POST` | `/v1/loans/external-id/{loanExternalId}/originators/{originatorId}` | `attachOriginatorToLoanByLoanExternalId` |
+| `POST` | `/v1/loans/external-id/{loanExternalId}/originators/external-id/{originatorExternalId}` | `attachOriginatorToLoanByExternalIds` |
+| `DELETE` | `/v1/loans/{loanId}/originators/{originatorId}` | `detachOriginatorFromLoan` |
+| `DELETE` | `/v1/loans/{loanId}/originators/external-id/{originatorExternalId}` | `detachOriginatorFromLoanByOriginatorExternalId` |
+| `DELETE` | `/v1/loans/external-id/{loanExternalId}/originators/{originatorId}` | `detachOriginatorFromLoanByLoanExternalId` |
+| `DELETE` | `/v1/loans/external-id/{loanExternalId}/originators/external-id/{originatorExternalId}` | `detachOriginatorFromLoanByExternalIds` |
+
+### Read by loan
+
+```java
+@GET
+@Path("{loanId}/originators")
+public LoanOriginatorsResponse retrieveOriginatorsByLoanId(
+        @PathParam("loanId") final Long loanId) {
+    this.context.authenticatedUser().validateHasReadPermission(LOAN_RESOURCE_NAME);
+
+    if (!this.loanReadPlatformService.existsByLoanId(loanId)) {
+        throw new LoanNotFoundException(loanId);
+    }
+    return LoanOriginatorsResponse.of(this.loanOriginatorReadPlatformService.retrieveByLoanId(loanId));
+}
+```
+
+Response shape:
+
+```json
+{
+  "originators": [
+    {
+      "id": 17,
+      "externalId": "REV-SHARE-001",
+      "name": "Acme Merchant",
+      "status": "ACTIVE",
+      "originatorType": { "id": 4, "name": "Direct" },
+      "channelType":    { "id": 9, "name": "Branch" }
+    }
+  ]
+}
+```
+
+The wrapping is intentional — see `LoanOriginatorsResponse.of(...)` — so clients can later
+extend the response shape (e.g. add pagination metadata) without breaking JSON consumers.
+
+### Attach
+
+```java
+@POST
+@Path("{loanId}/originators/{originatorId}")
+public LoanOriginatorMappingResponse attachOriginatorToLoan(
+        @PathParam("loanId") final Long loanId,
+        @PathParam("originatorId") final Long originatorId) {
+
+    final CommandWrapper commandRequest = new CommandWrapperBuilder()
+            .attachLoanOriginator(loanId, originatorId).build();
+    final CommandProcessingResult result = this.commandsSourceWritePlatformService
+            .logCommandSource(commandRequest);
+    return buildMappingResponse(result);
+}
+```
+
+Body: empty (the resource is fully addressed by the path).
+
+Response (built from the handler's `CommandProcessingResult`):
+
+```json
+{
+  "loanId": 1234,
+  "loanExternalId": "LOAN-XYZ",
+  "originatorId": 17,
+  "originatorExternalId": "REV-SHARE-001"
+}
+```
+
+```java
+private LoanOriginatorMappingResponse buildMappingResponse(final CommandProcessingResult result) {
+    return LoanOriginatorMappingResponse.of(result.getResourceId(),
+            result.getResourceExternalId() != null ? result.getResourceExternalId().getValue() : null,
+            result.getSubResourceId(),
+            result.getSubResourceExternalId() != null ? result.getSubResourceExternalId().getValue() : null);
+}
+```
+
+Status code semantics:
+
+- `200` — mapping created.
+- `403` — loan is past *Submitted and Pending Approval*, originator not `ACTIVE`, mapping already
+  exists, or caller lacks `ATTACH_LOAN_ORIGINATOR`.
+- `404` — loan or originator not found.
+
+### Detach
+
+`DELETE` flavors mirror the attach flavors. Same status-window enforcement, same identifier-resolution
+pattern. The handler refuses if the mapping does not exist
+(`LoanOriginatorMappingNotFoundException`).
+
+### Identifier resolution variants
+
+All four "by external id" attach variants share the same shape — resolve the external id(s) to
+internal ids via the read service / `LoanReadPlatformService`, then build a single attach command:
+
+```java
+public LoanOriginatorMappingResponse attachOriginatorToLoanByExternalIds(
+        @PathParam("loanExternalId") final String loanExternalId,
+        @PathParam("originatorExternalId") final String originatorExternalId) {
+
+    final ExternalId loanExtId = ExternalIdFactory.produce(loanExternalId);
+    final Long loanId = this.loanReadPlatformService.retrieveLoanIdByExternalId(loanExtId);
+    if (loanId == null) throw new LoanNotFoundException(loanExtId);
+
+    final Long originatorId = this.loanOriginatorReadPlatformService.resolveIdByExternalId(originatorExternalId);
+
+    final CommandWrapper commandRequest = new CommandWrapperBuilder()
+            .attachLoanOriginator(loanId, originatorId).build();
+    final CommandProcessingResult result = this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+    return buildMappingResponse(result);
+}
+```
+
+Once the command is built, every flavor lands in
+`AttachLoanOriginatorCommandHandler#processCommand` → `LoanOriginatorWritePlatformServiceImpl#attachOriginatorToLoan`.
+
+## Permission model
+
+| Action | Permission code |
+| --- | --- |
+| Originator CRUD reads | `READ_LOAN_ORIGINATOR` |
+| Create | `CREATE_LOAN_ORIGINATOR` |
+| Update | `UPDATE_LOAN_ORIGINATOR` |
+| Delete | `DELETE_LOAN_ORIGINATOR` |
+| Attach | `ATTACH_LOAN_ORIGINATOR` |
+| Detach | `DETACH_LOAN_ORIGINATOR` |
+| Reads on `/v1/loans/{id}/originators` | `READ_LOAN` |
+
+Write permissions are enforced on the *command bus* side: the command handlers participate in
+the standard maker-checker pipeline, so the `CREATE_LOAN_ORIGINATOR` permission is checked when
+the command source is logged, before the handler runs. Read permissions are enforced inline by
+`PlatformSecurityContext#authenticatedUser().validateHasReadPermission(...)` on the resource
+method.
+
+## Error mapping
+
+| HTTP status | Underlying exception |
+| --- | --- |
+| `400` | `PlatformApiDataValidationException` from the data validators |
+| `403` | `LoanOriginatorDuplicateExternalIdException`, `LoanOriginatorCannotBeDeletedException`, `LoanOriginatorNotActiveException`, `LoanOriginatorMappingAlreadyExistsException`, `LoanNotInSubmittedStatusException`, missing permission |
+| `404` | `LoanOriginatorNotFoundException`, `LoanOriginatorMappingNotFoundException`, `LoanNotFoundException` |
+
+The codes and default messages are the standard Fineract ones (e.g.
+`error.msg.loan.not.in.submitted.status`). See
+[Handlers & services](/origination/handlers-and-services#exception-taxonomy) for the full list.
+
+## Worked example: end-to-end
+
+A typical happy-path lifecycle for a single originator + a single loan:
+
+```mermaid
+sequenceDiagram
+    participant U as Caller
+    participant Cat as /v1/loan-originators
+    participant LoanApp as /v1/loans (POST application)
+    participant Map as /v1/loans/loanId/originators
+    participant Approve as /v1/loans/loanId?command=approve
+
+    U->>Cat: POST { externalId: "REV-SHARE-001", name: "Acme", status: "ACTIVE", originatorTypeId: 1 }
+    Cat-->>U: 200 { entityId: 17 }
+
+    U->>LoanApp: POST application (no originators in body)
+    LoanApp-->>U: 200 { loanId: 1234, status: Submitted }
+
+    U->>Map: POST /1234/originators/17
+    Map-->>U: 200 { loanId: 1234, originatorId: 17 }
+
+    U->>Approve: POST approve
+    Approve-->>U: 200 { status: Approved }
+
+    Note over Map: From now on, attach/detach -> 403<br/>LoanNotInSubmittedStatusException
+```
+
+Alternative single-shot path: embed `originators` in the loan-application body and let
+`LoanOriginatorLinkingService` do the attach in the same transaction —
+see [Loan application & approval](/loans/loan-application-and-approval) and
+[Handlers & services](/origination/handlers-and-services#loan-application-linking).
+
+## See also
+
+- [Overview](/origination/overview) — module intent and configuration flags.
+- [Domain & data](/origination/domain-and-data) — request/response DTO definitions.
+- [Handlers & services](/origination/handlers-and-services) — what happens after the command is
+  logged.
+- [Loan application & approval](/loans/loan-application-and-approval) — submit-time bulk attach.
+- [REST reference](/api/loan-originators) — generated Swagger.

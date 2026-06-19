@@ -1,0 +1,205 @@
+---
+title: "Documents Overview"
+description: "The fineract-document module: a thin metadata layer on top of a pluggable content store, with strong MIME and traversal guarantees."
+---
+
+`fineract-document` is the only Fineract module dedicated to **binary content**. Everything else stores rows; this module stores files. It is built around two clean separations:
+
+1. **Metadata vs bytes.** The `Document` (and `Image`) row in the relational DB holds the *metadata* — name, MIME type, size, the `location` string that points at the actual bytes. The bytes themselves live in a *content store* that's chosen at startup.
+2. **Storage type vs content-store interface.** Whether the bytes are on a local disk or in S3, callers of the documents API never know. The storage decision is encoded as a small `ContentStoreType` enum on each row and concretely implemented by one of two `ContentStoreService` beans.
+
+## Module map
+
+```mermaid
+graph TB
+  subgraph Public API
+    DA[DocumentApiResource<br/>/v1/&#123;entity&#125;/&#123;id&#125;/documents]
+    IA[ImagesApiResource<br/>/v1/&#123;entity&#125;/&#123;id&#125;/images]
+  end
+  subgraph documentmanagement
+    Doc[Document<br/>m_document]
+    Img[Image<br/>m_image]
+    DWS[DocumentWritePlatformService]
+    IWS[ImageWritePlatformService]
+  end
+  subgraph contentstore
+    CSI[ContentStoreService interface]
+    FCS[FileContentStoreService]
+    S3S[S3ContentStoreService]
+    Pol[policy/* — pre, post, delete, download]
+    Det[detector/* — Tika MIME detection]
+    Proc[processor/* — resize, base64, gzip, …]
+    Util[util/* — sanitizer, randomizer]
+  end
+  S3Cfg[infrastructure/s3<br/>AmazonS3Config<br/>LocalstackS3ClientCustomizer]
+
+  DA --> DWS
+  IA --> IWS
+  DWS --> Doc
+  IWS --> Img
+  DWS --> CSI
+  IWS --> CSI
+  CSI -.implemented by.- FCS
+  CSI -.implemented by.- S3S
+  FCS --> Pol
+  S3S --> Pol
+  FCS --> Det
+  S3S --> Det
+  IA --> Proc
+  FCS --> Util
+  S3S --> Util
+  S3S --> S3Cfg
+```
+
+## What lives where
+
+| Package | Role |
+| --- | --- |
+| `infrastructure.documentmanagement.domain` | `Document`, `Image` entities + Spring Data repositories. |
+| `infrastructure.documentmanagement.api`    | `DocumentApiResource`, `ImagesApiResource`, `FileUploadValidator`. |
+| `infrastructure.documentmanagement.command` / `handler` | Command objects and handlers (`DocumentCreateCommand`, `ImageDeleteCommandHandler`, …). |
+| `infrastructure.documentmanagement.service` | `DocumentWritePlatformService`, `ImageReadPlatformService`, … — the orchestration that ties metadata to the content store. |
+| `infrastructure.contentstore.service`      | `ContentStoreService` interface + `FileContentStoreService`, `S3ContentStoreService` implementations. |
+| `infrastructure.contentstore.detector`     | MIME detection via Apache Tika (`TikaContentDetector`, `DefaultContentDetectorManager`). |
+| `infrastructure.contentstore.policy`       | Pre-upload, post-upload, download, delete policy chains. |
+| `infrastructure.contentstore.processor`    | Stream transformations — base64, data URLs, gzip, image resize. |
+| `infrastructure.contentstore.util`         | Path sanitizer (defeats `../` traversal) and randomizer (random suffix on collisions). |
+| `infrastructure.contentstore.config`       | `ContentStoreConfig` — the `ExecutorService` bean used by content processors. |
+| `infrastructure.s3` (in `fineract-provider`) | `AmazonS3Config`, `LocalstackS3ClientCustomizer` — the `S3Client` Spring beans. |
+
+## The big picture
+
+```mermaid
+sequenceDiagram
+  participant Client
+  participant API as DocumentApiResource
+  participant Cmd as CommandDispatcher
+  participant Svc as DocumentWritePlatformService
+  participant Repo as DocumentRepository (m_document)
+  participant CS as ContentStoreService
+  participant Store as Disk / S3
+
+  Client->>API: POST /v1/clients/1/documents (multipart)
+  API->>API: FileUploadValidator.validate(...)
+  API->>Cmd: dispatch(DocumentCreateCommand)
+  Cmd->>Svc: createDocument(request)
+  Svc->>CS: upload(path, stream, mimeType)
+  CS->>CS: pre-upload policy (traversal + whitelist)
+  CS->>Store: write bytes
+  CS->>CS: post-upload policy (MIME re-check)
+  CS-->>Svc: stored path
+  Svc->>Repo: save Document(location=path, storageType=...)
+  Svc-->>Cmd: DocumentCreateResponse
+  Cmd-->>API: response
+  API-->>Client: 200 OK
+```
+
+The most important thing to notice: **the metadata row is only written if the content store accepted the bytes**. If a policy check fails midway, the upload is rejected and no orphan row is left behind. Conversely, **deleting a document removes the bytes first, then the row**, which means a transient `delete` failure leaves the row in place so the operation is safely retryable.
+
+## Two front-ends, one back-end
+
+Fineract exposes **two REST shapes** that both ultimately go to the same content store:
+
+- `/v1/{entityType}/{entityId}/documents` — *generic* documents (PDFs, images, ID copies, scanned forms). Several per entity; described by metadata; downloaded as an attachment.
+- `/v1/{entityType}/{entityId}/images` — *the* photo of a client, group or staff member. Exactly one per entity; the row id is stored back on `Client.image_id`/`Group.image_id`/`Staff.image_id`; can be served either as binary or as a base64 data-URL string.
+
+The image API is more sophisticated because it has to do **on-the-fly resizing**, **base64 / data-URL transcoding** for browsers that consume the image as a `<img src="data:image/...;base64,...">`, and content-disposition switching between inline and attachment. The document API just streams the bytes.
+
+See [Document management](/documents/document-management) for the full details of both APIs.
+
+## Pluggable content store
+
+The same `ContentStoreService` interface — three methods — is implemented twice:
+
+```java
+public interface ContentStoreService {
+    String EXTENSION_REGEX = "^.+\\..+$";
+    String DELIMITER = "/";
+
+    InputStream download(String path);
+    String upload(String path, InputStream is, String mimeType);
+    void delete(String path);
+
+    ContentStoreType getType();
+    default String getDelimiter() { return DELIMITER; }
+}
+```
+
+`@ConditionalOnProperty` toggles which bean is created at startup:
+
+| Property | Bean | Backing store |
+| --- | --- | --- |
+| `fineract.content.filesystem.enabled = true` | `FileContentStoreService` | Local disk at `fineract.content.filesystem.rootFolder`. |
+| `fineract.content.s3.enabled = true`         | `S3ContentStoreService`   | AWS S3 (or LocalStack in tests) — bucket `fineract.content.s3.bucketName`. |
+
+Both can be enabled in theory, but in practice only one runs in a given installation. The chosen store's `ContentStoreType` value (`FILE_SYSTEM = 1` or `S3 = 2`) is stamped onto every `m_document.storage_type_enum` so historic rows know where their bytes live, even if config later changes.
+
+See [Content store and S3](/documents/content-store-and-s3) for the implementation of each store, the policy chain, and the S3 wiring.
+
+## Security model
+
+```mermaid
+graph LR
+  Req[Upload request]
+  Auth[BasicAuth / OAuth2<br/>+ permissions]
+  Validate[FileUploadValidator<br/>not-null, size>0]
+  Pre[Pre-upload policy<br/>TraversalContentPolicy + WhitelistContentPolicy]
+  Tika[Tika MIME detection]
+  Store[Bytes stored]
+  Post[Post-upload policy<br/>MimeContentPolicy re-detects + compares]
+
+  Req --> Auth --> Validate --> Pre --> Tika --> Store --> Post
+```
+
+Five guard rails sit between an inbound upload and the content store:
+
+1. **Authentication and permission checks** — same as every Fineract endpoint, see [Security → Users, roles, permissions](/security/users-roles-permissions).
+2. **`FileUploadValidator`** — rejects empty bodies, missing `Content-Length`, missing form parts. Cheap, runs at the resource layer.
+3. **`TraversalContentPolicy`** — rejects any path containing `../` or sibling-overwrite patterns:
+   ```java
+   private final Pattern overwriteSiblingsPattern = Pattern.compile(".*((\\.)?\\./+)+(/+)?.*");
+   ```
+4. **`WhitelistContentPolicy`** — when `fineract.content.regexWhitelistEnabled = true`, the filename must match one of the configured regex patterns. When `fineract.content.mimeWhitelistEnabled = true`, the *claimed* MIME type must be in `fineract.content.mimeWhitelist`.
+5. **`MimeContentPolicy`** — runs *after* upload, re-detects the MIME from the actual bytes using Apache Tika, and fails the upload if it doesn't match what the client claimed. This blocks the trivial "rename `.exe` to `.png`" attack.
+
+If the post-upload check fails the bytes are deleted from the store immediately:
+
+```java
+// FileContentStoreService.upload
+try {
+    postUploadContentPolicy.check(ContentPolicyContext.builder()
+        .path(path).inputStream(getInputStream(target)).mimeType(mimeType).build());
+} catch (ContentPolicyException e) {
+    log.warn("Delete file because it didn't comply with the post-upload policy check: {} - {}", target, e.getMessage());
+    delete(relativePath.toString());
+    throw e;
+}
+```
+
+## Pages in this section
+
+<CardGroup cols={1}>
+  <Card title="Document management" href="/documents/document-management" icon="file-lines">
+    The `Document` entity, `Image` entity, `DocumentApiResource`, `ImagesApiResource`, the upload/download/delete flow and how MIME detection is wired.
+  </Card>
+  <Card title="Content store and S3" href="/documents/content-store-and-s3" icon="cloud">
+    `ContentStoreService`, `FileContentStoreService`, `S3ContentStoreService`, `AmazonS3Config`, `LocalstackS3ClientCustomizer`, the policy chain and the path sanitization.
+  </Card>
+</CardGroup>
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Documents API" href="/api/documents" icon="file">
+    The OpenAPI surface for `/v1/{entityType}/{entityId}/documents` and `/.../images`.
+  </Card>
+  <Card title="Users, roles, permissions" href="/security/users-roles-permissions" icon="lock">
+    The permission names guarding `CREATE_DOCUMENT`, `DELETE_DOCUMENT`, etc.
+  </Card>
+  <Card title="Multi-tenancy" href="/core/multi-tenancy" icon="layer-group">
+    How per-tenant content paths are scoped on disk and in S3 keys.
+  </Card>
+  <Card title="Messaging and events" href="/core/messaging-and-events" icon="bell">
+    `DocumentCreatedBusinessEvent` / `DocumentDeletedBusinessEvent` business events.
+  </Card>
+</CardGroup>

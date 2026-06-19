@@ -1,0 +1,145 @@
+---
+title: "TaxComponent, TaxGroup & TaxGroupMappings"
+sidebarTitle: "Taxes"
+description: "Persistent model for Fineract's pluggable VAT/GST taxes: a TaxGroup bundles dated TaxComponent percentages via TaxGroupMappings, and rows of TaxComponentHistory record every percentage change for back-dated computations."
+---
+
+Fineract applies taxes to charges (and interest, where the product opts in) through a small,
+date-aware model:
+
+- **`TaxComponent`** — a single tax line (e.g. *VAT 7.5%*) with a percentage, dated start, and the
+  GL accounts that the debit and credit legs post to.
+- **`TaxComponentHistory`** — every time a component's percentage changes, the previous percentage
+  is closed off into a history row, so historical calculations always pick the rate that was in
+  force on a given business date.
+- **`TaxGroup`** — a named bundle of components.
+- **`TaxGroupMappings`** — the join row that pins a `TaxComponent` into a `TaxGroup` between
+  `start_date` and an optional `end_date`.
+
+A [`Charge`](/models/charge-entities) references a `TaxGroup`; a savings product can also reference
+one directly via `tax_group_id` for interest taxation. Both consumers ask the group for
+*"what's the applicable percentage on this date"* — which is why the dated model on every level
+matters.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_tax_group ||--o{ m_tax_group_mappings : "tax_group_id"
+    m_tax_component ||--o{ m_tax_group_mappings : "tax_component_id"
+    m_tax_component ||--o{ m_tax_component_history : "tax_component_id"
+    acc_gl_account ||--o{ m_tax_component : "debit_account_id"
+    acc_gl_account ||--o{ m_tax_component : "credit_account_id"
+    m_charge }o--|| m_tax_group : "tax_group_id"
+    m_savings_product }o--|| m_tax_group : "tax_group_id"
+```
+
+All four entities live in `fineract-tax` under `org.apache.fineract.portfolio.tax.domain` and
+extend `AbstractAuditableCustom` (so they carry the standard `created_*` / `lastmodified_*`
+audit columns).
+
+## `TaxComponent` — `m_tax_component`
+
+- Source: `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/domain/TaxComponent.java`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR(100)` | YES | Customer-visible, e.g. `VAT 7.5%` |
+| `percentage` | `percentage` | `DECIMAL(19,6)` | NO | The current rate |
+| `start_date` | `startDate` | `DATE` | NO | When the current rate became effective |
+| `debit_account_type_enum` | `debitAccountType` | `INT` | YES | `GLAccountType` value |
+| `debit_account_id` | `debitAccount` → `GLAccount` | `BIGINT` | YES | Account to debit on tax accrual |
+| `credit_account_type_enum` | `creditAccountType` | `INT` | YES | |
+| `credit_account_id` | `creditAccount` → `GLAccount` | `BIGINT` | YES | Account to credit (liability or tax payable) |
+
+### Collections
+
+| Mapping | Target | Cascade |
+| --- | --- | --- |
+| `@OneToMany(JoinColumn=tax_component_id, orphanRemoval=true)` | `Set<TaxComponentHistory>` | `ALL` |
+| `@OneToMany(mappedBy="taxComponent")` | `Set<TaxGroupMappings>` | `DETACH` (read-only navigation) |
+
+### Behaviour
+
+`TaxComponent.update(JsonCommand)` is the only place the rate changes. When the percentage changes,
+the **previous** `(percentage, startDate, newStartDate)` is appended as a `TaxComponentHistory` row
+before `percentage` and `startDate` are overwritten — so a subsequent
+`getApplicablePercentage(date)` call can still answer correctly for any historical date.
+
+`getApplicablePercentage(LocalDate date)` walks the histories: it returns the current `percentage`
+when `date` falls on or after `startDate`, otherwise scans the history rows for the one whose
+`(startDate, endDate]` window contains the date.
+
+## `TaxComponentHistory` — `m_tax_component_history`
+
+- Source: `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/domain/TaxComponentHistory.java`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `percentage` | `percentage` | `DECIMAL(19,6)` | NO | The rate that was active during this window |
+| `start_date` | `startDate` | `DATE` | NO | Inclusive |
+| `end_date` | `endDate` | `DATE` | NO | Exclusive — set to the new `startDate` of the component |
+
+Rows are **append-only** — there is no admin API to mutate or delete a `TaxComponentHistory`. The
+audit columns inherited from `AbstractAuditableCustom` carry the user that triggered the rate
+change.
+
+`occursOnDayFromAndUpToAndIncluding(target)` is the per-row predicate that
+`TaxComponent.getApplicablePercentage(...)` uses to find the right historical window.
+
+## `TaxGroup` — `m_tax_group`
+
+- Source: `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/domain/TaxGroup.java`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR(100)` | YES | |
+
+### Collections
+
+| Mapping | Target | Cascade |
+| --- | --- | --- |
+| `@OneToMany(mappedBy="taxGroup", orphanRemoval=true)` | `Set<TaxGroupMappings>` | `ALL` |
+
+The group is the unit referenced by `Charge.taxGroup` and `SavingsProduct.taxGroup`. Updating a
+group can add new mappings or end-date existing ones; it never directly mutates a
+`TaxComponent` row.
+
+## `TaxGroupMappings` — `m_tax_group_mappings`
+
+- Source: `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/domain/TaxGroupMappings.java`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `tax_group_id` | `taxGroup` → `TaxGroup` | `BIGINT` | NO | |
+| `tax_component_id` | `taxComponent` → `TaxComponent` | `BIGINT` | NO | |
+| `start_date` | `startDate` | `DATE` | NO | When this component became part of the group |
+| `end_date` | `endDate` | `DATE` | YES | When it was removed; `null` means "still in the group" |
+
+`update(endDate, changes)` is the only mutator: it closes off the mapping (sets `endDate`)
+but never re-opens it. To reinstate a component you insert a fresh mapping row.
+
+`occursOnDayFromAndUpToAndIncluding(target)` is the date predicate that
+`TaxGroup.applicableComponents(date)` uses to decide which components are live for the supplied
+business date.
+
+## How a tax row is posted
+
+1. A `Charge` (or interest accrual) ready to be applied looks up its `TaxGroup`.
+2. `TaxGroup.applicableMappings(businessDate)` returns the `TaxGroupMappings` rows whose date
+   window contains `businessDate`.
+3. For each, `TaxComponent.getApplicablePercentage(businessDate)` returns the percentage —
+   walking `TaxComponentHistory` if the date is older than the current `startDate`.
+4. The journal entry layer posts a debit to `debit_account_id` and a credit to `credit_account_id`
+   for each component, splitting the charge into its taxed and net portions.
+
+Because every step is date-driven, **back-dated** transactions still tax correctly with the rate
+that was in force on that historical date.
+
+## Related pages
+
+- [Taxes overview](/tax/overview)
+- [Tax components](/tax/components), [Tax groups](/tax/groups)
+- [Charges](/models/charge-entities) — `Charge.taxGroup` is the most common entry point
+- [Savings products](/models/savings-product-entities) — optional `tax_group_id` for interest taxation
+- [Taxes API](/api/taxes)

@@ -1,0 +1,324 @@
+---
+title: "External Event Publishing"
+description: "How domain events become outbox rows in external_event, and then Avro messages on Kafka or JMS."
+---
+
+Fineract uses a **transactional outbox** pattern to publish domain events. Domain code calls `BusinessEventNotifierService.notifyPostBusinessEvent(event)` — that call writes a row to `external_event` inside the **same JPA transaction** as the business write. A separate, partitioned Spring Batch job drains the outbox and pushes serialised Avro payloads onto Kafka, JMS, or a custom producer. The architecture guarantees at-least-once delivery without distributed-transaction coordination.
+
+## End-to-end picture
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SVC as Domain write (e.g. LoanAccountDomainServiceJpa)
+    participant BEN as BusinessEventNotifierService
+    participant ESERV as ExternalEventService
+    participant ESERIAL as BusinessEventSerializerFactory
+    participant DB as external_event (JPA outbox)
+    participant SJOB as Send Asynchronous Events Job
+    participant POLL as SendAsynchronousEventsTasklet
+    participant REPO as ExternalEventRepository
+    participant PROD as ExternalEventProducer (Kafka/JMS/Noop)
+    participant K as Kafka topic "external-events"
+    participant J as JMS queue/topic
+    participant CONSUMER as Downstream consumer
+
+    SVC->>BEN: notifyPostBusinessEvent(LoanRepaymentBusinessEvent)
+    BEN->>BEN: store in transactionBusinessEvents stack (if in @Transactional)
+    Note over BEN: When the outer JPA tx commits...
+    BEN->>ESERV: postEvent(event)
+    ESERV->>ESERIAL: serialize(event) -> Avro bytes
+    ESERV->>DB: INSERT external_event (data, type, category, idempotency_key)
+    SVC-->>BEN: write commit
+    BEN-->>SVC: notify done
+
+    Note over SJOB: Periodically (cron / scheduler)
+    SJOB->>POLL: launch tasklet
+    POLL->>REPO: fetchSentBatch(partitionSize)
+    REPO-->>POLL: List<ExternalEvent>
+    POLL->>PROD: sendEvents(partitions by groupKey)
+    PROD->>K: send (KafkaExternalEventProducer)
+    PROD->>J: send (JMSMultiExternalEventProducer)
+    K-->>CONSUMER: deliver
+    POLL->>REPO: mark SENT, update sent_at
+```
+
+## Stage 1 — Business event raised
+
+`BusinessEventNotifierServiceImpl` (in `fineract-core/.../infrastructure/event/business/service/`) is the gateway. The relevant slice:
+
+```java
+@Override
+@Transactional(propagation = Propagation.SUPPORTS)
+public void notifyPostBusinessEvent(BusinessEvent<?> businessEvent) {
+    throwExceptionIfBulkEvent(businessEvent);
+    boolean isExternalEvent = !(businessEvent instanceof NoExternalEvent);
+    List<BusinessEventListener> businessEventListeners = findSuitableListeners(postListeners, businessEvent.getClass());
+    for (BusinessEventListener eventListener : businessEventListeners) {
+        eventListener.onBusinessEvent(businessEvent);
+    }
+    if (isExternalEvent && isExternalEventPostingEnabled()) {
+        if (externalBusinessEventConfigurationService.isExternalEventConfiguredForPosting(businessEvent)) {
+            if (isExternalEventRecordingEnabled()) {
+                recordedEvents.get().add(businessEvent);
+            } else {
+                if (transactionHelper.hasTransaction()) {
+                    storeTransactionalBusinessEvent(businessEvent);
+                } else {
+                    externalEventService.postEvent(businessEvent);
+                }
+            }
+        }
+    }
+}
+```
+
+Key invariants:
+
+1. **In-process listeners always run** (sync). They receive the event regardless of whether external publishing is on.
+2. External publishing is gated by **two** switches: the global `fineract.events.external.enabled` and the per-event flag in `external_event_configuration` (configurable via the [External event configuration API](/api/external-event-config)).
+3. Inside a JPA transaction the event is **queued** in a thread-local stack. It is flushed to `external_event` only when the transaction commits (via `TransactionExecutionListener` callbacks). Outside a transaction it's written immediately.
+
+`NoExternalEvent` marker types (e.g. internal-only `LoanBalanceChangedBusinessEvent`) skip the outbox and only fire in-process listeners.
+
+## Stage 2 — Transaction synchronization
+
+`BusinessEventNotifierServiceImpl` implements Spring's `TransactionExecutionListener`. When `TransactionExecution.afterCompletion` fires:
+
+- If commit: pop the stack, call `externalEventService.postEvent(...)` for every queued event.
+- If rollback: discard the stack — events never reach the outbox.
+
+This is the **transactional outbox** guarantee: an event reaches `external_event` if and only if the originating business write succeeded. There is no chance of publishing a "Loan disbursed" event when the row never made it to `m_loan_transaction`.
+
+## Stage 3 — Serialisation + outbox
+
+`ExternalEventService.postEvent(BusinessEvent<T> event)` (in `fineract-core/.../event/external/service/ExternalEventService.java`):
+
+```java
+public <T> void postEvent(BusinessEvent<T> event) {
+    if (event == null) throw new IllegalArgumentException("event cannot be null");
+    try {
+        entityManager.flush();
+        ExternalEvent externalEvent;
+        if (event instanceof BulkBusinessEvent) {
+            externalEvent = handleBulkBusinessEvent((BulkBusinessEvent) event);
+        } else {
+            externalEvent = handleRegularBusinessEvent(event);
+        }
+        repository.save(externalEvent);
+        log.debug("Saved message with idempotency key: [{}] of type [{}] and category [{}]", externalEvent.getIdempotencyKey(),
+                externalEvent.getType(), externalEvent.getCategory());
+    } catch (IOException e) {
+        throw new RuntimeException("Error while serializing event " + event.getClass().getSimpleName(), e);
+    }
+}
+```
+
+Steps:
+
+1. **Pick a serialiser** — `BusinessEventSerializerFactory.create(event)` selects the right Avro generator for the event class. The Avro schemas live in `fineract-avro-schemas/`.
+2. **Run data enrichers** — `DataEnricherProcessor` adds tenant id, business date, AppUser, request id, etc. to the payload header.
+3. **Generate an idempotency key** — `ExternalEventIdempotencyKeyGenerator` produces a deterministic UUID from event type + entity id + transaction id so retries don't duplicate downstream.
+4. **Persist** to `external_event` (table created by changeset `0043_add_external_event_table.xml`).
+
+The row schema (simplified):
+
+| Column | Purpose |
+| --- | --- |
+| `id` | PK |
+| `type` | Event type (e.g. `LoanRepaymentBusinessEvent`) |
+| `category` | High-level group (`LOAN`, `SAVINGS`, `CLIENT`, ...) |
+| `aggregate_root_id` | The entity id the event is about (used as Kafka key for partition affinity) |
+| `data` | Avro-binary payload |
+| `idempotency_key` | UUIDv5 stable across retries |
+| `schema_name` / `schema_version` | Schema registry coordinates |
+| `created_at` | Set when the row is inserted |
+| `sent_at` | Set when the producer acks delivery |
+| `status` | `PENDING` / `SENT` / `FAILED` |
+
+## Stage 4 — The Send Asynchronous Events job
+
+`fineract-core/.../event/external/jobs/SendAsynchronousEventsConfig.java` registers the Spring Batch job that drains the outbox. The matching tasklet `SendAsynchronousEventsTasklet`:
+
+1. Reads up to `fineract.events.external.partition-size` (default 5000) PENDING rows.
+2. Groups them by `aggregate_root_id` so events about the same entity remain in order.
+3. Hands each partition to the configured `ExternalEventProducer.sendEvents(partitions)` bean.
+4. On success, marks rows `SENT` + sets `sent_at`.
+5. On error (e.g. `AcknowledgementTimeoutException`), leaves rows `PENDING` — the next run retries.
+
+The job is scheduled via the Quartz table `m_job` (`SEND_ASYNCHRONOUS_EVENTS_JOB`, added by changeset `0049_add_send_asynchronous_events_job.xml`).
+
+A second job — `Purge External Events` (`PurgeExternalEventsConfig`) — deletes `SENT` rows older than `c_configuration.purge-external-events-older-than-days`. It was added in changeset `0053_add_external_events_purge_job.xml`.
+
+## Stage 5 — Producers
+
+`ExternalEventProducer` is a strategy interface in `fineract-core`:
+
+```java
+public interface ExternalEventProducer {
+    void sendEvents(Map<Long, List<byte[]>> partitions) throws AcknowledgementTimeoutException;
+}
+```
+
+Three implementations ship in-box:
+
+### `NoopExternalEventProducer`
+
+`fineract-core/.../producer/NoopExternalEventProducer.java`. Active when `fineract.events.external.enabled=true` but no transport is enabled — the events still pile up in the outbox but are not pushed anywhere. Useful for staging environments.
+
+### `KafkaExternalEventProducer`
+
+`fineract-provider/.../producer/kafka/KafkaExternalEventProducer.java`:
+
+```java
+@Component
+@ConditionalOnProperty(value = "fineract.events.external.producer.kafka.enabled", havingValue = "true")
+public class KafkaExternalEventProducer implements ExternalEventProducer {
+
+    @Autowired private KafkaTemplate<Long, byte[]> externalEventsKafkaTemplate;
+    @Autowired private FineractProperties fineractProperties;
+
+    @Override
+    public void sendEvents(Map<Long, List<byte[]>> partitions) throws AcknowledgementTimeoutException {
+        FineractProperties.FineractExternalEventsProducerKafkaProperties kafkaProperties =
+            fineractProperties.getEvents().getExternal().getProducer().getKafka();
+        String topicName = kafkaProperties.getTopic().getName();
+        List<CompletableFuture<SendResult<Long, byte[]>>> sendResults = new ArrayList<>();
+        measure(() -> {
+            for (Map.Entry<Long, List<byte[]>> entry : partitions.entrySet()) {
+                for (byte[] message : entry.getValue()) {
+                    sendResults.add(externalEventsKafkaTemplate.send(topicName, entry.getKey(), message));
+                }
+            }
+            try {
+                CompletableFuture<Void> allOf = CompletableFuture.allOf(sendResults.toArray(new CompletableFuture[0]));
+                allOf.get(kafkaProperties.getTimeoutInSeconds(), TimeUnit.SECONDS);
+            } catch (Exception exception) {
+                throw new RuntimeException("Could not send the messages", exception);
+            }
+        }, /* metrics */ ...);
+    }
+}
+```
+
+The `aggregate_root_id` becomes the **Kafka message key**, which guarantees the broker keeps all events for the same loan/savings/client on the same partition — and therefore in order — when the consumer scales horizontally.
+
+### `JMSMultiExternalEventProducer`
+
+`fineract-provider/.../producer/jms/JMSMultiExternalEventProducer.java`. Sends each event to either a queue or a topic depending on which property is non-empty:
+
+- `fineract.events.external.producer.jms.event-queue-name`
+- `fineract.events.external.producer.jms.event-topic-name`
+
+When `async-send-enabled=true`, dispatches are pooled across `producer-count` connections and a `ThreadPoolTaskExecutor` sized by `thread-pool-task-executor-core-pool-size` / `max-pool-size`.
+
+## Stage 6 — Configuration matrix
+
+From `application.properties`:
+
+```properties
+fineract.events.external.enabled=${FINERACT_EXTERNAL_EVENTS_ENABLED:false}
+fineract.events.external.partition-size=${FINERACT_EXTERNAL_EVENTS_PARTITION_SIZE:5000}
+fineract.events.external.thread-pool-core-pool-size=${FINERACT_EVENT_TASK_EXECUTOR_CORE_POOL_SIZE:2}
+fineract.events.external.thread-pool-max-pool-size=${FINERACT_EVENT_TASK_EXECUTOR_MAX_POOL_SIZE:25}
+fineract.events.external.thread-pool-queue-capacity=${FINERACT_EVENT_TASK_EXECUTOR_QUEUE_CAPACITY:500}
+
+# JMS
+fineract.events.external.producer.jms.enabled=${FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_ENABLED:false}
+fineract.events.external.producer.jms.async-send-enabled=${FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_ASYNC_SEND_ENABLED:false}
+fineract.events.external.producer.jms.event-queue-name=${FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_QUEUE_NAME:}
+fineract.events.external.producer.jms.event-topic-name=${FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_TOPIC_NAME:}
+fineract.events.external.producer.jms.broker-url=${FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_URL:tcp://127.0.0.1:61616}
+fineract.events.external.producer.jms.broker-username=${FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_USERNAME:}
+fineract.events.external.producer.jms.broker-password=${FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_PASSWORD:}
+fineract.events.external.producer.jms.producer-count=${FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_PRODUCER_COUNT:1}
+fineract.events.external.producer.jms.thread-pool-task-executor-core-pool-size=${FINERACT_EVENT_TASK_EXECUTOR_CORE_POOL_SIZE:10}
+fineract.events.external.producer.jms.thread-pool-task-executor-max-pool-size=${FINERACT_EVENT_TASK_EXECUTOR_MAX_POOL_SIZE:100}
+
+# Kafka
+fineract.events.external.producer.kafka.enabled=${FINERACT_EXTERNAL_EVENTS_KAFKA_ENABLED:false}
+fineract.events.external.producer.kafka.timeout-in-seconds=${FINERACT_EXTERNAL_EVENTS_KAFKA_TIMEOUT_IN_SECONDS:10}
+fineract.events.external.producer.kafka.topic.auto-create=${FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_AUTO_CREATE:true}
+fineract.events.external.producer.kafka.topic.name=${FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_NAME:external-events}
+fineract.events.external.producer.kafka.topic.replicas=${FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_REPLICAS:1}
+fineract.events.external.producer.kafka.topic.partitions=${FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_PARTITIONS:10}
+fineract.events.external.producer.kafka.bootstrap-servers=${FINERACT_EXTERNAL_EVENTS_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+fineract.events.external.producer.kafka.producer.extra-properties=${FINERACT_EXTERNAL_EVENTS_KAFKA_PRODUCER_EXTRA_PROPERTIES:linger.ms=10|batch.size=16384}
+```
+
+The Kafka and JMS `extra-properties` use `|` and `=` as separators (configurable) — letting operators set `linger.ms`, `acks`, `ssl.truststore.location`, etc. without code changes.
+
+## Per-event configuration
+
+In addition to the global toggle, every event type has its own row in `external_event_configuration` (a table seeded by Liquibase). Operators flip individual events on/off via:
+
+```
+PUT /api/v1/externalevents/configuration
+{
+  "externalEventConfigurations": {
+    "LoanRepaymentBusinessEvent": true,
+    "LoanWriteOffBusinessEvent": false
+  }
+}
+```
+
+`ExternalBusinessEventConfigurationService.isExternalEventConfiguredForPosting(...)` is the runtime check; `BusinessEventNotifierServiceImpl` calls it before queueing. See [External event config API](/api/external-event-config).
+
+## Recording mode
+
+`BusinessEventNotifierServiceImpl` exposes a `eventRecordingEnabled` ThreadLocal. When set:
+
+- Events are diverted to `recordedEvents.get()` instead of `external_event`.
+- The list can be inspected by tests (or by batch APIs that want to inspect events without persisting).
+
+This is the same mechanism used by [batch API testing](/build/integration-tests).
+
+## Bulk events
+
+`BulkBusinessEvent` cannot be raised directly. Instead, several smaller events are coalesced by `ExternalEventService.handleBulkBusinessEvent(...)`:
+
+```java
+externalEvent = handleBulkBusinessEvent((BulkBusinessEvent) event);
+```
+
+Each item is serialised via `BulkMessageItemFactory.create(...)` and combined into a single Avro `BulkMessagePayloadV1` so consumers can replay a batch as one message. This is used by COB chunked operations where each chunk represents a single business action.
+
+## Producer extra properties
+
+Both Kafka and JMS producers accept arbitrary extra properties via:
+
+```properties
+fineract.events.external.producer.kafka.producer.extra-properties=linger.ms=10|batch.size=16384
+fineract.events.external.producer.kafka.producer.extra-properties-separator=|
+fineract.events.external.producer.kafka.producer.extra-properties-key-value-separator==
+fineract.events.external.producer.kafka.admin.extra-properties=...
+```
+
+The `KafkaProducerProperties` bean parses these into the actual `KafkaTemplate` config. The `admin.extra-properties` block tunes the auto-create call.
+
+## At-least-once + ordering guarantees
+
+- **At-least-once**: the row stays `PENDING` until the producer acks. If the producer crashes after sending but before the row is marked SENT, the next job run re-sends. The idempotency key lets consumers deduplicate.
+- **Per-aggregate ordering**: rows are dispatched ordered by `id` within each `aggregate_root_id`. Kafka preserves order per key on the receiving partition. JMS preserves order per producer connection.
+- **Eventual consistency**: there is no read-your-writes guarantee for downstream; rely on the consumer applying events in order keyed by `aggregate_root_id`.
+
+## Failure modes
+
+| Symptom | Cause | Mitigation |
+| --- | --- | --- |
+| `external_event` row count climbs | Producer disabled or broker unreachable | Check `enabled` flag, broker health, `sent_at`/`status` columns |
+| Duplicate downstream events | Consumer not deduplicating by `idempotency_key` | Use the column |
+| `AcknowledgementTimeoutException` | Broker too slow vs `timeout-in-seconds` | Raise timeout or scale producer pool |
+| Lost in-process listener side effects | Listener throws inside `notifyPostBusinessEvent` | Caught by the for-loop; check logs |
+| Event missing | Type disabled in `external_event_configuration` | PUT the API |
+
+## Related pages
+
+- [Events overview](/events/overview)
+- [Messaging & events](/core/messaging-and-events)
+- [External event config API](/api/external-event-config)
+- [Loan disbursal flow](/flows/loan-disbursal-flow) — emits `LoanDisbursalBusinessEvent`
+- [Loan repayment flow](/flows/loan-repayment-flow) — emits `LoanRepayment*BusinessEvent`
+- [Savings deposit flow](/flows/savings-deposit-flow) — emits `SavingsDepositBusinessEvent`
+- [Jobs & scheduler](/infrastructure/jobs-and-scheduler)
+- [Application properties](/config/application-properties) — full Kafka/JMS matrix

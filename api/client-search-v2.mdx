@@ -1,0 +1,141 @@
+---
+title: "Client Search v2 API"
+sidebarTitle: "Client Search v2"
+description: "ClientSearchV2ApiResource — paged text search over clients (display name, account number, external id, mobile) at /v2/clients/search."
+---
+
+`ClientSearchV2ApiResource` (`fineract-provider/.../portfolio/client/api/v2/search/ClientSearchV2ApiResource.java`) is the **v2 successor** to the client portion of `/v1/search`. It is a single POST endpoint that takes a `PagedRequest<ClientTextSearch>` (text + sorts + page/size) and returns a Spring-Data `Page<ClientSearchData>`.
+
+```java
+@Path("/v2/clients")
+@Component
+@Tag(name = "ClientSearchV2")
+@RequiredArgsConstructor
+public class ClientSearchV2ApiResource implements ClientSearchV2Api {
+
+    private final ClientSearchV2ApiDelegate delegate;
+
+    @Override
+    @POST
+    @Path("search")
+    @Consumes({ MediaType.APPLICATION_JSON })
+    @Produces({ MediaType.APPLICATION_JSON })
+    @Operation(summary = "Search Clients by text", operationId = "searchClientsByText")
+    public Page<ClientSearchData> searchByText(@Parameter PagedRequest<ClientTextSearch> request) {
+        return delegate.searchByText(request);
+    }
+}
+```
+
+Why v2:
+
+- **Pagination + sorting** baked into the request, not bolted on with `offset`/`limit` query params.
+- Response is the standard Spring-Data `Page<T>` envelope (`content`, `totalElements`, `totalPages`, `pageable`, …) — consistent with other v2 endpoints.
+- Returns a richer `ClientSearchData` record per hit (`accountNumber`, `externalId`, `status`, `activationDate`, `createdDate`) instead of the generic `SearchData` used by `/v1/search`.
+
+```mermaid
+flowchart LR
+    UI -->|POST /v2/clients/search| API
+    API --> Del[ClientSearchV2ApiDelegate]
+    Del --> SVC[ClientSearchService]
+    SVC --> DB[(m_client)]
+    DB --> SVC
+    SVC -->|Page<ClientSearchData>| Del --> API --> UI
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../client/api/v2/search/ClientSearchV2ApiResource.java` | JAX-RS resource at `/v2/clients/search`. |
+| `.../client/api/v2/search/ClientSearchV2Api.java` | OpenAPI interface. |
+| `.../client/api/v2/search/ClientSearchV2ApiDelegate.java` | Spring delegate. |
+| `.../client/service/search/domain/ClientTextSearch.java` | `{ text }`. |
+| `.../client/service/search/domain/ClientSearchData.java` | Hit record (id, displayName, externalId, accountNumber, officeId, officeName, mobileNo, status, activationDate, createdDate). |
+| `.../infrastructure/core/service/PagedRequest.java` | Generic page-and-sort request. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| `POST` | `/v2/clients/search` | `searchClientsByText` | `READ_CLIENT` (delegated through the read service). |
+
+## `POST /v2/clients/search`
+
+### Request body
+
+`PagedRequest<ClientTextSearch>`:
+
+```json
+{
+  "request": { "text": "Doe" },
+  "page": 0,
+  "size": 25,
+  "sorts": [
+    { "direction": "ASC",  "property": "displayName" },
+    { "direction": "DESC", "property": "createdDate" }
+  ]
+}
+```
+
+Notes:
+
+- `text` is matched against `display_name`, `account_no`, `external_id`, `mobile_no`. Substring match.
+- Defaults: `page=0`, `size=50`. Pagination is mandatory — there is no "fetch all".
+- `sorts[].property` is a JPA property name on `Client` (`displayName`, `accountNo`, `externalId`, `officeName`, `activationDate`, `createdDate`).
+
+### Response — Spring-Data `Page<ClientSearchData>`
+
+```json
+{
+  "content": [
+    {
+      "id": 42,
+      "displayName": "Jane Doe",
+      "externalId": "ext-42",
+      "accountNumber": "000000045",
+      "officeId": 1,
+      "officeName": "Head Office",
+      "mobileNo": "+1-555-0100",
+      "status": { "id": 300, "code": "clientStatusType.active", "value": "Active" },
+      "activationDate": "2024-01-15",
+      "createdDate": "2024-01-10T09:12:33.143Z"
+    }
+  ],
+  "pageable": {
+    "pageNumber": 0,
+    "pageSize": 25,
+    "sort":   { "sorted": true, "unsorted": false, "empty": false },
+    "offset": 0,
+    "paged":  true,
+    "unpaged": false
+  },
+  "totalElements": 1,
+  "totalPages":    1,
+  "last":   true,
+  "first":  true,
+  "size":   25,
+  "number": 0,
+  "sort":   { "sorted": true, "unsorted": false, "empty": false },
+  "numberOfElements": 1,
+  "empty": false
+}
+```
+
+### Office scoping
+
+The delegate enforces the **office hierarchy** of the authenticated user — branch staff see only their branch and below, head-office staff see everything.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.client.search.text.cannot.be.blank` | Empty `text`. |
+| 400 | `validation.msg.client.search.invalid.sort.property` | Unknown `sorts[].property`. |
+| 403 | `error.msg.no.permission` | Missing `READ_CLIENT`. |
+
+## See also
+
+- [Search API (v1)](/api/search) — older global search that also covers loans, savings, groups.
+- [Clients API](/api/clients) — fetch the full client by id once you have a hit.
+- [Portfolio → Search](/portfolio/search) for the long-form domain reference.

@@ -1,0 +1,173 @@
+---
+title: "Loan jobs & CoB business steps"
+description: "Spring Batch jobs in fineract-loan and the LoanCOBBusinessStep implementations that drive end-of-day processing."
+---
+
+The loan module ships two kinds of background work:
+
+1. **Spring Batch jobs** under `fineract-loan/.../portfolio/loanaccount/jobs/` — independent, schedulable
+   jobs that operate on the whole loan portfolio.
+2. **`LoanCOBBusinessStep` implementations** under `fineract-provider/.../cob/loan/` (and one in
+   `fineract-loan/.../cob/loan/`) — pluggable steps that run per loan inside the Close-of-Business
+   pipeline.
+
+## `LoanCOBBusinessStep` SPI
+
+```java
+package org.apache.fineract.cob.loan;
+
+import org.apache.fineract.cob.COBBusinessStep;
+import org.apache.fineract.portfolio.loanaccount.domain.Loan;
+
+public interface LoanCOBBusinessStep extends COBBusinessStep<Loan> {
+}
+```
+
+The base `COBBusinessStep<T>` interface gives every step the contract:
+
+```java
+T execute(T input);
+String getEnumStyledName();   // e.g. "UPDATE_LOAN_ARREARS_AGING"
+String getHumanReadableName();
+```
+
+Steps are auto-discovered Spring beans. The CoB job runs them in the order configured in the
+**business step config** table (see [CoB pipeline](/cob/loan-cob-pipeline)).
+
+## CoB business steps
+
+All implementations live in `fineract-provider/src/main/java/org/apache/fineract/cob/loan/` (except
+`LoanCOBBusinessStep` itself, which is in `fineract-loan`):
+
+| Class | Enum-styled name | What it does |
+| --- | --- | --- |
+| `AddPeriodicAccrualEntriesBusinessStep` | `PERIODIC_ACCRUAL_ENTRIES` | Posts `ACCRUAL` transactions for interest / fees up to business date. Wraps `LoanAccrualsProcessingService`. |
+| `AccrualActivityPostingBusinessStep` | `ACCRUAL_ACTIVITY_POSTING` | Posts `ACCRUAL_ACTIVITY` daily activity transactions when product enables accrual activity posting. |
+| `ApplyChargeToOverdueLoansBusinessStep` | `APPLY_CHARGE_TO_OVERDUE_LOANS` | Applies overdue-installment charges (`OVERDUE_INSTALLMENT`) to overdue installments based on the product's overdue charge configuration. Produces `LoanOverdueInstallmentCharge` rows. |
+| `BuyDownFeeAmortizationBusinessStep` | `BUY_DOWN_FEE_AMORTIZATION` | Amortizes buy-down fees → `BUY_DOWN_FEE_AMORTIZATION` transactions. |
+| `CapitalizedIncomeAmortizationBusinessStep` | `CAPITALIZED_INCOME_AMORTIZATION` | Amortizes capitalized income → `CAPITALIZED_INCOME_AMORTIZATION` transactions. |
+| `CheckDueInstallmentsBusinessStep` | `CHECK_DUE_INSTALLMENTS` | Emits `LoanRepaymentDueBusinessEvent` for installments due today. |
+| `CheckLoanRepaymentDueBusinessStep` | `CHECK_LOAN_REPAYMENT_DUE` | Uses `LoanProduct.dueDaysForRepaymentEvent` to fire `LoanRepaymentDueBusinessEvent` N days before the due date. |
+| `CheckLoanRepaymentOverdueBusinessStep` | `CHECK_LOAN_REPAYMENT_OVERDUE` | Uses `LoanProduct.overdueDaysForRepaymentEvent` to fire `LoanRepaymentOverdueBusinessEvent` N days after the due date. |
+| `LoanInterestRecalculationCOBBusinessStep` | `LOAN_INTEREST_RECALCULATION` | Re-runs interest recalculation. See [Interest recalculation](/loans/interest-recalculation). |
+| `SetLoanDelinquencyTagsBusinessStep` | `LOAN_DELINQUENCY_CLASSIFICATION` | Re-tags loans against the product's `DelinquencyBucket`. See [Delinquency](/loans/delinquency-and-arrears). |
+| `UpdateLoanArrearsAgingBusinessStep` | `UPDATE_LOAN_ARREARS_AGING` | Updates `m_loan_arrears_aging` per loan. |
+| `LoanAccountOwnerTransferBusinessStep` (in `fineract-investor`) | `EXTERNAL_ASSET_OWNER_TRANSFER` | Processes external-asset-owner transfers for the investor module. |
+
+### Item readers / writers / partitioner
+
+The pipeline itself is implemented with Spring Batch `ItemReader` / `ItemProcessor` / `ItemWriter`
+abstractions:
+
+| Class | Role |
+| --- | --- |
+| `LoanItemReader` / `AbstractLoanItemReader` | Reads non-closed loan ids from `RetrieveAllNonClosedIdServiceImpl`. |
+| `LoanItemProcessor` / `AbstractLoanItemProcessor` | Wraps the step-chain invocation per loan, with read-only access to the chain. |
+| `LoanItemWriter` / `AbstractLoanItemWriter` | Persists the mutated loan. |
+| `LoanCOBPartitioner` | Splits ids into worker partitions (parallel processing). |
+| `LoanCOBManagerConfiguration` / `LoanCOBWorkerConfiguration` | Manager / worker Spring Batch configuration. |
+| `LoanLockingConfiguration` / `LoanLockingServiceImpl` | Acquires per-loan locks before processing — prevents concurrent CoB & API mutation. |
+| `LoanAccountsStayedLockedBusinessEvent`, `StayedLockedLoansTasklet` | Reports loans still locked at the end of CoB (signals a stuck worker). |
+
+### Inline CoB
+
+When an API call references a loan whose `last_closed_business_date` lags the business date, an inline CoB
+catches it up before the API touches the loan:
+
+| Class | Role |
+| --- | --- |
+| `LoanInlineCOBConfig` / `WorkingCapitalLoanInlineCOBConfig` | Spring Batch wiring |
+| `InlineLoanCOBBuildExecutionContextTasklet` | Prepares the per-loan execution context |
+| `InlineCOBLoanItemReader` / `InlineCOBLoanItemProcessor` / `InlineCOBLoanItemWriter` | Reader / processor / writer specialised for inline CoB |
+| `WorkingCapitalInlineCOBLoanItemReader` | Working-capital flavour |
+| `ApplyLoanLockTasklet` | Locks the loan before the inline catch-up runs |
+| `RetrieveLoanIdConfiguration` / `ResolveLoanCOBCustomJobParametersTasklet` | Resolve which loan(s) to catch up |
+
+## Spring Batch jobs in `fineract-loan/.../jobs`
+
+These are stand-alone (non-CoB-chain) jobs scheduled by the platform scheduler.
+
+| Job package | Job name | Config | Tasklet | Purpose |
+| --- | --- | --- | --- | --- |
+| `addperiodicaccrualentries` | `ADD_PERIODIC_ACCRUAL_ENTRIES` | `AddPeriodicAccrualEntriesConfig` | `AddPeriodicAccrualEntriesTasklet` | Catch-up periodic-accrual job (wraps `LoanAccrualsProcessingService`). |
+| `setloandelinquencytags` | `LOAN_DELINQUENCY_CLASSIFICATION` | `SetLoanDelinquencyTagsConfig` | `SetLoanDelinquencyTagsTasklet` | Catch-up delinquency tagging. |
+| `updateloanarrearsageing` | `UPDATE_LOAN_ARREARS_AGEING` | `UpdateLoanArrearsAgeingConfig` | `UpdateLoanArrearsAgeingTasklet` + `LoanArrearsAgeingUpdateHandler` | Catch-up arrears ageing. |
+
+Each job is a single `Step` consisting of a `Tasklet`. The naming convention is shared with the CoB step:
+
+```java
+@Configuration
+@RequiredArgsConstructor
+public class AddPeriodicAccrualEntriesConfig {
+
+    private final JobRepository jobRepository;
+    private final PlatformTransactionManager transactionManager;
+    private final LoanAccrualsProcessingService loanAccrualsProcessingService;
+
+    @Bean
+    protected Step addPeriodicAccrualEntriesStep() {
+        return new StepBuilder(JobName.ADD_PERIODIC_ACCRUAL_ENTRIES.name(), jobRepository)
+                .tasklet(addPeriodicAccrualEntriesTasklet(), transactionManager).build();
+    }
+
+    @Bean
+    public Job addPeriodicAccrualEntriesJob() {
+        return new JobBuilder(JobName.ADD_PERIODIC_ACCRUAL_ENTRIES.name(), jobRepository)
+                .start(addPeriodicAccrualEntriesStep())
+                .incrementer(new RunIdIncrementer()).build();
+    }
+
+    @Bean
+    public AddPeriodicAccrualEntriesTasklet addPeriodicAccrualEntriesTasklet() {
+        return new AddPeriodicAccrualEntriesTasklet(loanAccrualsProcessingService);
+    }
+}
+```
+
+## Closing the loop — daily flow
+
+```mermaid
+flowchart LR
+    SCHED[Platform scheduler] --> COB[LoanCOBJob]
+    COB --> RD[LoanItemReader]
+    RD --> PROC[LoanItemProcessor]
+    PROC --> CHAIN{LoanCOBBusinessStep chain}
+    CHAIN --> APPLY_OVERDUE[ApplyChargeToOverdueLoansBusinessStep]
+    APPLY_OVERDUE --> ACCR[AddPeriodicAccrualEntriesBusinessStep]
+    ACCR --> ACCR_ACT[AccrualActivityPostingBusinessStep]
+    ACCR_ACT --> BUY[BuyDownFeeAmortizationBusinessStep]
+    BUY --> CAP[CapitalizedIncomeAmortizationBusinessStep]
+    CAP --> RECALC[LoanInterestRecalculationCOBBusinessStep]
+    RECALC --> AGE[UpdateLoanArrearsAgingBusinessStep]
+    AGE --> TAG[SetLoanDelinquencyTagsBusinessStep]
+    TAG --> DUE[CheckDueInstallmentsBusinessStep]
+    DUE --> DUE_EVT[CheckLoanRepaymentDueBusinessStep]
+    DUE_EVT --> OD_EVT[CheckLoanRepaymentOverdueBusinessStep]
+    CHAIN --> WR[LoanItemWriter]
+    WR -->|persist| DB[(m_loan)]
+```
+
+The exact ordering above is the conventional configuration — it is database-driven (`m_business_step`
+table) and can be reordered or trimmed without code changes. See [CoB
+pipeline](/cob/loan-cob-pipeline) for the full configuration model.
+
+## Catch-up jobs vs CoB
+
+| | CoB business step | Stand-alone batch job |
+| --- | --- | --- |
+| Trigger | Loan CoB chain | Platform scheduler (cron) |
+| Scope | Single loan at a time | Whole portfolio |
+| Locking | Per-loan via `LoanLockingService` | Whole-job lock |
+| Use case | Daily roll-forward | Catch-up after outage, ad-hoc reprocessing |
+
+Both share the same business-logic services (`LoanAccrualsProcessingService`,
+`LoanArrearsAgeingUpdateHandler`, `LoanAccountDomainService.setLoanDelinquencyTag(...)`) so the
+end-state is identical regardless of which path drove it.
+
+## Cross references
+
+- [CoB pipeline](/cob/loan-cob-pipeline) — orchestration, locking, error handling.
+- [Interest recalculation](/loans/interest-recalculation) — `LoanInterestRecalculationCOBBusinessStep`.
+- [Delinquency](/loans/delinquency-and-arrears) — `SetLoanDelinquencyTagsBusinessStep` & arrears ageing.
+- [Charges](/loans/charges-and-fees) — overdue installment charges produced here.
+- [Transactions & processors](/loans/transactions-and-processors) — accrual + amortization transaction types emitted.

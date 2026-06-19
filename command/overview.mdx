@@ -1,0 +1,273 @@
+---
+title: "Command Bus — Architecture Overview"
+sidebarTitle: "Overview"
+description: "How every state-changing API call in Fineract becomes a CommandWrapper, gets routed by entity+action to a typed handler, and may be persisted, audited, or shipped through async / disruptor pipelines."
+---
+
+Every non-read operation in Fineract — `POST /v1/clients`, `POST /v1/loans/{id}?command=approve`, even REST batch sub-requests and scheduled jobs — flows through one common pipeline: a **command bus**. Resource classes do not call domain services directly. They build a `CommandWrapper`, hand it to `PortfolioCommandSourceWritePlatformService`, and that service dispatches the wrapped JSON to the handler registered for the matching `(entity, action)` pair. Around that core, four pluggable backends — `fineract-command-jdbc`, `fineract-command-async`, `fineract-command-disruptor`, and `fineract-command-audit` — provide persistence, asynchrony, low-latency batching, and the audit/maker-checker trail.
+
+This page is the map. Each box on it has its own deep-dive page.
+
+## Why a command bus
+
+<CardGroup cols={2}>
+<Card title="One write path, one audit row" icon="route">
+Every write — REST, batch, COB — funnels through `SynchronousCommandProcessingService.executeCommand(...)`. That gives Fineract one place to enforce permissions, idempotency, retries, hook events, and the audit row in `m_portfolio_command_source`.
+</Card>
+<Card title="Maker-checker for free" icon="user-check">
+Because the wrapper + JSON payload are persisted *before* the handler runs, any permission can be flagged maker-checker. The same row that records “processed” yesterday is the row that sits in `AWAITING_APPROVAL` today.
+</Card>
+<Card title="Entity + action routing" icon="signs-post">
+Handlers register themselves with `@CommandType(entity = "LOAN", action = "DISBURSE")`. `CommandHandlerProvider` builds a `entity|action → bean name` map at boot. Adding a new operation is one annotation + one `NewCommandSourceHandler` implementation.
+</Card>
+<Card title="Swappable execution" icon="shuffle">
+The newer `fineract-command*` modules add `CommandDispatcher` abstractions: synchronous (default), `CompletableFuture`-based async, or LMAX Disruptor ring buffer. They share the same `CommandHandler` and `CommandHookManager` SPI.
+</Card>
+</CardGroup>
+
+## The two layers
+
+Fineract today has **two coexisting command stacks** that share the same vocabulary (entity, action, idempotency key, audit row):
+
+1. **Legacy / portfolio stack** — the one wired into the REST and batch APIs.
+   - Types: `CommandWrapper`, `CommandWrapperBuilder`, `JsonCommand`, `CommandSource`, `CommandProcessingResult`, `NewCommandSourceHandler`, `CommandHandlerProvider`, `PortfolioCommandSourceWritePlatformService`, `SynchronousCommandProcessingService`, `CommandSourceService`.
+   - Packages: `org.apache.fineract.commands.*` in `fineract-core` and `fineract-provider`.
+   - Storage: JPA table `m_portfolio_command_source`.
+2. **New / pluggable stack** — the `fineract-command*` Gradle modules with `Command<T>`, `CommandHandler<REQ,RES>`, `CommandDispatcher`, `CommandHookManager`, `CommandStore`.
+   - Packages: `org.apache.fineract.command.core`, `org.apache.fineract.command.jdbc`, `.async`, `.disruptor`, `.audit`.
+   - Storage (when enabled): table `m_command` with JSON columns for request and response.
+   - Used today by tests and as the substrate for future migration; gated by `fineract.command.enabled` and per-backend flags.
+
+This page talks about both, side by side, because they coexist in source and in the docs navigation.
+
+## End-to-end picture (legacy stack)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant J as Jersey resource<br/>(e.g. LoansApiResource)
+    participant B as CommandWrapperBuilder
+    participant P as PortfolioCommandSource<br/>WritePlatformService
+    participant S as SynchronousCommand<br/>ProcessingService
+    participant CS as CommandSourceService<br/>(saves m_portfolio_command_source)
+    participant H as @CommandType handler<br/>(e.g. DisburseLoanCommandHandler)
+    participant D as Domain write service<br/>(LoanWritePlatformService)
+    participant DB as MySQL/PostgreSQL
+
+    C->>J: POST /v1/loans/123?command=disburse {json}
+    J->>B: new CommandWrapperBuilder().disburseLoan(123).withJson(body)
+    B-->>J: CommandWrapper(entity=LOAN, action=DISBURSE, json=...)
+    J->>P: logCommandSource(wrapper)
+    P->>P: authenticatedUser().validateHasPermissionTo("DISBURSE_LOAN")
+    P->>S: executeCommand(wrapper, JsonCommand, isApprovedByChecker)
+    S->>CS: saveInitial(wrapper, json, maker, idempotencyKey)
+    CS->>DB: INSERT m_portfolio_command_source (status=UNDER_PROCESSING)
+    S->>H: CommandHandlerProvider.getHandler("LOAN","DISBURSE").processCommand(cmd)
+    H->>D: writePlatformService.disburseLoan(...)
+    D-->>H: CommandProcessingResult
+    H-->>S: result
+    S->>CS: saveResult(result) → status=PROCESSED, result_status_code=200
+    CS->>DB: UPDATE m_portfolio_command_source
+    S-->>J: CommandProcessingResult
+    J-->>C: 200 OK { resourceId, changes, ... }
+```
+
+Five things happen on the round trip:
+
+1. **Wrapper construction** in the Jersey resource. `CommandWrapperBuilder` produces an immutable `CommandWrapper` carrying entity, action, ids, the raw JSON body, the request URL, and (optionally) an idempotency key.
+2. **Permission check** — `wrapper.getTaskPermissionName()` is `<ACTION>_<ENTITY>`, e.g. `DISBURSE_LOAN`. `PlatformSecurityContext.authenticatedUser(wrapper).validateHasPermissionTo(...)` enforces it.
+3. **Persistence + idempotency** — `CommandSourceService.saveInitial(...)` writes a `CommandSource` row with status `UNDER_PROCESSING` in `REQUIRES_NEW` / `REPEATABLE_READ`, *before* the handler runs.
+4. **Dispatch** — `CommandHandlerProvider.getHandler(entity, action)` returns the bean whose `@CommandType` matches; `processCommand(JsonCommand)` runs inside the request transaction.
+5. **Result write-back** — the `CommandProcessingResult` is serialized into the same `CommandSource` row (`result`, `result_status_code`, plus office/group/client/loan ids derived from the result). On error, the row is moved to status `ERROR` and the exception is rethrown to the API caller.
+
+If maker-checker is enabled for the permission, step 3 is the only thing that happens on the first call: status stays `AWAITING_APPROVAL` and the response is a `commandId` instead of the processed result. The checker later calls `MakercheckersApiResource.approveMakerCheckerEntry(auditId)` → `approveEntry(...)` → which rebuilds the wrapper from the persisted row and re-enters the same pipeline. See [Maker-checker](/command/maker-checker).
+
+## The new pluggable pipeline (`fineract-command*`)
+
+The new stack splits dispatch from handler lookup from hooks from storage. The substrate (`fineract-command`) defines six SPIs:
+
+| SPI | Role |
+| --- | --- |
+| `Command<T>` | Envelope: id, idempotency key, IP, timestamps, usernames, error, payload `T`. |
+| `CommandHandler<REQ,RES>` | Handles one payload type. Has `handle(...)` and a `fallback(...)` for Resilience4j retries. |
+| `CommandHandlerManager` | Picks the right handler for a `Command<REQ>`. Default impl: linear scan with `CommandHandler.matches()`. |
+| `CommandDispatcher` | Routes a `Command<REQ>` through hooks + handler. Returns `Supplier<RES>` (sync or async-backed). |
+| `CommandHookManager` | Runs ordered `CommandHookBefore`, `CommandHookAfter`, `CommandHookError` lists. |
+| `CommandStore` | Persistence façade: `store(command, response, state)`, plus lookup by id / idempotency key. |
+
+```mermaid
+flowchart LR
+    A[REST controller<br/>or batch job] -- "Command<REQ>" --> B[CommandDispatcher]
+    B -- before --> H1[CommandHookBefore]
+    B -- handle --> M[CommandHandlerManager]
+    M -- matches() --> C[CommandHandler<REQ,RES>]
+    C -- response --> H2[CommandHookAfter]
+    C -. on exception .-> H3[CommandHookError]
+    H1 -. servlet headers / timestamp / username .-> S[(CommandStore<br/>m_command table)]
+    H2 -. audit-post hook .-> S
+    H3 -. audit-error hook .-> S
+    B -- "Supplier<RES>" --> A
+```
+
+The default wiring (provided by `fineract-command`) is:
+
+- `DefaultCommandHandlerManager` — `List<CommandHandler>` scanned, first `matches()` wins.
+- `DefaultCommandHookManager` — three ordered lists (`@Order`) for before / after / error.
+- `SynchronousCommandDispatcher` — runs hooks → handler → hooks on the calling thread.
+- Built-in `CommandHookBefore` beans:
+  - `ServletHeadersCommandHook` (order 10) — pulls `IP` and idempotency key from the active HTTP request.
+  - `TimestampCommandHook` (order 11) — sets `createdAt` to `Instant.now()`.
+  - `UsernameCommandHook` (order 12) — copies the Spring Security principal name into `initiatedByUsername`.
+
+Each hook is gated by a `fineract.command.hooks.*` property in `CommandProperties.hooks`, so deployments can opt in/out.
+
+Choosing a different dispatcher is a matter of putting a different starter on the classpath and flipping a flag — see [Async execution](/command/async-execution) and [Disruptor pipeline](/command/disruptor-pipeline).
+
+## Backend matrix
+
+<Note>
+The classes in the `fineract-command-*` modules are wired by Spring Boot auto-configuration and are gated by `@ConditionalOnProperty`. All of them default to **disabled** so the existing JPA-based legacy stack keeps running unchanged.
+</Note>
+
+| Module | Property | What it provides | Default | Conditions |
+| --- | --- | --- | --- | --- |
+| `fineract-command` | `fineract.command.enabled` | Core SPI + sync dispatcher + servlet/timestamp/username hooks | `true` | Always provides defaults via `@ConditionalOnMissingBean`. |
+| `fineract-command-jdbc` | `fineract.command.jdbc.enabled` | `JdbcCommandStore` writing to `m_command`, file-backed dead-letter queue on retry failure | `false` | Activates Spring Data JDBC, `JsonNode` converters, Resilience4j retry `commandStore`. |
+| `fineract-command-async` | `fineract.command.async.enabled` | `AsyncCommandDispatcher` using `CompletableFuture.supplyAsync(...)` with a 3 s wait timeout | `false` | Replaces `SynchronousCommandDispatcher` via `@ConditionalOnMissingBean`. |
+| `fineract-command-disruptor` | `fineract.command.disruptor.enabled` | LMAX Disruptor ring buffer (default 1024 slots, `YieldingWaitStrategy`, single producer) | `false` | Same: replaces the sync dispatcher. |
+| `fineract-command-audit` | `fineract.command.audit.enabled` + `fineract.command.hooks.audit-pre/post/error` | Before/after/error hooks that write the command + response + state into `CommandStore`. | `false` | Pairs with one `CommandStore` implementation, normally JDBC. |
+
+### Behavioural diff at a glance
+
+<CardGroup cols={2}>
+<Card title="Synchronous (default)" icon="bolt">
+- Same thread as the REST request.
+- Hooks → handler → hooks all execute before the response is returned.
+- Exceptions propagate up to the Jersey exception mapper.
+- Used by the legacy `SynchronousCommandProcessingService` and by the new `SynchronousCommandDispatcher`.
+</Card>
+<Card title="Async (CompletableFuture)" icon="clock">
+- `supplyAsync` on the common ForkJoin pool.
+- Caller gets a `Supplier<RES>` that blocks on `future.get(3, SECONDS)` (hard-coded in current impl).
+- TODO in source: timeout is intended to become configurable via `AsyncCommandProperties.timeout` (currently `Duration.ofSeconds(3L)`).
+- Marked `// TODO: WIP - not ready yet for prime time` in `AsyncCommandDispatcher`.
+</Card>
+<Card title="Disruptor (ring buffer)" icon="circle-dot">
+- Single-writer LMAX Disruptor with daemon threads.
+- Producer publishes to ring slot; consumer (`CompleteableCommandEventHandler`) runs hooks + handler and completes a `CompletableFuture`.
+- Caller blocks on `future.join()`.
+- Ideal for high-volume single-tenant deployments; same TODO/WIP caveat.
+</Card>
+<Card title="Audit (hook layer)" icon="clipboard-list">
+- Three hooks (`AuditCommandHookBefore/After/Error`, all at order 20) that delegate to a `CommandStore`.
+- Records `UNDER_PROCESSING` before, `PROCESSED` after, or `ERROR` on failure — same vocabulary as `CommandState` enum.
+- Pluggable with `JdbcCommandStore` to persist into `m_command`.
+</Card>
+</CardGroup>
+
+## The legacy entity-action vocabulary
+
+`fineract-core` defines a vocabulary of canonical strings in `CommandWrapperConstants`. The entity-action pair becomes both the routing key (`@CommandType`) and the permission code (`<ACTION>_<ENTITY>`).
+
+```java title="fineract-core/.../commands/domain/CommandWrapperConstants.java (excerpt)"
+public static final String ACTION_CREATE = "CREATE";
+public static final String ACTION_UPDATE = "UPDATE";
+public static final String ACTION_DELETE = "DELETE";
+public static final String ACTION_APPROVE = "APPROVE";
+public static final String ACTION_REJECT = "REJECT";
+public static final String ACTION_DISBURSE = "DISBURSE";
+public static final String ACTION_REPAYMENT = "REPAYMENT";
+public static final String ACTION_WRITEOFF = "WRITEOFF";
+public static final String ACTION_CHARGEBACK = "CHARGEBACK";
+public static final String ACTION_FORECLOSURE = "FORECLOSURE";
+// ... ~140 actions total
+```
+
+Handlers tag themselves with the matching pair:
+
+```java title="fineract-loan/.../loanaccount/handler/DisburseLoanCommandHandler.java"
+@Service
+@CommandType(entity = "LOAN", action = "DISBURSE")
+public class DisburseLoanCommandHandler implements NewCommandSourceHandler {
+
+    private final LoanWritePlatformService writePlatformService;
+    private final DataIntegrityErrorHandler dataIntegrityErrorHandler;
+
+    @Transactional
+    @Override
+    public CommandProcessingResult processCommand(final JsonCommand command) {
+        try {
+            return this.writePlatformService.disburseLoan(command.entityId(), command, false);
+        } catch (JpaSystemException | DataIntegrityViolationException dve) {
+            dataIntegrityErrorHandler.handleDataIntegrityIssues(
+                command, dve.getMostSpecificCause(), dve, "loan.disbursement", "Disbursement");
+            return CommandProcessingResult.empty();
+        }
+    }
+}
+```
+
+See [Handlers and annotations](/command/handlers-and-annotations) for the full conventions and a tour of handlers across `client`, `loan`, and `savings`.
+
+## Idempotency, retry, and rollback
+
+Three orthogonal concerns get folded into the legacy pipeline:
+
+<Steps>
+<Step title="Idempotency key">
+`IdempotencyKeyResolver.resolve(wrapper)` picks (in order): the key already on the wrapper → an `IDEMPOTENCY_KEY_ATTRIBUTE` request attribute → a fresh UUID from `IdempotencyKeyGenerator`. The HTTP header name is configurable via `CommandProperties.idemPotencyKeyHeaderName` (default `Idempotency-Key`).
+
+If a row with the same key is found in `UNDER_PROCESSING`, the caller gets an `IdempotentCommandProcessUnderProcessingException`. If it is `PROCESSED`, they get the cached response. If it is `ERROR`, they get an `IdempotentCommandProcessFailedException`.
+</Step>
+<Step title="Retry with Resilience4j">
+`SynchronousCommandProcessingService.retryWrapper(...)` wraps the unit of work in `retryConfigurationAssembler.getRetryConfigurationForExecuteCommand().executeSupplier(...)` whenever the call is not inside an enclosing batch transaction. A second `Retry` instance (`commandResultPersistence`) wraps the post-handler row update so a transient DB error does not lose the result.
+</Step>
+<Step title="Rollback">
+If the handler succeeds but the `CommandProcessingResult.rollbackTransaction` flag is true (e.g. maker-checker enabled mid-flow), the service rolls back the user transaction and throws `RollbackTransactionNotApprovedException`. The audit row is preserved because the initial save was in a `REQUIRES_NEW` transaction.
+</Step>
+</Steps>
+
+## Where the new and old stacks meet
+
+Today, both stacks share the same vocabulary but not the same code:
+
+- The Jersey resources, `CommandWrapperBuilder`, and `m_portfolio_command_source` belong to the legacy stack.
+- The `Command<T>`, `CommandHandler<REQ,RES>`, and `CommandStore` SPIs belong to the new stack and live in `fineract-command*`.
+- The legacy stack stores a `CommandSource` row plus serialised JSON; the new stack stores a `CommandEntity` row plus `JsonNode` request/response columns.
+- The legacy stack’s "audit" lives in the same row as the command. The new stack splits that into a dedicated `m_command` table populated through hook beans (`AuditCommandHookBefore/After/Error`).
+
+Practically, when you build a new internal service today you still ride the legacy stack — that is what every REST resource and every domain `*WritePlatformService` plugs into. The pluggable stack is the migration target; see the per-backend pages below.
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="Command core" href="/command/command-core" icon="cube">
+Every public type in `fineract-command/core/`: `Command`, `CommandHandler`, `CommandDispatcher`, `CommandHookManager`, `CommandStore`, `CommandState`, exceptions, properties.
+</Card>
+<Card title="JDBC backend" href="/command/jdbc-backend" icon="database">
+`m_command` table, MapStruct mappers, JsonNode converters, Resilience4j retry, and the file-backed dead-letter queue.
+</Card>
+<Card title="Async execution" href="/command/async-execution" icon="hourglass-half">
+`AsyncCommandDispatcher`, `CompletableFuture` semantics, timeout configuration, current WIP state.
+</Card>
+<Card title="Disruptor pipeline" href="/command/disruptor-pipeline" icon="circle-dot">
+`Disruptor<CommandEvent>` setup, `YieldingWaitStrategy`, `IgnoreExceptionHandler`, producer/consumer wiring.
+</Card>
+<Card title="Audit trail" href="/command/audit-trail" icon="clipboard-list">
+`AuditsApiResource` endpoints, the SQL DSL behind audit search, audit-pre/post/error hooks.
+</Card>
+<Card title="Maker-checker" href="/command/maker-checker" icon="user-check">
+`MakercheckersApiResource`, `AWAITING_APPROVAL` queue, approval/rejection flow, same-user prevention.
+</Card>
+<Card title="Handlers and annotations" href="/command/handlers-and-annotations" icon="tag">
+`@CommandType` conventions, `CommandHandlerProvider` registration, sample handlers from client / loan / savings.
+</Card>
+<Card title="Flows: command execution" href="/flows/command-execution" icon="route">
+End-to-end sequence of an inbound API call from Jersey to handler with retries and idempotency.
+</Card>
+</CardGroup>
+
+<Note>
+Related reading: [`fineract-core` overview](/core/overview) for `JsonCommand` and `AbstractPersistableCustom`; [Users, roles, permissions](/security/users-roles-permissions) for how `<ACTION>_<ENTITY>` task permissions are checked; [Loans overview](/loans/overview) and [Savings overview](/savings/overview) for the domain services handlers delegate to; [Audits API](/api/audits) and [Maker-checkers API](/api/makercheckers) for the REST surface.
+</Note>

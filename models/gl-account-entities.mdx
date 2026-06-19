@@ -1,0 +1,233 @@
+---
+title: "GLAccount, GLAccountType & GLAccountUsage"
+sidebarTitle: "GL Accounts"
+description: "Persistent model for the General Ledger chart of accounts — hierarchical GL accounts plus the type/usage enums that classify them."
+---
+
+The General Ledger (GL) chart of accounts is the spine of Fineract's accounting subsystem. Every
+journal entry, every product-to-account mapping, every closure window and every provisioning rule
+ultimately points at a `GLAccount`. There is exactly one `@Entity` in the cluster — `GLAccount`
+itself — paired with two `Integer`-backed enums (`GLAccountType`, `GLAccountUsage`) that classify
+each account, and a lightweight tag (`CodeValue`) used for reporting.
+
+This page documents the column layout of `acc_gl_account`, the parent/child hierarchy mechanism
+(materialised path in the `hierarchy` column) and the enum values you will see persisted in
+`classification_enum` and `account_usage`.
+
+<Info>
+For the REST surface that creates, updates and queries these rows see the
+[GL Accounts API](/api/gl-accounts) page. For an end-user walkthrough of the chart of accounts
+concept see [Accounting › GL Accounts](/accounting/gl-accounts).
+</Info>
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    acc_gl_account ||--o{ acc_gl_account : "parent_id (self-ref)"
+    m_code_value ||--o{ acc_gl_account : "tag_id"
+    acc_gl_account ||--o{ acc_gl_journal_entry : "account_id"
+    acc_gl_account ||--o{ acc_product_mapping : "gl_account_id"
+    acc_gl_account ||--o{ acc_gl_financial_activity_account : "gl_account_id"
+    acc_gl_account ||--o{ m_provisioning_criteria_definition : "liability_account / expense_account"
+```
+
+## `GLAccount` — `acc_gl_account`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/accounting/glaccount/domain/GLAccount.java`
+- Extends `AbstractPersistableCustom<Long>` (auto-generated `id` PK, no auditing columns)
+- Unique constraint: `gl_code` (`acc_gl_code`)
+
+### Identity & hierarchy
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | NO | PK from `AbstractPersistableCustom` |
+| `parent_id` | `parent` → `GLAccount` | `BIGINT` | YES | Self-referencing FK; `null` for top-level accounts |
+| `hierarchy` | `hierarchy` | `VARCHAR(50)` | YES | Materialised path — `.` for roots, `.<rootId>.<childId>.` for descendants. Regenerated via `generateHierarchy()` when the parent changes. |
+| `name` | `name` | `VARCHAR(45)` | NO | Display name |
+| `gl_code` | `glCode` | `VARCHAR(100)` | NO | **Unique** business code (e.g. `1101`, `LIAB-DEP`) |
+| `description` | `description` | `VARCHAR(500)` | YES | Free text |
+
+The `@OneToMany` collection `children` is mapped read-only via `@JoinColumn(name = "parent_id")` and
+is populated lazily — Fineract typically traverses the hierarchy by querying `hierarchy LIKE ?`
+instead of walking the in-memory graph.
+
+### Classification
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `classification_enum` | `type` | `INT` | `GLAccountType.value` — Asset / Liability / Equity / Income / Expense |
+| `account_usage` | `usage` | `INT` | `GLAccountUsage.value` — Header (`2`) or Detail (`1`) |
+| `tag_id` | `tagId` → `CodeValue` | `BIGINT` | Optional reporting tag drawn from one of the `*AccountTags` code lists |
+
+The tag is sourced from a `CodeValue` belonging to one of the five tag code names defined in
+`AccountingConstants`:
+
+- `AssetAccountTags`
+- `LiabilityAccountTags`
+- `EquityAccountTags`
+- `IncomeAccountTags`
+- `ExpenseAccountTags`
+
+The chosen code list must match `type` — the create handler validates this. Tags surface on the
+chart-of-accounts trial-balance and on financial-activity reports.
+
+### Flags
+
+| Column | Field | Default | Notes |
+| --- | --- | --- | --- |
+| `disabled` | `disabled` | `false` | Soft-disable: the account is hidden from new mappings but historical journals still resolve |
+| `manual_journal_entries_allowed` | `manualEntriesAllowed` | `true` | If `false`, only system-generated journals (from loan/savings posting) may target this account |
+
+`isHeaderAccount()` and `isDetailAccount()` are convenience helpers backed by the
+`account_usage` enum value. Only **detail** accounts may receive journal postings; header accounts
+exist purely for organising the tree and reporting roll-ups.
+
+### Hierarchy generation
+
+```java
+public void generateHierarchy() {
+    if (this.parent != null) {
+        this.hierarchy = this.parent.hierarchyOf(getId());
+    } else {
+        this.hierarchy = ".";
+    }
+}
+
+private String hierarchyOf(final Long id) {
+    return this.hierarchy + id.toString() + ".";
+}
+```
+
+Hierarchy is recomputed whenever a new account is created with a `parentId` or when an existing
+account's parent is changed. The leading and trailing `.` make `LIKE '.123.%'` queries cheap and
+unambiguous.
+
+## `GLAccountType`
+
+Source: `fineract-core/src/main/java/org/apache/fineract/accounting/glaccount/domain/GLAccountType.java`
+
+| Value | Name | Code | Normal balance |
+| --- | --- | --- | --- |
+| `1` | `ASSET` | `accountType.asset` | Debit |
+| `2` | `LIABILITY` | `accountType.liability` | Credit |
+| `3` | `EQUITY` | `accountType.equity` | Credit |
+| `4` | `INCOME` | `accountType.income` | Credit |
+| `5` | `EXPENSE` | `accountType.expense` | Debit |
+
+The enum exposes helpers — `isAssetType()`, `isLiabilityType()`, etc. — plus `fromInt(Integer)` and
+`fromString(String)` for converting external input. `toEnumOptionData()` is what the REST template
+endpoint returns.
+
+<Tip>
+The five-way split drives [Financial Activity](#financial-activity-mappings) validation: a financial
+activity such as `ASSET_TRANSFER` (`100`) may only be mapped to a GL account whose `type` is
+`ASSET`. The expected `GLAccountType` is encoded on every `FinancialActivity` enum constant.
+</Tip>
+
+## `GLAccountUsage`
+
+Source: `fineract-core/src/main/java/org/apache/fineract/accounting/glaccount/domain/GLAccountUsage.java`
+
+| Value | Name | Code | Meaning |
+| --- | --- | --- | --- |
+| `1` | `DETAIL` | `accountUsage.detail` | Leaf account — receives journal postings |
+| `2` | `HEADER` | `accountUsage.header` | Folder — groups detail accounts for reporting |
+
+A header account cannot be the target of a `JournalEntry` and cannot be referenced from a
+`ProductToGLAccountMapping`. The create/update handlers enforce this — switching usage from detail
+to header is rejected if posted journals already exist.
+
+## Financial activity mappings
+
+`FinancialActivityAccount` (`acc_gl_financial_activity_account`) is a sibling cluster that pins one
+GL account per "financial activity" — i.e. system-wide accounts that do not belong to a specific
+product. They are the targets of inter-office transfers, vault movements and dividend payables.
+
+- Source: `fineract-accounting/src/main/java/org/apache/fineract/accounting/financialactivityaccount/domain/FinancialActivityAccount.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `gl_account_id` | `glAccount` → `GLAccount` | The target detail account |
+| `financial_activity_type` | `financialActivityType` | `AccountingConstants.FinancialActivity.value` |
+
+The supported activities (defined in `AccountingConstants.FinancialActivity`) are:
+
+| Value | Constant | Code | Expected `GLAccountType` |
+| --- | --- | --- | --- |
+| `100` | `ASSET_TRANSFER` | `assetTransfer` | `ASSET` |
+| `101` | `CASH_AT_MAINVAULT` | `cashAtMainVault` | `ASSET` |
+| `102` | `CASH_AT_TELLER` | `cashAtTeller` | `ASSET` |
+| `103` | `ASSET_FUND_SOURCE` | `fundSource` | `ASSET` |
+| `200` | `LIABILITY_TRANSFER` | `liabilityTransfer` | `LIABILITY` |
+| `201` | `PAYABLE_DIVIDENDS` | `payableDividends` | `LIABILITY` |
+| `300` | `OPENING_BALANCES_TRANSFER_CONTRA` | `openingBalancesTransferContra` | `EQUITY` |
+
+The constraint that the mapped account's `GLAccountType` matches the activity's
+`mappedGLAccountType` is enforced in the write platform service before the row is persisted.
+
+## Tag CodeValue lookup
+
+The `tag_id` FK points at `m_code_value`, filtered by one of the five tag codes listed under
+[Classification](#classification). The code/codevalue model itself is documented on the
+[Codes & CodeValues](/models/code-and-codevalue-entities) page; the only constraint specific to
+GL accounts is the type-match described above.
+
+## JSON input parameters
+
+`GLAccountJsonInputParams` (in `fineract-core`) lists the wire names accepted by the create /
+update endpoints — these become the column updates handled by `GLAccount.update(JsonCommand)`:
+
+| Wire name | Maps to |
+| --- | --- |
+| `name` | `name` |
+| `parentId` | `parent` |
+| `glCode` | `glCode` |
+| `disabled` | `disabled` |
+| `manualEntriesAllowed` | `manualEntriesAllowed` |
+| `type` | `type` (`GLAccountType.value`) |
+| `usage` | `usage` (`GLAccountUsage.value`) |
+| `description` | `description` |
+| `tagId` | `tagId` |
+
+The `update()` method returns a `Map<String, Object>` describing only the fields that actually
+changed — that map is what the audit / event subsystem records in the change log.
+
+## Lifecycle
+
+<Steps>
+<Step title="Create">
+  `POST /glaccounts` invokes `GLAccount.fromJson(...)` which builds an instance, resolves the
+  `parent` and `tagId` (`CodeValue`), then the platform service calls `generateHierarchy()` and
+  persists the row.
+</Step>
+<Step title="Update">
+  `PUT /glaccounts/{id}` calls `update(JsonCommand)` — only `type`, `usage`, `tagId`, `disabled`,
+  `manualEntriesAllowed`, `name`, `glCode`, `description`, `parentId` can change. Switching
+  `parentId` triggers a `generateHierarchy()` recompute on the account and all descendants.
+</Step>
+<Step title="Disable">
+  Setting `disabled = true` hides the account from new mappings; existing
+  `ProductToGLAccountMapping` rows and historical `JournalEntry` rows remain valid.
+</Step>
+<Step title="Delete">
+  `DELETE /glaccounts/{id}` is only allowed if no `JournalEntry`, `ProductToGLAccountMapping`,
+  `FinancialActivityAccount` or `ProvisioningCriteriaDefinition` references the account, and
+  it has no children.
+</Step>
+</Steps>
+
+## Cross-references
+
+- [Journal Entry entities](/models/journal-entry-entities) — every `acc_gl_journal_entry` row
+  carries a `gl_account_id` FK back into this table.
+- [Product mapping entities](/models/product-mapping-entities) — `acc_product_mapping` rows pin
+  one GL account per `(product, financialAccountType)` slot.
+- [Provisioning entities](/models/provisioning-entities) — provisioning criteria definitions
+  reference a liability and expense GL account per category.
+- [Closure entities](/models/closure-entities) — closure rows lock the period during which new
+  journals may not post.
+- [Accounting › GL Accounts](/accounting/gl-accounts) — concept guide.
+- [GL Accounts API](/api/gl-accounts) — REST reference.

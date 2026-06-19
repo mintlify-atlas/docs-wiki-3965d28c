@@ -1,0 +1,162 @@
+---
+title: "Note"
+description: "Polymorphic Note attached to clients, groups, loans, loan transactions, savings, savings transactions and share accounts. One table, six FK columns, the NotesApiResource polymorphic dispatcher and the three command handlers."
+---
+
+`Note` is a free-form free-text annotation that can be attached to almost any first-class
+portfolio entity. It is intentionally **polymorphic by FK** — one table with six nullable
+foreign-key columns and a `note_type_enum` discriminator — rather than a single `parent_id +
+parent_type` pair, which lets each FK be a real referential-integrity constraint to its parent
+table.
+
+## Entity
+
+```java
+// fineract-provider/.../portfolio/note/domain/Note.java
+@Entity
+@Table(name = "m_note")
+public class Note extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @ManyToOne @JoinColumn(name = "client_id")                       private Client client;
+    @ManyToOne @JoinColumn(name = "group_id")                        private Group  group;
+    @ManyToOne @JoinColumn(name = "loan_id")                         private Loan   loan;
+    @ManyToOne @JoinColumn(name = "loan_transaction_id")             private LoanTransaction loanTransaction;
+    @ManyToOne @JoinColumn(name = "savings_account_id")              private SavingsAccount savingsAccount;
+    @ManyToOne @JoinColumn(name = "savings_account_transaction_id")  private SavingsAccountTransaction savingsTransaction;
+    @ManyToOne @JoinColumn(name = "share_account_id")                private ShareAccount shareAccount;
+
+    @Column(name = "note", length = 1000) private String note;
+    @Column(name = "note_type_enum")       private Integer noteTypeId;
+}
+```
+
+Exactly one of the seven FK columns is populated on insert; the discriminator `note_type_enum`
+mirrors the populated FK for fast filtering without a multi-OR `WHERE`.
+
+## `NoteType` enum
+
+```java
+// fineract-core/.../portfolio/note/domain/NoteType.java
+public enum NoteType {
+    CLIENT             (100, "noteType.client",            "clients",            "Client note"),
+    LOAN               (200, "noteType.loan",              "loans",              "Loan note"),
+    LOAN_TRANSACTION   (300, "noteType.loan.transaction",  "loanTransactions",   "Loan transaction note"),
+    SAVING_ACCOUNT     (500, "noteType.saving",            "savings",            " account note"),
+    GROUP              (600, "noteType.group",             "groups",             "Group note"),
+    SHARE_ACCOUNT      (700, "noteType.shares",            "accounts/share",     "Share account note"),
+    SAVINGS_TRANSACTION(800, "noteType.savings.transaction","savingsTransactions","Savings transaction note");
+
+    public static NoteType fromApiUrl(final String url) { … }
+}
+```
+
+The third column is the **URL segment** the polymorphic REST resource matches on.
+
+## REST resource
+
+`NotesApiResource` uses a regex path so any resource URL with a `/notes` suffix lands here:
+
+```java
+@Path("/v1/{resourceType:.+}/{resourceId}/notes")
+@Produces({ MediaType.APPLICATION_JSON })
+@Component
+@Tag(name = "Notes")
+public class NotesApiResource {
+    private final NoteReadPlatformService readPlatformService;
+    private final CommandDispatcher dispatcher;
+    // …
+}
+```
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `` | List notes (descending `createdOn`) for `{resourceType}/{resourceId}` |
+| `GET`    | `/{noteId}` | Retrieve one |
+| `POST`   | `` | Create a note (body: `NoteCreateRequest`) |
+| `PUT`    | `/{noteId}` | Update (body: `NoteUpdateRequest`) |
+| `DELETE` | `/{noteId}` | Delete |
+
+The resource calls `NoteType.fromApiUrl(resourceType)` and throws `NoteResourceNotSupportedException`
+if the prefix isn't a known type — that's why `clients/2/notes` works but `documents/2/notes`
+returns a 404 with the resource-not-supported message.
+
+### Example URLs
+
+- `GET  /v1/clients/2/notes` — every note on client 2
+- `GET  /v1/clients/2/notes?fields=note,createdOn,createdByUsername` — projection
+- `GET  /v1/groups/2/notes/20` — a single note
+- `POST /v1/loans/41/notes` — attach a note to a loan
+- `POST /v1/loanTransactions/119/notes` — attach a note to a loan transaction
+- `POST /v1/savings/8/notes` — attach a note to a savings account
+- `POST /v1/savingsTransactions/77/notes` — attach a note to a savings transaction
+- `POST /v1/accounts/share/3/notes` — attach a note to a share account (uses the slash-form URL)
+
+## Aggregate map
+
+```mermaid
+graph TB
+    N[Note<br/>m_note]
+    N -.->|client_id| C[Client]
+    N -.->|group_id|  G[Group]
+    N -.->|loan_id|   L[Loan]
+    N -.->|loan_transaction_id| LT[LoanTransaction]
+    N -.->|savings_account_id| SA[SavingsAccount]
+    N -.->|savings_account_transaction_id| ST[SavingsAccountTransaction]
+    N -.->|share_account_id| SH[ShareAccount]
+```
+
+## Handlers and services
+
+| Component | Role |
+| --------- | ---- |
+| `NoteCreateCommandHandler` | `@CommandType(entity = "NOTE", action = "CREATE")` |
+| `NoteUpdateCommandHandler` | `@CommandType(entity = "NOTE", action = "UPDATE")` |
+| `NoteDeleteCommandHandler` | `@CommandType(entity = "NOTE", action = "DELETE")` |
+| `NoteReadPlatformService`  | Single + listing queries |
+| `NoteWritePlatformService` | The actual JPA operations |
+
+The `NotesApiResource` uses an internal `CommandDispatcher` helper that builds the right
+`CommandWrapper` based on the `noteType` (e.g. `createNoteForClient(clientId)` vs
+`createNoteForLoan(loanId)`).
+
+```mermaid
+sequenceDiagram
+    participant UI
+    participant API as NotesApiResource
+    participant D as CommandDispatcher
+    participant H as NoteCreateCommandHandler
+    participant W as NoteWritePlatformService
+
+    UI->>API: POST /v1/loans/41/notes {note:"client visited"}
+    API->>API: NoteType.fromApiUrl("loans") → LOAN
+    API->>D: dispatchCreate(LOAN, 41, body)
+    D->>H: processCommand(JsonCommand)
+    H->>W: createNote(JsonCommand)
+    W->>W: load Loan(41), instantiate Note(loan=...)
+    W-->>H: CommandProcessingResult(noteId)
+    H-->>API: NoteCreateResponse
+    API-->>UI: 200 {resourceId: noteId}
+```
+
+## Listener wiring
+
+`portfolio.note.listener.*` includes `BusinessEventNoteHelper` (registered via
+[business events](/core/messaging-and-events)) which auto-creates a note whenever certain loan
+lifecycle events fire (e.g. `LoanRejectBusinessEvent` → auto-note with the reject reason).
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Client" icon="user" href="/portfolio/client">
+    `client_id` FK target.
+  </Card>
+  <Card title="Loans" icon="hand-holding-dollar" href="/loans/overview">
+    `loan_id` and `loan_transaction_id` FK targets.
+  </Card>
+  <Card title="Savings" icon="piggy-bank" href="/savings/overview">
+    `savings_account_id` and `savings_account_transaction_id` FK targets.
+  </Card>
+  <Card title="Share accounts" icon="chart-pie" href="/portfolio/share-products-and-accounts">
+    `share_account_id` FK target.
+  </Card>
+</CardGroup>

@@ -1,0 +1,399 @@
+---
+title: "TaxComponent & TaxGroup reference"
+description: "The four tax entities — TaxComponent, TaxComponentHistory, TaxGroup, TaxGroupMappings — and the two API resources that maintain them."
+---
+
+This page is the entity- and endpoint-level reference for the four JPA entities in `fineract-tax/.../domain/`
+and the two `@Path` resources that maintain them. For the wider story of how tax slots into loans, savings
+and charges see [Tax overview](/tax/overview).
+
+## `TaxComponent` — the rate
+
+`fineract-tax/.../domain/TaxComponent.java`, mapped to `m_tax_component`.
+
+```java
+@Entity
+@Getter
+@Table(name = "m_tax_component")
+public class TaxComponent extends AbstractAuditableCustom {
+
+    @Column(name = "name", length = 100)
+    private String name;
+
+    @Column(name = "percentage", scale = 6, precision = 19, nullable = false)
+    private BigDecimal percentage;
+
+    @Column(name = "debit_account_type_enum")
+    private Integer debitAccountType;
+
+    @ManyToOne
+    @JoinColumn(name = "debit_account_id")
+    private GLAccount debitAccount;
+
+    @Column(name = "credit_account_type_enum")
+    private Integer creditAccountType;
+
+    @ManyToOne
+    @JoinColumn(name = "credit_account_id")
+    private GLAccount creditAccount;
+
+    @Column(name = "start_date", nullable = false)
+    private LocalDate startDate;
+
+    @OneToMany(cascade = CascadeType.ALL, orphanRemoval = true, fetch = FetchType.EAGER)
+    @JoinColumn(name = "tax_component_id", referencedColumnName = "id", nullable = false)
+    private Set<TaxComponentHistory> taxComponentHistories = new HashSet<>();
+
+    @OneToMany(cascade = CascadeType.DETACH, mappedBy = "taxComponent", orphanRemoval = false, fetch = FetchType.EAGER)
+    private Set<TaxGroupMappings> taxGroupMappings = new HashSet<>();
+```
+
+### Columns
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `name` | `name` | `String(100)` | Display name. Not required to be unique. |
+| `percentage` | `percentage` | `BigDecimal(19,6)` | The **current** rate (history rows hold older rates). |
+| `debit_account_type_enum` | `debitAccountType` | `Integer` | `GLAccountType` ordinal — only `ASSET` or `EXPENSE` make sense. |
+| `debit_account_id` | `debitAccount` | `@ManyToOne GLAccount` | Used when the tax is *paid out* (e.g. withholding deducted from interest credited). |
+| `credit_account_type_enum` | `creditAccountType` | `Integer` | Typically `LIABILITY`. |
+| `credit_account_id` | `creditAccount` | `@ManyToOne GLAccount` | Used when the tax is *collected* (e.g. VAT on a fee, posted to "Tax Payable"). |
+| `start_date` | `startDate` | `LocalDate` | Date the current `percentage` became effective. |
+| (children) | `taxComponentHistories` | `Set<TaxComponentHistory>` | Audit trail of past rates. Cascade ALL. |
+| (children) | `taxGroupMappings` | `Set<TaxGroupMappings>` | Inverse side; read-only here. |
+
+`TaxComponent` extends `AbstractAuditableCustom`, so it also gets `created_date`, `created_by`,
+`lastmodified_date`, `lastmodified_by`.
+
+### Factory and update
+
+```java
+public static TaxComponent createTaxComponent(final String name, final BigDecimal percentage,
+        final GLAccountType debitAccountType, final GLAccount debitAccount,
+        final GLAccountType creditAccountType, final GLAccount creditAccount, final LocalDate startDate) {
+    return new TaxComponent(name, percentage, debitAccountType, debitAccount,
+                            creditAccountType, creditAccount, startDate);
+}
+
+public Map<String, Object> update(final JsonCommand command) {
+    final Map<String, Object> changes = new HashMap<>();
+
+    if (command.isChangeInStringParameterNamed(nameParamName, this.name)) { ... }
+
+    if (command.isChangeInBigDecimalParameterNamed(percentageParamName, this.percentage)) {
+        final BigDecimal newValue = command.bigDecimalValueOfParameterNamed(percentageParamName);
+        changes.put(percentageParamName, newValue);
+
+        LocalDate oldStartDate = this.startDate;
+        updateStartDate(command, changes, true);
+        LocalDate newStartDate = this.startDate;
+
+        TaxComponentHistory history =
+            TaxComponentHistory.createTaxComponentHistory(this.percentage, oldStartDate, newStartDate);
+        this.taxComponentHistories.add(history);
+        this.percentage = newValue;
+    }
+
+    return changes;
+}
+```
+
+Editable fields are **only** `name`, `percentage` and `startDate`. The GL account columns and the
+`debit/credit_account_type_enum` columns are intentionally left out of `update()` — once you've posted a
+journal entry against a (component, account) pair, you can't safely change the account or you'd orphan that
+entry. The OpenAPI description on `PUT /v1/taxes/component/{id}` spells this out:
+
+> Updates Tax component. Debit and credit account details cannot be modified. All the future tax components
+> would be replaced with the new percentage.
+
+### Rate lookup
+
+```java
+public BigDecimal getApplicablePercentage(final LocalDate date) {
+    BigDecimal percentage = null;
+    if (occursOnDayFrom(date)) {
+        percentage = getPercentage();           // current rate
+    } else {
+        for (TaxComponentHistory componentHistory : taxComponentHistories) {
+            if (componentHistory.occursOnDayFromAndUpToAndIncluding(date)) {
+                percentage = componentHistory.getPercentage();
+                break;
+            }
+        }
+    }
+    return percentage;
+}
+
+private boolean occursOnDayFrom(final LocalDate target) {
+    return DateUtils.isAfter(target, startDate());
+}
+```
+
+`allStartDates()` returns every distinct effective-from date across current `startDate` + every history row
+— this is what the loan schedule pre-computation uses to identify periods where the tax rate changed
+mid-schedule.
+
+## `TaxComponentHistory` — past rates
+
+`m_tax_component_history`.
+
+```java
+@Entity
+@Table(name = "m_tax_component_history")
+public class TaxComponentHistory extends AbstractAuditableCustom {
+
+    @Column(name = "percentage", scale = 6, precision = 19, nullable = false)
+    private BigDecimal percentage;
+
+    @Column(name = "start_date", nullable = false)
+    private LocalDate startDate;
+
+    @Column(name = "end_date", nullable = false)
+    private LocalDate endDate;
+
+    public boolean occursOnDayFromAndUpToAndIncluding(final LocalDate target) {
+        return DateUtils.isAfter(target, startDate())
+            && (endDate == null || !DateUtils.isAfter(target, endDate()));
+    }
+}
+```
+
+History rows are **always created automatically** when a component's `percentage` is updated. They are never
+created or modified directly through the REST API — they are an opaque audit log.
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `percentage` | `percentage` | `BigDecimal(19,6)` | The previous rate. |
+| `start_date` | `startDate` | `LocalDate` | When that rate became effective (= old component start date). |
+| `end_date` | `endDate` | `LocalDate` | When it stopped being effective (= new component start date). |
+
+## `TaxGroup` — the bundle
+
+`m_tax_group`.
+
+```java
+@Entity
+@Table(name = "m_tax_group")
+public class TaxGroup extends AbstractAuditableCustom {
+
+    @Column(name = "name", length = 100)
+    private String name;
+
+    @OneToMany(cascade = CascadeType.ALL, orphanRemoval = true,
+               fetch = FetchType.EAGER, mappedBy = "taxGroup")
+    private Set<TaxGroupMappings> taxGroupMappings = new HashSet<>();
+```
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `name` | `name` | `String(100)` | Display name; not required to be unique. |
+| (children) | `taxGroupMappings` | `Set<TaxGroupMappings>` | Owning side. |
+
+### `update` semantics
+
+```java
+public Map<String, Object> update(final JsonCommand command, final Set<TaxGroupMappings> taxGroupMappings) {
+    ...
+    for (TaxGroupMappings groupMappings : taxGroupMappings) {
+        TaxGroupMappings mappings = findOneBy(groupMappings);
+        if (mappings == null) {
+            this.taxGroupMappings.add(groupMappings);              // new mapping row
+            taxComponentList.add(groupMappings.getTaxComponent().getId());
+        } else {
+            mappings.update(groupMappings.getEndDate(), modifications);  // tighten end date
+        }
+    }
+}
+```
+
+The `findOneBy(...)` lookup is by mapping id. Only two changes are allowed:
+
+1. **Add** a new `(group, component)` mapping — the new row's `startDate` is the JSON body's `startDate`.
+2. **Set** the `endDate` of an existing mapping. The mapping itself is never deleted; closing it via an end
+   date is the only way to retire a component from the group.
+
+If the client sends an id that doesn't exist on the group, `TaxMappingNotFoundException` is raised.
+
+## `TaxGroupMappings` — the bridge
+
+`m_tax_group_mappings`.
+
+```java
+@Entity
+@Getter
+@Table(name = "m_tax_group_mappings")
+public class TaxGroupMappings extends AbstractAuditableCustom {
+
+    @ManyToOne @JoinColumn(name = "tax_group_id", nullable = false)
+    private TaxGroup taxGroup;
+
+    @ManyToOne @JoinColumn(name = "tax_component_id", nullable = false)
+    private TaxComponent taxComponent;
+
+    @Column(name = "start_date", nullable = false)
+    private LocalDate startDate;
+
+    @Column(name = "end_date", nullable = true)
+    private LocalDate endDate;
+```
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `tax_group_id` | `taxGroup` | `@ManyToOne TaxGroup` | Owning group. |
+| `tax_component_id` | `taxComponent` | `@ManyToOne TaxComponent` | Linked component. |
+| `start_date` | `startDate` | `LocalDate` | When this component starts being part of the group. |
+| `end_date` | `endDate` | `LocalDate` | When it stops; nullable means "still in effect". |
+
+There are two factory methods:
+
+```java
+public static TaxGroupMappings createTaxGroupMappings(final TaxComponent taxComponent, final LocalDate startDate);
+public static TaxGroupMappings createTaxGroupMappings(final Long id, final TaxComponent taxComponent, final LocalDate endDate);
+```
+
+The first is for **new** mappings; the second is for **updates** that only carry an `endDate` (the id locates
+the existing row).
+
+## API contract
+
+```mermaid
+graph LR
+    A[POST /v1/taxes/component] -->|CommandWrapper.createTaxComponent| HC1[CreateTaxComponentCommandHandler]
+    A2[PUT /v1/taxes/component/&#123;id&#125;] -->|updateTaxComponent| HC2[UpdateTaxComponentCommandHandler]
+    B[POST /v1/taxes/group] -->|createTaxGroup| HG1[CreateTaxGroupCommandHandler]
+    B2[PUT /v1/taxes/group/&#123;id&#125;] -->|updateTaxGroup| HG2[UpdateTaxGroupCommandHandler]
+    HC1 --> WS[TaxWritePlatformServiceImpl]
+    HC2 --> WS
+    HG1 --> WS
+    HG2 --> WS
+    WS --> DB[(m_tax_component / m_tax_group / m_tax_group_mappings)]
+```
+
+### `TaxComponentApiResource` — `/v1/taxes/component`
+
+| Method | Path | Operation id |
+| --- | --- | --- |
+| `GET` | `/v1/taxes/component` | `retrieveAllTaxComponents` |
+| `GET` | `/v1/taxes/component/{taxComponentId}` | `retrieveOneTaxComponent` |
+| `GET` | `/v1/taxes/component/template` | `retrieveTemplateTaxComponent` |
+| `POST` | `/v1/taxes/component` | `createTaxComponent` |
+| `PUT` | `/v1/taxes/component/{taxComponentId}` | `updateTaxComponent` |
+
+The OpenAPI description on `POST` says:
+
+> Mandatory Fields: name, percentage
+> Optional Fields: debitAccountType, debitAccountId, creditAccountType, creditAccountId, startDate
+
+Example body:
+
+```json
+{
+  "name": "VAT",
+  "percentage": 18.0,
+  "creditAccountType": 2,
+  "creditAccountId": 410001,
+  "startDate": "01 January 2025",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+`creditAccountType = 2` is `GLAccountType.LIABILITY`. The `m_gl_account` row referenced by `creditAccountId`
+is the GL account credited when the tax is collected. See [Accounting → GL accounts](/accounting/gl-accounts).
+
+### `TaxGroupApiResource` — `/v1/taxes/group`
+
+| Method | Path | Operation id |
+| --- | --- | --- |
+| `GET` | `/v1/taxes/group` | `retrieveAllTaxGroups` |
+| `GET` | `/v1/taxes/group/{taxGroupId}` | `retrieveOneTaxGroup` (supports `?template=true`) |
+| `GET` | `/v1/taxes/group/template` | `retrieveTemplateTaxGroup` |
+| `POST` | `/v1/taxes/group` | `createTaxGroup` |
+| `PUT` | `/v1/taxes/group/{taxGroupId}` | `updateTaxGroup` |
+
+The OpenAPI description on `POST`:
+
+> Mandatory Fields: name and taxComponents
+> Mandatory Fields in taxComponents: taxComponentId
+> Optional Fields in taxComponents: id, startDate and endDate
+
+And on `PUT`:
+
+> Updates Tax Group. Only end date can be up-datable and can insert new tax components.
+
+Example body:
+
+```json
+{
+  "name": "Indian GST",
+  "taxComponents": [
+    { "taxComponentId": 1, "startDate": "01 January 2025" },
+    { "taxComponentId": 2, "startDate": "01 January 2025" }
+  ],
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+Update body that retires component 1 effective end-of-March:
+
+```json
+{
+  "taxComponents": [
+    { "id": 17, "endDate": "31 March 2025" },
+    { "taxComponentId": 3, "startDate": "01 April 2025" }
+  ],
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+Here `17` is the id of the existing mapping for component 1, and component 3 is a brand-new mapping starting
+on 1 April.
+
+## Read service projection
+
+`TaxReadPlatformServiceImpl` builds `TaxComponentData` and `TaxGroupData` from JDBC RowMappers in
+`fineract-tax/.../mapper/`. The list of methods used by the REST resources:
+
+| Method | Purpose |
+| --- | --- |
+| `retrieveAllTaxComponents()` | List for `GET /v1/taxes/component`. |
+| `retrieveTaxComponentData(Long id)` | Single component for `GET /v1/taxes/component/{id}`. |
+| `retrieveTaxComponentTemplate()` | Dropdowns for new-component screens. |
+| `retrieveAllTaxGroups()` | List for `GET /v1/taxes/group`. |
+| `retrieveTaxGroupData(Long id)` | Single group with its mappings. |
+| `retrieveTaxGroupWithTemplate(Long id)` | Group + dropdowns (`?template=true`). |
+| `retrieveTaxGroupTemplate()` | Dropdowns only. |
+
+## Exception summary
+
+| Exception | When |
+| --- | --- |
+| `TaxComponentNotFoundException` | `taxComponentId` resolves to nothing. |
+| `TaxGroupNotFoundException` | `taxGroupId` resolves to nothing. |
+| `TaxMappingNotFoundException` | An update body sent a mapping `id` that doesn't belong to the group. |
+
+## Permissions
+
+| Permission | Resource |
+| --- | --- |
+| `READ_TAXCOMPONENT` / `CREATE_TAXCOMPONENT` / `UPDATE_TAXCOMPONENT` (+ checkers) | `m_tax_component` |
+| `READ_TAXGROUP` / `CREATE_TAXGROUP` / `UPDATE_TAXGROUP` (+ checkers) | `m_tax_group` |
+
+## Related reading
+
+<CardGroup cols={2}>
+  <Card title="Tax overview" href="/tax/overview">
+    Where tax applies and how `TaxUtils.splitTax` is wired in.
+  </Card>
+  <Card title="Accounting overview" href="/accounting/overview">
+    The role of the debit / credit GL accounts on a component.
+  </Card>
+  <Card title="Charges overview" href="/charges/overview">
+    Setting `Charge.taxGroup` and the inclusive/exclusive semantics.
+  </Card>
+  <Card title="Savings overview" href="/savings/overview">
+    Withholding tax on interest credited.
+  </Card>
+</CardGroup>

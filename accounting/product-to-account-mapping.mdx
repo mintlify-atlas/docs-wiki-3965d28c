@@ -1,0 +1,399 @@
+---
+title: "Product → Account Mapping"
+description: "How loan, savings and share products bind their accounting placeholders to real `GLAccount` rows so the cash and accrual processors know where to post."
+---
+
+A `LoanProduct` or `SavingsProduct` says "when I disburse, debit the fund-source account and credit the loan-portfolio account" — but it does not name a *specific* GL account. The bridge is a set of `ProductToGLAccountMapping` rows: one per placeholder slot per product. Configuring a product's accounting therefore comes down to setting these mappings; the cash and accrual processors do the rest.
+
+## Entity
+
+```java
+// fineract-accounting/.../producttoaccountmapping/domain/ProductToGLAccountMapping.java
+@Entity
+@Table(name = "acc_product_mapping",
+       uniqueConstraints = { @UniqueConstraint(
+            columnNames = { "product_id", "product_type", "financial_account_type", "payment_type" },
+            name = "financial_action") })
+public class ProductToGLAccountMapping extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne(optional = true)
+    @JoinColumn(name = "gl_account_id")
+    private GLAccount glAccount;
+
+    @Column(name = "product_id", nullable = true)
+    private Long productId;
+
+    @ManyToOne
+    @JoinColumn(name = "payment_type", nullable = true)
+    private PaymentType paymentType;
+
+    @ManyToOne
+    @JoinColumn(name = "charge_id", nullable = true)
+    private Charge charge;
+
+    @Column(name = "product_type", nullable = true)
+    private int productType;
+
+    @Column(name = "financial_account_type", nullable = true)
+    private int financialAccountType;
+
+    @ManyToOne
+    @JoinColumn(name = "charge_off_reason_id", nullable = true)
+    private CodeValue chargeOffReason;
+
+    @ManyToOne
+    @JoinColumn(name = "write_off_reason_id", nullable = true)
+    private CodeValue writeOffReason;
+
+    @ManyToOne
+    @JoinColumn(name = "capitalized_income_classification_id", nullable = true)
+    private CodeValue capitalizedIncomeClassification;
+
+    @ManyToOne
+    @JoinColumn(name = "buydown_fee_classification_id", nullable = true)
+    private CodeValue buydownFeeClassification;
+}
+```
+
+### Field reference
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `gl_account_id` | `glAccount` | Target detail GL account. |
+| `product_id` | `productId` | The loan/savings/share product id. |
+| `product_type` | `productType` | `PortfolioProductType` value (1 LOAN, 2 SAVING, 3 PROVISIONING, 4 SHARES, 5 CLIENT, 6 WORKING_CAPITAL_LOAN). |
+| `financial_account_type` | `financialAccountType` | The placeholder enum value. The interpretation depends on `productType` — for `LOAN` it's `CashAccountsForLoan` / `AccrualAccountsForLoan`; for `SAVING` it's `CashAccountsForSavings` / `AccrualAccountsForSavings`; etc. |
+| `payment_type` | `paymentType` | Optional. When set, the mapping is conditional on a specific payment channel (cash, cheque, mobile money …). Used for the "payment channel to fund source" feature. |
+| `charge_id` | `charge` | Optional. When set, the mapping ties a *specific* charge or penalty to a *specific* income account ("fee to income" / "penalty to income"). |
+| `charge_off_reason_id` | `chargeOffReason` | Optional. Routes charge-off expense by reason code. |
+| `write_off_reason_id` | `writeOffReason` | Optional. Routes write-off expense by reason code. |
+| `capitalized_income_classification_id` | `capitalizedIncomeClassification` | Optional. Routes capitalized income to specific income accounts per classification. |
+| `buydown_fee_classification_id` | `buydownFeeClassification` | Optional. Routes buy-down fee amortisation by classification. |
+
+The uniqueness on `(product_id, product_type, financial_account_type, payment_type)` is what makes the helper's "merge" semantics safe: at most one row per slot, with `payment_type` participating in the key so per-channel overrides coexist with the base mapping.
+
+## `PortfolioProductType`
+
+```java
+// fineract-core/.../portfolio/PortfolioProductType.java
+public enum PortfolioProductType {
+    LOAN(1, "productType.loan"),
+    SAVING(2, "productType.saving"),
+    CLIENT(5, "productType.client"),
+    PROVISIONING(3, "productType.provisioning"),
+    SHARES(4, "productType.shares"),
+    WORKING_CAPITAL_LOAN(6, "productType.workingCapitalLoan");
+}
+```
+
+| Value | Constant | Mapping uses |
+| --- | --- | --- |
+| 1 | `LOAN` | `CashAccountsForLoan` / `AccrualAccountsForLoan` placeholders. |
+| 2 | `SAVING` | `CashAccountsForSavings` / `AccrualAccountsForSavings`. |
+| 3 | `PROVISIONING` | Provisioning category → expense + liability account (see [Provisioning](/accounting/provisioning)). |
+| 4 | `SHARES` | `CashAccountsForShares` placeholders. |
+| 5 | `CLIENT` | Client-level charges. |
+| 6 | `WORKING_CAPITAL_LOAN` | Specialised loan variant. |
+
+## Placeholder enums
+
+### Loan — cash
+
+```java
+public enum CashAccountsForLoan {
+    FUND_SOURCE(1), LOAN_PORTFOLIO(2), INTEREST_ON_LOANS(3),
+    INCOME_FROM_FEES(4), INCOME_FROM_PENALTIES(5), LOSSES_WRITTEN_OFF(6),
+    TRANSFERS_SUSPENSE(10), OVERPAYMENT(11), INCOME_FROM_RECOVERY(12),
+    GOODWILL_CREDIT(13),
+    INCOME_FROM_CHARGE_OFF_INTEREST(14), INCOME_FROM_CHARGE_OFF_FEES(15),
+    CHARGE_OFF_EXPENSE(16),  CHARGE_OFF_FRAUD_EXPENSE(17), INCOME_FROM_CHARGE_OFF_PENALTY(18),
+    INCOME_FROM_GOODWILL_CREDIT_INTEREST(19), INCOME_FROM_GOODWILL_CREDIT_FEES(20),
+    INCOME_FROM_GOODWILL_CREDIT_PENALTY(21),
+    CLASSIFICATION_INCOME(22), DEFERRED_INCOME_LIABILITY(23), INCOME_FROM_DISCOUNT_FEE(24);
+}
+```
+
+### Loan — accrual (superset)
+
+```java
+public enum AccrualAccountsForLoan {
+    FUND_SOURCE(1), LOAN_PORTFOLIO(2), INTEREST_ON_LOANS(3),
+    INCOME_FROM_FEES(4), INCOME_FROM_PENALTIES(5), LOSSES_WRITTEN_OFF(6),
+    INTEREST_RECEIVABLE(7),     // accrual-only
+    FEES_RECEIVABLE(8),         // accrual-only
+    PENALTIES_RECEIVABLE(9),    // accrual-only
+    TRANSFERS_SUSPENSE(10), OVERPAYMENT(11), INCOME_FROM_RECOVERY(12),
+    GOODWILL_CREDIT(13),
+    INCOME_FROM_CHARGE_OFF_INTEREST(14), INCOME_FROM_CHARGE_OFF_FEES(15),
+    CHARGE_OFF_EXPENSE(16), CHARGE_OFF_FRAUD_EXPENSE(17), INCOME_FROM_CHARGE_OFF_PENALTY(18),
+    INCOME_FROM_GOODWILL_CREDIT_INTEREST(19), INCOME_FROM_GOODWILL_CREDIT_FEES(20),
+    INCOME_FROM_GOODWILL_CREDIT_PENALTY(21),
+    INCOME_FROM_CAPITALIZATION(22),
+    DEFERRED_INCOME_LIABILITY(23),
+    BUY_DOWN_EXPENSE(24), INCOME_FROM_BUY_DOWN(25);
+}
+```
+
+The receivable placeholders (`INTEREST_RECEIVABLE`, `FEES_RECEIVABLE`, `PENALTIES_RECEIVABLE`) are required for accrual products and ignored on cash-based ones.
+
+### Savings — cash
+
+```java
+public enum CashAccountsForSavings {
+    SAVINGS_REFERENCE(1), SAVINGS_CONTROL(2), INTEREST_ON_SAVINGS(3),
+    INCOME_FROM_FEES(4), INCOME_FROM_PENALTIES(5),
+    TRANSFERS_SUSPENSE(10), OVERDRAFT_PORTFOLIO_CONTROL(11),
+    INCOME_FROM_INTEREST(12), LOSSES_WRITTEN_OFF(13), ESCHEAT_LIABILITY(14);
+}
+```
+
+### Savings — accrual
+
+```java
+public enum AccrualAccountsForSavings {
+    SAVINGS_REFERENCE(1), SAVINGS_CONTROL(2), INTEREST_ON_SAVINGS(3),
+    INCOME_FROM_FEES(4), INCOME_FROM_PENALTIES(5),
+    TRANSFERS_SUSPENSE(10), OVERDRAFT_PORTFOLIO_CONTROL(11),
+    INCOME_FROM_INTEREST(12), LOSSES_WRITTEN_OFF(13), ESCHEAT_LIABILITY(14),
+    FEES_RECEIVABLE(15), PENALTIES_RECEIVABLE(16),
+    INTEREST_PAYABLE(17), INTEREST_RECEIVABLE(18);
+}
+```
+
+### JSON parameter names — Loan
+
+`LoanProductAccountingParams` lists the JSON keys the loan-product API expects when configuring accounting:
+
+```java
+public enum LoanProductAccountingParams {
+    FUND_SOURCE                ("fundSourceAccountId"),
+    LOAN_PORTFOLIO             ("loanPortfolioAccountId"),
+    INTEREST_ON_LOANS          ("interestOnLoanAccountId"),
+    INCOME_FROM_FEES           ("incomeFromFeeAccountId"),
+    INCOME_FROM_PENALTIES      ("incomeFromPenaltyAccountId"),
+    LOSSES_WRITTEN_OFF         ("writeOffAccountId"),
+    GOODWILL_CREDIT            ("goodwillCreditAccountId"),
+    OVERPAYMENT                ("overpaymentLiabilityAccountId"),
+    INTEREST_RECEIVABLE        ("receivableInterestAccountId"),
+    FEES_RECEIVABLE            ("receivableFeeAccountId"),
+    PENALTIES_RECEIVABLE       ("receivablePenaltyAccountId"),
+    TRANSFERS_SUSPENSE         ("transfersInSuspenseAccountId"),
+    PAYMENT_CHANNEL_FUND_SOURCE_MAPPING ("paymentChannelToFundSourceMappings"),
+    PAYMENT_TYPE               ("paymentTypeId"),
+    FEE_INCOME_ACCOUNT_MAPPING ("feeToIncomeAccountMappings"),
+    PENALTY_INCOME_ACCOUNT_MAPPING ("penaltyToIncomeAccountMappings"),
+    CHARGE_ID                  ("chargeId"),
+    INCOME_ACCOUNT_ID          ("incomeAccountId"),
+    INCOME_FROM_RECOVERY       ("incomeFromRecoveryAccountId"),
+    INCOME_FROM_CHARGE_OFF_INTEREST ("incomeFromChargeOffInterestAccountId"),
+    INCOME_FROM_CHARGE_OFF_FEES     ("incomeFromChargeOffFeesAccountId"),
+    CHARGE_OFF_EXPENSE              ("chargeOffExpenseAccountId"),
+    CHARGE_OFF_FRAUD_EXPENSE        ("chargeOffFraudExpenseAccountId"),
+    INCOME_FROM_CHARGE_OFF_PENALTY  ("incomeFromChargeOffPenaltyAccountId"),
+    INCOME_FROM_GOODWILL_CREDIT_INTEREST ("incomeFromGoodwillCreditInterestAccountId"),
+    INCOME_FROM_GOODWILL_CREDIT_FEES     ("incomeFromGoodwillCreditFeesAccountId"),
+    INCOME_FROM_GOODWILL_CREDIT_PENALTY  ("incomeFromGoodwillCreditPenaltyAccountId"),
+    CHARGE_OFF_REASON_TO_EXPENSE_ACCOUNT_MAPPINGS ("chargeOffReasonToExpenseAccountMappings"),
+    WRITE_OFF_REASON_TO_EXPENSE_ACCOUNT_MAPPINGS  ("writeOffReasonsToExpenseMappings"),
+    EXPENSE_GL_ACCOUNT_ID                         ("expenseAccountId"),
+    CHARGE_OFF_REASON_CODE_VALUE_ID               ("chargeOffReasonCodeValueId"),
+    WRITE_OFF_REASON_CODE_VALUE_ID                ("writeOffReasonCodeValueId"),
+    DEFERRED_INCOME_LIABILITY                     ("deferredIncomeLiabilityAccountId"),
+    INCOME_FROM_CAPITALIZATION                    ("incomeFromCapitalizationAccountId"),
+    BUY_DOWN_EXPENSE                              ("buyDownExpenseAccountId"),
+    INCOME_FROM_BUY_DOWN                          ("incomeFromBuyDownAccountId"),
+    INCOME_FROM_DISCOUNT_FEE                      ("incomeFromDiscountFeeAccountId"),
+    CAPITALIZED_INCOME_CLASSIFICATION_TO_INCOME_ACCOUNT_MAPPINGS ("capitalizedIncomeClassificationToIncomeAccountMappings"),
+    BUYDOWN_FEE_CLASSIFICATION_TO_INCOME_ACCOUNT_MAPPINGS         ("buydownfeeClassificationToIncomeAccountMappings"),
+    CLASSIFICATION_CODE_VALUE_ID                                  ("classificationCodeValueId");
+}
+```
+
+The parallel enum for read-side DTO field names is `LoanProductAccountingDataParams` (`fundSourceAccount`, `loanPortfolioAccount`, …).
+
+## `ProductToGLAccountMappingHelper`
+
+The helper (in `fineract-accounting/.../producttoaccountmapping/service/`) is where every loan-product and savings-product create/update flow funnels through. The helper is package-shared with the write services in `fineract-provider`.
+
+### Save a single mapping
+
+```java
+public void saveProductToAccountMapping(final JsonElement element, final String paramName, final Long productId,
+        final int placeHolderTypeId, final GLAccountType expectedAccountType,
+        final PortfolioProductType portfolioProductType) {
+    final Long accountId = this.fromApiJsonHelper.extractLongNamed(paramName, element);
+    if (accountId != null) { // optional entries may be null
+        final GLAccount glAccount = getAccountByIdAndType(paramName, expectedAccountType, accountId);
+
+        final ProductToGLAccountMapping accountMapping = new ProductToGLAccountMapping()
+                .setGlAccount(glAccount)
+                .setProductId(productId)
+                .setProductType(portfolioProductType.getValue())
+                .setFinancialAccountType(placeHolderTypeId);
+        this.accountMappingRepository.saveAndFlush(accountMapping);
+    }
+}
+```
+
+`getAccountByIdAndType` enforces that the GL account exists and that its classification matches what the placeholder requires — e.g. `FUND_SOURCE` must be an `ASSET`, `OVERPAYMENT` must be a `LIABILITY`. Failures raise `ProductToGLAccountMappingInvalidException`.
+
+### Merge into existing mapping
+
+```java
+public void mergeProductToAccountMappingChanges(final JsonElement element, final String paramName, final Long productId,
+        final int accountTypeId, final String accountTypeName, final Map<String, Object> changes,
+        final GLAccountType expectedAccountType, final PortfolioProductType portfolioProductType) {
+    final Long accountId = this.fromApiJsonHelper.extractLongNamed(paramName, element);
+    if (accountId != null) {
+        final ProductToGLAccountMapping accountMapping = this.accountMappingRepository
+                .findCoreProductToFinAccountMapping(productId, portfolioProductType.getValue(), accountTypeId);
+        if (accountMapping == null) {
+            // certain optional slots are allowed to appear during update — create them lazily
+            ArrayList<String> optionalProductToGLAccountMappingEntries = new ArrayList<>();
+            optionalProductToGLAccountMappingEntries.add(LoanProductAccountingParams.GOODWILL_CREDIT.getValue());
+            optionalProductToGLAccountMappingEntries.add(LoanProductAccountingParams.INCOME_FROM_CHARGE_OFF_INTEREST.getValue());
+            /* … many more optional entries … */
+            optionalProductToGLAccountMappingEntries.add(LoanProductAccountingParams.DEFERRED_INCOME_LIABILITY.getValue());
+            optionalProductToGLAccountMappingEntries.add(LoanProductAccountingParams.INCOME_FROM_CAPITALIZATION.getValue());
+            optionalProductToGLAccountMappingEntries.add(LoanProductAccountingParams.BUY_DOWN_EXPENSE.getValue());
+            optionalProductToGLAccountMappingEntries.add(LoanProductAccountingParams.INCOME_FROM_BUY_DOWN.getValue());
+
+            if (optionalProductToGLAccountMappingEntries.contains(paramName)) {
+                saveProductToAccountMapping(element, paramName, productId, accountTypeId, expectedAccountType, portfolioProductType);
+            } else {
+                throw new ProductToGLAccountMappingNotFoundException(portfolioProductType, productId, accountTypeName);
+            }
+        } else {
+            if (accountMapping.getGlAccount() != null && !Objects.equals(accountMapping.getGlAccount().getId(), accountId)) {
+                final GLAccount glAccount = getAccountByIdAndType(paramName, expectedAccountType, accountId);
+                changes.put(paramName, accountId);
+                accountMapping.setGlAccount(glAccount);
+                this.accountMappingRepository.saveAndFlush(accountMapping);
+            }
+        }
+    }
+}
+```
+
+The merge is the standard "PUT applied to existing config" path: if a mapping exists it is updated only when the GL account actually changes; if it doesn't exist and the slot is in the optional list, it's created on the fly. Slots that the platform considers mandatory (`FUND_SOURCE`, `LOAN_PORTFOLIO`, …) raise `ProductToGLAccountMappingNotFoundException` when missing — preventing accidental holes.
+
+### `createOrmergeProductToAccountMappingChanges`
+
+A slightly relaxed variant that always upserts — used for entries that did not exist in older versions of the product config and may need to be created on first update (deferred income liability, buy-down accounts, etc.).
+
+## Special multi-row sections
+
+The helper also handles arrays of mappings:
+
+- **`paymentChannelToFundSourceMappings`** — array of `{paymentTypeId, fundSourceAccountId}`. The `payment_type` column on `acc_product_mapping` discriminates each row, so you can have one default `FUND_SOURCE` and per-channel overrides.
+- **`feeToIncomeAccountMappings` / `penaltyToIncomeAccountMappings`** — array of `{chargeId, incomeAccountId}`. Each row's `charge_id` pins a specific charge or penalty to an income account so the repayment processor can split fee income by charge.
+- **`chargeOffReasonToExpenseAccountMappings`** — array of `{chargeOffReasonCodeValueId, expenseAccountId}`. When a loan is charged off with a given reason, route the expense to a different GL.
+- **`writeOffReasonsToExpenseMappings`** — same idea for write-offs.
+- **`capitalizedIncomeClassificationToIncomeAccountMappings`** / **`buydownfeeClassificationToIncomeAccountMappings`** — by-classification routing for capitalized income and buy-down fees.
+
+Each of those arrays uses a code-value (`m_code_value`) as the discriminator and produces one mapping row per code value.
+
+## Read service
+
+`ProductToGLAccountMappingReadPlatformService` exposes:
+
+```java
+public interface ProductToGLAccountMappingReadPlatformService {
+    Map<String, Object> fetchAccountMappingDetailsForLoanProduct(Long loanProductId, Integer accountingType);
+    Map<String, Object> fetchAccountMappingDetailsForSavingsProduct(Long savingsProductId, Integer accountingType);
+    Map<String, Object> fetchAccountMappingDetailsForShareProduct(Long shareProductId, Integer accountingType);
+    List<PaymentTypeToGLAccountMapper>     fetchPaymentTypeToFundSourceMappingsForLoanProduct(Long loanProductId);
+    List<ChargeToGLAccountMapper>          fetchFeeToIncomeAccountMappingsForLoanProduct(Long loanProductId);
+    List<ChargeToGLAccountMapper>          fetchPenaltyToIncomeAccountMappingsForLoanProduct(Long loanProductId);
+    // … and parallel methods for savings/shares
+}
+```
+
+The implementation (`fineract-accounting/.../service/ProductToGLAccountMappingReadPlatformServiceImpl`) hits `acc_product_mapping` joined to `acc_gl_account` and assembles a populated map suitable for embedding into a product DTO.
+
+## How the cash and accrual processors use it
+
+When a loan transaction fires, the processor consults `ProductToGLAccountMappingRepository.findCoreProductToFinAccountMapping(productId, productType, placeholderValue)` to resolve each side of the posting:
+
+| Loan transaction | Debit slot | Credit slot |
+| --- | --- | --- |
+| Disbursal | `LOAN_PORTFOLIO` | `FUND_SOURCE` (or `paymentChannelToFundSourceMappings[paymentTypeId]`) |
+| Repayment (principal) | `FUND_SOURCE` | `LOAN_PORTFOLIO` |
+| Repayment (interest, cash product) | `FUND_SOURCE` | `INTEREST_ON_LOANS` |
+| Repayment (interest, accrual product) | `FUND_SOURCE` | `INTEREST_RECEIVABLE` (which was credited on accrual) |
+| Fee paid (cash) | `FUND_SOURCE` | `INCOME_FROM_FEES` *or* `feeToIncomeAccountMappings[chargeId]` |
+| Write-off | `LOSSES_WRITTEN_OFF` | `LOAN_PORTFOLIO` |
+| Charge-off | `CHARGE_OFF_EXPENSE` (by reason) | `LOAN_PORTFOLIO` |
+
+The cash-vs-accrual difference is purely a matter of which placeholder gets read on each side — the mapping rows look identical.
+
+## Worked example — configure a cash-based loan product
+
+```http
+PUT /v1/loanproducts/12
+Content-Type: application/json
+
+{
+  "accountingRule": 2,
+  "fundSourceAccountId": 11001,
+  "loanPortfolioAccountId": 12001,
+  "interestOnLoanAccountId": 41001,
+  "incomeFromFeeAccountId": 41002,
+  "incomeFromPenaltyAccountId": 41003,
+  "writeOffAccountId": 51001,
+  "overpaymentLiabilityAccountId": 21001,
+  "transfersInSuspenseAccountId": 12099,
+  "paymentChannelToFundSourceMappings": [
+    { "paymentTypeId": 1, "fundSourceAccountId": 11001 },
+    { "paymentTypeId": 4, "fundSourceAccountId": 11050 }
+  ],
+  "feeToIncomeAccountMappings": [
+    { "chargeId": 7, "incomeAccountId": 41010 }
+  ]
+}
+```
+
+After processing, `acc_product_mapping` for product 12 contains:
+
+| productType | financialAccountType | gl_account_id | payment_type | charge_id |
+| --- | --- | --- | --- | --- |
+| 1 (LOAN) | 1 (FUND_SOURCE) | 11001 | NULL | NULL |
+| 1 | 2 (LOAN_PORTFOLIO) | 12001 | NULL | NULL |
+| 1 | 3 (INTEREST_ON_LOANS) | 41001 | NULL | NULL |
+| 1 | 4 (INCOME_FROM_FEES) | 41002 | NULL | NULL |
+| 1 | 5 (INCOME_FROM_PENALTIES) | 41003 | NULL | NULL |
+| 1 | 6 (LOSSES_WRITTEN_OFF) | 51001 | NULL | NULL |
+| 1 | 11 (OVERPAYMENT) | 21001 | NULL | NULL |
+| 1 | 10 (TRANSFERS_SUSPENSE) | 12099 | NULL | NULL |
+| 1 | 1 (FUND_SOURCE) | 11001 | 1 | NULL |
+| 1 | 1 (FUND_SOURCE) | 11050 | 4 | NULL |
+| 1 | 4 (INCOME_FROM_FEES) | 41010 | NULL | 7 |
+
+## Exceptions
+
+| Exception | Cause |
+| --- | --- |
+| `ProductToGLAccountMappingInvalidException` | GL account's classification does not match the slot, or it is a header / disabled account. |
+| `ProductToGLAccountMappingNotFoundException` | An update references a mandatory slot that hasn't been initialised. |
+| `PlatformApiDataValidationException` | The JSON payload is missing a required key for the chosen `accountingRule`. |
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Overview" icon="circle-info" href="/accounting/overview">
+    Where mappings sit in the accounting story.
+  </Card>
+  <Card title="GL Accounts" icon="folder-tree" href="/accounting/gl-accounts">
+    The classification rules each mapping must satisfy.
+  </Card>
+  <Card title="Accrual Accounting" icon="calendar" href="/accounting/accrual-accounting">
+    The receivable slots and how they're posted/reversed.
+  </Card>
+  <Card title="Financial Activity Accounts" icon="building-columns" href="/accounting/financial-activity-accounts">
+    The org-wide counterpart of these product-scoped bindings.
+  </Card>
+</CardGroup>
+
+- REST reference: [Journal Entries API](/api/journal-entries), [GL Accounts API](/api/gl-accounts).
+- ER reference: [GL account entity model](/models/gl-account-entities) — see `acc_product_mapping`.
+- Source side: [Loans Overview](/loans/overview), [Savings Overview](/savings/overview).

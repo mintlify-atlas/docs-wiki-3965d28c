@@ -1,0 +1,138 @@
+---
+title: "Loans subsystem overview"
+description: "The fineract-loan core: aggregate, lifecycle, schedule, transactions, charges, collateral, and APIs."
+---
+
+The `fineract-loan` module is the heart of Apache Fineract's portfolio. It owns the `Loan` aggregate, the
+loan product configuration, the repayment schedule, all financial transactions on a loan, charges, collateral
+and guarantor wiring, the interest-recalculation engine, reschedule requests, and a fleet of Spring Batch jobs
+and Close-of-Business (CoB) business steps. The bulk of the entities, enums and the lifecycle state machine
+live in `fineract-loan`, while concrete write services (assemblers, JPA repository impls, accounting bridges)
+sit one layer up in `fineract-provider`.
+
+## Aggregate map
+
+```mermaid
+graph TD
+    LP[LoanProduct] -->|product_id| L[Loan]
+    L -->|repaymentScheduleInstallments| RSI[LoanRepaymentScheduleInstallment]
+    L -->|loanTransactions| LT[LoanTransaction]
+    L -->|charges| LC[LoanCharge]
+    L -->|disbursementDetails| LDD[LoanDisbursementDetails]
+    L -->|loanCollateralManagements| LCM[LoanCollateralManagement]
+    L -->|loanTermVariations| LTV[LoanTermVariations]
+    L -->|loanOfficerHistory| LOAH[LoanOfficerAssignmentHistory]
+    L -->|paymentAllocationRules| LPAR[LoanPaymentAllocationRule]
+    L -->|creditAllocationRules| LCAR[LoanCreditAllocationRule]
+    L -->|summary| LSUM[LoanSummary]
+    L -->|loanInterestRecalculationDetails| LIRD[LoanInterestRecalculationDetails]
+    L -->|loanTopupDetails| LTD[LoanTopupDetails]
+    L -.->|glim_id| GLIM[GroupLoanIndividualMonitoringAccount]
+    LC --> LIC[LoanInstallmentCharge]
+    LC --> LCPB[LoanChargePaidBy]
+    LT --> LTREL[LoanTransactionRelation]
+    LT --> LTRSM[LoanTransactionToRepaymentScheduleMapping]
+    RSI --> LIC
+```
+
+`Loan` is the aggregate root (`fineract-loan/.../portfolio/loanaccount/domain/Loan.java`). It eagerly
+references its product but lazily holds large child collections (installments, transactions, charges) that
+are accessed by the write/read services through `LoanRepositoryWrapper`.
+
+## Lifecycle summary
+
+A loan moves through a deterministic set of statuses driven by `DefaultLoanLifecycleStateMachine`. The states
+are defined in `org.apache.fineract.portfolio.loanaccount.domain.LoanStatus` (in `fineract-core`):
+
+<CardGroup cols={3}>
+  <Card title="Submitted">100 — `SUBMITTED_AND_PENDING_APPROVAL`</Card>
+  <Card title="Approved">200 — `APPROVED`</Card>
+  <Card title="Active">300 — `ACTIVE`</Card>
+  <Card title="Transfer in progress">303 — `TRANSFER_IN_PROGRESS`</Card>
+  <Card title="Transfer on hold">304 — `TRANSFER_ON_HOLD`</Card>
+  <Card title="Withdrawn">400 — `WITHDRAWN_BY_CLIENT`</Card>
+  <Card title="Rejected">500 — `REJECTED`</Card>
+  <Card title="Closed (obligations met)">600 — `CLOSED_OBLIGATIONS_MET`</Card>
+  <Card title="Closed (written off)">601 — `CLOSED_WRITTEN_OFF`</Card>
+  <Card title="Closed (rescheduled)">602 — `CLOSED_RESCHEDULE_OUTSTANDING_AMOUNT`</Card>
+  <Card title="Overpaid">700 — `OVERPAID`</Card>
+</CardGroup>
+
+Events that drive transitions live in `LoanEvent` and include `LOAN_CREATED`, `LOAN_APPROVED`,
+`LOAN_DISBURSED`, `LOAN_REPAYMENT_OR_WAIVER`, `REPAID_IN_FULL`, `WRITE_OFF_OUTSTANDING`, `LOAN_OVERPAYMENT`,
+`LOAN_ADJUST_TRANSACTION`, `LOAN_CHARGEBACK`, `LOAN_CONTRACT_TERMINATION`, etc. See
+[Loan lifecycle and state machine](/loans/loan-lifecycle-and-state-machine).
+
+## Major files and entry points
+
+| Area | Class | Module |
+| --- | --- | --- |
+| Aggregate root | `domain.Loan` | fineract-loan |
+| State machine | `domain.DefaultLoanLifecycleStateMachine` | fineract-loan |
+| State enum | `domain.LoanStatus` | fineract-core |
+| Event enum | `domain.LoanEvent` | fineract-loan |
+| Product | `loanproduct.domain.LoanProduct` | fineract-loan |
+| Product assembler | `service.LoanProductAssembler` | fineract-provider |
+| Loan assembler | `service.LoanAssemblerImpl` | fineract-provider |
+| Write service | `service.LoanWritePlatformServiceJpaRepositoryImpl` | fineract-provider |
+| Application write | `service.LoanApplicationWritePlatformServiceJpaRepositoryImpl` | fineract-provider |
+| Domain service | `service.LoanAccountDomainService` (`Jpa` impl) | fineract-provider |
+| Read service | `service.LoanReadPlatformServiceImpl` | fineract-provider |
+| Disbursement | `service.LoanDisbursementService`, `LoanDisbursementDetailsAssembler` | fineract-provider |
+| Schedule generators | `loanschedule.domain.*ScheduleGenerator` | fineract-loan |
+| Transaction processor SPI | `domain.transactionprocessor.LoanRepaymentScheduleTransactionProcessor` | fineract-loan |
+| Charges read/write | `service.LoanChargeReadPlatformServiceImpl`, `LoanChargeWritePlatformServiceImpl`, `LoanChargeAssembler` | fineract-provider |
+| Collateral | `domain.LoanCollateralManagement`, `LoanCollateralManagementRepository` | fineract-loan |
+| Guarantors | `guarantor.domain.Guarantor`, `GuarantorDomainServiceImpl` | fineract-provider |
+| Interest recalc | `domain.LoanInterestRecalculationDetails`, `cob.loan.LoanInterestRecalculationCOBBusinessStep` | fineract-loan / fineract-provider |
+| Delinquency | `delinquency.api.DelinquencyApiResource`, `cob.loan.SetLoanDelinquencyTagsBusinessStep` | fineract-loan / fineract-provider |
+| Reschedule | `rescheduleloan.api.RescheduleLoansApiResource`, `rescheduleloan.domain.LoanRescheduleRequest` | fineract-loan |
+| GLIM | `domain.GroupLoanIndividualMonitoringAccount`, `GLIMAccountInfoRepository` | fineract-loan |
+| CoB orchestrator | `cob.loan.LoanCOBBusinessStep` (SPI) | fineract-loan |
+| Jobs | `jobs.addperiodicaccrualentries.*`, `jobs.setloandelinquencytags.*`, `jobs.updateloanarrearsageing.*` | fineract-loan |
+
+### REST entry points
+
+| API | Class | Base path |
+| --- | --- | --- |
+| Loan accounts | `LoansApiResource` | `/v1/loans` |
+| Transactions | `LoanTransactionsApiResource` | `/v1/loans/{loanId}/transactions` |
+| Charges | `LoanChargesApiResource` | `/v1/loans/{loanId}/charges` |
+| Disbursements | `LoanDisbursementDetailApiResource` | `/v1/loans/{loanId}/disbursements` |
+| Schedule preview | `LoanScheduleApiResource` | `/v1/loans/{loanId}/schedule` |
+| Bulk reassignment | `BulkLoansApiResource` | `/v1/loans/loanreassignment` |
+| Internal point-in-time | `InternalLoanInformationApiResource` | `/v1/internal/loans` |
+| Loan products | `LoanProductsApiResource` | `/v1/loanproducts` |
+| Reschedule requests | `RescheduleLoansApiResource` | `/v1/rescheduleloans` |
+| Guarantors | `GuarantorsApiResource` | `/v1/loans/{loanId}/guarantors` |
+| Delinquency setup | `DelinquencyApiResource` | `/v1/delinquency` |
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Domain model" href="/loans/loan-domain-model">Fields, statuses, child collections on the `Loan` aggregate.</Card>
+  <Card title="Lifecycle" href="/loans/loan-lifecycle-and-state-machine">Events, transitions and `LoanStatus` semantics.</Card>
+  <Card title="Products" href="/loans/loan-products">`LoanProduct`, charges, tranches, interest recalculation defaults.</Card>
+  <Card title="Application & approval" href="/loans/loan-application-and-approval">Submit, modify, approve, reject, undo.</Card>
+  <Card title="Disbursement" href="/loans/disbursement">Single + multi-tranche disbursal and accounting impact.</Card>
+  <Card title="Schedule" href="/loans/repayment-schedule">Generators, installment entity, processing wrapper.</Card>
+  <Card title="Transactions" href="/loans/transactions-and-processors">All 47 transaction types and the processor strategies.</Card>
+  <Card title="Charges" href="/loans/charges-and-fees">Fees, penalties, installment charges, capitalized income.</Card>
+  <Card title="Collateral & guarantors" href="/loans/collateral-and-guarantors">Loan-side collateral and guarantor on-hold flow.</Card>
+  <Card title="Interest recalculation" href="/loans/interest-recalculation">Daily recalculation and compounding methods.</Card>
+  <Card title="Delinquency" href="/loans/delinquency-and-arrears">Buckets, ranges, ageing, NPA.</Card>
+  <Card title="Reschedule" href="/loans/reschedule-and-modifications">`LoanRescheduleRequest`, term variations.</Card>
+  <Card title="GLIM" href="/loans/glim-group-loans">Group Loan Individual Monitoring.</Card>
+  <Card title="Jobs & CoB" href="/loans/loan-jobs-and-cob">Spring Batch jobs and CoB business steps.</Card>
+  <Card title="API surface" href="/loans/loan-api">Method/path/handler tables for every loan API resource.</Card>
+</CardGroup>
+
+## Cross references
+
+- [Accounting overview](/accounting/overview) — how loan transactions become journal entries.
+- [CoB loan pipeline](/cob/loan-cob-pipeline) — the day-close orchestrator that drives `LoanCOBBusinessStep`s.
+- [Progressive loan overview](/progressive-loan/overview) — advanced amortization engine that plugs into the same APIs.
+- [Charges overview](/charges/overview) — product-level charge definitions consumed by `LoanProductCharge`.
+- [Loan disbursal flow](/flows/loan-disbursal-flow) — end-to-end disbursement sequence.
+- [Loan repayment flow](/flows/loan-repayment-flow) — repayment processor sequence.
+- [Loan entity model](/models/loan-entities) — full ERD of the loan schema.

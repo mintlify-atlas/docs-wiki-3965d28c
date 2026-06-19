@@ -1,0 +1,158 @@
+---
+title: "Periodic Accrual Accounting API"
+sidebarTitle: "Accrual accounting"
+description: "AccrualAccountingApiResource — single POST /v1/runaccruals endpoint that triggers the periodic loan-income accrual job until a given business date."
+---
+
+`AccrualAccountingApiResource` (`fineract-accounting/.../accounting/accrual/api/AccrualAccountingApiResource.java`) exposes a **single endpoint** that drives the periodic accrual job for loans. The job walks every active loan with an accrual-accounting product, recognises interest and fee income earned up to `tillDate` and posts the corresponding journal entries.
+
+```java
+@Path("/v1/runaccruals")
+@Component
+@Tag(name = "Periodic Accrual Accounting", description = "Periodic Accrual is to accrue the loan income till the specific date or till batch job scheduled time.\n")
+@RequiredArgsConstructor
+public class AccrualAccountingApiResource {
+
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    private final DefaultToApiJsonSerializer<String> apiJsonSerializerService;
+```
+
+The resource is exceptionally thin: it serializes the bound `AccrualAccountRequest` into JSON and hands the work straight to the command bus.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as AccrualAccountingApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as ExecuteAccrualAccountingCommandHandler
+    participant Accrual as LoanAccrualWritePlatformService
+
+    Client->>API: POST /v1/runaccruals { tillDate, locale, dateFormat }
+    API->>CB: excuteAccrualAccounting().withJson(...)
+    CB-->>API: CommandWrapper(EXECUTE_PERIODICACCRUAL)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>Accrual: addPeriodicAccruals(tillDate, loans)
+    Accrual-->>H: void (posts journal entries)
+    H-->>Bus: CommandProcessingResult()
+    Bus-->>API: result
+    API-->>Client: 200 OK
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-accounting/.../accounting/accrual/api/AccrualAccountingApiResource.java` | JAX-RS resource — single `POST`. |
+| `fineract-accounting/.../accounting/accrual/api/AccrualAccountingApiResourceSwagger.java` | `PostRunaccrualsRequest` schema with sample. |
+| `fineract-accounting/.../accounting/accrual/api/AccrualAccountingConstants.java` | Permitted JSON parameter names. |
+| `fineract-accounting/.../accounting/accrual/request/AccrualAccountRequest.java` | DTO bound from JSON. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `POST` | `/v1/runaccruals` | `executePeriodicAccrualAccounting` | `EXECUTE_PERIODICACCRUAL` | Accrues income up to `tillDate`. |
+
+This is the only endpoint defined on the resource.
+
+## `POST /v1/runaccruals`
+
+```java
+@POST
+@Consumes({ MediaType.APPLICATION_JSON })
+@Produces({ MediaType.APPLICATION_JSON })
+@Operation(summary = "Executes Periodic Accrual Accounting",
+    operationId = "executePeriodicAccrualAccounting",
+    method = "POST",
+    description = """
+        Mandatory Fields
+
+        tillDate
+        """)
+@RequestBody(required = true, content = @Content(schema = @Schema(implementation = AccrualAccountingApiResourceSwagger.PostRunaccrualsRequest.class)))
+@ApiResponse(responseCode = "200", description = "OK")
+public CommandProcessingResult executePeriodicAccrualAccounting(@Parameter(hidden = true) AccrualAccountRequest accrualAccountRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().excuteAccrualAccounting()
+            .withJson(apiJsonSerializerService.serialize(accrualAccountRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+### Request body
+
+```json
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "tillDate": "04 June 2014"
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `tillDate` | string | yes | Inclusive upper bound for accrual recognition. Parsed with `dateFormat`/`locale`. Must not be a future date. |
+| `locale` | string | yes | e.g. `en`. |
+| `dateFormat` | string | yes | e.g. `dd MMMM yyyy`. |
+
+Allowed parameter names are enforced by `AccrualAccountingConstants`:
+
+```java
+public static final String ACCRUE_TILL_PARAM_NAME = "tillDate";
+public static final String LOCALE_PARAM_NAME      = "locale";
+public static final String DATE_FORMAT_PARAM_NAME = "dateFormat";
+
+public static final String PERIODIC_ACCRUAL_ACCOUNTING_RESOURCE_NAME = "periodicaccrual";
+public static final String PERIODIC_ACCRUAL_ACCOUNTING_EXECUTION_ERROR_CODE = "execution.failed";
+```
+
+### Response
+
+```json
+{}
+```
+
+`CommandProcessingResult` is returned with no resource id — the only useful information is the HTTP status. The actual side effects are visible in `acc_gl_journal_entry`: one `INTEREST_ACCRUED` and one `FEE_ACCRUED` posting per affected loan, dated `tillDate`.
+
+## What the handler actually does
+
+`ExecuteAccrualAccountingCommandHandler` delegates to `LoanAccrualWritePlatformService.addPeriodicAccruals(tillDate, …)`. For every loan with a product configured with `accountingRule = 3` (`ACCRUAL_PERIODIC`) or `4` (`ACCRUAL_UPFRONT`) it:
+
+1. Walks each open repayment installment whose `dueDate ≤ tillDate`.
+2. Calculates the interest and fee portion earned since the last accrual.
+3. Inserts a row in `m_loan_transaction` of type `ACCRUAL`.
+4. Posts a balanced journal entry to:
+   - `Dr` interest receivable / fee receivable
+   - `Cr` interest income / fee income
+5. Updates `loan.accruedTill` to the new boundary.
+
+If an installment has already been accrued up to its due date the loan is skipped.
+
+## Idempotency
+
+The job is idempotent: calling `POST /v1/runaccruals` with the same `tillDate` twice produces no new journal entries on the second call. Calling with an *earlier* `tillDate` than `loan.accruedTill` is a no-op for that loan.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.runaccruals.tillDate.cannot.be.blank` | Missing `tillDate`. |
+| 400 | `error.msg.runaccruals.execution.failed` (`PERIODIC_ACCRUAL_ACCOUNTING_EXECUTION_ERROR_CODE`) | Handler caught an exception during loan iteration; the message includes the failing `loanId`. |
+| 403 | `error.msg.no.permission` | Missing `EXECUTE_PERIODICACCRUAL`. |
+| 403 | `error.msg.accounting.closure.transaction.date.cannot.be.before.last.closure.date` | `tillDate` falls within a closed period. |
+
+## Scheduling
+
+The same code path is invoked by the **AddPeriodicAccrualsJob** batch job (`org.apache.fineract.portfolio.loanaccount.scheduledjobs.PostPeriodicAccrualEntries`). The REST endpoint is typically used:
+
+- Ad-hoc when accountants need to "catch up" to a specific date.
+- From integration tests to make balance assertions deterministic.
+
+In production the batch job replaces the manual call; both share the same handler and so the same idempotency guarantees.
+
+## See also
+
+- [Accounting → Accrual accounting](/accounting/accrual-accounting) for the long-form domain explanation.
+- [Journal entries API](/api/journal-entries) — the side effects of this job show up here as `entityType = LOAN_ACCRUAL`.
+- [GL closures API](/api/gl-closures) — closures block accrual into closed periods.

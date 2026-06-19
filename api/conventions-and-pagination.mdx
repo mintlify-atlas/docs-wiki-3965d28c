@@ -1,0 +1,150 @@
+---
+title: "API Conventions, Pagination, Commands and Locale"
+sidebarTitle: "Conventions"
+description: "How Fineract REST endpoints handle pagination, sorting, command parameters, locale and dateFormat fields, and external-id alternates for every aggregate identifier."
+---
+
+Every list endpoint in Fineract supports the same four pagination query parameters, every write
+endpoint that maps to multiple commands uses the same `?command=` switch, and every JSON body that
+carries dates expects a matching `locale` and `dateFormat` pair. The conventions are not enforced
+by a single base class — instead they are repeated almost verbatim in each `*ApiResource` — but the
+shape is consistent across the entire surface. This page documents the rules once so the individual
+API pages can stay focused on each resource's specifics.
+
+## Source files
+
+| Convention | File |
+| --- | --- |
+| Pagination parameters & defaults | `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/SearchParameters.java` |
+| Date / locale parsing | `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/serialization/JsonParserHelper.java` |
+| External-id resolution | `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/domain/ExternalId.java` |
+| Command parameter | `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/api/JsonCommand.java` |
+
+## Pagination, sorting
+
+List endpoints accept these query parameters. Their literal names appear in `@QueryParam(...)` on
+every resource class (e.g. `ClientsApiResource.retrieveAll`, `GroupsApiResource.retrieveAll`,
+`CentersApiResource.retrieveAll`).
+
+| Param | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `offset` | int | `0` | Zero-based offset into the result set. |
+| `limit` | int | `200` (Clients), `200` (Groups), `200` (Centers). `-1` returns all rows. | Capped by the platform `max.results` configuration. |
+| `orderBy` | string | resource-specific (typically `id`) | Column name in the `m_*` view, validated against an allow-list. |
+| `sortOrder` | `ASC` \| `DESC` | `ASC` | Case-insensitive. |
+
+A `Page<T>` response always has the same shape:
+
+```json
+{
+  "totalFilteredRecords": 2,
+  "pageItems": [ { "id": 1, "...": "..." } ]
+}
+```
+
+`totalFilteredRecords` reflects the count *after* server-side filtering (e.g. by
+`displayName`, `firstName`, `status`) but *before* pagination. Endpoints that only return small,
+non-paginated lists (templates, identifier lists, family member lists) return a plain JSON array.
+
+## Command parameter (`?command=...`)
+
+Many resources expose a single `POST /{id}` URL that dispatches to one of a dozen commands based
+on the `command` query parameter. The exhaustive list of supported commands per resource lives in
+the `@Operation(summary=...)` annotation on the corresponding handler — for clients it reads:
+
+```
+Activate a Client | Close a Client | Reject a Client | Withdraw a Client |
+Reactivate a Client | UndoReject a Client | UndoWithdraw a Client |
+Assign a Staff | Unassign a Staff | Update Default Savings Account |
+Propose a Client Transfer | Withdraw a Client Transfer |
+Reject a Client Transfer | Accept a Client Transfer |
+Propose and Accept a Client Transfer
+```
+
+Example: activate a pending client with
+
+```
+POST /v1/clients/123?command=activate
+```
+
+with body `{ "activationDate": "04 March 2009", "dateFormat": "dd MMMM yyyy", "locale": "en" }`.
+Groups and centers follow the same pattern (see [/api/groups](/api/groups) and
+[/api/centers](/api/centers) for their command tables).
+
+## Locale and dateFormat
+
+Every JSON body that includes a date or a number expects the request to declare the locale and
+date format the values are in. These are parsed by `JsonParserHelper` and used by `JsonCommand`
+when binding to domain objects.
+
+| Field | Required when | Example |
+| --- | --- | --- |
+| `locale` | a body contains any number, money amount or date | `"en"`, `"es"`, `"fr"` |
+| `dateFormat` | a body contains a date | `"dd MMMM yyyy"`, `"yyyy-MM-dd"` |
+| `monthDayFormat` | recurrence rules, holidays | `"dd MMMM"` |
+
+Dates returned in **responses** use a JSON array `[YYYY, MM, DD]` by default, e.g.
+`"submittedOnDate": [2014, 3, 4]` — this is the shape declared in the Swagger annotations on
+every response class (`ClientsApiResourceSwagger.GetClientsClientIdResponse`,
+`GetClientsTimeline`, ...). Set the `Accept-Language` header to receive translated error messages,
+but the date format on responses is fixed.
+
+## External-id alternates
+
+Aggregates that have an `external_id` column expose a parallel set of endpoints rooted at
+`.../external-id/{externalId}` so callers can address rows by their natural key. The clients
+resource is the most complete example:
+
+| Numeric id | External id |
+| --- | --- |
+| `GET /v1/clients/{clientId}` | `GET /v1/clients/external-id/{externalId}` |
+| `PUT /v1/clients/{clientId}` | `PUT /v1/clients/external-id/{externalId}` |
+| `DELETE /v1/clients/{clientId}` | `DELETE /v1/clients/external-id/{externalId}` |
+| `POST /v1/clients/{clientId}?command=...` | `POST /v1/clients/external-id/{externalId}?command=...` |
+| `GET /v1/clients/{clientId}/accounts` | `GET /v1/clients/external-id/{externalId}/accounts` |
+| `GET /v1/clients/{clientId}/obligeedetails` | `GET /v1/clients/external-id/{externalId}/obligeedetails` |
+| `GET /v1/clients/{clientId}/transferproposaldate` | `GET /v1/clients/external-id/{externalId}/transferproposaldate` |
+
+Client transactions also support a transaction-level external id:
+`GET /v1/clients/{clientId}/transactions/external-id/{transactionExternalId}` and
+`GET /v1/clients/external-id/{clientExternalId}/transactions/external-id/{transactionExternalId}`.
+
+## Standard write response
+
+Every command-bus-backed endpoint returns the same envelope. The exact field set is declared in
+`CommandProcessingResult` and surfaced through the resource's Swagger response class
+(`PostClientsResponse`, `PostGroupsResponse`, ...).
+
+```json
+{
+  "officeId": 1,
+  "clientId": 2,
+  "groupId": 1,
+  "resourceId": 2,
+  "resourceExternalId": "123-456",
+  "changes": { "name": "First Group (changed)" }
+}
+```
+
+`resourceId` is always populated. `changes` is populated on PUT updates and lists the fields the
+caller asked to change.
+
+## Field-set query parameters
+
+Some endpoints accept `fields=` to trim the response or `associations=all` to expand related
+data. Examples:
+
+```
+GET /v1/clients/1?fields=id,displayName,officeName,active
+GET /v1/clients/1?associations=all
+GET /v1/groups/1?associations=clientMembers,calendars
+```
+
+The accepted token list per resource is documented in the corresponding API page.
+
+## Related pages
+
+- [Error model](/api/error-model)
+- [Authentication endpoints](/api/authentication-endpoints)
+- [Command bus](/command/overview)
+- [Serialization and JSON](/core/serialization-and-json)

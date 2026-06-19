@@ -1,0 +1,189 @@
+---
+title: "Tellers — branch cash points and staff assignment"
+sidebarTitle: "Tellers"
+description: "Manage tellers (branch cash points), assign cashiers, and record allocation, settlement and per-cashier transactions for cash reconciliation."
+---
+
+A **teller** in Fineract is a named cash-handling point in an office (typically a counter, drawer or branch petty-cash box). Each teller has a `name`, an `officeId`, a status (`ACTIVE` / `INACTIVE`) and an effective date range. Cashiers (staff) are scheduled against tellers for portions of the day; cash is then **allocated** from teller to cashier when the cashier opens, **settled** back when the cashier closes, and every customer-facing teller transaction (loan repayment, savings deposit, charge collection) is captured as a `CashierTransaction` against the active cashier. This page covers all teller and teller-scoped cashier endpoints; the top-level `/v1/cashiers` and `/v1/cashiersjournal` views are documented in their own pages.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as /v1/tellers
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    Admin->>API: POST /v1/tellers { name, officeId, startDate, status:300 }
+    API->>Cmd: createTeller
+    Cmd-->>API: { resourceId: 12 }
+    Admin->>API: POST /v1/tellers/12/cashiers { staffId, startDate, endDate, isFullDay:true }
+    API->>Cmd: allocateTeller
+    Admin->>API: POST /v1/tellers/12/cashiers/55/allocate { txnDate, txnAmount }
+    API->>Cmd: allocateCashToCashier
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/api/TellerApiResource.java` | `fineract-branch` |
+| `TellerApiResourceSwagger` | same package |
+
+## Endpoints
+
+### Teller CRUD
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/tellers` | List all tellers (`retrieveAllTellers`) | `TELLER_READ` | |
+| GET | `/v1/tellers/{tellerId}` | Retrieve teller (`retrieveOneTeller`) | `TELLER_READ` | |
+| POST | `/v1/tellers` | Create teller (`createTeller`) | `CREATE_TELLER` | Mandatory: `name, officeId, description, startDate, status`. Optional `endDate`. |
+| PUT | `/v1/tellers/{tellerId}` | Update teller (`updateTeller`) | `UPDATE_TELLER` | |
+| DELETE | `/v1/tellers/{tellerId}` | Delete teller (`deleteTeller`) | `DELETE_TELLER` | |
+
+### Cashier scheduling
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/tellers/{tellerId}/cashiers` | List cashiers (`retrieveAllCashiersForTeller`) | `CASHIER_READ` | `?fromdate=YYYYMMDD&todate=YYYYMMDD`. |
+| GET | `/v1/tellers/{tellerId}/cashiers/{cashierId}` | Retrieve a cashier (`retrieveOneCashierForTeller`) | `CASHIER_READ` | |
+| GET | `/v1/tellers/{tellerId}/cashiers/template` | Cashier template (`retrieveCashierTemplateForTeller`) | `CASHIER_READ` | Staff options for office. |
+| POST | `/v1/tellers/{tellerId}/cashiers` | Create cashier (`createCashierForTeller`) | `ALLOCATE_TELLER` | Mandatory: cashier/staff, from date, to date, full day or from/to time. |
+| PUT | `/v1/tellers/{tellerId}/cashiers/{cashierId}` | Update cashier (`updateCashierForTeller`) | `UPDATE_ALLOCATION_TELLER` | |
+| DELETE | `/v1/tellers/{tellerId}/cashiers/{cashierId}` | Delete cashier (`deleteCashierForTeller`) | `DELETE_ALLOCATION_TELLER` | |
+
+### Cash allocate / settle
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| POST | `/v1/tellers/{tellerId}/cashiers/{cashierId}/allocate` | Allocate Cash To Cashier | `ALLOCATECASHTOCASHIER_TELLER` | Mandatory: `txnDate, txnAmount, currencyCode, txnNote`. |
+| POST | `/v1/tellers/{tellerId}/cashiers/{cashierId}/settle` | Settle Cash From Cashier | `SETTLECASHFROMCASHIER_TELLER` | Mandatory: `txnDate, txnAmount, currencyCode, txnNote`. |
+
+### Cashier transactions
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/tellers/{tellerId}/cashiers/{cashierId}/transactions` | Retrieve Cashier Transactions | `CASHIERTRANSACTION_READ` | Paged: `currencyCode, offset, limit, orderBy, sortOrder`. |
+| GET | `/v1/tellers/{tellerId}/cashiers/{cashierId}/summaryandtransactions` | Transactions with summary | `CASHIERTRANSACTION_READ` | Adds opening/closing balance summary. |
+| GET | `/v1/tellers/{tellerId}/cashiers/{cashierId}/transactions/template` | Cashier transaction template | `CASHIERTRANSACTION_READ` | |
+| GET | `/v1/tellers/{tellerId}/transactions` | List Teller Transactions | `TELLER_READ` | `?dateRange=YYYYMMDD-YYYYMMDD`. |
+| GET | `/v1/tellers/{tellerId}/transactions/{transactionId}` | Retrieve Teller Transaction | `TELLER_READ` | |
+| GET | `/v1/tellers/{tellerId}/journals` | List Teller Journals | `TELLERJOURNAL_READ` | `?cashierId&dateRange`. |
+
+## Request / Response samples
+
+### POST /v1/tellers — Create teller
+
+```json
+{
+  "officeId": 1,
+  "name": "Main Branch Counter A",
+  "description": "Front counter, ground floor",
+  "startDate": "01 January 2024",
+  "status": 300,
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en"
+}
+```
+
+`status` follows the `TellerStatus` enum: `300` = ACTIVE, `400` = INACTIVE, `600` = CLOSED.
+
+Response:
+
+```json
+{ "resourceId": 12 }
+```
+
+### GET /v1/tellers/{tellerId}
+
+```json
+{
+  "id": 12,
+  "officeId": 1,
+  "officeName": "Head Office",
+  "name": "Main Branch Counter A",
+  "description": "Front counter, ground floor",
+  "startDate": "2024-01-01",
+  "status": { "id": 300, "code": "tellerStatusType.active", "value": "Active" }
+}
+```
+
+### POST /v1/tellers/{tellerId}/cashiers
+
+```json
+{
+  "staffId": 7,
+  "description": "Morning shift",
+  "startDate": "10 January 2024",
+  "endDate": "10 January 2024",
+  "isFullDay": false,
+  "startTime": "08:30",
+  "endTime": "12:30",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en"
+}
+```
+
+Response:
+
+```json
+{ "resourceId": 55 }
+```
+
+### POST /v1/tellers/{tellerId}/cashiers/{cashierId}/allocate
+
+```json
+{
+  "txnDate": "10 January 2024",
+  "txnAmount": 5000,
+  "currencyCode": "USD",
+  "txnNote": "Opening float",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en"
+}
+```
+
+### POST /v1/tellers/{tellerId}/cashiers/{cashierId}/settle
+
+```json
+{
+  "txnDate": "10 January 2024",
+  "txnAmount": 4800,
+  "currencyCode": "USD",
+  "txnNote": "End of shift",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en"
+}
+```
+
+### GET /v1/tellers/{tellerId}/cashiers/{cashierId}/summaryandtransactions
+
+```json
+{
+  "cashierData": { "id": 55, "tellerId": 12, "staffId": 7, "staffName": "Jane Doe" },
+  "sumCashAllocated": 5000,
+  "sumCashSettled": 4800,
+  "netCash": 200,
+  "cashierTransactions": {
+    "totalFilteredRecords": 8,
+    "pageItems": [
+      { "id": 901, "txnType": { "id": 101, "value": "Inward Cash" }, "txnAmount": 5000, "txnDate": "2024-01-10", "txnNote": "Opening float" }
+    ]
+  }
+}
+```
+
+## Errors
+
+- **400** — `startDate` after `endDate`; status transition not allowed (e.g. cannot delete active teller with open cashiers).
+- **403** — permission missing.
+- **404** — `tellerId` / `cashierId` not found.
+- **409** — cashier schedule conflicts with another active cashier on the same teller and time window.
+
+## Related
+
+- [Cashiers (top-level view)](/api/cashier) — read-only listing across all tellers.
+- [Cashier journals](/api/teller-journal) — top-level journal feed.
+- [Offices](/organisation/offices) — `officeId` linkage.
+- [Staff](/organisation/staff) — `staffId` assigned to cashiers.
+- [`TellerData`, `CashierData`, `CashierTransactionData`](/models/teller)

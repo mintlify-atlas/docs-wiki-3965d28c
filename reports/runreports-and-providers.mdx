@@ -1,0 +1,353 @@
+---
+title: "Runreports & providers"
+description: "Reading ReportsApiResource and RunreportsApiResource end to end: CRUD over stretchy_report, type-based dispatch through ReportingProcessServiceProvider, and the SQL/datatable provider that ships in core."
+---
+
+The reporting REST surface splits cleanly into two concerns:
+
+- **Metadata** lives behind `/v1/reports` (`ReportsApiResource`). This is a CRUD over the `stretchy_report`
+  table — create a report row, give it a name, type, SQL body and parameters, mark it core / use-report.
+- **Execution** lives behind `/v1/runreports/{reportName}` (`RunreportsApiResource`). Given a name, look up
+  the row, find the provider that owns that `report_type`, and delegate.
+
+The two resources never share state. They both depend on `ReadReportingService` for the JDBC read-side
+queries and on `ReportingProcessServiceProvider` for type-to-bean lookup.
+
+## /v1/reports — managing report metadata
+
+```java title="fineract-provider/.../dataqueries/api/ReportsApiResource.java"
+@Path("/v1/reports")
+@Component
+@Tag(name = "Reports", description = "Non-core reports can be added, updated and deleted.")
+@RequiredArgsConstructor
+public class ReportsApiResource {
+
+    private static final Set<String> RESPONSE_DATA_PARAMETERS = new HashSet<>(Arrays.asList("id", "reportName", "reportType",
+            "reportSubType", "reportCategory", "description", "reportSql", "coreReport", "useReport", "reportParameters"));
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "REPORT";
+    private final PlatformSecurityContext context;
+    private final ToApiJsonSerializer<ReportData> toApiJsonSerializer;
+    private final ReadReportingService readReportingService;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    private final ApiRequestParameterHelper apiRequestParameterHelper;
+    private final ReportingProcessServiceProvider reportingProcessServiceProvider;
+    …
+}
+```
+
+Six endpoints, all under the `REPORT` permission resource:
+
+| Method  | Path                  | Operation              | Notes                                                          |
+| ------- | --------------------- | ---------------------- | -------------------------------------------------------------- |
+| GET     | `/v1/reports`         | `retrieveAllReports`   | Lists every row in `stretchy_report` with its parameters       |
+| GET     | `/v1/reports/{id}`    | `retrieveOneReport`    | Optionally appends template data when `?template=true`         |
+| GET     | `/v1/reports/template`| `retrieveTemplateReport` | Returns the parameter options for the report editor UI       |
+| POST    | `/v1/reports`         | `createReport`         | New non-core report                                            |
+| PUT     | `/v1/reports/{id}`    | `updateReport`         | For core reports only `useReport` is mutable                   |
+| DELETE  | `/v1/reports/{id}`    | `deleteReport`         | Core reports cannot be deleted                                 |
+
+Writes go through the **command framework** rather than calling a write service directly:
+
+```java title="ReportsApiResource.createReport"
+@POST
+@Consumes({ MediaType.APPLICATION_JSON })
+@Produces({ MediaType.APPLICATION_JSON })
+public String createReport(@Parameter(hidden = true) final String apiRequestBodyAsJson) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder()
+            .createReport().withJson(apiRequestBodyAsJson).build();
+    final CommandProcessingResult result = this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+    return this.toApiJsonSerializer.serialize(result);
+}
+```
+
+`createReport()`, `updateReport(id)` and `deleteReport(id)` on `CommandWrapperBuilder` resolve to the
+`REPORT / CREATE`, `REPORT / UPDATE` and `REPORT / DELETE` handler beans through the standard
+[Command Source](/command/overview) pipeline. The handler then calls into
+`ReadReportingService` / a write service to mutate `stretchy_report`.
+
+### Template injection
+
+When the UI asks for `GET /v1/reports/{id}?template=true` the resource folds in the list of allowed
+parameter definitions **and** the registered report types:
+
+```java title="ReportsApiResource.retrieveReport"
+if (settings.isTemplate()) {
+    result.appendedTemplate(this.readReportingService.getAllowedParameters(),
+            this.reportingProcessServiceProvider.findAllReportingTypes());
+}
+```
+
+`findAllReportingTypes()` is exactly `reportingProcessServices.keySet()` — the set of distinct strings any
+provider has registered for. The editor uses that to populate the "report type" drop-down so the operator
+cannot save a report with an unrouteable type. See [overview](/reports/overview#the-provider-registry) for
+how the registry is built.
+
+## /v1/runreports/{reportName} — executing reports
+
+```java title="fineract-provider/.../dataqueries/api/RunreportsApiResource.java"
+@Path("/v1/runreports")
+@Component
+@Tag(name = "Run Reports", description = "API for executing predefined reports with dynamic parameters")
+@RequiredArgsConstructor
+public class RunreportsApiResource {
+
+    private final PlatformSecurityContext context;
+    private final ReadReportingService readExtraDataAndReportingService;
+    private final ReportingProcessServiceProvider reportingProcessServiceProvider;
+    …
+}
+```
+
+Two endpoints:
+
+- **`GET /runreports/availableExports/{reportName}`** — returns the list of `ReportExportType` codes a
+  provider supports for that report.
+- **`GET /runreports/{reportName}`** — executes the report.
+
+### The dispatch path
+
+The interesting code is in the private helper that both `GET /runreports/{reportName}` and the internal
+`runReport(name, uriInfo)` overload call:
+
+```java title="RunreportsApiResource.processReportRequest"
+private Response processReportRequest(final String reportName, final UriInfo uriInfo) {
+    MultivaluedMap<String, String> queryParams = new MultivaluedStringMap();
+    queryParams.putAll(uriInfo.getQueryParameters());
+
+    final boolean parameterTypeValue = ApiParameterHelper.parameterType(queryParams);
+
+    checkUserPermissionForReport(reportName, parameterTypeValue);
+
+    String reportType = readExtraDataAndReportingService.getReportType(reportName, parameterTypeValue);
+    ReportingProcessService reportingProcessService = reportingProcessServiceProvider.findReportingProcessService(reportType);
+    if (reportingProcessService == null) {
+        throw new PlatformServiceUnavailableException("err.msg.report.service.implementation.missing",
+                ReportingProcessServiceProvider.SERVICE_MISSING + reportType, reportType);
+    }
+    return reportingProcessService.processRequest(reportName, queryParams);
+}
+```
+
+Five steps:
+
+1. Copy the JAX-RS `UriInfo` query parameters into a mutable map.
+2. Detect whether this is a **parameter** request (`parameterType=true`) — those just feed drop-down options
+   and do not require the report permission.
+3. Authorize the caller via `AppUser.hasNotPermissionForReport(reportName)` for non-parameter requests.
+4. Resolve the report row's `report_type` column through `ReadReportingService.getReportType(...)`.
+5. Look up the provider by type and call `processRequest`. Unknown type → `503` via
+   `PlatformServiceUnavailableException`.
+
+### Permission check
+
+```java title="RunreportsApiResource.checkUserPermissionForReport"
+private void checkUserPermissionForReport(final String reportName, final boolean parameterType) {
+    // Anyone can run a 'report' that is simply getting possible parameter
+    // (dropdown listbox) values.
+    if (!parameterType) {
+        final AppUser currentUser = this.context.authenticatedUser();
+        if (currentUser.hasNotPermissionForReport(reportName)) {
+            throw new NoAuthorizationException("Not authorised to run report: " + reportName);
+        }
+    }
+}
+```
+
+`AppUser.hasNotPermissionForReport` checks for `READ_<reportName>` in the user's role permissions. Report
+permissions are seeded per report name by Liquibase / the Permissions API — there is no single super-grant
+for "read all reports".
+
+### Query parameters
+
+The `runReport` Swagger declaration lists explicit `@QueryParam` slots for the most common
+`R_`-prefixed parameters (`R_officeId`, `R_loanOfficerId`, `R_fromDate`, `R_toDate`, `R_currencyId`,
+`R_accountNo`) plus `exportCSV`, `parameterType` and `output-type`. None of these are actually consumed
+inside the method — they exist so the OpenAPI document advertises them. The real consumption happens
+inside the provider through `getReportParams(queryParams)`, which scans every key with the `R_` prefix.
+
+<Tip>
+  Pass any `R_*` parameter you want; the SQL in `stretchy_report.report_sql` decides which `${...}`
+  placeholders are required. A typo in a parameter name silently leaves the placeholder unsubstituted and
+  the SQL fails with a database error.
+</Tip>
+
+## The SQL / datatable provider
+
+The default provider is `DatatableReportingProcessService` in `fineract-provider`. It registers for **three**
+report types in a single annotation:
+
+```java title="fineract-provider/.../dataqueries/service/DatatableReportingProcessService.java"
+@Service
+@ReportService(type = { "Table", "Chart", "SMS" })
+@Slf4j
+public class DatatableReportingProcessService extends AbstractReportingProcessService {
+
+    private final List<DatatableReportExportService> exportServices;
+
+    public DatatableReportingProcessService(List<DatatableReportExportService> exportServices, SqlValidator sqlValidator) {
+        super(sqlValidator);
+        this.exportServices = exportServices;
+    }
+
+    @Override
+    public Response processRequest(String reportName, MultivaluedMap<String, String> queryParams) {
+
+        DatatableExportTargetParameter exportMode = DatatableExportTargetParameter.resolverExportTarget(queryParams);
+        final String parameterTypeValue = ApiParameterHelper.parameterType(queryParams) ? "parameter" : "report";
+        final Map<String, String> reportParams = getReportParams(queryParams);
+        ResponseHolder response = findReportExportService(exportMode)
+                .orElseThrow(() -> new GeneralPlatformDomainRuleException("error.msg.report.export.mode.unavailable",
+                        "Export mode %s unavailable".formatted(exportMode.name())))
+                .export(reportName, queryParams, reportParams, parameterTypeValue);
+        Response.ResponseBuilder builder = Response.status(response.status().getStatusCode());
+        if (StringUtils.isNotBlank(response.contentType())) {
+            builder = builder.type(response.contentType());
+        }
+        if (StringUtils.isNotBlank(response.fileName())) {
+            builder = builder.header("Content-Disposition", "attachment; filename=" + response.fileName());
+        }
+        if (response.entity() != null) {
+            builder = builder.entity(response.entity());
+        }
+        if (response.headers() != null && !response.headers().isEmpty()) {
+            builder = response.headers().stream().collect(StreamUtil.foldLeft(builder, (b, h) -> b.header(h.getKey(), h.getValue())));
+        }
+        return builder.build();
+    }
+
+    @Override
+    public List<ReportExportType> getAvailableExportTargets() {
+        return Arrays
+                .stream(DatatableExportTargetParameter.values())
+                .filter(target -> findReportExportService(target).isPresent())
+                .map(target -> new ReportExportType(target.name(), target.getValue()))
+                .toList();
+    }
+
+    private Optional<DatatableReportExportService> findReportExportService(DatatableExportTargetParameter target) {
+        return exportServices.stream().filter(service -> service.supports(target)).findFirst();
+    }
+}
+```
+
+The shape is interesting:
+
+- It **does not** execute SQL itself. It delegates to a `DatatableReportExportService` that matches the
+  requested **export target** (`HTML`, `CSV`, `XLS`, `PDF`, `S3`, …).
+- `DatatableExportTargetParameter.resolverExportTarget(queryParams)` reads the `output-type` /
+  `exportCSV` query params and returns an enum.
+- Each `DatatableReportExportService` is a `@Component` that declares which target(s) it `supports(...)`.
+  The list is injected into the provider's constructor, so adding a new exporter is as simple as adding a
+  bean — no wiring change.
+- The exporter's `export(...)` returns a `ResponseHolder` (status, content-type, file name, entity,
+  headers); the provider fans that out into a `Response.ResponseBuilder`.
+
+### Why three types in one provider?
+
+`Table`, `Chart` and `SMS` all run the same way — load the SQL from `stretchy_report`, substitute
+`R_`-prefixed params, run it, serialize to the chosen format. The differences are purely about how the UI
+consumes the rows:
+
+- `Table` → tabular UI grids and CSV/PDF exports.
+- `Chart` → returns the same JSON the table emits, but the UI feeds it into a chart widget.
+- `SMS` → consumed by the SMS campaign engine (`MessageGatewayWritePlatformServiceImpl` and friends), which
+  treats every row as a recipient.
+
+Because the execution code is identical, they share one bean rather than three.
+
+## Pentaho — optional, plugged in the same way
+
+Fineract's mainline source tree no longer ships a Pentaho provider, but the contract is the same:
+
+```java
+@Service
+@ReportService(type = { "Pentaho" })
+public class PentahoReportingProcessServiceImpl extends AbstractReportingProcessService {
+    @Override
+    public Response processRequest(String reportName, MultivaluedMap<String, String> queryParams) {
+        // 1. resolve report.prpt from {fineract.content.filesystem.root-folder}/pentahoReports/
+        // 2. set master report parameters from getReportParams(queryParams)
+        // 3. render via Pentaho engine to PDF / XLS / HTML / CSV
+        // 4. return as Response with Content-Disposition
+    }
+}
+```
+
+If the optional Pentaho jar is on the classpath, the bean self-registers under
+`type = "Pentaho"` and `RunreportsApiResource` routes `report_type = 'Pentaho'` rows there. If it is
+**not** on the classpath, the same row results in:
+
+```
+HTTP/1.1 503 Service Unavailable
+err.msg.report.service.implementation.missing
+There is no ReportingProcessService registered in the ReportingProcessServiceProvider for this report type: Pentaho
+```
+
+## Dispatch flow end-to-end
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as REST client
+  participant A as RunreportsApiResource
+  participant R as ReadReportingService
+  participant P as ReportingProcessServiceProvider
+  participant D as DatatableReportingProcessService
+  participant E as DatatableReportExportService (CSV)
+  participant DB as JDBC
+
+  C->>A: GET /runreports/Client Listing?R_officeId=1&output-type=CSV
+  A->>R: getReportType("Client Listing", false)
+  R->>DB: SELECT report_type FROM stretchy_report WHERE report_name = ?
+  DB-->>R: "Table"
+  R-->>A: "Table"
+  A->>A: checkUserPermissionForReport("Client Listing", false)
+  A->>P: findReportingProcessService("Table")
+  P-->>A: DatatableReportingProcessService bean
+  A->>D: processRequest("Client Listing", queryParams)
+  D->>D: getReportParams(queryParams) → { "${officeId}": "1" }
+  D->>D: resolverExportTarget(queryParams) → CSV
+  D->>E: export("Client Listing", queryParams, params, "report")
+  E->>R: retrieveGenericResultSet("Client Listing", "report", params, isSelfService)
+  R->>DB: execute stretchy_report.report_sql with substituted ${officeId}
+  DB-->>R: rows
+  R-->>E: GenericResultsetData
+  E-->>D: ResponseHolder(200, "text/csv", "Client Listing.csv", stream)
+  D-->>A: Response (CSV body, Content-Disposition)
+  A-->>C: 200 OK
+```
+
+## Authoring a new provider
+
+Adding a new report type is three steps:
+
+1. Add a class that implements `ReportingProcessService` (or extends `AbstractReportingProcessService` if
+   you want the `R_*` parameter folding).
+2. Annotate the class with `@Service` (so Spring picks it up) **and** `@ReportService(type = { "MyType" })`
+   (so the provider registry indexes it).
+3. Optional: extend the `stretchy_report` table dictionary so the editor in `/v1/reports?template=true`
+   shows your new type. Because `findAllReportingTypes()` returns whatever is registered at startup, the
+   editor picks the new type up automatically.
+
+There is no need to register the provider in a config file, modify the API resources, or change the
+permissions seed. The provider is discovered, the type string is added to the immutable map, and the next
+`runReport` call for a row with that type lands in your `processRequest`.
+
+## Cross-links
+
+<CardGroup cols={2}>
+  <Card title="Reports SPI overview" icon="layer-group" href="/reports/overview">
+    The `ReportingProcessService` contract, the `@ReportService` annotation, and the
+    `ReportingProcessServiceProvider` registry.
+  </Card>
+  <Card title="Report mailing job" icon="envelope" href="/reports/report-mailing-job">
+    A scheduled batch tasklet that re-uses the same provider lookup to render a report and e-mail it.
+  </Card>
+  <Card title="Reports REST API" icon="code" href="/api/reports">
+    Auto-generated REST reference for `/v1/reports`.
+  </Card>
+  <Card title="Runreports REST API" icon="play" href="/api/runreports">
+    Auto-generated REST reference for `/v1/runreports`.
+  </Card>
+</CardGroup>

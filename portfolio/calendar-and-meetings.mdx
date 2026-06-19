@@ -1,0 +1,212 @@
+---
+title: "Calendar & Meetings"
+description: "Calendar entity and recurrence model, CalendarInstance polymorphic association, Meeting + MeetingAttendance, and the two REST resources mounted under any /{entityType}/{entityId} root."
+---
+
+`Calendar` is Fineract's recurrence model — one row holds a start date, a duration, an RFC-5545
+recurrence rule (`recurrence` column) and is *associated* to any other entity (client, group,
+loan, savings, …) through `CalendarInstance`. `Meeting` then represents a *materialised* occurrence
+of that calendar for a specific date.
+
+## Aggregate map
+
+```mermaid
+graph TB
+    CAL[Calendar<br/>m_calendar]
+    CI[CalendarInstance<br/>m_calendar_instance]
+    M[Meeting<br/>m_meeting]
+    MA[MeetingAttendance<br/>m_client_attendance]
+    H[CalendarHistory<br/>m_calendar_history]
+
+    CAL -->|N CalendarInstance| CI
+    CI  -->|entity_id + entity_type_enum| ANY[(Group / Center /<br/>Client / Loan / Savings)]
+    CAL -->|N Meeting| M
+    M -->|N MeetingAttendance| MA
+    MA -->|client_id| CL[Client]
+    CAL -->|N CalendarHistory| H
+```
+
+## `Calendar` entity
+
+```java
+// fineract-core/.../portfolio/calendar/domain/Calendar.java
+@Entity
+@Table(name = "m_calendar")
+public class Calendar extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @Column(name = "title",        length = 50,  nullable = false) private String title;
+    @Column(name = "description",  length = 100)                   private String description;
+    @Column(name = "location",     length = 100)                   private String location;
+    @Column(name = "start_date",   nullable = false)               private LocalDate startDate;
+    @Column(name = "end_date")                                     private LocalDate endDate;
+    @Column(name = "duration")                                     private Integer  duration;
+    @Column(name = "calendar_type_enum", nullable = false)         private Integer  typeId;
+    @Column(name = "repeating",          nullable = false)         private boolean  repeating;
+    @Column(name = "recurrence",   length = 100)                   private String   recurrence;
+    @Column(name = "remind_by_enum")                               private Integer  remindById;
+    @Column(name = "first_reminder")                               private Integer  firstReminder;
+    @Column(name = "second_reminder")                              private Integer  secondReminder;
+    @Column(name = "meeting_time")                                 private LocalTime meetingtime;
+}
+```
+
+The `recurrence` column carries an iCalendar `RRULE`-like string,
+e.g. `FREQ=WEEKLY;INTERVAL=1;BYDAY=MO` — built and parsed by
+`CalendarUtils` in `fineract-core`.
+
+### Calendar enums
+
+| Enum | Values |
+| ---- | ------ |
+| `CalendarType` | `COLLECTION(1)`, `TRAINING(2)`, `AUDIT(3)`, `GENERAL(4)` |
+| `CalendarFrequencyType` | `DAILY(1)`, `WEEKLY(2)`, `MONTHLY(3)`, `YEARLY(4)` |
+| `CalendarWeekDaysType` | `SU`–`SA` |
+| `CalendarRemindBy` | `EMAIL`, `SMS`, … |
+| `CalendarEntityType` | how `CalendarInstance.entity_type_enum` is decoded |
+
+`CalendarEntityType`:
+
+| Code | Name | When used |
+| ---- | ---- | --------- |
+| `1` | `CLIENTS` | client-level calendar |
+| `2` | `GROUPS`  | group meeting calendar |
+| `3` | `LOANS`   | loan-installment calendar (driven by repayment schedule) |
+| `4` | `CENTERS` | center meeting calendar |
+| `5` | `SAVINGS` | recurring deposit installment calendar |
+| `6` | `LOAN_RECALCULATION_REST_DETAIL` | rest period for variable interest recalc |
+| `7` | `LOAN_RECALCULATION_COMPOUNDING_DETAIL` | compounding period for recalc |
+
+### `CalendarInstance`
+
+```java
+@Entity
+@Table(name = "m_calendar_instance")
+public class CalendarInstance extends AbstractPersistableCustom<Long> {
+    @ManyToOne private Calendar calendar;
+    @Column(name = "entity_id",        nullable = false) private Long    entityId;
+    @Column(name = "entity_type_enum", nullable = false) private Integer entityTypeId;
+}
+```
+
+This is what makes `Calendar` polymorphic — the same calendar can be reused across entities, but
+typical usage is one calendar + one instance per group.
+
+### `CalendarHistory`
+
+Whenever a calendar's recurrence is mutated, the old row is closed and copied into
+`m_calendar_history` so past meetings can still be reconstructed. The `start_date`/`end_date`
+window in history rows defines "which version of the recurrence was active when".
+
+## `Meeting` and `MeetingAttendance`
+
+```java
+@Entity
+@Table(name = "m_meeting", uniqueConstraints = { … })
+public class Meeting extends AbstractPersistableCustom<Long> {
+    @ManyToOne private CalendarInstance calendarInstance;
+    @Column(name = "meeting_date", nullable = false) private LocalDate meetingDate;
+    @OneToMany(mappedBy = "meeting", cascade = ALL) private Set<MeetingAttendance> clientsAttendance;
+}
+
+@Entity
+@Table(name = "m_client_attendance",
+       uniqueConstraints = { /* unique client_id + meeting_id */ })
+public class MeetingAttendance extends AbstractPersistableCustom<Long> {
+    @ManyToOne private Client client;
+    @ManyToOne private Meeting meeting;
+    @Column(name = "attendance_type_enum", nullable = false) private Integer attendanceTypeId;
+}
+```
+
+`attendance_type_enum` is sourced from `AttendanceType` (`PRESENT`, `ABSENT`, `LEAVE`,
+`APPROVED_LEAVE`, …).
+
+## REST resources
+
+Both resources are mounted at `/{entityType}/{entityId}` — polymorphic in the same way as
+`NotesApiResource`. The valid `entityType` is one of `clients`, `groups`, `centers`, `loans`,
+`savingsaccounts` (mapped through `CalendarEntityType.getEntityType(String)`).
+
+### `CalendarsApiResource` — `/v1/{entityType}/{entityId}/calendars`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `/{calendarId}` | Retrieve a calendar (with `?associations=` for related rows) |
+| `GET`    | `` | List calendars for that entity, filter by `?calendarType=` |
+| `GET`    | `/template` | Field defaults + recurrence options |
+| `POST`   | `` | Create calendar (takes a `CalendarRequest` JSON body) |
+| `PUT`    | `/{calendarId}` | Update calendar — generates a `CalendarHistory` row if recurrence changes |
+| `DELETE` | `/{calendarId}` | Delete |
+
+Handlers (`portfolio.calendar.handler`): `CreateCalendarCommandHandler`,
+`UpdateCalendarCommandHandler`, `DeleteCalendarCommandHandler`.
+
+### `MeetingsApiResource` — `/v1/{entityType}/{entityId}/meetings`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `/template` | Eligible client list for attendance |
+| `GET`    | `` | List meetings, `?limit=` |
+| `GET`    | `/{meetingId}` | Retrieve a meeting + its attendance |
+| `POST`   | `` | Create meeting |
+| `PUT`    | `/{meetingId}` | Update meeting |
+| `DELETE` | `/{meetingId}` | Delete |
+| `POST`   | `/{meetingId}` | `command=saveOrUpdateAttendance` — bulk attendance write |
+
+Handlers (`portfolio.meeting.handler`): `MeetingCreateCommandHandler`,
+`MeetingUpdateCommandHandler`, `MeetingDeleteCommandHandler`,
+`MeetingAttendanceUpdateCommandHandler`.
+
+## Listener wiring
+
+`portfolio.meeting.listener.MeetingBusinessEventListener` (registered via the
+[business events](/core/messaging-and-events) infrastructure) listens for `LoanRepaymentDueEvent`
+and similar, and updates the meeting's attendance if a repayment is processed for a client at the
+same `meeting_date`.
+
+## Write services
+
+| Service | Role |
+| ------- | ---- |
+| `CalendarReadPlatformServiceImpl` | reads + recurrence resolution |
+| `CalendarWritePlatformServiceJpaRepositoryImpl` | create/update/delete; emits `CalendarHistory` on change |
+| `CalendarInstanceReadPlatformServiceImpl` | resolves `entity_id+entityType` → calendars |
+| `MeetingReadPlatformServiceImpl` | lists meetings + attendance rollup |
+| `MeetingWritePlatformServiceJpaRepositoryImpl` | meeting CRUD + attendance bulk write |
+
+## How a group meeting fires
+
+```mermaid
+sequenceDiagram
+    participant API as GroupsApiResource
+    participant CW as CalendarWritePlatformService
+    participant CIR as CalendarInstanceRepository
+    participant DB
+    participant LM as Loan creation
+    participant MAPI as MeetingsApiResource
+
+    API->>CW: createGroup with meeting frequency
+    CW->>DB: INSERT m_calendar (FREQ=WEEKLY;BYDAY=MO)
+    CW->>CIR: INSERT m_calendar_instance (entity_id=g, entityType=2)
+    LM->>CIR: lookup by group → align repayment schedule
+    Note over LM: Loan installments inherit the meeting cadence
+    MAPI->>DB: INSERT m_meeting (calendar_instance, meeting_date)
+    MAPI->>DB: INSERT m_client_attendance (client_id, attendance_type)
+```
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Group & Center" icon="users" href="/portfolio/group-and-center">
+    Group/center create flow that auto-creates a `Calendar` + `CalendarInstance`.
+  </Card>
+  <Card title="Collection sheet" icon="table-cells" href="/portfolio/collection-sheet">
+    Generates a per-meeting batch from active calendar instances.
+  </Card>
+  <Card title="Loan repayment schedule" icon="hand-holding-dollar" href="/loans/repayment-schedule">
+    Loan installments are aligned to the group's meeting calendar.
+  </Card>
+  <Card title="Recurring deposit" icon="piggy-bank" href="/savings/recurring-deposit">
+    `CalendarEntityType.SAVINGS` drives RD installment due dates.
+  </Card>
+</CardGroup>

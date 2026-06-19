@@ -1,0 +1,64 @@
+---
+title: "Internal client information — Audit fields by client id"
+sidebarTitle: "Internal client information"
+description: "Apache Fineract /v1/internal/client — TEST-PROFILE-ONLY endpoint that returns raw createdBy / lastModifiedBy / dates for a client."
+---
+
+<Warning>
+**`@Profile(FineractProfiles.TEST)` only** — startup logs
+`Internal client services mode is enabled` / `DO NOT USE THIS IN PRODUCTION!`. The
+endpoint exists so integration tests can assert auditing without reaching into the
+database directly.
+</Warning>
+
+```mermaid
+sequenceDiagram
+    participant Test
+    participant API as InternalClientInformationApiResource
+    participant Repo as ClientRepositoryWrapper
+    Test->>API: GET /v1/internal/client/14/audit
+    API->>Repo: findOneWithNotFoundDetection(14)
+    API-->>Test: { createdBy, createdDate, lastModifiedBy, lastModifiedDate }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/client/api/InternalClientInformationApiResource.java` | fineract-provider |
+| `fineract-provider/.../portfolio/client/domain/Client.java` | fineract-provider |
+
+Class: `org.apache.fineract.portfolio.client.api.InternalClientInformationApiResource`,
+`@Path("/v1/internal/client")`, `@Profile(FineractProfiles.TEST)`.
+
+## Endpoint
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/internal/client/{clientId}/audit` | `getClientAuditFields` | Returns `m_client` audit columns |
+
+## Example
+
+```
+GET /v1/internal/client/14/audit
+```
+
+```json
+{
+  "createdBy":         1,
+  "createdDate":       "2024-04-01T09:30:00Z",
+  "lastModifiedBy":    3,
+  "lastModifiedDate":  "2024-04-12T11:15:00Z"
+}
+```
+
+The platform reads the four `@LastModified` / `@CreatedBy` columns directly off the
+`Client` aggregate (`getCreatedBy()`, `getCreatedDate()`, `getLastModifiedBy()`,
+`getLastModifiedDate()`). Null values are passed through.
+
+## See also
+
+- [Clients API](/api/clients)
+- [Internal loan information API](/api/internal-loan-information)
+- [Internal savings account information API](/api/internal-savings-account-information)
+- [Auditing](/core/auditing)

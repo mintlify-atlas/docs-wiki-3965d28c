@@ -1,0 +1,343 @@
+---
+title: "CoB business steps"
+description: "Every WorkingCapitalLoanCOBBusinessStep — what it does, which entities it touches, and how it fits into the WC_LOAN_COB pipeline."
+---
+
+The WC CoB pipeline (`WC_LOAN_COB`, Spring Batch job key `WORKING_CAPITAL_LOAN_CLOSE_OF_BUSINESS`) takes a list of `WorkingCapitalLoan` ids and runs each through a configurable chain of business steps. The chain is defined per‑tenant in the `m_batch_business_steps` table (loaded by `BusinessStepConfigService`); each row references a step's `getEnumStyledName()` value.
+
+Every step is a Spring `@Component` that extends:
+
+```java
+public abstract class WorkingCapitalLoanCOBBusinessStep
+        implements COBBusinessStep<WorkingCapitalLoan> {}
+```
+
+which is itself a typed `COBBusinessStep<WorkingCapitalLoan>`:
+
+```java
+public interface COBBusinessStep<T extends AbstractPersistableCustom<Long>> {
+    T execute(T input);
+    String getEnumStyledName();
+    String getHumanReadableName();
+}
+```
+
+The contract is "take a WC loan, do work on it, return it (mutated or not)". The pipeline is responsible for transactionality, locking, retries, and event ordering — see [Working‑capital loan CoB](/cob/working-capital-loan-cob).
+
+This module ships **four production steps** and one **scaffold**:
+
+| Class | `getEnumStyledName()` | `getHumanReadableName()` |
+| :--- | :--- | :--- |
+| `BreachScheduleBusinessStep` | `WC_BREACH_SCHEDULE` | `WC Breach Schedule` |
+| `DelinquencyRangeScheduleBusinessStep` | `WC_DELINQUENCY_RANGE_SCHEDULE` | `WC Delinquency Range Schedule` |
+| `WorkingCapitalLoanDelinquencyClassificationBusinessStep` | `WC_LOAN_DELINQUENCY_CLASSIFICATION` | `Working Capital Loan Delinquency Classification Business Step` |
+| `DummyBusinessStep` | `DUMMY_BUSINESS_STEP` | `Dummy Business Step` |
+| `WorkingCapitalLoanCOBBusinessStep` *(abstract)* | — | — |
+
+A typical chain runs them in the order: **breach → range‑schedule → classification**, so newly generated range periods are eligible for classification on the same business day. (The chain is configurable; see [CoB business steps](/cob/business-steps) for the registry pattern.)
+
+```mermaid
+flowchart LR
+  R[Item reader\nWorkingCapitalLoan id batch]
+  P[Item processor\nresolve loan]
+  C1[BreachScheduleBusinessStep]
+  C2[DelinquencyRangeScheduleBusinessStep]
+  C3[WorkingCapitalLoanDelinquencyClassificationBusinessStep]
+  W[Item writer\nflush + publish events]
+  R --> P --> C1 --> C2 --> C3 --> W
+```
+
+## `BreachScheduleBusinessStep` — `WC_BREACH_SCHEDULE`
+
+Source: `cob/workingcapitalloan/businessstep/BreachScheduleBusinessStep.java`.
+
+```java
+@Slf4j @RequiredArgsConstructor @Component
+public class BreachScheduleBusinessStep extends WorkingCapitalLoanCOBBusinessStep {
+
+    private final WorkingCapitalLoanBreachScheduleService breachScheduleService;
+
+    @Override
+    public WorkingCapitalLoan execute(final WorkingCapitalLoan input) {
+        final boolean isDisbursed = input.getDisbursementDetails().stream()
+                .map(WorkingCapitalLoanDisbursementDetails::getActualDisbursementDate).anyMatch(Objects::nonNull);
+        if (!isDisbursed) {
+            log.debug("Skipping breach schedule for WC loan {} - not yet disbursed", input.getId());
+            return input;
+        }
+
+        final WorkingCapitalLoanProductRelatedDetails details = input.getLoanProductRelatedDetails();
+        if (details == null || details.getBreach() == null) {
+            log.debug("Skipping breach schedule for WC loan {} - no breach configuration", input.getId());
+            return input;
+        }
+
+        final LocalDate businessDate = DateUtils.getBusinessLocalDate();
+
+        if (!breachScheduleService.hasSchedule(input.getId())) {
+            breachScheduleService.generateInitialPeriod(input);
+        }
+
+        breachScheduleService.generateNextPeriodIfNeeded(input, businessDate);
+        breachScheduleService.evaluateExpiredPeriods(input, businessDate.plusDays(1L));
+
+        return input;
+    }
+    @Override public String getEnumStyledName()   { return "WC_BREACH_SCHEDULE"; }
+    @Override public String getHumanReadableName() { return "WC Breach Schedule"; }
+}
+```
+
+### What it does
+
+The step performs three short‑circuit checks, then three idempotent service calls:
+
+1. **Skip undisbursed loans.** Streams `disbursementDetails` looking for *any* non‑null `actualDisbursementDate`. WC loans with only expected dates are passed through untouched.
+2. **Skip loans without breach configuration.** `loanProductRelatedDetails.breach` is the embedded reference to a `WorkingCapitalBreach`. If the product was created without one, the step has nothing to do.
+3. **Materialise period 1 if missing.** First CoB day after a disbursement: `generateInitialPeriod` creates period 1 with `fromDate = disbursementDate + delinquencyGraceDays` and `toDate = calculateToDate(fromDate, breachFrequency, breachFrequencyType)`. The minimum payment is computed by the FLAT/PERCENTAGE branch (see [breach & delinquency](/wcl/breach-and-delinquency#breach-amount-calculation)).
+4. **Roll forward.** `generateNextPeriodIfNeeded` walks `while (latest.toDate ≤ businessDate)` and appends consecutive periods one by one — so a loan that misses several CoB days catches up in a single tick.
+5. **Evaluate.** `evaluateExpiredPeriods(loan, businessDate.plusDays(1))` finds every period whose `toDate ≤ businessDate+1` and whose `breach` flag is still null, and sets `breach = (outstanding > 0)`. The `+1 day` is intentional — periods whose `toDate == businessDate` are evaluated only on the *next* CoB day, after the borrower has had the full final day to pay.
+
+### Touches
+
+- Read: `m_wc_loan`, `m_wc_loan_disbursement_detail`.
+- Read/write: `m_wc_loan_breach_schedule`.
+
+### Events emitted
+
+None — this step is purely a schedule maintainer. Breach transitions don't currently fire business events.
+
+## `DelinquencyRangeScheduleBusinessStep` — `WC_DELINQUENCY_RANGE_SCHEDULE`
+
+Source: `cob/workingcapitalloan/businessstep/DelinquencyRangeScheduleBusinessStep.java`.
+
+```java
+@Slf4j @RequiredArgsConstructor @Component
+public class DelinquencyRangeScheduleBusinessStep extends WorkingCapitalLoanCOBBusinessStep {
+
+    private final WorkingCapitalLoanDelinquencyRangeScheduleService rangeScheduleService;
+
+    @Override
+    public WorkingCapitalLoan execute(WorkingCapitalLoan input) {
+        boolean isDisbursed = input.getDisbursementDetails().stream()
+                .map(WorkingCapitalLoanDisbursementDetails::getActualDisbursementDate).anyMatch(Objects::nonNull);
+        if (!isDisbursed) {
+            log.debug("Skipping delinquency range schedule for WC loan {} - not yet disbursed", input.getId());
+            return input;
+        }
+
+        LocalDate businessDate = DateUtils.getBusinessLocalDate();
+
+        if (!rangeScheduleService.hasSchedule(input.getId())) {
+            rangeScheduleService.generateInitialPeriod(input);
+        }
+        rangeScheduleService.generateNextPeriodIfNeeded(input, businessDate);
+        rangeScheduleService.evaluateExpiredPeriods(input, businessDate);
+
+        return input;
+    }
+    @Override public String getEnumStyledName()    { return "WC_DELINQUENCY_RANGE_SCHEDULE"; }
+    @Override public String getHumanReadableName() { return "WC Delinquency Range Schedule"; }
+}
+```
+
+### What it does
+
+Mirrors the breach step, but with two important differences:
+
+1. **No breach‑config gate.** The range schedule is mandatory for any loan whose product has a `DelinquencyBucket` with at least one `DelinquencyMinimumPaymentPeriodAndRule`. The service returns early itself if no rule is found.
+2. **`evaluateExpiredPeriods` is called with `businessDate`, not `businessDate + 1`.** A range period is *evaluated* on the day after its `toDate` because the service signature uses `<= businessDate`; combined with the inclusive `toDate`, the period gets exactly one CoB day's grace before evaluation.
+
+The range schedule honours the **latest `RESCHEDULE` action** on the loan: `WorkingCapitalLoanDelinquencyRangeScheduleServiceImpl#generateNextPeriodIfNeeded` looks up the most recent reschedule and uses its `frequency` and `frequencyType` for newly created periods if they are set.
+
+### Evaluate phase
+
+```java
+List<WorkingCapitalLoanDelinquencyRangeSchedule> unevaluatedPeriods = repo
+        .findByLoanIdAndToDateLessThanEqualAndMinPaymentCriteriaMetIsNull(loan.getId(), businessDate);
+for (WorkingCapitalLoanDelinquencyRangeSchedule period : unevaluatedPeriods) {
+    boolean criteriaMet = period.getPaidAmount().compareTo(period.getExpectedAmount()) >= 0;
+    period.setMinPaymentCriteriaMet(criteriaMet);
+    repo.saveAndFlush(period);
+}
+```
+
+`minPaymentCriteriaMet` is what the classification step in the next link reads.
+
+### Touches
+
+- Read: `m_wc_loan`, `m_wc_loan_disbursement_detail`, `m_wc_loan_delinquency_action`, `m_delinquency_min_payment_period_and_rule`, `m_delinquency_bucket`.
+- Read/write: `m_wc_loan_delinquency_range_schedule`.
+
+### Events emitted
+
+None — like the breach step, this maintains schedule rows without firing events.
+
+## `WorkingCapitalLoanDelinquencyClassificationBusinessStep` — `WC_LOAN_DELINQUENCY_CLASSIFICATION`
+
+Source: `cob/workingcapitalloan/businessstep/WorkingCapitalLoanDelinquencyClassificationBusinessStep.java`.
+
+```java
+@Slf4j @RequiredArgsConstructor @Component
+public class WorkingCapitalLoanDelinquencyClassificationBusinessStep extends WorkingCapitalLoanCOBBusinessStep {
+
+    private final WorkingCapitalLoanDelinquencyClassificationService delinquencyClassificationService;
+
+    @Override
+    public WorkingCapitalLoan execute(WorkingCapitalLoan loan) {
+        if (loan == null) {
+            log.debug("Ignoring Working Capital delinquency tag processing for null loan.");
+            return null;
+        }
+        String externalId = Optional.ofNullable(loan.getExternalId()).map(ExternalId::getValue).orElse(null);
+        measure(() -> setDelinquencyBucketTags(loan, externalId), duration -> {
+            log.debug("Ending Working Capital delinquency tag processing for loan with Id [{}], "
+                    + "account number [{}], external Id [{}], finished in [{}]ms",
+                    loan.getId(), loan.getAccountNumber(), externalId, duration.toMillis());
+        });
+        return loan;
+    }
+
+    public void setDelinquencyBucketTags(WorkingCapitalLoan loan, String externalId) {
+        try {
+            if (loan.getLoanProductRelatedDetails() != null
+                    && loan.getLoanProductRelatedDetails().getDelinquencyBucket() != null) {
+                delinquencyClassificationService.classifyDelinquency(loan,
+                        ThreadLocalContextUtil.getBusinessDate().plusDays(1),
+                        loan.getLoanProductRelatedDetails().getDelinquencyBucket());
+            } else {
+                log.debug("Skipping... Delinquency bucket is not configured for Working Capital Loan {}.", loan.getId());
+            }
+        } catch (RuntimeException re) {
+            log.error("Received exception while processing delinquency tag for Working Capital Loan with Id [{}], "
+                    + "account number [{}], external Id [{}]",
+                    loan.getId(), loan.getAccountNumber(), externalId, re);
+            throw re;
+        }
+    }
+    @Override public String getEnumStyledName()    { return "WC_LOAN_DELINQUENCY_CLASSIFICATION"; }
+    @Override public String getHumanReadableName() { return "Working Capital Loan Delinquency Classification Business Step"; }
+}
+```
+
+### What it does
+
+This is the step that emits **days‑past‑due tags**. For every range‑schedule period whose `toDate < businessDate + 1`:
+
+```java
+// from WorkingCapitalLoanDelinquencyClassificationServiceImpl.classifyDelinquency
+for (WorkingCapitalLoanDelinquencyRangeSchedule range : delinquencyRangeScheduleList) {
+    if (range.getToDate().isBefore(businessDate)) {
+        long rangeDelinquentDays = range.getOutstandingAmount().compareTo(BigDecimal.ZERO) > 0
+                ? DateUtils.getDifferenceInDays(range.getToDate(), businessDate)
+                : 0L;
+        boolean isDelinquent = rangeDelinquentDays > 0;
+        if (isDelinquent) {
+            range.setDelinquentAmount(range.getOutstandingAmount());
+            range.setDelinquentDays(rangeDelinquentDays);
+            Optional<DelinquencyRange> delinquencyRangeByDays = findDelinquencyRangeByDays(delinquencyBucket,
+                    (int) rangeDelinquentDays);
+            applyDelinquencyTagForRange(loan, range, delinquencyRangeByDays.orElse(null), businessDate);
+        } else {
+            range.setDelinquentAmount(BigDecimal.ZERO);
+            range.setDelinquentDays(0L);
+            applyDelinquencyTagForRange(loan, range, null, businessDate);
+        }
+    }
+}
+```
+
+The matching `DelinquencyRange` is the one in the loan's `DelinquencyBucket` whose `[minimumAgeDays, maximumAgeDays]` covers `rangeDelinquentDays`. The tag is recorded by inserting/closing rows in `m_wc_loan_range_delinquency_tag` (the WC‑specific tag history table).
+
+### Notable details
+
+- Uses `measure(...)` from the diagnostics framework to log a millisecond duration per loan — useful for spotting hot loans during partitioning.
+- Reads the business date from `ThreadLocalContextUtil.getBusinessDate()` rather than `DateUtils.getBusinessLocalDate()`. The two normally agree, but in inline CoB or catch‑up flows the thread‑local value can be different from the global one.
+- The `businessDate.plusDays(1)` argument matches the breach‑step convention: only periods that have *fully closed* are eligible for tagging.
+- Loans without a delinquency bucket on the product are skipped silently.
+
+### Touches
+
+- Read: `m_wc_loan`, `m_wc_loan_delinquency_range_schedule`, `m_delinquency_bucket`, `m_delinquency_range`.
+- Read/write: `m_wc_loan_range_delinquency_tag`, `m_wc_loan_delinquency_range_schedule` (sets `delinquentAmount`, `delinquentDays`).
+
+### Events emitted
+
+None directly. Downstream tag history queries (`GET /v1/working-capital-loans/{id}/delinquencyrangetags`) read the rows this step writes.
+
+## `DummyBusinessStep` — `DUMMY_BUSINESS_STEP`
+
+Source: `cob/workingcapitalloan/businessstep/DummyBusinessStep.java`.
+
+```java
+@Slf4j @RequiredArgsConstructor @Component
+public class DummyBusinessStep extends WorkingCapitalLoanCOBBusinessStep {
+
+    @Override
+    public WorkingCapitalLoan execute(WorkingCapitalLoan input) {
+        log.info("Executing DummyBusinessStep... WorkingCapitalLoan ID = {}", input.getId());
+        return input;
+    }
+    @Override public String getEnumStyledName()    { return "DUMMY_BUSINESS_STEP"; }
+    @Override public String getHumanReadableName() { return "Dummy Business Step"; }
+}
+```
+
+Logs the loan id and returns it. Two practical uses:
+
+- **Pipeline plumbing tests** — drop this step into the chain to verify that `m_batch_business_steps` resolution and step ordering work without side effects.
+- **Local integration tests** — assert that `WC_LOAN_COB` produced a log line per loan id to detect partitioner / item‑reader regressions.
+
+It is registered as a `@Component`, so it can be inserted into the configured chain via the standard config endpoint — see [CoB business steps](/cob/business-steps#configuring-chains).
+
+## `WorkingCapitalLoanCOBBusinessStep` *(abstract)*
+
+The marker base class:
+
+```java
+package org.apache.fineract.cob.workingcapitalloan.businessstep;
+
+import org.apache.fineract.cob.COBBusinessStep;
+import org.apache.fineract.portfolio.workingcapitalloan.domain.WorkingCapitalLoan;
+
+public abstract class WorkingCapitalLoanCOBBusinessStep
+        implements COBBusinessStep<WorkingCapitalLoan> {}
+```
+
+By type‑binding `COBBusinessStep<WorkingCapitalLoan>` here, the pipeline can pick out *all* steps for the WC chain with a single component scan / `ApplicationContext.getBeansOfType(WorkingCapitalLoanCOBBusinessStep.class)` lookup — preventing accidentally registering a classic loan step in the WC pipeline.
+
+## Where the steps are wired
+
+The chain is selected per execution by `BusinessStepConfigService` using the rows in `m_batch_business_steps` filtered by `WORKING_CAPITAL_JOB_NAME = "WC_LOAN_COB"`. The pipeline plumbing — partitioner, worker, listener — is described in [Working‑capital loan CoB](/cob/working-capital-loan-cob).
+
+```mermaid
+flowchart LR
+  subgraph Spring
+    SC[SpringContext\n@Component scan]
+    SC -. all WC steps .-> Reg[Spring bean registry]
+  end
+  Reg --> Cfg[BusinessStepConfigService]
+  DB[(m_batch_business_steps\nWHERE job_name=WC_LOAN_COB)] --> Cfg
+  Cfg -. ordered list .-> Worker[Worker step\nWorkingCapitalLoanCOBWorkerItemProcessor]
+  Worker --> Steps[step.execute(loan)\nfor each step]
+```
+
+## Adding your own WC business step
+
+1. Create a class under any package, extend `WorkingCapitalLoanCOBBusinessStep`, mark it `@Component`.
+2. Implement `execute(WorkingCapitalLoan)` — return the same input (mutated or not) or throw to fail the loan.
+3. Pick a stable, upper‑snake `getEnumStyledName()` — this is the value persisted in `m_batch_business_steps`.
+4. Return a human‑readable `getHumanReadableName()` for admin UIs.
+5. Insert it into the chain via the CoB configuration endpoint (see [CoB business steps](/cob/business-steps)).
+
+<Tip>
+Steps must be *idempotent*: when the CoB pipeline is rerun for a previously‑processed business date (catch‑up), every step in the chain is replayed. Always check "did I already do this?" before doing it. The shipped breach and range‑schedule steps use `hasSchedule(loanId)` and `MinPaymentCriteriaMetIsNull` guard predicates for exactly this reason.
+</Tip>
+
+## See also
+
+- [CoB overview](/cob/overview) — how `WC_LOAN_COB` relates to `LOAN_COB` and `SAVINGS_COB`.
+- [Working‑capital loan CoB pipeline](/cob/working-capital-loan-cob) — Spring Batch wiring, partitioner, locks.
+- [CoB business steps](/cob/business-steps) — generic registry and chain configuration.
+- [Breach & delinquency](/wcl/breach-and-delinquency) — what `WC_BREACH_SCHEDULE` and `WC_DELINQUENCY_RANGE_SCHEDULE` write to.
+- [Domain & amortisation engine](/wcl/domain-and-amortization) — the model the steps observe.

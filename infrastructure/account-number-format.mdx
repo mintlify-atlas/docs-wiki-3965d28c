@@ -1,0 +1,110 @@
+---
+title: "Account number formats"
+sidebarTitle: "Account number format"
+description: "How client / loan / savings / shares / group / centre account numbers are generated — the AccountNumberFormat entity, EntityAccountType enum, prefix options, and the AccountNumberFormatsApiResource."
+---
+
+`infrastructure/accountnumberformat/` lets tenants pick the auto-generated account-number scheme for each entity (client, loan, savings, share, group, centre, working-capital loan). Without a configured format the platform falls back to the raw sequence id; with a format the entity gets `prefixCharacter + paddedId`.
+
+The entity itself (`AccountNumberFormat`) and the `EntityAccountType` enum live in **`fineract-core`** under `org.apache.fineract.infrastructure.accountnumberformat`, while the **provider** module ships the validator, REST resource, command handlers and write service.
+
+## File inventory
+
+| File | Purpose |
+| --- | --- |
+| `api/AccountNumberFormatsApiResource.java` | Jersey resource — full CRUD plus template. |
+| `api/AccountNumberFormatsApiResourceSwagger.java` | Swagger request/response shapes. |
+| `data/AccountNumberFormatDataValidator.java` | `from*Json` deserializers + per-entity-type prefix whitelist. |
+| `domain/AccountNumberFormatRepositoryWrapper.java` | `findByAccountType(EntityAccountType)` + not-found wrapper. |
+| `exception/AccountNumberFormatNotFoundException.java` | Thrown when the id is unknown. |
+| `handler/CreateAccountNumberFormatCommandHandler.java` | Wired to `CREATE_ACCOUNTNUMBERFORMAT`. |
+| `handler/UpdateAccountNumberFormatCommandHandler.java` | `UPDATE_ACCOUNTNUMBERFORMAT`. |
+| `handler/DeleteAccountNumberFormatCommandHandler.java` | `DELETE_ACCOUNTNUMBERFORMAT`. |
+| `service/AccountNumberFormatReadPlatformServiceImpl.java` | JDBC fetchers + dropdown templates. |
+| `service/AccountNumberFormatWritePlatformServiceJpaRepositoryImpl.java` | Save, edit and delete with duplicate-type check. |
+| `fineract-core` `AccountNumberFormat.java` | `@Entity @Table(name = "c_account_number_format")`. |
+| `fineract-core` `EntityAccountType.java` | The seven entity-type values. |
+| `fineract-core` `AccountNumberFormatConstants.java` | Column names, parameter names, error codes. |
+
+## Domain model
+
+```java
+@Entity
+@Table(name = AccountNumberFormatConstants.ACCOUNT_NUMBER_FORMAT_TABLE_NAME, // c_account_number_format
+       uniqueConstraints = { @UniqueConstraint(columnNames = { ACCOUNT_TYPE_ENUM_COLUMN_NAME }, ...) })
+public class AccountNumberFormat extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "account_type_enum",  nullable = false) private Integer accountTypeEnum;
+    @Column(name = "prefix_type_enum",   nullable = true)  private Integer prefixEnum;
+    @Column(name = "prefix_character",   nullable = true)  private String  prefixCharacter;
+}
+```
+
+The uniqueness constraint guarantees one format per `EntityAccountType` per tenant.
+
+### `EntityAccountType` (core enum)
+
+```java
+CLIENT(1, "accountType.client"),
+LOAN(2, "accountType.loan"),
+SAVINGS(3, "accountType.savings"),
+CENTER(4, "accountType.center"),
+GROUP(5, "accountType.group"),
+SHARES(6, "accountType.shares"),
+WORKING_CAPITAL_LOAN(7, "accountType.workingCapitalLoan");
+```
+
+### Prefix types
+
+Although there is no public `AccountNumberPrefixType` enum, the validator (`AccountNumberFormatDataValidator`) gates which `prefixEnum` integers are accepted per `accountType`. Concretely:
+
+| Account type | Allowed prefix sources |
+| --- | --- |
+| `CLIENT` | office name, office external id, or `prefixCharacter` literal. |
+| `LOAN` | loan product short name, office name, or `prefixCharacter`. |
+| `SAVINGS` | savings product short name, office name, or `prefixCharacter`. |
+| `SHARES` | share product short name, or `prefixCharacter`. |
+| `GROUP`, `CENTER` | office name, office external id, `prefixCharacter`. |
+| `WORKING_CAPITAL_LOAN` | working-capital loan product short name, office name. |
+
+## REST endpoints — `AccountNumberFormatsApiResource`
+
+Mounted at `/v1/accountnumberformats` (constant `resourceRelativeURL`).
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `GET` | `/template` | `retrieveTemplate` — `accountTypeOptions`, `prefixTypeOptions` lists. |
+| `GET` | `/` | `retrieveAll` — every configured format. |
+| `GET` | `/{accountNumberFormatId}` | `retrieveOne`. |
+| `POST` | `/` | `create` — body validated by `AccountNumberFormatDataValidator`. |
+| `PUT` | `/{accountNumberFormatId}` | `update`. |
+| `DELETE` | `/{accountNumberFormatId}` | `delete`. |
+
+Every mutating endpoint goes through the command bus (`CommandWrapper.builder().createAccountNumberFormat()` / `updateAccountNumberFormat()` / `deleteAccountNumberFormat()`), so the maker-checker workflow ([command/maker-checker](/command/maker-checker)) is respected.
+
+## Runtime usage
+
+When a new client / loan / savings is opened, `AccountNumberGenerator` (in `fineract-core`) consults `AccountNumberFormatRepositoryWrapper.findByAccountType(...)` and assembles `prefix + paddedSequenceId`. The pad width is itself controlled by the global flag `custom-account-number-length` (see [global configuration](/infrastructure/global-configuration)), and the `random-account-number` flag flips between deterministic sequence and random generation.
+
+```mermaid
+flowchart LR
+  N[New entity created] --> L[AccountNumberFormatRepositoryWrapper.findByAccountType]
+  L -->|format present| F[Resolve prefix:<br/>office / product short name / literal]
+  L -->|no format| ID[Use raw m_xxx.id]
+  F --> P[Pad length from<br/>custom-account-number-length]
+  P --> O[Set account_no on entity]
+  ID --> O
+```
+
+## Configuration flags
+
+| Flag in `m_configuration` | Effect |
+| --- | --- |
+| `custom-account-number-length` | Total length of the padded numeric part. |
+| `random-account-number` | If enabled, generates a random number instead of incremental. |
+
+## Cross-references
+
+- [Global configuration](/infrastructure/global-configuration) — for `custom-account-number-length` and `random-account-number`.
+- [Codes & code values](/infrastructure/codes-and-code-values) — prefix-character lookups can reference code values.
+- [Jobs & scheduler](/infrastructure/jobs-and-scheduler) — `GENERATE_ADHOC_CLIENT_SCHEDULE` and other batch operations that respect the format.

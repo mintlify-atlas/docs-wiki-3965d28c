@@ -1,0 +1,239 @@
+---
+title: "Search"
+description: "The two search surfaces in fineract-provider: the v1 SearchApiResource union-search across clients/groups/loans/savings, and the typed v2 ClientSearchV2 paged text search."
+---
+
+Fineract ships two distinct search surfaces, intentionally not merged. The **v1**
+`SearchApiResource` is the original "search box" — a single string query that is fanned out across
+five resource types and returns a flat list of hits. The **v2** `ClientSearchV2ApiResource` is the
+opposite end of the spectrum: a typed, paged, single-resource search using the new
+[`PagedRequest<T>`](/core/api-platform-jersey) convention.
+
+```mermaid
+graph LR
+    UI((REST client)) --> V1[/v1/search?query=…/]
+    UI --> V2[/v2/clients/search/]
+    V1 --> SR[SearchReadServiceImpl]
+    SR -->|union SQL| DB[(m_client/m_group/m_loan/<br/>m_savings_account/m_client_identifier)]
+    V1 --> AD[/search/advance/]
+    AD --> AHS[Ad-hoc query]
+    AHS --> DB
+    V2 --> CSV[ClientSearchService]
+    CSV --> CSD[(m_client text index)]
+```
+
+## v1 — `SearchApiResource`
+
+```java
+// fineract-provider/.../portfolio/search/api/SearchApiResource.java
+@Path("/v1/search")
+@Tag(name = "Search API",
+     description = "Search API allows to search scoped resources clients, loans and groups on specified fields.")
+public class SearchApiResource {
+
+    private final SearchReadService searchReadService;
+    // …
+}
+```
+
+### Endpoints
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`  | `/template` | Returns the ad-hoc query schema (loan products, statuses, offices, date options) |
+| `GET`  | `?query=…&resource=…&exactMatch=…` | Union search across the resources in `resource=` (comma-list of `clients,loans,groups,savings,clientIdentifiers`) |
+| `POST` | `/advance` | Ad-hoc query — body is `AdHocQuerySearchRequest` |
+
+### How the union search works
+
+The user-scoped office hierarchy is read from the security context and applied as a prefix-filter
+on each child SELECT:
+
+```java
+public List<SearchData> searchData(@QueryParam("query") String query,
+                                   @QueryParam("resource") String resource,
+                                   @DefaultValue("false") @QueryParam("exactMatch") Boolean exactMatch) {
+
+    AppUser currentUser = (AppUser) SecurityContextHolder.getContext()
+                                                         .getAuthentication().getPrincipal();
+    String hierarchy = currentUser.getOffice().getHierarchy();
+    SearchConditions cond = new SearchConditions(query, resource, exactMatch, hierarchy);
+    return searchReadService.retriveMatchingData(cond);
+}
+```
+
+`SearchConditions` then drives the SELECT in `SearchReadServiceImpl`, with a per-resource boolean
+(`clientSearch`, `groupSearch`, `loanSeach`, `savingSeach`, `shareSeach`, `clientIdentifierSearch`)
+toggling each branch.
+
+### `SearchData` row
+
+```java
+public class SearchData {
+    private final Long    entityId;
+    private final String  entityAccountNo;
+    private final String  entityExternalId;
+    private final String  entityName;
+    private final String  entityType;     // CLIENT | GROUP | LOAN | SAVING | SHARE | CLIENTIDENTIFIER
+    private final Long    parentId;
+    private final String  parentName;
+    private final String  entityMobileNo;
+    private final EnumOptionData entityStatus;
+    private final String  parentType;
+    private final String  subEntityType;
+}
+```
+
+Hits across resources share this shape so a single result list can be rendered in the search-box
+drop-down without per-type code.
+
+### Example calls
+
+```bash
+GET /v1/search?query=000000001
+GET /v1/search?query=Petra&resource=clients,groups
+GET /v1/search?query=Petra&resource=clients,groups&exactMatch=true
+```
+
+### `/v1/search/advance` — `AdHocQuerySearchRequest`
+
+The "advanced" search lets a user filter loans by product, status, office, disbursement date range
+and outstanding amount/percentage *bands*:
+
+```java
+public class AdHocQuerySearchRequest {
+    private List<String> entities;             // mandatory: loan
+    private List<Long>   loanStatus;
+    private List<Long>   loanProducts;
+    private List<Long>   offices;
+    private String       loanDateOption;       // disbursement | approval | …
+    private LocalDate    loanFromDate, loanToDate;
+    private Boolean      includeOutStandingAmountPercentage;
+    private String       outStandingAmountPercentageCondition;  // <, >, between
+    private BigDecimal   minOutStandingAmountPercentage, maxOutStandingAmountPercentage,
+                          outStandingAmountPercentage;
+    private Boolean      includeOutstandingAmount;
+    private String       outstandingAmountCondition;
+    private BigDecimal   minOutstandingAmount, maxOutstandingAmount, outstandingAmount;
+}
+```
+
+Returns a `List<AdHocSearchQueryData>` with the aggregated rows.
+
+## v2 — `ClientSearchV2ApiResource`
+
+```java
+// fineract-provider/.../portfolio/client/api/v2/search/ClientSearchV2ApiResource.java
+@Path("/v2/clients")
+@Tag(name = "ClientSearchV2")
+public class ClientSearchV2ApiResource implements ClientSearchV2Api {
+
+    private final ClientSearchV2ApiDelegate delegate;
+
+    @POST
+    @Path("search")
+    public Page<ClientSearchData> searchByText(PagedRequest<ClientTextSearch> request) {
+        return delegate.searchByText(request);
+    }
+}
+```
+
+### Endpoint
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `POST` | `/v2/clients/search` | Typed, paged text search across client demographics |
+
+### Request — `PagedRequest<ClientTextSearch>`
+
+```jsonc
+{
+  "request":  { "text": "Petra" },
+  "page":     0,
+  "size":     20,
+  "sorts":    [ { "property": "displayName", "direction": "ASC" } ]
+}
+```
+
+`ClientTextSearch` carries just one field today (`text`) but is wrapped in `PagedRequest<>` so
+filters can be added without breaking the contract.
+
+### Response — `Page<ClientSearchData>`
+
+```java
+public class ClientSearchData {
+    private Long           id;
+    private String         displayName;
+    private ExternalId     externalId;
+    private String         accountNumber;
+    private Long           officeId;
+    private String         officeName;
+    private String         mobileNo;
+    private EnumOptionData status;
+    private LocalDate      activationDate;
+}
+```
+
+The Spring-Data `Page<>` envelope adds the standard `content`, `totalElements`, `totalPages`,
+`number`, `size`, `sort` fields — see [api-platform-jersey](/core/api-platform-jersey) for the
+serialization rules.
+
+### Service stack
+
+```mermaid
+sequenceDiagram
+    participant API as ClientSearchV2ApiResource
+    participant DEL as ClientSearchV2ApiDelegate
+    participant S as ClientSearchService
+    participant M as ClientSearchDataMapper
+    participant DB
+
+    API->>DEL: searchByText(PagedRequest)
+    DEL->>S: search(criteria, pageable)
+    S->>DB: SELECT … WHERE LOWER(display_name) LIKE LOWER(?) OR … LIMIT ? OFFSET ?
+    DB-->>S: ResultSet
+    S->>M: toClientSearchData(row)
+    M-->>S: ClientSearchData
+    S-->>DEL: Page<ClientSearchData>
+    DEL-->>API: Page<ClientSearchData>
+```
+
+The `LIKE` clause hits `display_name`, `account_no`, `external_id` and `mobile_no` simultaneously
+(office-scoped against the caller's hierarchy).
+
+## Why two?
+
+| Aspect | v1 `SearchApiResource` | v2 `ClientSearchV2ApiResource` |
+| ------ | ---------------------- | ------------------------------ |
+| Resources | clients + groups + loans + savings + shares + identifiers | clients only |
+| Pagination | none | Spring Data `Page<>` |
+| Sort | none | typed `sorts[]` |
+| Result shape | union `SearchData` | typed `ClientSearchData` |
+| Permission resource | `READ_<resource>` (per branch) | `READ_CLIENT` |
+| Hierarchy filter | yes | yes |
+
+The v1 surface remains for back-compat; new client-side code should target v2 because the typed
+shape and pagination match modern UIs.
+
+## Related resources
+
+- The client page's [v2 search section](/portfolio/client#clientsearchv2apiresource-v2clientssearch).
+- The [search permissions](/useradmin/users-and-roles) — the v1 endpoint validates `READ_CLIENT`,
+  `READ_GROUP`, `READ_LOAN`, `READ_SAVINGSACCOUNT` depending on the `resource=` parameter.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Client aggregate" icon="user" href="/portfolio/client">
+    What the v2 search returns.
+  </Card>
+  <Card title="API platform" icon="code" href="/core/api-platform-jersey">
+    Jersey serialisation of `Page<>` and `PagedRequest<>`.
+  </Card>
+  <Card title="Users & roles" icon="user-shield" href="/useradmin/users-and-roles">
+    Per-resource permission checks.
+  </Card>
+  <Card title="Offices" icon="building" href="/organisation/offices">
+    Hierarchy filter on every search query.
+  </Card>
+</CardGroup>

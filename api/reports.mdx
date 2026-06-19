@@ -1,0 +1,122 @@
+---
+title: "Reports — register and manage non-core report metadata"
+sidebarTitle: "Reports"
+description: "List, retrieve, create, update and delete the report registry rows used by the reporting subsystem to expose SQL, Pentaho and JasperReports outputs."
+---
+
+The Reports resource manages the **metadata catalogue** of reports that Fineract exposes. Each row tells the platform a report's name, its type (`SQL` / `Pentaho` / `Jasper`), its category, whether it appears in user-facing menus (`useReport`) and the SQL or Pentaho path used to execute it. Reports come in two flavours: **core reports** ship with the platform and only their `useReport` description can be edited; **non-core reports** added through this endpoint or directly in the database are fully editable and deletable. To actually **execute** a registered report, use [/v1/runreports/{reportName}](/api/runreports). Per-user permissions are enforced by the Run Reports endpoint, not here.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as /v1/reports
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    Admin->>API: POST /v1/reports { reportName, reportType, reportCategory, reportSql }
+    API->>Cmd: createReport
+    Cmd-->>API: { resourceId }
+    Admin->>API: GET /v1/reports?template=true
+    API-->>Admin: report list + allowed parameters
+    Admin->>API: GET /v1/reports/12?template=true
+    API-->>Admin: ReportData with appended template
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/dataqueries/api/ReportsApiResource.java` | `fineract-provider` |
+| `ReportsApiResourceSwagger` | request/response shapes |
+| `ReportingProcessServiceProvider` | resolves report type → executor |
+
+Permission resource name: **`REPORT`**.
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/reports` | List Reports | `READ_REPORT` | |
+| GET | `/v1/reports/{id}` | Retrieve a Report | `READ_REPORT` | `?template=true` appends allowed parameters + reporting types. |
+| GET | `/v1/reports/template` | Retrieve Report Template | `READ_REPORT` | Field defaults, allowed parameter list, reporting types. |
+| POST | `/v1/reports` | Create a Report | `CREATE_REPORT` | |
+| PUT | `/v1/reports/{id}` | Update a Report | `UPDATE_REPORT` | Only `useReport` is editable for core reports. |
+| DELETE | `/v1/reports/{id}` | Delete a Report | `DELETE_REPORT` | Only non-core reports can be deleted. |
+
+### GET /v1/reports
+
+```json
+[
+  {
+    "id": 1,
+    "reportName": "Client Listing",
+    "reportType": "Table",
+    "reportSubType": null,
+    "reportCategory": "Client",
+    "description": "Listing of all clients with status",
+    "coreReport": true,
+    "useReport": true
+  }
+]
+```
+
+### GET /v1/reports/{id}?template=true
+
+Adds `reportParameters` (allowed parameter dropdowns) and `allowedReportTypes` to the body.
+
+### POST /v1/reports
+
+```json
+{
+  "reportName": "Loan Disbursements By Office",
+  "reportType": "SQL",
+  "reportSubType": null,
+  "reportCategory": "Loan",
+  "description": "Disbursed loans grouped by office",
+  "reportSql": "select o.name, count(l.id), sum(l.principal_amount) from m_loan l join m_office o on l.office_id = o.id where ${R_fromDate} <= l.disbursedon_date and l.disbursedon_date <= ${R_toDate} group by o.name",
+  "useReport": true,
+  "reportParameters": [
+    { "parameterId": 5, "reportParameterName": "fromDateSelect" },
+    { "parameterId": 6, "reportParameterName": "toDateSelect" }
+  ]
+}
+```
+
+Response:
+
+```json
+{ "resourceId": 12 }
+```
+
+### PUT /v1/reports/{id}
+
+For core reports only `useReport` and `description` accept changes; everything else returns 403.
+
+```json
+{ "useReport": false, "description": "Disabled — superseded" }
+```
+
+Response:
+
+```json
+{ "resourceId": 12, "changes": { "useReport": false } }
+```
+
+### DELETE /v1/reports/{id}
+
+```json
+{ "resourceId": 12 }
+```
+
+## Errors
+
+- **403** — caller cannot edit a core report's structural fields, or lacks `CREATE_REPORT` / `UPDATE_REPORT` / `DELETE_REPORT`.
+- **400** — `reportType` not one of the registered types.
+- **404** — `id` not found.
+
+## Related
+
+- [Run Reports](/api/runreports) — execute a registered report.
+- [Report Mailing Jobs](/api/report-mailing-jobs) — schedule the same reports for email.
+- [Reports subsystem overview](/reports/overview)
+- [`ReportData`](/models/report)

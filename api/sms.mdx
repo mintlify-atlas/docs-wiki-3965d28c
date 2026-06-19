@@ -1,0 +1,141 @@
+---
+title: "SMS API"
+sidebarTitle: "SMS"
+description: "SmsApiResource — CRUD over outbound SMS messages and per-status filtering on a campaign, at /v1/sms."
+---
+
+`SmsApiResource` (`fineract-provider/.../infrastructure/sms/api/SmsApiResource.java`) is the **single-message** interface to outbound SMS. It stores messages in `sms_messages_outbound` and hands them to the configured SMS provider (registered through the SMS-campaign machinery). The campaign machinery and triggers live in [SMS Campaign API](/api/sms-campaign).
+
+```java
+@Path("/v1/sms")
+@Component
+@Tag(name = "SMS", description = "Application-level outbound SMS messages.")
+@RequiredArgsConstructor
+public class SmsApiResource {
+
+    private final SmsReadPlatformService readPlatformService;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+```
+
+Each message targets exactly one of `client`, `group` or `staff` — pick one when posting. Optional `campaignId` ties the message to a campaign for cohort reporting.
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant API as SmsApiResource
+    participant CMD as PortfolioCommandSourceWritePlatformService
+    participant Q as sms_messages_outbound
+    participant Job as Send SMS scheduler job
+    participant Provider as SMS gateway
+
+    App->>API: POST /v1/sms { clientId, message }
+    API->>CMD: logCommandSource(CREATE_SMS)
+    CMD->>Q: INSERT status=PENDING
+    Job->>Q: SELECT WHERE status=PENDING
+    Job->>Provider: HTTP POST
+    Provider-->>Job: { messageId, status }
+    Job->>Q: UPDATE status=SENT|FAILED
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../sms/api/SmsApiResource.java` | JAX-RS resource. |
+| `.../sms/data/SmsData.java` | `{ id, groupId, clientId, staffId, status, mobileNo, message, providerId, campaignName }`. |
+| `.../sms/data/request/SmsCreationRequest.java` | `record SmsCreationRequest(Long groupId, Long clientId, Long staffId, String message, Long campaignId)`. |
+| `.../sms/data/request/SmsUpdateRequest.java` | Same fields, all optional. |
+| `.../sms/service/SmsReadPlatformService.java` | JDBC reader. |
+| `.../sms/scheduler/SendSmsTasklet.java` | Scheduler tasklet that drains the queue. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/v1/sms` | `retrieveAllSms` | Returns every row in the queue. |
+| `POST` | `/v1/sms` | `createSms` | Enqueue one message. |
+| `GET` | `/v1/sms/{resourceId}` | `retrieveOneSms` | Single message. |
+| `GET` | `/v1/sms/{campaignId}/messageByStatus` | `retrieveAllSmsByStatus` | Filter cohort. Query params `sqlSearch`, `offset`, `limit`, `status`. |
+| `PUT` | `/v1/sms/{resourceId}` | `updateSms` | Only pending messages may be updated. |
+| `DELETE` | `/v1/sms/{resourceId}` | `deleteSms` | Removes from queue. |
+
+## Status enumeration
+
+| Id | Code | Meaning |
+| --- | --- | --- |
+| 100 | `smsStatusType.pending` | Awaiting send. |
+| 200 | `smsStatusType.waiting.for.delivery.report` | Sent to provider, awaiting DLR. |
+| 300 | `smsStatusType.sent` | Delivered. |
+| 400 | `smsStatusType.delivered` | Confirmed delivered. |
+| 500 | `smsStatusType.failed` | Provider rejected or DLR failed. |
+| 600 | `smsStatusType.invalid` | Validation failed. |
+
+## `GET /v1/sms`
+
+```json
+[
+  {
+    "id": 17,
+    "clientId": 42,
+    "groupId":  null,
+    "staffId":  null,
+    "status": { "id": 100, "code": "smsStatusType.pending", "value": "Pending" },
+    "mobileNo": "+1-555-0100",
+    "message":  "Your loan disbursement is approved.",
+    "providerId": 1,
+    "campaignName": null
+  }
+]
+```
+
+## `POST /v1/sms`
+
+```json
+{ "clientId": 42, "message": "Hi Jane — your loan was disbursed today." }
+```
+
+### Response
+
+```json
+{ "resourceId": 17 }
+```
+
+## `GET /v1/sms/{campaignId}/messageByStatus`
+
+```
+GET /v1/sms/5/messageByStatus?status=400&offset=0&limit=50
+```
+
+```json
+{
+  "totalFilteredRecords": 2,
+  "pageItems": [
+    { "id": 17, "clientId": 42, "status": { "id": 400, "code": "smsStatusType.delivered", "value": "Delivered" }, "mobileNo": "+1-555-0100", "message": "…" }
+  ]
+}
+```
+
+## `PUT /v1/sms/{resourceId}`
+
+```json
+{ "message": "Updated copy" }
+```
+
+```json
+{ "resourceId": 17, "changes": { "message": "Updated copy" } }
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.sms.message.cannot.be.blank` | Empty message. |
+| 400 | `error.msg.sms.message.not.pending` | Update / delete on a non-pending row. |
+| 404 | `error.msg.sms.id.invalid` | Unknown id. |
+
+## See also
+
+- [SMS Campaign API](/api/sms-campaign) — schedules, triggers, message templating.
+- [Email API](/api/email) — sibling for email.
+- [Scheduler Jobs API](/api/scheduler-jobs) — the job that drains the queue is "Send SMS".
+- [Maker-Checker](/command/maker-checker) — `CREATE_SMS`, `UPDATE_SMS`, `DELETE_SMS` flow through the command source.

@@ -1,0 +1,75 @@
+---
+title: "Mix Taxonomy Mapping — bind MIX elements to GL accounts"
+sidebarTitle: "Mix Mapping"
+description: "Retrieve and update the JSON map that binds each MIX Market XBRL element to a Fineract GL account or computed expression."
+---
+
+`/v1/mixmapping` stores the **single mapping document** that connects each [Mix Taxonomy](/api/mix-taxonomy) element to a Fineract data source. Conceptually, the mapping is a JSON object keyed by taxonomy name (e.g. `GrossLoanPortfolio`) whose value is either a single GL account id, a debit/credit account pair, or a small expression that combines accounts. The [Mix Report](/api/mix-report) endpoint reads this mapping at runtime and resolves each XBRL element to a number from the general ledger. The current implementation supports a single mapping row identified by `id=1` — the API will substitute `1` if the request body omits an `id`. Updates are dispatched as `MixTaxonomyMappingUpdateCommand`.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as /v1/mixmapping
+    participant Read as MixTaxonomyMappingReadService
+    participant Dispatcher
+    Admin->>API: GET /v1/mixmapping
+    API->>Read: retrieveTaxonomyMapping()
+    Read-->>API: MixTaxonomyMappingData
+    Admin->>API: PUT /v1/mixmapping { config }
+    API->>Dispatcher: MixTaxonomyMappingUpdateCommand
+    Dispatcher-->>API: MixTaxonomyMappingUpdateResponse
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-mix/src/main/java/org/apache/fineract/mix/api/MixTaxonomyMappingApiResource.java` | `fineract-mix` |
+| `MixTaxonomyMappingUpdateCommand` / `MixTaxonomyMappingUpdateRequest` / `MixTaxonomyMappingUpdateResponse` | `mix.command` / `mix.data` |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/mixmapping` | Retrieve Mix Taxonomy Mapping (`retrieveMixTaxonomyMapping`) | `READ_MIXTAXONOMY` | Returns the active mapping row. |
+| PUT | `/v1/mixmapping` | Update Mix Taxonomy Mapping (`updateMixTaxonomyMapping`) | `UPDATE_MIXTAXONOMY` | If `id` omitted, defaults to `1` (single-mapping legacy). |
+
+### GET /v1/mixmapping
+
+```json
+{
+  "id": 1,
+  "identifier": "ORG-001",
+  "config": "{\"GrossLoanPortfolio\":\"100001\",\"Deposits\":\"200001\",\"PortfolioAtRisk30Days\":\"sum(120010)/sum(100001)\"}"
+}
+```
+
+### PUT /v1/mixmapping
+
+```json
+{
+  "id": 1,
+  "identifier": "ORG-001",
+  "config": "{\"GrossLoanPortfolio\":\"100001\",\"Deposits\":\"200001\",\"PortfolioAtRisk30Days\":\"sum(120010)/sum(100001)\"}"
+}
+```
+
+Response:
+
+```json
+{ "id": 1 }
+```
+
+## Errors
+
+- **400** — `config` is not valid JSON; a referenced GL account id does not exist.
+- **403** — `READ_MIXTAXONOMY` / `UPDATE_MIXTAXONOMY` missing.
+
+## Related
+
+- [Mix Taxonomy](/api/mix-taxonomy) — element catalogue you are mapping.
+- [Mix Report](/api/mix-report) — XBRL output that consumes this mapping.
+- [GL accounts](/api/gl-accounts) — the source of values referenced by `config`.
+- [`MixTaxonomyMappingData`](/models/mix-taxonomy-mapping)

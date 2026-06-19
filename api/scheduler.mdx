@@ -1,0 +1,80 @@
+---
+title: "Scheduler API"
+sidebarTitle: "Scheduler"
+description: "SchedulerApiResource — query whether the Quartz scheduler is running, and start or pause it tenant-wide, at /v1/scheduler."
+---
+
+`SchedulerApiResource` (`fineract-provider/.../infrastructure/jobs/api/SchedulerApiResource.java`) is the **on/off switch** for the per-tenant Quartz scheduler. Two endpoints: read status, and `start` / `stop`.
+
+```java
+@Path("/v1/scheduler")
+@Component
+@Tag(name = "Scheduler", description = "")
+public class SchedulerApiResource {
+
+    private final JobRegisterService jobRegisterService;
+```
+
+While the scheduler is paused, **all** scheduler jobs (COB, accruals, send SMS, send email, ad-hoc query, …) stop firing — manual `POST /v1/jobs/{id}` and `POST /v1/jobs/{jobName}/inline` still work.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Running: start
+    Running --> Paused: POST /scheduler?command=stop
+    Paused --> Running: POST /scheduler?command=start
+    Running --> Paused: server shutdown
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../jobs/api/SchedulerApiResource.java` | JAX-RS resource. |
+| `.../jobs/api/SchedulerApiResourceSwagger.java` | Schemas. |
+| `.../jobs/data/SchedulerDetailData.java` | `{ active }`. |
+| `.../jobs/service/JobRegisterService.java` | `isSchedulerRunning()`, `startScheduler()`, `pauseScheduler()`. |
+| `.../jobs/api/SchedulerJobApiConstants.java` | Path & param constants. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| `GET` | `/v1/scheduler` | `retrieveStatus` | `READ_SCHEDULER` |
+| `POST` | `/v1/scheduler?command=start` | `changeSchedulerStatus` | `UPDATE_SCHEDULER` or `ALL_FUNCTIONS` |
+| `POST` | `/v1/scheduler?command=stop` | `changeSchedulerStatus` | `UPDATE_SCHEDULER` or `ALL_FUNCTIONS` |
+
+## `GET /v1/scheduler`
+
+```json
+{ "active": true }
+```
+
+## `POST /v1/scheduler?command=start`
+
+```
+POST /v1/scheduler?command=start
+```
+
+Response: `202 Accepted`, no body.
+
+## `POST /v1/scheduler?command=stop`
+
+```
+POST /v1/scheduler?command=stop
+```
+
+Response: `202 Accepted`, no body.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.invalid.queryparam` | `command` is neither `start` nor `stop`. |
+| 403 | `error.msg.no.permission` / `User has no authority to update scheduler status` | Missing `UPDATE_SCHEDULER`. |
+
+## See also
+
+- [Scheduler Jobs API](/api/scheduler-jobs) — per-job CRUD, run history and manual execution.
+- [Inline Jobs API](/api/inline-jobs) — fire a job synchronously even while the scheduler is paused.
+- [Business Step Configuration API](/api/business-step-config) — the steps inside the COB job.
+- [Infrastructure → Scheduler & jobs](/infrastructure/scheduler-and-jobs).

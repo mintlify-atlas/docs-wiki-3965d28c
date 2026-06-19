@@ -1,0 +1,300 @@
+---
+title: "Messaging and Business Events in fineract-core"
+sidebarTitle: "Events & messaging"
+description: "BusinessEventNotifierService, BusinessEvent<T>, BusinessEventListener<T>, the in-process pre/post bus, NoExternalEvent marker, and how it differs from external Kafka/JMS event production."
+---
+
+Fineract has two distinct event systems that share vocabulary but have different goals:
+
+1. **In-process business events** — synchronous Java listeners that react to domain operations *inside* the JVM. Defined in `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/business/`.
+2. **External business events** — the same events serialised and posted to an outbox (or directly to JMS/Kafka). Defined in `fineract-core/.../infrastructure/event/external/` and produced from the same notifier service.
+
+Both ride on the same `BusinessEvent<T>` interface. This page focuses on the in-process bus and shows where the external path branches off. JMS message construction lives in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/messaging/jms/`.
+
+## The contract: `BusinessEvent<T>`
+
+`fineract-core/.../infrastructure/event/business/domain/BusinessEvent.java`:
+
+```java
+public interface BusinessEvent<T> {
+    T get();
+    String getType();
+    String getCategory();
+    Long getAggregateRootId();
+}
+```
+
+| Method | Purpose |
+| --- | --- |
+| `get()` | The payload — usually the domain entity (`Loan`, `Client`, `SavingsAccount`, `JournalEntry`). |
+| `getType()` | Human-friendly type constant; used by the external serializer registry and by listeners that want to filter. |
+| `getCategory()` | Coarse grouping (`Loan`, `Savings`, `Datatable`, …). |
+| `getAggregateRootId()` | The id needed to dispatch the event downstream (e.g. the loan id for any loan-level event). |
+
+### `AbstractBusinessEvent<T>`
+
+`AbstractBusinessEvent<T>` removes the boilerplate of holding the payload:
+
+```java
+@RequiredArgsConstructor
+public abstract class AbstractBusinessEvent<T> implements BusinessEvent<T> {
+    private final T value;
+    @Override
+    public T get() { return value; }
+}
+```
+
+A concrete example from the codebase (`infrastructure/event/business/domain/datatable/DatatableEntryCreatedBusinessEvent.java`):
+
+```java
+public class DatatableEntryCreatedBusinessEvent extends DatatableEntryBusinessEvent implements NoExternalEvent {
+    public static final String TYPE = "DatatableEntryCreatedBusinessEvent";
+
+    public DatatableEntryCreatedBusinessEvent(final DatatableEntryDetails datatableEntryDetails) {
+        super(datatableEntryDetails);
+    }
+
+    @Override public String getType() { return TYPE; }
+    @Override public Long getAggregateRootId() { return datatableEntryDetails.getEntityId(); }
+}
+```
+
+Notice the `implements NoExternalEvent` marker — that single annotation tells the notifier *not* to forward this event to the external system. The marker interface `NoExternalEvent` (in `event/business/domain/`) is empty:
+
+```java
+public interface NoExternalEvent {}
+```
+
+### `BulkBusinessEvent`
+
+`event/business/domain/BulkBusinessEvent.java` is a wrapper used by *external* recording (see below): it carries `List<BusinessEvent<?>>` so a single external post represents a batch of internal events.
+
+## The listener interface
+
+`fineract-core/.../infrastructure/event/business/BusinessEventListener.java`:
+
+```java
+public interface BusinessEventListener<T extends BusinessEvent<?>> {
+    /**
+     * Implement this method for notifications after executing Business Event
+     */
+    void onBusinessEvent(T event);
+}
+```
+
+A typical listener is a `@Component` that registers itself in `@PostConstruct`:
+
+```java
+@Component
+@RequiredArgsConstructor
+public class MyLoanApprovedListener implements BusinessEventListener<LoanApprovedBusinessEvent> {
+
+    private final BusinessEventNotifierService notifier;
+    private final GuarantorWriteService guarantorWriteService;
+
+    @PostConstruct
+    public void register() {
+        notifier.addPostBusinessEventListener(LoanApprovedBusinessEvent.class, this);
+    }
+
+    @Override
+    public void onBusinessEvent(LoanApprovedBusinessEvent event) {
+        guarantorWriteService.blockGuarantorFunds(event.get());
+    }
+}
+```
+
+## The notifier service
+
+`fineract-core/.../infrastructure/event/business/service/BusinessEventNotifierService.java`:
+
+```java
+public interface BusinessEventNotifierService {
+    void notifyPreBusinessEvent(BusinessEvent<?> businessEvent);
+    void notifyPostBusinessEvent(BusinessEvent<?> businessEvent);
+
+    <T extends BusinessEvent<?>> void addPreBusinessEventListener(Class<T> eventType, BusinessEventListener<T> listener);
+    <T extends BusinessEvent<?>> void addPostBusinessEventListener(Class<T> eventType, BusinessEventListener<T> listener);
+
+    void startExternalEventRecording();
+    void stopExternalEventRecording();
+    void resetEventRecording();
+}
+```
+
+### Pre vs post
+
+- **Pre** listeners run *before* the operation completes. Used for last-minute validation or feature toggles (e.g. "block the operation if the guarantor balance is too low").
+- **Post** listeners run *after* the operation succeeds (the transaction is at least about to commit). Used for side effects: enqueue an external event, send a notification, recompute a cached aggregate.
+
+External event production hangs off the **post** side only — failed operations don't leak into the outbox.
+
+### The implementation
+
+`fineract-core/.../infrastructure/event/business/service/BusinessEventNotifierServiceImpl.java`:
+
+```java
+@Service
+@SuppressWarnings({ "unchecked", "rawtypes" })
+@RequiredArgsConstructor
+@Slf4j
+public class BusinessEventNotifierServiceImpl implements BusinessEventNotifierService,
+        InitializingBean, TransactionExecutionListener {
+
+    private final Map<Class, List<BusinessEventListener>> preListeners = new HashMap<>();
+    private final Map<Class, List<BusinessEventListener>> postListeners = new HashMap<>();
+
+    private final ThreadLocal<Boolean> eventRecordingEnabled = ThreadLocal.withInitial(() -> false);
+    private final ThreadLocal<List<BusinessEvent<?>>> recordedEvents = ThreadLocal.withInitial(ArrayList::new);
+
+    private final ExternalEventService externalEventService;
+    private final FineractProperties fineractProperties;
+    private final ThreadLocal<Stack<List<BusinessEventWithContext>>> transactionBusinessEvents =
+            ThreadLocal.withInitial(Stack::new);
+    private final TransactionHelper transactionHelper;
+    private final ExternalBusinessEventConfigurationService externalBusinessEventConfigurationService;
+    // ...
+}
+```
+
+Important behaviours:
+
+1. **Inheritance-aware dispatch.** `findSuitableListeners` walks the registered map and returns every listener whose registered class is *assignable from* the actual event class. So registering on `LoanBusinessEvent.class` catches `LoanApprovedBusinessEvent`, `LoanDisbursedBusinessEvent`, etc.
+2. **Transaction-bound external posting.** Post listeners run inside the same transaction; if there is no active transaction the event is sent immediately, otherwise it is queued and flushed on commit:
+   ```java
+   if (transactionHelper.hasTransaction()) {
+       storeTransactionalBusinessEvent(businessEvent);
+   } else {
+       externalEventService.postEvent(businessEvent);
+   }
+   ```
+3. **Recording mode (bulk events).** `startExternalEventRecording()` flips a `ThreadLocal<Boolean>` so subsequent events are buffered, then `stopExternalEventRecording()` posts them as a single `BulkBusinessEvent`:
+   ```java
+   if (recordedBusinessEvents.size() == 1) {
+       externalEventService.postEvent(recordedBusinessEvents.get(0));
+   } else {
+       externalEventService.postEvent(new BulkBusinessEvent(recordedBusinessEvents));
+   }
+   ```
+   This is what wraps a batch HTTP call's many writes into one downstream event.
+4. **`NoExternalEvent` honoured.** Events marked with the empty marker skip the external posting altogether (see the `boolean isExternalEvent = !(businessEvent instanceof NoExternalEvent);` guard).
+5. **Configurable external filter.** Even for normal events, `externalBusinessEventConfigurationService.isExternalEventConfiguredForPosting(...)` checks the `m_external_event_configuration` table — operators can disable individual event types without redeploying.
+
+## Pre/post call sites
+
+Service code follows a strict pattern around mutating operations:
+
+```java
+@Transactional
+public CommandProcessingResult approve(JsonCommand command) {
+    Loan loan = loanRepo.findById(command.entityId()).orElseThrow();
+
+    businessEventNotifierService.notifyPreBusinessEvent(new LoanApprovalBusinessEvent(loan));
+
+    loan.approve(command);
+    loanRepo.saveAndFlush(loan);
+
+    businessEventNotifierService.notifyPostBusinessEvent(new LoanApprovedBusinessEvent(loan));
+
+    return CommandProcessingResult.builder().withLoanId(loan.getId()).build();
+}
+```
+
+Read this as a phase:
+
+- `notifyPre*` — "I am about to do X." Listeners can throw to abort.
+- *do the work* — entity mutation + flush.
+- `notifyPost*` — "I did X." Listeners enqueue side effects.
+
+## In-process vs external — the boundary
+
+```mermaid
+flowchart LR
+    Code["@Service code"] --> Notify["BusinessEventNotifierService.notifyPostBusinessEvent"]
+    Notify --> InProc[Synchronous listeners\nin same TX]
+    Notify --> Marker{NoExternalEvent?}
+    Marker -->|yes| Stop[Skip external path]
+    Marker -->|no| Conf["external_event_configuration\nallows posting?"]
+    Conf -->|no| Stop
+    Conf -->|yes| Rec{Recording?}
+    Rec -->|yes| Buf[Buffer in ThreadLocal]
+    Rec -->|no| Tx{Active TX?}
+    Tx -->|no| Post[ExternalEventService.postEvent]
+    Tx -->|yes| Hold[storeTransactionalBusinessEvent\n→ flush on commit]
+    Buf -.->|stopRecording| Bulk[Post BulkBusinessEvent]
+```
+
+`ExternalEventService` writes rows into `m_external_event`. A separate poller (the `LoanCOBPostExecutionWorkerService` and the External Events job in `fineract-provider`) reads that outbox and pushes onto the actual transport.
+
+## JMS production: the `messaging/` package
+
+When `fineract.events.external.enabled=true` and the transport is `jms`, payloads are framed by classes in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/messaging/jms/`:
+
+```java
+public interface MessageFactory {
+    BytesMessage createByteMessage(byte[] msg) throws JMSException;
+}
+
+@Component
+public class ActiveMQMessageFactory implements MessageFactory {
+    @Override
+    public BytesMessage createByteMessage(byte[] msg) throws JMSException {
+        ActiveMQBytesMessage result = new ActiveMQBytesMessage();
+        result.writeBytes(msg);
+        return result;
+    }
+}
+```
+
+The interface keeps the external publisher transport-agnostic. `ActiveMQMessageFactory` is the only concrete implementation in the tree today; alternative `MessageFactory` beans can be supplied for other brokers.
+
+## What lives where
+
+| Concern | Package | Why |
+| --- | --- | --- |
+| `BusinessEvent<T>` interface, `AbstractBusinessEvent`, `BulkBusinessEvent`, `NoExternalEvent` | `fineract-core/.../infrastructure/event/business/domain/` | Shared with all modules. |
+| Concrete `*BusinessEvent` classes | Inside each domain module (`fineract-loan`, `fineract-savings`, …) | Each module owns its own event types. |
+| `BusinessEventListener<T>` interface | `fineract-core/.../infrastructure/event/business/` | Listener implementations live alongside the services that need to react. |
+| `BusinessEventNotifierService` interface + impl | `fineract-core/.../infrastructure/event/business/service/` | One singleton per JVM. |
+| `ExternalEventService` and external outbox | `fineract-core/.../infrastructure/event/external/` | Outbox-pattern integration with downstream. |
+| `MessageFactory`, `ActiveMQMessageFactory` | `fineract-provider/.../infrastructure/core/messaging/jms/` | JMS frame construction for the external publisher. |
+
+## Best practices
+
+<Accordion title="Always pair `notifyPre` with `notifyPost`">
+The pre listener may set up state; the post listener consumes it. Forgetting `notifyPost` is the most common bug — the external outbox stays empty for that path.
+</Accordion>
+
+<Accordion title="Don't throw from a post listener">
+Throwing rolls back the transaction *after* the business operation succeeded but before its side effect. Listeners should swallow and log, or queue retry work via `m_external_event`.
+</Accordion>
+
+<Accordion title="Mark internal-only events with `NoExternalEvent`">
+Without the marker, every event becomes a candidate for the outbox and operators have to disable them in the configuration table. Save your future self a migration.
+</Accordion>
+
+<Accordion title="Don't manually publish `BulkBusinessEvent`">
+The notifier guards against it: `throwExceptionIfBulkEvent` rejects bulk events at the public methods. The bulk wrapper is constructed only by `stopExternalEventRecording()`.
+</Accordion>
+
+<Accordion title="Listeners that need cache invalidation">
+Use a post listener that touches the cache manager (see [Cache and metrics](/core/cache-and-metrics)). Don't try to invalidate inside the entity — that creates a hidden coupling between the domain class and the cache layer.
+</Accordion>
+
+## How this differs from Spring's `ApplicationEvent`
+
+Fineract intentionally does **not** use `ApplicationEventPublisher`. The reasons:
+
+- Spring's events broadcast to all listeners regardless of type hierarchy unless you use `ApplicationListener<T>` (which can't be wired with the easy `addPostBusinessEventListener(Class<T>, …)` registration model).
+- The external outbox needs to know whether the post listener is part of the active transaction; routing through Spring's `SimpleApplicationEventMulticaster` (configured in `SpringConfig`, see [Boot & config](/core/boot-and-spring-config)) would lose that control.
+- The recording window (`start/stop` + `BulkBusinessEvent`) requires `ThreadLocal` state that doesn't fit the application event model.
+
+The two are complementary, not competing: Spring events are still used for lifecycle (e.g. `ContextRefreshedEvent` for warming tenant pools); business events ride on this bespoke notifier.
+
+## Cross-references
+
+- [Boot and Spring configuration](/core/boot-and-spring-config) — `fineractEventExecutor` thread pool and `SimpleApplicationEventMulticaster`.
+- [Command pattern overview](/command/overview) — where `notifyPre/Post` are typically called.
+- [JPA and persistence](/core/jpa-and-persistence) — `ExtendedJpaTransactionManager` and `TransactionLifecycleCallback` give external publishing its commit hook.
+- [Jobs and scheduler](/infrastructure/jobs-and-scheduler) — the poller job that drains `m_external_event`.
+- [Cache and metrics](/core/cache-and-metrics) — listeners that invalidate cache regions on post events.

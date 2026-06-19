@@ -1,0 +1,131 @@
+---
+title: "SPM Surveys — Social Performance Measurement surveys"
+sidebarTitle: "SPM surveys"
+description: "Apache Fineract /v1/surveys — define structured Social Performance Measurement surveys with question/response components, activate or deactivate them."
+---
+
+Fineract's **Social Performance Measurement (SPM)** module lets MFIs design and run
+client-facing surveys — PPI questionnaires, exit interviews, satisfaction polls — and
+score them via [scorecards](/api/scorecard). This endpoint manages the **survey
+definitions** themselves: their questions, response options, sequencing and lifecycle.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SP as SPM admin
+    participant API as SpmApiResource
+    participant Svc as SpmService
+    participant DB as m_survey, m_question, m_response
+    SP->>API: POST /v1/surveys { key, name, questions[], responses[] }
+    API->>Svc: createSurvey(survey)
+    SP->>API: POST /v1/surveys/7?command=activate
+    API->>Svc: activateSurvey(7)
+    SP->>API: GET /v1/surveys?isActive=true
+    Svc-->>SP: List<SurveyData>
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../spm/api/SpmApiResource.java` | fineract-provider |
+| `fineract-provider/.../spm/data/SurveyData.java` | fineract-provider |
+| `fineract-provider/.../spm/domain/Survey.java` | fineract-provider |
+| `fineract-provider/.../spm/service/SpmService.java` | fineract-provider |
+
+Class: `org.apache.fineract.spm.api.SpmApiResource`, `@Path("/v1/surveys")`,
+`@Tag(name = "Spm-Surveys")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/surveys` | `fetchAllSurveys` | Optional `?isActive=true` |
+| GET | `/v1/surveys/{id}` | `findSurvey` | |
+| POST | `/v1/surveys` | `createSurvey` | Mandatory: `countryCode`, `key`, `name`, `questions`, `responses`, `sequenceNo`, `text`, `description` |
+| PUT | `/v1/surveys/{id}` | `editSurvey` | |
+| POST | `/v1/surveys/{id}?command=activate\|deactivate` | `activateOrDeactivateSurvey` | |
+
+## List surveys
+
+```
+GET /v1/surveys?isActive=true
+```
+
+```json
+[
+  {
+    "id": 7,
+    "key": "PPI_IN",
+    "name": "India PPI 2020",
+    "countryCode": "IN",
+    "description": "Progress out of Poverty Index — India 2020 lookup table",
+    "valid": true,
+    "questions": [
+      {
+        "id": 51,
+        "componentKey": "Q1",
+        "key": "rooms",
+        "text": "How many rooms does the household have?",
+        "description": "...",
+        "sequenceNo": 1,
+        "responses": [
+          { "id": 201, "text": "1 or none", "value": 0 },
+          { "id": 202, "text": "2",          "value": 8 },
+          { "id": 203, "text": "3+",         "value": 12 }
+        ]
+      }
+    ]
+  }
+]
+```
+
+## Create a survey
+
+```
+POST /v1/surveys
+Content-Type: application/json
+
+{
+  "key":         "EXIT_2024",
+  "name":        "Exit interview 2024",
+  "countryCode": "KE",
+  "description": "Why clients leave",
+  "questions": [
+    {
+      "componentKey": "REASON",
+      "key": "main_reason",
+      "text": "What is the main reason you're closing your account?",
+      "sequenceNo": 1,
+      "responses": [
+        { "text": "Switched provider", "value": 1, "sequenceNo": 1 },
+        { "text": "Service issues",    "value": 2, "sequenceNo": 2 },
+        { "text": "Moved away",        "value": 3, "sequenceNo": 3 }
+      ]
+    }
+  ]
+}
+```
+
+Response:
+
+```json
+{ "resourceId": 9 }
+```
+
+## Activate / deactivate
+
+```
+POST /v1/surveys/9?command=activate
+POST /v1/surveys/9?command=deactivate
+```
+
+Only active surveys appear in `?isActive=true`, and only active surveys may receive
+new [scorecard entries](/api/scorecard).
+
+## See also
+
+- [Scorecards](/api/scorecard) — record responses against a survey
+- [Lookup tables](/api/lookup-table) — survey-scoped key/value tables
+- [Likelihood](/api/likelihood) and [Poverty line](/api/poverty-line) — PPI helpers
+- [SPM module overview](/spm/overview)

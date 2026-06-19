@@ -1,0 +1,223 @@
+---
+title: "Staff API"
+sidebarTitle: "Staff"
+description: "StaffApiResource — CRUD for branch staff, loan-officer flagging, hierarchical filtering and Excel bulk import at /v1/staff."
+---
+
+`StaffApiResource` (`fineract-provider/.../organisation/staff/api/StaffApiResource.java`) maintains the **staff register** (`m_staff`). Loan officers are flagged here and become available as assignees on loans and savings.
+
+```java
+@Slf4j
+@Path("/v1/staff")
+@Produces({ MediaType.APPLICATION_JSON })
+@Component
+@Tag(name = "Staff", description = "Allows you to model staff members. At present the key role of significance is whether this staff member is a loan officer or not.")
+@RequiredArgsConstructor
+public class StaffApiResource {
+
+    private final StaffReadService readPlatformService;
+    private final OfficeReadPlatformService officeReadPlatformService;
+    private final BulkImportWorkbookPopulatorService bulkImportWorkbookPopulatorService;
+    private final CommandDispatcher dispatcher;
+```
+
+Writes go through `CommandDispatcher` (the newer command-handler infrastructure used in newer modules) — the dispatcher routes `StaffCreateCommand`, `StaffUpdateCommand` and `StaffUploadCommand` to dedicated handlers.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as StaffApiResource
+    participant D as CommandDispatcher
+    participant H as StaffCreateCommandHandler
+    participant Repo as StaffRepository
+
+    Client->>API: POST /v1/staff { officeId, firstname, lastname }
+    API->>D: dispatch(StaffCreateCommand(payload))
+    D->>H: handle(command)
+    H->>Repo: save(new Staff(...))
+    H-->>D: StaffCreateResponse(resourceId=42)
+    D-->>API: Supplier<StaffCreateResponse>
+    API-->>Client: 200 OK { "resourceId": 42 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-provider/.../organisation/staff/api/StaffApiResource.java` | JAX-RS resource. |
+| `fineract-provider/.../organisation/staff/data/StaffCreateRequest.java` | Create DTO. |
+| `fineract-provider/.../organisation/staff/data/StaffUpdateRequest.java` | Update DTO. |
+| `fineract-provider/.../organisation/staff/command/StaffCreateCommand.java` | Command for the dispatcher. |
+| `fineract-provider/.../organisation/staff/service/StaffReadService.java` | JDBC reader. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/staff` | `retrieveAllStaff` | gated by dispatcher | Filters by `officeId`, `loanOfficersOnly`, `status` (`active` / `inactive` / `all`), `staffInOfficeHierarchy`. |
+| `GET` | `/v1/staff/{staffId}` | `retrieveOneStaff` | gated by dispatcher | `?template=true` adds `allowedOffices`. |
+| `POST` | `/v1/staff` | `createStaff` | `CREATE_STAFF` | Routed through `StaffCreateCommand`. |
+| `PUT` | `/v1/staff/{staffId}` | — | `UPDATE_STAFF` | Routed through `StaffUpdateCommand`. |
+| `GET` | `/v1/staff/downloadtemplate` | — | none enforced | XLSX. |
+| `POST` | `/v1/staff/uploadtemplate` | — | none enforced | Multipart upload via `StaffUploadCommand`. |
+
+## `GET /v1/staff`
+
+```java
+@Operation(summary = "Retrieve Staff", operationId = "retrieveAllStaff",
+    description = """
+        Returns the list of staff members.
+
+        Example Requests:
+        - /staff
+        - /staff?status=ACTIVE
+        - /staff?status=INACTIVE
+        - /staff?status=ALL
+
+        By default it Returns all the ACTIVE Staff. ...""")
+public List<StaffData> retrieveAll(@QueryParam("officeId") final Long officeId,
+        @DefaultValue("false") @QueryParam("staffInOfficeHierarchy") final boolean staffInOfficeHierarchy,
+        @DefaultValue("false") @QueryParam("loanOfficersOnly") final boolean loanOfficersOnly,
+        @DefaultValue("active") @QueryParam("status") final String status) { … }
+```
+
+### Query parameters
+
+| Name | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `officeId` | long | — | Filter by office. |
+| `loanOfficersOnly` | bool | `false` | When `true`, restrict to `is_loan_officer = 1`. |
+| `status` | string | `active` | `active`, `inactive` or `all`. |
+| `staffInOfficeHierarchy` | bool | `false` | When `true`, returns staff in the office **and its parent chain**. |
+
+### Response
+
+```json
+[
+  {
+    "id": 1,
+    "firstname": "John",
+    "lastname": "Doe",
+    "displayName": "John Doe",
+    "officeId": 1,
+    "officeName": "Head Office",
+    "isLoanOfficer": true,
+    "externalId": null,
+    "mobileNo": "+1-555-0100",
+    "isActive": true,
+    "joiningDate": [2020, 1, 1]
+  }
+]
+```
+
+## `GET /v1/staff/{staffId}`
+
+`?template=true` re-attaches `allowedOffices` for edit forms:
+
+```json
+{
+  "id": 1,
+  "firstname": "John",
+  "lastname": "Doe",
+  "displayName": "John Doe",
+  "officeId": 1,
+  "officeName": "Head Office",
+  "isLoanOfficer": true,
+  "isActive": true,
+  "joiningDate": [2020, 1, 1],
+  "allowedOffices": [
+    { "id": 1, "name": "Head Office", "nameDecorated": "Head Office" },
+    { "id": 2, "name": "Branch Bangalore", "nameDecorated": ".Branch Bangalore" }
+  ]
+}
+```
+
+## `POST /v1/staff`
+
+`StaffCreateRequest`:
+
+```java
+private Long officeId;
+private String firstname;
+private String lastname;
+private Boolean isLoanOfficer;
+private String externalId;
+private String emailAddress;
+private String mobileNo;
+private Boolean isActive = true;
+private String joiningDate;
+private String locale;
+private String dateFormat;
+private Boolean forceStatus;
+```
+
+### Request body
+
+```json
+{
+  "officeId": 1,
+  "firstname": "John",
+  "lastname": "Doe",
+  "isLoanOfficer": true,
+  "externalId": "EMP-001",
+  "emailAddress": "john@example.com",
+  "mobileNo": "+1-555-0100",
+  "isActive": true,
+  "joiningDate": "01 January 2020",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `officeId` | long | yes | The home office. |
+| `firstname` | string | yes | |
+| `lastname` | string | yes | |
+| `isLoanOfficer` | bool | no | Default false. |
+| `isActive` | bool | no | Default true. |
+| `joiningDate` | string | no | Parsed with `dateFormat`/`locale`. |
+| `externalId` | string | no | Unique. |
+| `emailAddress` / `mobileNo` | string | no | |
+| `forceStatus` | bool | no | When `true`, bypasses the deactivation guards (used to retire staff with open accounts during data migrations). |
+
+### Response
+
+```json
+{ "resourceId": 42 }
+```
+
+## `PUT /v1/staff/{staffId}`
+
+Same field set as create. The handler refuses to deactivate a staff member who has unclosed loans or savings unless `forceStatus = true`.
+
+### Response
+
+```json
+{
+  "officeId": 1,
+  "resourceId": 42,
+  "changes": { "isLoanOfficer": false }
+}
+```
+
+## Bulk import
+
+`GET /v1/staff/downloadtemplate?officeId=&dateFormat=` returns the office-scoped XLSX workbook. `POST /v1/staff/uploadtemplate` accepts multipart `file` + `locale` + `dateFormat` parts and returns the `importDocumentId`.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.staff.firstname.cannot.be.blank` | Missing firstname. |
+| 400 | `error.msg.staff.cannot.be.deactivated.with.open.loans` | Deactivation with active loans (without `forceStatus`). |
+| 400 | `error.msg.staff.cannot.transfer.with.assignments` | PUT changed `officeId` without re-assigning the staff's loans. |
+| 403 | `error.msg.no.permission` | Missing `*_STAFF`. |
+| 404 | `error.msg.staff.id.invalid` | Unknown id. |
+| 409 | `error.msg.staff.duplicate.externalId` | External-id collision. |
+
+## See also
+
+- [Organisation → Staff](/organisation/staff) for the long-form domain reference.
+- [Offices API](/api/offices) for the home office.
+- [Loans](/loans/loan-products) — loan-officer assignment uses staff ids.

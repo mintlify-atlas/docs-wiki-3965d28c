@@ -1,0 +1,98 @@
+---
+title: "Deposit on‑hold fund transactions API"
+sidebarTitle: "On‑hold fund transactions"
+description: "List Apache Fineract deposit account on‑hold fund transactions (typically guarantor funding holds) via /v1/savingsaccounts/{id}/onholdtransactions."
+---
+
+When a savings account is used to back a guarantee (a **guarantor funding** on a loan), Apache Fineract issues on‑hold fund transactions on the savings account: the held amount reduces the available balance without moving cash. These on‑hold transactions are tracked separately from regular savings transactions so that holds, releases and partial releases can be audited end‑to‑end. The read API lives at `/v1/savingsaccounts/{savingsId}/onholdtransactions` and is served by `DepositAccountOnHoldFundTransactionsApiResource`.
+
+Hold and release commands themselves are issued from the [savings account transactions API](/api/savings-account-transactions) (`?command=holdAmount` / `{transactionId}?command=releaseAmount`) and from the [guarantors API](/api/guarantors) on the borrower's loan. This page covers the read‑only sub‑resource that lists them.
+
+## Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as DepositAccountOnHoldFundTransactionsApiResource
+    participant Sec as PlatformSecurityContext
+    participant Svc as DepositAccountOnHoldTransactionReadPlatformService
+    Client->>API: GET /v1/savingsaccounts/12/onholdtransactions?guarantorFundingId=4
+    API->>Sec: validateHasReadPermission("SAVINGSACCOUNT")
+    API->>Svc: retriveAll(12, 4, SearchParameters)
+    Svc-->>Client: Page<DepositAccountOnHoldTransactionData>
+```
+
+## Source
+
+| File | Lines | Notes |
+| :--- | :---: | :--- |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/DepositAccountOnHoldFundTransactionsApiResource.java` | 75 | Single GET endpoint. |
+| `DepositAccountOnHoldTransactionReadPlatformService#retriveAll` | n/a | Read‑side query. |
+| `SavingsApiConstants.SAVINGS_ACCOUNT_RESOURCE_NAME` | n/a | Permission resource name `SAVINGSACCOUNT`. |
+| `SavingsApiSetConstants.SAVINGS_ACCOUNT_ON_HOLD_RESPONSE_DATA_PARAMETERS` | n/a | JSON field selector. |
+
+Tag: `Deposit Account On Hold Fund Transactions`.
+
+## Endpoint
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/savingsaccounts/{savingsId}/onholdtransactions` | `retrieveAllDepositAccountOnHoldFundTransactions` | `READ_SAVINGSACCOUNT` | Paged. Optional `guarantorFundingId` filter. |
+
+### Query parameters
+
+| Param | Type | Notes |
+| :--- | :--- | :--- |
+| `guarantorFundingId` | Long | Limit to holds attached to a specific guarantor funding row. |
+| `offset` | Integer | Start index. |
+| `limit` | Integer | Page size. |
+| `orderBy` | String | Validated by `SqlValidator` to avoid SQL injection. |
+| `sortOrder` | String | `asc` / `desc`, validated by `SqlValidator`. |
+
+The resource builds a `SearchParameters` value object with those params and hands it to `DepositAccountOnHoldTransactionReadPlatformService#retriveAll`.
+
+## GET response
+
+A Fineract `Page<DepositAccountOnHoldTransactionData>`:
+
+```json
+{
+  "totalFilteredRecords": 2,
+  "pageItems": [
+    {
+      "id": 71,
+      "transactionType": { "id": 1, "code": "depositAccountOnHoldTransactionType.hold", "value": "Hold" },
+      "transactionDate": [2025, 1, 1],
+      "amount": 200.00,
+      "reversed": false
+    },
+    {
+      "id": 72,
+      "transactionType": { "id": 2, "code": "depositAccountOnHoldTransactionType.release", "value": "Release" },
+      "transactionDate": [2025, 1, 15],
+      "amount": 200.00,
+      "reversed": false
+    }
+  ]
+}
+```
+
+The response is serialised through `DefaultToApiJsonSerializer` with the parameter‑name set `SAVINGS_ACCOUNT_ON_HOLD_RESPONSE_DATA_PARAMETERS`, so callers can also use the `fields=` selector to restrict the payload.
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | `SqlValidator` rejected `orderBy` or `sortOrder`. |
+| 401 | Not authenticated. |
+| 403 | Permission missing — `SAVINGSACCOUNT`. |
+| 404 | Savings account not found. |
+
+## Related
+
+- [Savings accounts](/api/savings-accounts)
+- [Savings transactions](/api/savings-account-transactions) (`holdAmount`, `releaseAmount` commands)
+- [Guarantors](/api/guarantors) — issues the holds on behalf of a loan
+- [Savings overview](/savings/overview), [Savings account domain](/savings/savings-account-domain)
+- [Entity model](/models/savings-account-entities)

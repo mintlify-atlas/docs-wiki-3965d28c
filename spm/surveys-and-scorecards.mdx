@@ -1,0 +1,473 @@
+---
+title: "Surveys, Components, Questions, Responses, Scorecards & Lookup Tables"
+sidebarTitle: "Surveys & scorecards"
+description: "The full SPM entity model — m_surveys, m_survey_components, m_survey_questions, m_survey_responses, m_survey_scorecards, m_survey_lookup_tables — and the JAX-RS endpoints that expose them under /v1/surveys."
+---
+
+This page walks through the generic survey engine in
+`fineract-provider/src/main/java/org/apache/fineract/spm/`. Every entity is mapped here with its
+JPA annotations, the relationships are spelled out, and each REST endpoint is paired with its
+service-layer implementation.
+
+## Entity overview
+
+```mermaid
+classDiagram
+    class Survey {
+        Long id
+        String key
+        String name
+        String description
+        String countryCode
+        LocalDate validFrom
+        LocalDate validTo
+    }
+    class Component {
+        Long id
+        String key
+        String text
+        String description
+        Integer sequenceNo
+    }
+    class Question {
+        Long id
+        String componentKey
+        String key
+        String text
+        String description
+        Integer sequenceNo
+    }
+    class Response {
+        Long id
+        String text
+        Integer value
+        Integer sequenceNo
+    }
+    class LookupTable {
+        Long id
+        String key
+        String description
+        Integer valueFrom
+        Integer valueTo
+        Double score
+    }
+    class Scorecard {
+        Long id
+        LocalDateTime createdOn
+        Integer value
+    }
+
+    Survey "1" --o "*" Component : components
+    Survey "1" --o "*" Question : questions
+    Question "1" --o "*" Response : responses
+    Survey "1" --o "*" LookupTable : lookups by key
+    Survey "1" --o "*" Scorecard
+    Question "1" --o "*" Scorecard
+    Response "1" --o "*" Scorecard
+    Scorecard --> Client : client_id
+    Scorecard --> AppUser : user_id
+```
+
+All `*Repository` interfaces are plain `JpaRepository<T, Long>` Spring Data definitions —
+`SurveyRepository`, `LookupTableRepository`, `ScorecardRepository`.
+
+## `m_surveys` — the survey
+
+`Survey` is annotated `@Entity @Table(name = "m_surveys")` and extends
+`AbstractPersistableCustom<Long>` (so it gets a `BIGINT id`).
+
+```java
+@OneToMany(mappedBy = "survey", fetch = FetchType.EAGER, cascade = CascadeType.ALL, orphanRemoval = true)
+@OrderBy("sequenceNo")
+private List<Component> components;
+
+@OneToMany(mappedBy = "survey", fetch = FetchType.EAGER, cascade = CascadeType.ALL, orphanRemoval = true)
+@OrderBy("sequenceNo")
+private List<Question> questions;
+
+@Column(name = "a_key", length = 32)        private String key;
+@Column(name = "a_name", length = 255)      private String name;
+@Column(name = "description", length = 4096)private String description;
+@Column(name = "country_code", length = 2)  private String countryCode;
+@Column(name = "valid_from")                private LocalDate validFrom;
+@Column(name = "valid_to")                  private LocalDate validTo;
+```
+
+The `setQuestions` setter is deliberately *clear-then-add-all* so that a PUT against an existing
+survey replaces the question collection wholesale without breaking the orphan-removal contract — a
+common JPA trap.
+
+| Column           | Type             | Notes                                                       |
+|------------------|------------------|-------------------------------------------------------------|
+| `id`             | `BIGINT` PK      | autoincrement                                               |
+| `a_key`          | `VARCHAR(32)`    | logical key — stable across versions, e.g. `ppi-in-2012`    |
+| `a_name`         | `VARCHAR(255)`   | display name                                                |
+| `description`    | `VARCHAR(4096)`  | free text                                                   |
+| `country_code`   | `CHAR(2)`        | ISO-3166 alpha-2                                            |
+| `valid_from`     | `DATE`           | when the survey becomes active                              |
+| `valid_to`       | `DATE`           | when it retires; `null` means open-ended                    |
+
+`SpmService.fetchValidSurveys()` returns surveys where `validFrom <= today < validTo` (or
+`validTo IS NULL`). `SpmService.deactivateSurvey(id)` sets `valid_to = today`; `activateSurvey(id)`
+clears it.
+
+## `m_survey_components` — logical sections
+
+```java
+@Entity
+@Table(name = "m_survey_components")
+public class Component extends AbstractPersistableCustom<Long> {
+    @ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "survey_id")
+    private Survey survey;
+
+    @Column(name = "a_key", length = 32)       private String key;
+    @Column(name = "a_text", length = 255)     private String text;
+    @Column(name = "description", length = 4096) private String description;
+    @Column(name = "sequence_no", precision = 4) private Integer sequenceNo;
+}
+```
+
+Components are pure UI grouping — *Household*, *Education*, *Assets*. They have no answers attached
+directly; questions reference the component by its **string `componentKey`**, not by `id`. That
+indirection means you can renumber or reinsert components without touching question rows.
+
+## `m_survey_questions` — the questions
+
+```java
+@Entity
+@Table(name = "m_survey_questions")
+public class Question extends AbstractPersistableCustom<Long> {
+    @ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "survey_id")
+    private Survey survey;
+
+    @OneToMany(mappedBy = "question", fetch = FetchType.EAGER, cascade = CascadeType.ALL)
+    @OrderBy("sequenceNo")
+    private List<Response> responses;
+
+    @Column(name = "component_key", length = 32) private String componentKey;
+    @Column(name = "a_key", length = 32)         private String key;
+    @Column(name = "a_text", length = 255)       private String text;
+    @Column(name = "description", length = 4096) private String description;
+    @Column(name = "sequence_no", precision = 4) private Integer sequenceNo;
+}
+```
+
+| Column          | Type            | Notes                                          |
+|-----------------|-----------------|------------------------------------------------|
+| `survey_id`     | FK → `m_surveys.id` | `@ManyToOne` lazy                          |
+| `component_key` | `VARCHAR(32)`   | matches `m_survey_components.a_key`            |
+| `a_key`         | `VARCHAR(32)`   | logical question key                           |
+| `a_text`        | `VARCHAR(255)`  | shown to user                                  |
+| `description`   | `VARCHAR(4096)` | optional hint                                  |
+| `sequence_no`   | `INT(4)`        | render order within the component              |
+
+Each question owns a small set of predefined `Response` rows — there is no free-text answer support
+in the data model.
+
+## `m_survey_responses` — the answer choices
+
+```java
+@Entity
+@Table(name = "m_survey_responses")
+public class Response extends AbstractPersistableCustom<Long> {
+    @ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "question_id")
+    private Question question;
+
+    @Column(name = "a_text", length = 255)       private String text;
+    @Column(name = "a_value", precision = 4)     private Integer value;
+    @Column(name = "sequence_no", precision = 4) private Integer sequenceNo;
+}
+```
+
+The `a_value` is the **points** scored when this response is chosen. Surveys typically use small
+positive integers (0–9) per response; the lookup table later sums them and converts to a band.
+
+## `m_survey_scorecards` — captured answers
+
+`Scorecard` is **flat**: one row per (client, question, response) capture. It does not group rows
+into a "submission" entity — repeating a survey for the same client just creates a new batch of
+rows with a fresh `created_on`.
+
+```java
+@Entity
+@Table(name = "m_survey_scorecards")
+public class Scorecard extends AbstractPersistableCustom<Long> {
+    @ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "survey_id")   private Survey survey;
+    @ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "question_id") private Question question;
+    @ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "response_id") private Response response;
+    @ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "user_id")     private AppUser appUser;
+    @ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "client_id")   private Client client;
+
+    @Column(name = "created_on")
+    @OrderBy("createdOn DESC")
+    private LocalDateTime createdOn;
+
+    @Column(name = "a_value", precision = 4)
+    private Integer value;
+}
+```
+
+`a_value` is denormalised from `Response.value` at capture time, so historic scorecards survive
+later edits to the response catalogue. `ScorecardMapper.map(ScorecardData, Survey, AppUser, Client)`
+walks the survey's question list, finds the matching question/response pair by ID, and copies its
+`value`. If the response does not belong to the question, `SurveyResponseNotAvailableException`
+is thrown.
+
+## `m_survey_lookup_tables` — score bands
+
+```java
+@Entity
+@Table(name = "m_survey_lookup_tables")
+public class LookupTable extends AbstractPersistableCustom<Long> {
+    @ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "survey_id") private Survey survey;
+
+    @Column(name = "a_key", length = 32)         private String key;
+    @Column(name = "description", length = 4096) private String description;
+    @Column(name = "value_from", precision = 4)  private Integer valueFrom;
+    @Column(name = "value_to", precision = 4)    private Integer valueTo;
+    @Column(name = "score", precision = 5, scale = 2) private Double score;
+}
+```
+
+A lookup table is a flat list of half-open intervals — e.g.
+`(0, 24, 1.0)`, `(25, 49, 0.75)`, `(50, 74, 0.5)`, `(75, 100, 0.25)`. Multiple lookup tables can
+hang off a single survey, keyed by `a_key` (a survey can ship a poverty lookup, a literacy lookup,
+and a risk-grade lookup side by side).
+
+## The JAX-RS surface
+
+### `SpmApiResource` — `/v1/surveys`
+
+```java
+@Path("/v1/surveys")
+@Component
+@Tag(name = "Spm-Surveys", description = "")
+public class SpmApiResource {
+
+    @GET
+    public List<SurveyData> fetchAllSurveys(@QueryParam("isActive") final Boolean isActive) {
+        // isActive=true  -> spmService.fetchValidSurveys()
+        // otherwise      -> spmService.fetchAllSurveys()
+    }
+
+    @GET @Path("/{id}")
+    public SurveyData findSurvey(@PathParam("id") final Long id) { ... }
+
+    @POST
+    public String createSurvey(final SurveyData surveyData) {
+        // returns {"resourceId": <newId>}
+    }
+
+    @PUT @Path("/{id}")
+    public String editSurvey(@PathParam("id") final Long id, final SurveyData surveyData) { ... }
+
+    @POST @Path("/{id}")
+    public void activateOrDeactivateSurvey(
+            @PathParam("id") final Long id,
+            @QueryParam("command") final String command) {
+        // command=activate -> spmService.activateSurvey(id)
+        // command=deactivate -> spmService.deactivateSurvey(id)
+        // otherwise -> UnrecognizedQueryParamException
+    }
+}
+```
+
+`SurveyMapper.map(SurveyData, Survey)` is overloaded for create/update: it copies primitive fields,
+then walks `components`, `questions`, and the per-question `responses` array, reusing existing rows
+by id where present.
+
+### `ScorecardApiResource` — `/v1/surveys/scorecards`
+
+```java
+@Path("/v1/surveys/scorecards")
+public class ScorecardApiResource {
+
+    @GET @Path("{surveyId}")
+    public List<ScorecardData> findBySurvey(@PathParam("surveyId") final Long surveyId) {
+        spmService.findById(surveyId);                                            // 404 if missing
+        return scorecardReadPlatformService.retrieveScorecardBySurvey(surveyId);  // JdbcTemplate
+    }
+
+    @POST @Path("{surveyId}")
+    public void createScorecard(@PathParam("surveyId") final Long surveyId,
+                                final ScorecardData scorecardData) {
+        AppUser appUser = securityContext.authenticatedUser();
+        Survey survey  = spmService.findById(surveyId);
+        Client client  = clientRepositoryWrapper.findOneWithNotFoundDetection(scorecardData.getClientId());
+        scorecardService.createScorecard(ScorecardMapper.map(scorecardData, survey, appUser, client));
+    }
+
+    @GET @Path("{surveyId}/clients/{clientId}")
+    public List<ScorecardData> findBySurveyAndClient(@PathParam("surveyId") Long surveyId,
+                                                     @PathParam("clientId") Long clientId) { ... }
+
+    @GET @Path("clients/{clientId}")
+    public List<ScorecardData> findByClient(@PathParam("clientId") Long clientId) { ... }
+}
+```
+
+The three read endpoints all go through `ScorecardReadPlatformServiceImpl`, which uses
+`JdbcTemplate` and a `ScorecardData` row-mapper rather than JPA — typical Fineract read-vs-write
+split for performance.
+
+### `LookupTableApiResource` — `/v1/surveys/{surveyId}/lookuptables`
+
+```java
+@Path("/v1/surveys/{surveyId}/lookuptables")
+public class LookupTableApiResource {
+
+    @GET
+    public List<LookupTableData> fetchLookupTables(@PathParam("surveyId") Long surveyId) {
+        Survey survey = findSurvey(surveyId);
+        List<LookupTable> tables = lookupTableService.findBySurvey(survey);
+        return tables != null ? LookupTableMapper.map(tables) : Collections.emptyList();
+    }
+
+    @GET @Path("/{key}")
+    public LookupTableData findLookupTable(@PathParam("surveyId") Long surveyId,
+                                            @PathParam("key") String key) {
+        findSurvey(surveyId);
+        List<LookupTable> tables = lookupTableService.findByKey(key);
+        if (tables == null || tables.isEmpty()) throw new LookupTableNotFoundException(key);
+        return LookupTableMapper.map(tables).get(0);
+    }
+
+    @POST
+    public void createLookupTable(@PathParam("surveyId") Long surveyId,
+                                   final LookupTableData lookupTableData) {
+        Survey survey = findSurvey(surveyId);
+        lookupTableService.createLookupTable(LookupTableMapper.map(lookupTableData, survey));
+    }
+}
+```
+
+`LookupTableData` carries a `List<LookupTableEntry>` (each entry is a `(valueFrom, valueTo, score)`
+triple), so a single POST creates many rows in one shot.
+
+## Validation — `SurveyValidator` + `SurveyApiConstants`
+
+```java
+public final class SurveyApiConstants {
+    public static final String SURVEY_RESOURCE_NAME = "survey";
+    public static final String keyParamName         = "key";
+    public static final String nameParamName        = "name";
+    public static final String countryCodeParamName = "countrycode";
+    public static final String descriptionParamName = "description";
+    public static final String sequenceNumberParamName = "sequenceNo";
+    public static final String valueParamName       = "value";
+    public static final String questionParamName    = "question";
+    public static final String optionsParamName     = "options";
+    public static final String textParamName        = "text";
+    public static final String lengthParamName      = "length";
+
+    public static final Integer maxCountryCodeLength = 2;
+    public static final Integer maxTextLength        = 255;
+    public static final Integer maxNameLength        = 255;
+    public static final Integer maxKeyLength         = 32;
+    public static final Integer maxOptionsValue      = 9999;
+    public static final Integer maxDescriptionLength = 4000;
+}
+```
+
+`SurveyValidator` walks the inbound `SurveyData` and accumulates errors into a
+`PlatformApiDataValidationException` — the same pattern used by every other Fineract command
+handler.
+
+## End-to-end example — creating, populating and scoring
+
+<Steps>
+  <Step title="Create the survey shell">
+    ```http
+    POST /fineract-provider/api/v1/surveys
+    Content-Type: application/json
+    Fineract-Platform-TenantId: default
+
+    {
+      "key": "graduation-baseline-v1",
+      "name": "Graduation baseline 2024",
+      "countryCode": "GH",
+      "description": "Annual baseline for poverty-graduation cohort.",
+      "sequenceNo": 1,
+      "validFrom": "2024-01-01",
+      "components": [
+        { "key": "household", "text": "Household composition", "sequenceNo": 1 },
+        { "key": "income",    "text": "Cash income",           "sequenceNo": 2 }
+      ],
+      "questions": [
+        {
+          "componentKey": "income",
+          "key": "main-income-source",
+          "text": "What is the main source of cash income?",
+          "sequenceNo": 1,
+          "responses": [
+            { "text": "Wages",        "value": 4, "sequenceNo": 1 },
+            { "text": "Trading",      "value": 3, "sequenceNo": 2 },
+            { "text": "Agriculture",  "value": 2, "sequenceNo": 3 },
+            { "text": "Remittances",  "value": 1, "sequenceNo": 4 },
+            { "text": "None",         "value": 0, "sequenceNo": 5 }
+          ]
+        }
+      ]
+    }
+    ```
+    Returns `{"resourceId": 7}`.
+  </Step>
+
+  <Step title="Attach a lookup table">
+    ```http
+    POST /fineract-provider/api/v1/surveys/7/lookuptables
+    {
+      "key": "poverty-band",
+      "description": "Map raw points to graduation band",
+      "entries": [
+        { "valueFrom": 0,  "valueTo": 10, "score": 1.00 },
+        { "valueFrom": 11, "valueTo": 20, "score": 0.75 },
+        { "valueFrom": 21, "valueTo": 30, "score": 0.50 },
+        { "valueFrom": 31, "valueTo": 40, "score": 0.25 }
+      ]
+    }
+    ```
+  </Step>
+
+  <Step title="Capture an answer">
+    ```http
+    POST /fineract-provider/api/v1/surveys/scorecards/7
+    {
+      "userId": 17,
+      "clientId": 4711,
+      "questionId": 31,
+      "responseId": 88,
+      "createdOn": "2024-06-18T11:22:00"
+    }
+    ```
+    `ScorecardMapper.map(...)` validates that response `88` belongs to question `31` and that
+    question `31` belongs to survey `7`. It copies `Response.value` (4 if "Wages") into
+    `Scorecard.a_value`.
+  </Step>
+
+  <Step title="Read it back">
+    ```http
+    GET /fineract-provider/api/v1/surveys/scorecards/clients/4711
+    ```
+    Returns every scorecard ever captured for client 4711, ordered by `createdOn DESC` (per
+    `@OrderBy` on the JPA mapping). Aggregating by `survey_id` and summing `a_value` gives the raw
+    score; range-matching against the lookup table gives the band.
+  </Step>
+</Steps>
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="SPM overview" icon="circle-info" href="/spm/overview">
+    Where SPM fits in Fineract and how it relates to the PPI pipeline.
+  </Card>
+  <Card title="Likelihood & poverty line" icon="chart-line" href="/spm/likelihood-and-poverty-line">
+    The complementary PPI tables for poverty-band estimation.
+  </Card>
+  <Card title="Client subsystem" icon="user" href="/portfolio/clients">
+    Where `Scorecard.client_id` points and how client lifecycle interacts with surveys.
+  </Card>
+  <Card title="API: SPM" icon="code" href="/api/spm">
+    Auto-generated OpenAPI reference.
+  </Card>
+</CardGroup>

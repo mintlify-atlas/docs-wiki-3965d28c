@@ -1,0 +1,154 @@
+---
+title: "Interoperation — Mojaloop-compatible inter-bank API"
+sidebarTitle: "Inter-operation"
+description: "Apache Fineract /v1/interoperation — account lookup, secondary identifier registration, quotes, transfers, KYC and Mojaloop-style transaction flow."
+---
+
+The Interoperation API exposes Fineract savings/loan accounts to Mojaloop-style
+inter-DFSP messaging. It covers the three-leg flow used in real-time mobile-money
+hubs: **party lookup → quote → transfer**, with an additional layer for secondary
+identifier registration (MSISDN, email, IBAN) and KYC retrieval.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant DFSP as Counterparty DFSP
+    participant API as InteropApiResource
+    participant Svc as InteropService
+    DFSP->>API: GET /v1/interoperation/parties/MSISDN/27123456789
+    Svc-->>DFSP: account details
+    DFSP->>API: POST /v1/interoperation/quotes { amount, currency }
+    Svc-->>DFSP: quote { fees, transferAmount }
+    DFSP->>API: POST /v1/interoperation/transfers { quoteCode, ... }
+    Svc-->>DFSP: transfer prepared
+    DFSP->>API: POST /v1/interoperation/transactions/{accountId}/disburse
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../interoperation/api/InteropApiResource.java` | fineract-provider |
+| `fineract-provider/.../interoperation/domain/InteropIdentifierType.java` | fineract-provider |
+| `fineract-provider/.../interoperation/service/InteropService.java` | fineract-provider |
+
+Class: `org.apache.fineract.interoperation.api.InteropApiResource`,
+`@Path("/v1/interoperation")`, `@Tag(name = "Inter Operation")`.
+
+## Endpoint map
+
+### Health & accounts
+
+| Method | Path | Operation |
+| --- | --- | --- |
+| GET | `/v1/interoperation/health` | `getHealth` |
+| GET | `/v1/interoperation/accounts/{accountId}` | `getAccountDetails` |
+| GET | `/v1/interoperation/accounts/{accountId}/transactions` | `getAccountTransactions` |
+| GET | `/v1/interoperation/accounts/{accountId}/identifiers` | `getAccountIdentifiers` |
+| GET | `/v1/interoperation/accounts/{accountId}/kyc` | `getClientKyc` |
+
+### Party / secondary identifier
+
+| Method | Path | Operation |
+| --- | --- | --- |
+| GET | `/v1/interoperation/parties/{idType}/{idValue}` | `getAccountByIdentifier` |
+| GET | `/v1/interoperation/parties/{idType}/{idValue}/{subIdOrType}` | `getAccountByIdentifier` (sub-id) |
+| POST | `/v1/interoperation/parties/{idType}/{idValue}` | `registerAccountIdentifier` |
+| POST | `/v1/interoperation/parties/{idType}/{idValue}/{subIdOrType}` | `registerAccountIdentifier` (sub-id) |
+| DELETE | `/v1/interoperation/parties/{idType}/{idValue}` | `deleteAccountIdentifier` |
+| DELETE | `/v1/interoperation/parties/{idType}/{idValue}/{subIdOrType}` | `deleteAccountIdentifier` (sub-id) |
+
+`idType` is one of `MSISDN`, `EMAIL`, `PERSONAL_ID`, `BUSINESS`, `DEVICE`, `ACCOUNT_ID`,
+`IBAN`, `ALIAS` (see `InteropIdentifierType`).
+
+### Transaction request / quote / transfer
+
+| Method | Path | Operation |
+| --- | --- | --- |
+| GET | `/v1/interoperation/transactions/{transactionCode}/requests/{requestCode}` | `getTransactionRequest` |
+| POST | `/v1/interoperation/requests` | `createTransactionRequest` |
+| GET | `/v1/interoperation/transactions/{transactionCode}/quotes/{quoteCode}` | `getQuote` |
+| POST | `/v1/interoperation/quotes` | `createQuote` |
+| GET | `/v1/interoperation/transactions/{transactionCode}/transfers/{transferCode}` | `getTransfer` |
+| POST | `/v1/interoperation/transfers` | `prepareTransfer` |
+| POST | `/v1/interoperation/transactions/{accountId}/disburse` | `disburseLoan` |
+| POST | `/v1/interoperation/transactions/{accountId}/loanrepayment` | `loanRepayment` |
+
+## Lookup by MSISDN
+
+```
+GET /v1/interoperation/parties/MSISDN/27123456789
+```
+
+```json
+{
+  "accountId": "000000001S",
+  "currency": "USD",
+  "balance": "1245.50",
+  "status": "ACTIVE"
+}
+```
+
+## Register secondary identifier
+
+```
+POST /v1/interoperation/parties/MSISDN/27123456789
+Content-Type: application/json
+
+{ "accountId": "000000001S" }
+```
+
+The platform writes a row into `m_interop_identifier` keyed by `(type, value, sub)`.
+Subsequent party-lookup calls will resolve to the linked account.
+
+## Quote
+
+```
+POST /v1/interoperation/quotes
+Content-Type: application/json
+
+{
+  "quoteCode": "Q-1234",
+  "transactionCode": "T-9876",
+  "transactionRole": "PAYER",
+  "amountType": "SEND",
+  "amount": { "amount": "100.00", "currency": "USD" },
+  "transactionType": { "scenario": "TRANSFER", "initiator": "PAYER", "initiatorType": "CONSUMER" }
+}
+```
+
+Response carries the calculated `fees`, `commissions`, and `transferAmount`.
+
+## Transfer
+
+```
+POST /v1/interoperation/transfers
+Content-Type: application/json
+
+{
+  "transferCode": "F-1234",
+  "transactionCode": "T-9876",
+  "quoteCode": "Q-1234",
+  "amount": { "amount": "100.00", "currency": "USD" },
+  "transactionRole": "PAYEE"
+}
+```
+
+The platform locks the savings account, posts the transaction, and returns a
+`fulfilmentCondition` / `completedTimestamp` pair.
+
+## Disburse / repay through interop
+
+```
+POST /v1/interoperation/transactions/000000001L/disburse
+POST /v1/interoperation/transactions/000000001L/loanrepayment
+```
+
+These are convenience hooks for piping interop transfers straight into loan accounts.
+
+## See also
+
+- [Interoperation module overview](/interop/overview)
+- [Mojaloop integration](/interop/mojaloop)
+- [Secondary identifiers](/interop/identifiers)
+- [Savings accounts](/api/savings-accounts) and [Loans](/api/loans)

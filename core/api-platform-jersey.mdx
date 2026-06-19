@@ -1,0 +1,247 @@
+---
+title: "API Platform and Jersey Integration in fineract-core"
+sidebarTitle: "API & Jersey"
+description: "JerseyConfig resource scan, ApplicationPath /api, PageableParamProvider, ValidationFeature, MultiPartFeature, and the JAX-RS conventions every *ApiResource class follows."
+---
+
+Fineract's REST surface is built on **Jersey 3 / JAX-RS** running inside Spring Boot's embedded Tomcat. The bridge between Spring and Jersey is `JerseyConfig` at `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/jersey/JerseyConfig.java`. Filters that augment requests (correlation IDs, batch handling, idempotency, IP tracking) live in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/filters/`. JSON parameter converters live under `fineract-provider/.../jersey/converter/` and serializer adapters under `fineract-provider/.../jersey/serializer/`.
+
+## `JerseyConfig`
+
+The entire wiring file is short and illustrative:
+
+```java
+@Configuration(proxyBeanMethods = false)
+@ApplicationPath("/api")
+public class JerseyConfig extends ResourceConfig {
+
+    JerseyConfig() {
+        register(org.glassfish.jersey.media.multipart.MultiPartFeature.class);
+        register(new AbstractBinder() {
+            @Override
+            protected void configure() {
+                bind(PageableParamProvider.class).to(ValueParamProvider.class).in(Singleton.class);
+            }
+        });
+        register(org.glassfish.jersey.server.validation.ValidationFeature.class);
+        property(ServerProperties.WADL_FEATURE_DISABLE, true);
+    }
+
+    @Autowired
+    ApplicationContext appCtx;
+
+    @PostConstruct
+    public void setup() {
+        appCtx.getBeansWithAnnotation(Path.class).values().forEach(this::register);
+        appCtx.getBeansWithAnnotation(Provider.class).values().forEach(this::register);
+    }
+}
+```
+
+What it does, in order:
+
+1. **`@ApplicationPath("/api")`** — every Jersey URI is prefixed with `/api`. Combined with the Spring Boot context path `/fineract-provider`, the public URL is `/fineract-provider/api/v1/...`.
+2. **Constructor registrations:**
+   - `MultiPartFeature` — enables `multipart/form-data` so file upload endpoints (client images, document store) work.
+   - The custom `AbstractBinder` plugs `PageableParamProvider` into Jersey's HK2 container so `@Context Pageable pageable` works on resource methods that need Spring Data pagination semantics.
+   - `ValidationFeature` — Bean Validation 3.0 (`@Valid` on parameters, `@NotNull` on DTO fields) becomes active.
+   - `WADL_FEATURE_DISABLE` — turns off the legacy WADL endpoint; Fineract uses OpenAPI/Swagger instead.
+3. **`@PostConstruct setup()`** — discovers every Spring bean carrying `@Path` (resource classes) or `@Provider` (exception mappers, filters, param converters) and registers them. This is what makes `@Component @Path("/v1/clients")` work without manual enumeration.
+
+<Note>
+Because both `@Path` and `@Provider` beans are picked up by the post-construct scan, you almost never have to touch `JerseyConfig` to add a new API. Annotate the class `@Component @Path("/v1/...")`, place it under `org.apache.fineract.**`, and the next restart picks it up via `@ComponentScan(basePackages = "org.apache.fineract.**")` from `FineractWebApplicationConfiguration`.
+</Note>
+
+## The `*ApiResource` convention
+
+Every read/write endpoint follows a fixed pattern. The class name ends in `ApiResource`, lives in the module's `api/` subpackage, and pairs an injected read/write service. Skeleton:
+
+```java
+@Path("/v1/clients/{clientId}/identifiers")
+@Component
+@Scope("singleton")
+@Tag(name = "Client Identifier", description = "Client Identifier API")
+@RequiredArgsConstructor
+public class ClientIdentifierApiResource {
+
+    private final ClientIdentifierReadPlatformService readService;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    private final ToApiJsonSerializer<ClientIdentifierData> toApiJsonSerializer;
+    private final ApiRequestParameterHelper apiRequestParameterHelper;
+
+    @GET
+    @Consumes({ MediaType.APPLICATION_JSON })
+    @Produces({ MediaType.APPLICATION_JSON })
+    public String retrieveAll(@Context UriInfo uriInfo, @PathParam("clientId") Long clientId) {
+        ApiRequestJsonSerializationSettings settings =
+                apiRequestParameterHelper.process(uriInfo.getQueryParameters());
+        Collection<ClientIdentifierData> data = readService.retrieveClientIdentifiers(clientId);
+        return toApiJsonSerializer.serialize(settings, data, supportedResponseParameters);
+    }
+
+    @POST
+    @Consumes({ MediaType.APPLICATION_JSON })
+    @Produces({ MediaType.APPLICATION_JSON })
+    public String createClientIdentifier(@PathParam("clientId") Long clientId, String apiRequestBodyAsJson) {
+        CommandWrapper commandRequest = new CommandWrapperBuilder()
+                .createClientIdentifier(clientId).withJson(apiRequestBodyAsJson).build();
+        CommandProcessingResult result =
+                commandsSourceWritePlatformService.logCommandSource(commandRequest);
+        return toApiJsonSerializer.serialize(result);
+    }
+}
+```
+
+Conventions present in every resource:
+
+| Convention | Why |
+| --- | --- |
+| `@Component @Scope("singleton")` | Lets Spring manage the bean; `JerseyConfig` picks it up via `@Path` scan. |
+| `@Consumes/@Produces APPLICATION_JSON` | All resources speak JSON; multipart endpoints add `MULTIPART_FORM_DATA`. |
+| `String apiRequestBodyAsJson` parameter | Body is read as raw JSON, then handed to a `*FromApiJsonDeserializer` (see [Serialization](/core/serialization-and-json)). |
+| Write path through `CommandWrapper` + `commandsSourceWritePlatformService` | Persists the command in `m_portfolio_command_source` for audit + maker-checker (see [Command pattern](/command/overview)). |
+| `ApiRequestParameterHelper` | Builds `ApiRequestJsonSerializationSettings` from `?fields=`, `?template=true`, etc. |
+| `toApiJsonSerializer.serialize(settings, ...)` | Produces the response, applying field exclusion when partial-response is requested. |
+
+## Filters in `infrastructure/core/filters/`
+
+These are Spring filters (`OncePerRequestFilter` subclasses) registered automatically through Spring Boot's `FilterRegistrationBean` infrastructure or via `SecurityConfig`. They run **before** Jersey for every request to `/api/*`.
+
+| Filter class | Responsibility |
+| --- | --- |
+| `CorrelationHeaderFilter` | Reads `X-Correlation-ID` (header name from `fineract.correlation.header-name`) and stamps it into the SLF4J MDC if `fineract.correlation.enabled=true`. |
+| `CallerIpTrackingFilter` | If `fineract.ip-tracking.enabled=true`, captures the client IP and stores it in the request attributes / context for downstream auditing. |
+| `RequestResponseFilter` | Generic logging filter for request/response bodies (off by default). |
+| `BatchFilter` / `BatchFilterChain` / `BatchCallHandler` / `BatchRequestPreprocessor` | Implements the Fineract Batch API: a single POST to `/v1/batches` is decomposed into a chain of sub-requests, each invoked through the in-process filter chain. |
+| `IdempotencyStoreFilter` / `IdempotencyStoreBatchFilter` / `IdempotencyStoreHelper` | Captures the `Idempotency-Key` header and stores the response so the same call returns the same answer (see `AbstractIdempotentCommandException` in `infrastructure/core/exception/`). |
+
+### `CorrelationHeaderFilter` excerpt
+
+```java
+@RequiredArgsConstructor
+@Slf4j
+public class CorrelationHeaderFilter extends OncePerRequestFilter {
+
+    public static final String CORRELATION_ID_KEY = "correlationId";
+
+    private final FineractProperties fineractProperties;
+    private final MDCWrapper mdcWrapper;
+
+    @Override
+    protected void doFilterInternal(final HttpServletRequest request, final HttpServletResponse response,
+                                    final FilterChain filterChain) throws IOException, ServletException {
+        FineractProperties.FineractCorrelationProperties correlationProperties = fineractProperties.getCorrelation();
+        if (correlationProperties.isEnabled()) {
+            handleCorrelations(request, response, filterChain, correlationProperties);
+        } else {
+            filterChain.doFilter(request, response);
+        }
+    }
+}
+```
+
+`MDCWrapper` (in `infrastructure/core/service/`) is a thin testable indirection around `org.slf4j.MDC`.
+
+## Body caching
+
+Because filters and resources may both need to read the request body (e.g. idempotency stores the body hash, then Jersey reads the body again), `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/http/BodyCachingHttpServletRequestWrapper.java` buffers the body so it can be replayed:
+
+```java
+public class BodyCachingHttpServletRequestWrapper extends HttpServletRequestWrapper {
+
+    private final byte[] cachedBody;
+    private ByteArrayInputStream inputStream;
+
+    public BodyCachingHttpServletRequestWrapper(HttpServletRequest request) throws IOException {
+        super(request);
+        InputStream requestInputStream = request.getInputStream();
+        this.cachedBody = IOUtils.toByteArray(requestInputStream);
+    }
+    // ... getInputStream() returns a fresh ByteArrayInputStream on every call
+}
+```
+
+Used by `BatchFilter` and `IdempotencyStoreFilter`.
+
+## Pagination support: `PageableParamProvider`
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/api/jersey/PageableParamProvider.java` implements Jersey's `ValueParamProvider` so resource methods can declare:
+
+```java
+@GET
+public Page<LoanData> list(Pageable pageable) { ... }
+```
+
+`PageableParamProvider` parses `page`, `size`, and `sort` query parameters into a Spring Data `Pageable`. It is bound to HK2 in `JerseyConfig`'s constructor binder.
+
+## Content negotiation and Jackson bridge
+
+While the primary serialisation pipeline is Gson (see [Serialization](/core/serialization-and-json)), Jersey also needs Jackson for the small number of resources that use Jersey's default POJO body handling. `JerseyJacksonConverterConfig` in `fineract-provider/.../jersey/JerseyJacksonConverterConfig.java` builds an `ObjectMapper` and registers the `JacksonSerializerAdapter` / `JacksonDeserializerAdapter` providers so date types map consistently with the Gson path. The legacy `JacksonLocalDateArrayModule` handles the JSON array form (`[2024, 1, 15]`) that older clients send for dates.
+
+`JerseyJacksonObjectArgumentHandler` in the same package and `SimpleHttpOutputMessage` give Jersey enough of Spring's `HttpMessageConverter` shape to reuse Spring converters where convenient.
+
+## JAX-RS conventions used in resources
+
+<CardGroup cols={2}>
+<Card title="@PathParam / @QueryParam" icon="link">
+Path and query parameters; converters in `jersey/converter/` translate `LocalDate`, `OffsetDateTime`, `ExternalId` from strings.
+</Card>
+<Card title="@Context UriInfo" icon="route">
+Resources use `UriInfo.getQueryParameters()` to feed `ApiRequestParameterHelper.process(...)` which builds the `ApiRequestJsonSerializationSettings`.
+</Card>
+<Card title="@Consumes({APPLICATION_JSON})" icon="file-import">
+Body comes in as raw JSON `String`; the resource passes it to a `*FromApiJsonDeserializer`.
+</Card>
+<Card title="@Produces({APPLICATION_JSON})" icon="file-export">
+Response is the `String` returned by `ToApiJsonSerializer.serialize(...)`.
+</Card>
+<Card title="@Tag (Swagger)" icon="tag">
+`io.swagger.v3.oas.annotations.tags.Tag` groups operations in the OpenAPI doc; combined with `@Operation` on each method.
+</Card>
+<Card title="Security" icon="lock">
+Authentication is enforced by `TenantAwareBasicAuthenticationFilter` / `TenantAwareJwtAuthenticationFilter` *before* Jersey. Permission checks happen inside services via `PlatformSecurityContext.authenticatedUser().validateHasPermissionTo(...)`.
+</Card>
+</CardGroup>
+
+## End-to-end request flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant Tomcat
+    participant Sec as Security filter chain
+    participant CHF as CorrelationHeaderFilter
+    participant Ipf as CallerIpTrackingFilter
+    participant Idem as IdempotencyStoreFilter
+    participant Jersey as JerseyConfig / ResourceConfig
+    participant Res as @Path ApiResource
+    participant Deser as *FromApiJsonDeserializer
+    participant Svc as Service / CommandHandler
+    participant Ser as ToApiJsonSerializer
+    Client->>Tomcat: POST /fineract-provider/api/v1/clients
+    Tomcat->>Sec: SecurityFilterChain
+    Sec->>CHF: chain.doFilter
+    CHF->>Ipf: chain
+    Ipf->>Idem: chain (captures body via BodyCaching wrapper)
+    Idem->>Jersey: chain
+    Jersey->>Res: dispatch to @POST createClient
+    Res->>Deser: commandFromApiJson(body)
+    Deser-->>Res: typed Command
+    Res->>Svc: CommandSourceWriteService.logCommandSource(cmd)
+    Svc-->>Res: CommandProcessingResult
+    Res->>Ser: serialize(settings, result)
+    Ser-->>Client: JSON
+```
+
+## Why not Spring MVC?
+
+Apache Fineract has carried JAX-RS since its early Mifos roots, and the JSON-as-`String` body pattern (combined with Gson) predates Spring's typed `@RequestBody` model. The choice has the side benefit that Fineract can run the exact same resource classes inside Jersey containers outside Spring Boot — useful for batch jobs and the embedded Tomcat in test harnesses.
+
+## Cross-references
+
+- [Serialization and JSON](/core/serialization-and-json) — `FromJsonHelper`, `ToApiJsonSerializer`, the type adapters reused by `jersey/converter/`.
+- [Exception handling](/core/exception-handling) — every `@Provider` class registered automatically by `JerseyConfig`.
+- [Security overview](/security/overview) — the filter chain that wraps Jersey.
+- [Command pattern overview](/command/overview) — how `CommandWrapperBuilder` and `commandsSourceWritePlatformService` work after the resource layer.
+- [Multi-tenant routing flow](/flows/multi-tenant-routing) — the complete tenant resolution before Jersey runs.

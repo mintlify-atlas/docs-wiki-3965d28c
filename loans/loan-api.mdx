@@ -1,0 +1,271 @@
+---
+title: "Loan API surface"
+description: "Every ApiResource under the loan packages with method/path/handler tables."
+---
+
+This page is the index of every JAX-RS resource that lives under the loan packages of `fineract-provider`
+and `fineract-loan`. It is a navigation aid — for the OpenAPI-driven reference page see
+[/api/loans](/api/loans).
+
+All endpoints sit under the platform's `/fineract-provider/api` deployment prefix, e.g.
+`POST /fineract-provider/api/v1/loans` (the prefix is suppressed in the tables below).
+
+## `LoansApiResource` — loan accounts
+
+```
+@Path("/v1/loans")
+```
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.LoansApiResource` (fineract-provider).
+
+| Method | Path | Handler |
+| --- | --- | --- |
+| GET | `/{loanId}/template` | `retrieveApprovalTemplate` |
+| GET | `/template` | `retrieveAllTemplate` |
+| GET | `/{loanId}` | `retrieveLoan` |
+| GET | `/` | `retrieveAll` |
+| POST | `/` | `submitApplication` (`?command=` empty) |
+| POST | `/{loanId}` | `stateTransitions` (`?command=approve`, `undoApproval`, `reject`, `withdrawnByApplicant`, `disburse`, `disburseToSavings`, `undoDisbursal`, `undoLastDisbursal`, `assignLoanOfficer`, `unassignLoanOfficer`, `recoverGuarantees`, `assignDelinquency`, `markAsFraud`, `markAsCharged-off`, `undoCharged-off`, `interestPause`, `delete`, ...) |
+| PUT | `/{loanId}` | `modifyLoanApplication` |
+| DELETE | `/{loanId}` | `deleteLoanApplication` |
+| GET | `/downloadtemplate` | XLSX template |
+| POST | `/uploadtemplate` | Bulk upload of loan applications |
+| GET | `/repayments/downloadtemplate` | XLSX template for repayments |
+| POST | `/repayments/uploadtemplate` | Bulk repayment upload |
+| GET | `/glimAccount/{glimId}` | `getGlimRepaymentTemplate` |
+| POST | `/glimAccount/{glimId}` | `glimStateTransitions` (`?command=approve`, `undoApproval`, `reject`, `disburse`, `repayment`) |
+| GET | `/{loanId}/delinquencytags` | `getDelinquencyTagHistory` |
+| GET | `/{loanId}/delinquency-actions` | `getLoanDelinquencyActions` |
+| POST | `/{loanId}/delinquency-actions` | `createLoanDelinquencyAction` |
+| PUT | `/{loanId}/approved-amount` | Modify approved amount |
+| GET | `/{loanId}/approved-amount` | Read approved amount history |
+| PUT | `/{loanId}/available-disbursement-amount` | Modify available disbursement |
+| GET | `/external-id/{loanExternalId}/template` | `retrieveApprovalTemplateByExternalId` |
+| GET | `/external-id/{loanExternalId}` | `retrieveLoanByExternalId` |
+| PUT | `/external-id/{loanExternalId}` | `modifyLoanApplicationByExternalId` |
+| DELETE | `/external-id/{loanExternalId}` | `deleteLoanApplicationByExternalId` |
+| POST | `/external-id/{loanExternalId}` | `stateTransitionsByExternalId` |
+| GET | `/external-id/{loanExternalId}/delinquencytags` | by ext id |
+| GET | `/external-id/{loanExternalId}/delinquency-actions` | by ext id |
+| POST | `/external-id/{loanExternalId}/delinquency-actions` | by ext id |
+| PUT | `/external-id/{loanExternalId}/approved-amount` | by ext id |
+| GET | `/external-id/{loanExternalId}/approved-amount` | by ext id |
+| PUT | `/external-id/{loanExternalId}/available-disbursement-amount` | by ext id |
+
+State transitions go to `LoanApplicationWritePlatformService` (submit / modify / approve / undo / reject /
+withdraw / delete) and `LoanWritePlatformService` (disburse, undo disbursal, charge-off, mark-as-fraud,
+assign loan officer, etc.).
+
+## `LoanTransactionsApiResource` — financial events
+
+```
+@Path("/v1/loans")
+```
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.LoanTransactionsApiResource` (fineract-provider).
+
+| Method | Path | Handler |
+| --- | --- | --- |
+| GET | `/{loanId}/transactions/template` | `retrieveTransactionTemplate` |
+| GET | `/{loanId}/transactions/{transactionId}` | `retrieveTransaction` |
+| GET | `/{loanId}/transactions/external-id/{externalTransactionId}` | by ext tx id |
+| GET | `/{loanId}/transactions` | List transactions |
+| POST | `/{loanId}/transactions` | `executeLoanTransaction` (`?command=repayment`, `merchantIssuedRefund`, `payoutRefund`, `goodwillCredit`, `chargeRefund`, `chargeback`, `chargeAdjustment`, `creditBalanceRefund`, `refundByCash`, `waiveinterest`, `writeoff`, `recoverypayment`, `foreclosure`, `downPayment`, `reAge`, `reAmortize`, `interestPaymentWaiver`, `interestRefund`, `capitalizedIncome`, `capitalizedIncomeAdjustment`, `buyDownFee`, `buyDownFeeAdjustment`, `contractTermination`) |
+| POST | `/{loanId}/transactions/{transactionId}` | `adjustLoanTransaction` (`?command=undo`) |
+| POST | `/{loanId}/transactions/external-id/{externalTransactionId}` | adjust by ext tx id |
+| PUT | `/{loanId}/transactions/{transactionId}` | `undoWaiveCharge` |
+| PUT | `/{loanId}/transactions/external-id/{transactionExternalId}` | `undoWaiveCharge` by ext id |
+| GET | `/{loanId}/transactions/reage-preview` | `previewReAgeSchedule` |
+| GET | `/{loanId}/transactions/reamortization-preview` | `previewReAmortizationSchedule` |
+
+The `external-id/{loanExternalId}/...` variants exist for every above route.
+
+## `LoanChargesApiResource`
+
+```
+@Path("/v1/loans")
+```
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.LoanChargesApiResource` (fineract-provider).
+
+| Method | Path | Handler |
+| --- | --- | --- |
+| GET | `/{loanId}/charges` | `retrieveAllLoanCharges` |
+| GET | `/{loanId}/charges/template` | `retrieveTemplate` |
+| GET | `/{loanId}/charges/{loanChargeId}` | `retrieveLoanCharge` |
+| POST | `/{loanId}/charges` | `executeLoanCharge` (add) |
+| POST | `/{loanId}/charges/{loanChargeId}` | `executeLoanCharge` (`?command=pay`, `waive`, `adjustment`) |
+| PUT | `/{loanId}/charges/{loanChargeId}` | `updateLoanCharge` |
+| DELETE | `/{loanId}/charges/{loanChargeId}` | `deleteLoanCharge` |
+
+External-id variants exist for both the loan and the charge.
+
+## `LoanDisbursementDetailApiResource`
+
+```
+@Path("/v1/loans/{loanId}/disbursements")
+```
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.LoanDisbursementDetailApiResource` (fineract-provider).
+
+| Method | Path | Handler |
+| --- | --- | --- |
+| PUT | `/{disbursementId}` | `updateDisbursementDate` |
+| PUT | `/editDisbursements` | `addAndDeleteDisbursementDetail` |
+| GET | `/{disbursementId}` | `retriveDetail` |
+
+## `LoanScheduleApiResource`
+
+```
+@Path("/v1/loans/{loanId}/schedule")
+```
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.LoanScheduleApiResource` (fineract-loan).
+
+| Method | Path | Handler |
+| --- | --- | --- |
+| POST | `/` | `calculateLoanScheduleOrSubmitVariableSchedule` (`?command=calculateLoanSchedule`, `addVariations`, `deleteVariations`, `updateVariations`) |
+
+## `BulkLoansApiResource`
+
+```
+@Path("/v1/loans/loanreassignment")
+```
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.BulkLoansApiResource` (fineract-provider).
+
+| Method | Path | Handler |
+| --- | --- | --- |
+| GET | `/template` | `loanReassignmentTemplate` — drop-downs (office, loan officers) + summary |
+| POST | `/` | `loanReassignment` — bulk reassign loans between loan officers |
+
+## `InternalLoanInformationApiResource`
+
+```
+@Path("/v1/internal/loan")
+```
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.InternalLoanInformationApiResource` (fineract-provider).
+Used by integration tests and internal tooling.
+
+| Method | Path | Handler |
+| --- | --- | --- |
+| GET | `/{loanId}/audit` | `getLoanAuditFields` |
+| GET | `/{loanId}/transaction/{transactionId}/audit` | `getLoanTransactionAuditFields` |
+| GET | `/status/{statusId}` | `getLoansByStatus` |
+| GET | `/{loanId}/advanced-payment-allocation-rules` | Retrieve advanced payment allocation rules effective for the loan |
+
+## `LoanProductsApiResource`
+
+```
+@Path("/v1/loanproducts")
+```
+
+Class: `org.apache.fineract.portfolio.loanproduct.api.LoanProductsApiResource` (fineract-provider).
+
+| Method | Path | Handler |
+| --- | --- | --- |
+| GET | `/template` | `retrieveTemplate` — drop-downs |
+| GET | `/` | `retrieveAllLoanProducts` |
+| GET | `/{productId}` | `retrieveLoanProductDetails` |
+| POST | `/` | `createLoanProduct` |
+| PUT | `/{productId}` | `updateLoanProduct` |
+
+## `RescheduleLoansApiResource`
+
+```
+@Path("/v1/rescheduleloans")
+```
+
+Class: `org.apache.fineract.portfolio.loanaccount.rescheduleloan.api.RescheduleLoansApiResource` (fineract-loan).
+
+| Method | Path | Handler |
+| --- | --- | --- |
+| GET | `/template` | `retrieveTemplate` |
+| GET | `/{scheduleId}` | `readLoanRescheduleRequest` |
+| POST | `/` | `createLoanRescheduleRequest` |
+| POST | `/{scheduleId}` | `updateLoanRescheduleRequest` (`?command=approve` or `reject`) |
+| GET | `/` | `retrieveAllRescheduleRequests` (paged) |
+
+## `GuarantorsApiResource`
+
+```
+@Path("/v1/loans/{loanId}/guarantors")
+```
+
+Class: `org.apache.fineract.portfolio.loanaccount.guarantor.api.GuarantorsApiResource` (fineract-provider).
+
+| Method | Path | Handler |
+| --- | --- | --- |
+| GET | `/template` | `newGuarantorTemplate` |
+| GET | `/` | `retrieveGuarantorDetails` (list) |
+| GET | `/{guarantorId}` | `retrieveGuarantorDetails` (one) |
+| POST | `/` | `createGuarantor` |
+| PUT | `/{guarantorId}` | `updateGuarantor` |
+| DELETE | `/{guarantorId}` | `deleteGuarantor` |
+| GET | `/accounts/template` | `accountsTemplate` — savings accounts available to back the loan |
+| GET | `/downloadtemplate` | XLSX template |
+| POST | `/uploadtemplate` | Bulk upload |
+
+## `DelinquencyApiResource`
+
+```
+@Path("/v1/delinquency")
+```
+
+Class: `org.apache.fineract.portfolio.delinquency.api.DelinquencyApiResource` (fineract-loan).
+
+| Method | Path | Handler |
+| --- | --- | --- |
+| GET | `/ranges` | List ranges |
+| GET | `/ranges/{delinquencyRangeId}` | Retrieve range |
+| POST | `/ranges` | Create range |
+| PUT | `/ranges/{delinquencyRangeId}` | Update |
+| DELETE | `/ranges/{delinquencyRangeId}` | Delete |
+| GET | `/buckets/template` | Bucket template |
+| GET | `/buckets` | List buckets |
+| GET | `/buckets/{delinquencyBucketId}` | Retrieve |
+| POST | `/buckets` | Create |
+| PUT | `/buckets/{delinquencyBucketId}` | Update |
+| DELETE | `/buckets/{delinquencyBucketId}` | Delete |
+
+## Swagger / Schema sidecars
+
+These classes carry OpenAPI / Swagger documentation but don't define endpoints:
+
+- `LoansApiResourceSwagger` (fineract-provider) — request / response schemas for `LoansApiResource`.
+- `LoanTransactionsApiResourceSwagger` (fineract-loan).
+- `LoanScheduleApiResourceSwagger` (fineract-loan).
+- `LoanChargesApiResourceSwagger` (fineract-loan).
+- `LoanDisbursementDetailApiResourceSwagger` (fineract-provider).
+- `LoanAmortizationAllocationApiResourceSwagger` (fineract-loan).
+- `LoanApiConstants`, `LoanTransactionApiConstants`, `LoanReAgingApiConstants`,
+  `LoanReAmortizationApiConstants` (fineract-loan) — parameter names used across the loan APIs.
+
+## Command routing
+
+Most write operations don't run synchronously — they are serialised as commands by
+`PortfolioCommandSourceWritePlatformService` and dispatched to the right
+`CommandSourceService`/`*Handler` based on `(entityName, actionName)`:
+
+| API call | Routed command | Handler bean |
+| --- | --- | --- |
+| POST `/v1/loans` | `CREATE_LOAN` | `CreateLoanApplicationCommandHandler` |
+| POST `/v1/loans/{loanId}?command=approve` | `APPROVE_LOAN` | `ApproveLoanCommandHandler` |
+| POST `/v1/loans/{loanId}?command=disburse` | `DISBURSE_LOAN` | `DisburseLoanCommandHandler` |
+| POST `/v1/loans/{loanId}/transactions?command=repayment` | `REPAYMENT_LOAN` | `MakeLoanRepaymentCommandHandler` |
+| … | … | … |
+
+Each handler delegates to a method on `LoanApplicationWritePlatformService` /
+`LoanWritePlatformService` / `LoanChargeWritePlatformService` / `LoanRescheduleRequestWritePlatformService` /
+`GuarantorWritePlatformServiceJpaRepositoryIImpl`.
+
+## Cross references
+
+- [API reference — Loans](/api/loans) — schema-level reference generated from `*ApiResourceSwagger` classes.
+- [Loan application & approval](/loans/loan-application-and-approval) — endpoint semantics.
+- [Disbursement](/loans/disbursement) — disburse / undo paths.
+- [Charges](/loans/charges-and-fees) — charge endpoints.
+- [Reschedule](/loans/reschedule-and-modifications) — reschedule endpoints.
+- [GLIM](/loans/glim-group-loans) — bulk routes under `/v1/loans/glimAccount`.
+- [Delinquency](/loans/delinquency-and-arrears) — delinquency setup endpoints.

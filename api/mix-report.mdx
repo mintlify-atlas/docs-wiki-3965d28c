@@ -1,0 +1,71 @@
+---
+title: "Mix Report — generate XBRL output for MIX Market filings"
+sidebarTitle: "Mix Report"
+description: "Render the period-end XBRL report compatible with MIX Market (Microfinance Information eXchange) by date range and currency."
+---
+
+The MIX Market — Microfinance Information eXchange — is the historical industry portal where microfinance institutions file standardised performance data in XBRL (eXtensible Business Reporting Language). This endpoint generates that XBRL document from Fineract's own data, mapped through the [Mix Taxonomy Mapping](/api/mix-taxonomy-mapping) so that each MIX taxonomy element (the codes in the [Mix Taxonomy catalogue](/api/mix-taxonomy)) is resolved to the right GL account or computed value. The output is an `application/xml` document ready to upload.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Filing as Filing Officer
+    participant API as /v1/mixreport
+    participant Builder as MixReportXBRLBuilder
+    participant Service as MixReportXBRLResultService
+    Filing->>API: GET ?startDate=2024-01-01&endDate=2024-03-31&currency=USD
+    API->>Service: getXBRLResult(startDate, endDate, currency)
+    Service-->>API: XBRL result map
+    API->>Builder: build(data)
+    Builder-->>API: XBRL XML string
+    API-->>Filing: 200 application/xml
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-mix/src/main/java/org/apache/fineract/mix/api/MixReportApiResource.java` | `fineract-mix` |
+| `MixReportXBRLResultService`, `MixReportXBRLBuilder` | `mix.service` |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/mixreport` | Retrieve Mix XBRL report (`retrieveMixReport`) | `READ_MIXREPORT` | Returns `application/xml`. |
+
+### Query parameters
+
+| Name | Type | Description |
+|------|------|-------------|
+| `startDate` | `Date` (`yyyy-MM-dd`) | Period start (inclusive). |
+| `endDate` | `Date` (`yyyy-MM-dd`) | Period end (inclusive). |
+| `currency` | `String` | ISO currency code (e.g. `USD`). |
+
+### GET /v1/mixreport?startDate=2024-01-01&endDate=2024-03-31&currency=USD
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance"
+            xmlns:mix-portal="http://www.themix.org/int/fr/ifrs/basi/2010-08-31/mix-portal">
+  <xbrli:context id="As_Of_2024-03-31">
+    <xbrli:entity><xbrli:identifier scheme="http://www.themix.org">ORG-001</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:instant>2024-03-31</xbrli:instant></xbrli:period>
+  </xbrli:context>
+  <xbrli:unit id="USD"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>
+  <mix-portal:GrossLoanPortfolio contextRef="As_Of_2024-03-31" unitRef="USD" decimals="2">125000.00</mix-portal:GrossLoanPortfolio>
+</xbrli:xbrl>
+```
+
+## Errors
+
+- **400** — invalid date format, `startDate` after `endDate`, or unknown `currency`.
+- **403** — `READ_MIXREPORT` missing.
+- **500** — taxonomy mapping incomplete (an MIX element resolves to no GL account).
+
+## Related
+
+- [Mix Taxonomy](/api/mix-taxonomy) — catalogue of MIX elements.
+- [Mix Taxonomy Mapping](/api/mix-taxonomy-mapping) — map MIX elements to Fineract GL accounts.
+- [Reports](/api/reports) — Fineract's own report registry, separate from MIX.

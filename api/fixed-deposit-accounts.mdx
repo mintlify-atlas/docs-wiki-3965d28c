@@ -1,0 +1,120 @@
+---
+title: "Fixed deposit accounts API"
+sidebarTitle: "FD accounts"
+description: "Submit, approve, activate, calculate and post interest, prematurely close and close Apache Fineract fixed deposit accounts via /v1/fixeddepositaccounts."
+---
+
+Fixed Deposit (FD) accounts in Apache Fineract are term deposit accounts that lock funds for a maturity period and pay interest per a configured chart on the parent fixed‑deposit product. The API at `/v1/fixeddepositaccounts` is served by `FixedDepositAccountsApiResource` and re‑uses the savings command bus: every state transition flows through a single `POST {accountId}?command=…` dispatcher. The lifecycle covers `SUBMITTED → APPROVED → ACTIVE → MATURED / PREMATURE_CLOSED / CLOSED`.
+
+See [Savings overview / FD](/savings/fixed-deposit), [Interest rate charts](/api/interest-rate-charts), and [models/fixed‑deposit‑entities](/models/fixed-deposit-entities).
+
+## Submit + approve + activate sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as FixedDepositAccountsApiResource
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant Svc as DepositAccountWritePlatformService
+    Client->>API: POST /v1/fixeddepositaccounts { productId, clientId, depositAmount, depositPeriod, … }
+    API->>Cmd: createFixedDepositAccount
+    Cmd-->>Client: { resourceId } status = SUBMITTED
+    Client->>API: POST /v1/fixeddepositaccounts/3?command=approve
+    API->>Cmd: approveFixedDepositAccountApplication(3)
+    Cmd-->>Client: APPROVED
+    Client->>API: POST /v1/fixeddepositaccounts/3?command=activate
+    API->>Cmd: activateFixedDepositAccount(3)
+    Cmd->>Svc: lock funds + schedule maturity
+    Svc-->>Client: ACTIVE
+```
+
+## Source
+
+| File | Notes |
+| :--- | :--- |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/FixedDepositAccountsApiResource.java` | JAX‑RS resource. |
+| `FixedDepositAccountsApiResourceSwagger.java` | DTOs. |
+| `DepositAccountWritePlatformServiceJpaRepositoryImpl` | Shared write side for FD + RD. |
+| `DepositsApiConstants.FIXED_DEPOSIT_ACCOUNT_RESOURCE_NAME` | Permission resource name `FIXEDDEPOSITACCOUNT`. |
+
+Tag: `Fixed Deposit Account`.
+
+## Endpoints
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/fixeddepositaccounts/template` | `retrieveTemplateFixedDepositAccount` | `READ_FIXEDDEPOSITACCOUNT` | Empty account + allowed‑value lists. Query: `clientId`, `groupId`, `productId`. |
+| GET | `/v1/fixeddepositaccounts` | `retrieveAllFixedDepositAccounts` | `READ_FIXEDDEPOSITACCOUNT` | Paged. Query: `paged`, `offset`, `limit`, `orderBy`, `sortOrder`. |
+| POST | `/v1/fixeddepositaccounts` | (`submitApplicationFixedDepositAccount`) | `CREATE_FIXEDDEPOSITACCOUNT` | Submit a new FD application. |
+| GET | `/v1/fixeddepositaccounts/{accountId}` | `retrieveOneFixedDepositAccount` | `READ_FIXEDDEPOSITACCOUNT` | One. `?staffInSelectedOfficeOnly=true&associations=charges,transactions`. |
+| GET | `/v1/fixeddepositaccounts/calculate-fd-interest` | (`calculateFixedDepositInterest`) | `READ_FIXEDDEPOSITACCOUNT` | Calculator — supply `productId`, `depositAmount`, `depositPeriod`, `depositPeriodFrequencyId`. |
+| PUT | `/v1/fixeddepositaccounts/{accountId}` | `updateFixedDepositAccount` | `UPDATE_FIXEDDEPOSITACCOUNT` | Modify; only in `SUBMITTED_AND_PENDING_APPROVAL`. |
+| POST | `/v1/fixeddepositaccounts/{accountId}?command=…` | `handleCommandsFixedDepositAccount` | varies | State transition (verb table). |
+| DELETE | `/v1/fixeddepositaccounts/{accountId}` | `deleteFixedDepositAccount` | `DELETE_FIXEDDEPOSITACCOUNT` | Only while pending approval. |
+| GET | `/v1/fixeddepositaccounts/{accountId}/template?command=close|prematureClose` | (`accountClosureTemplate`) | `READ_FIXEDDEPOSITACCOUNT` | Closure/premature closure pre‑calculation. |
+| GET | `/v1/fixeddepositaccounts/downloadtemplate` | (CSV) | `READ_FIXEDDEPOSITACCOUNT` | Account bulk import template. |
+| POST | `/v1/fixeddepositaccounts/uploadtemplate` | (CSV) | `CREATE_FIXEDDEPOSITACCOUNT` | Bulk submit via CSV. |
+| GET | `/v1/fixeddepositaccounts/transaction/downloadtemplate` | (CSV) | `READ_FIXEDDEPOSITACCOUNT` | Transactions bulk template. |
+| POST | `/v1/fixeddepositaccounts/transaction/uploadtemplate` | (CSV) | `CREATE_FIXEDDEPOSITACCOUNT` | Bulk transactions. |
+
+## Command verb table
+
+The `POST {accountId}?command=…` dispatcher accepts:
+
+| `command` value | CommandWrapperBuilder | Effect |
+| :--- | :--- | :--- |
+| `reject` | `rejectFixedDepositAccountApplication` | Reject application. |
+| `withdrawnByApplicant` | `withdrawFixedDepositAccountApplication` | Applicant withdraws. |
+| `approve` | `approveFixedDepositAccountApplication` | Approve. |
+| `undoapproval` | `undoFixedDepositAccountApplication` | Move back to pending. |
+| `activate` | `activateFixedDepositAccount` | Activate — locks funds, sets maturity instructions. |
+| `calculateInterest` | `calculateInterestFixedDepositAccount` | Calculate accrued interest only. |
+| `postInterest` | `postInterestFixedDepositAccount` | Calculate + post interest as of today. |
+| `close` | `closeFixedDepositAccount` | Close at/after maturity. |
+| `prematureClose` | `prematureCloseFixedDepositAccount` | Close before maturity — applies the configured premature interest penalty. |
+| `calculatePrematureAmount` | `calculatePrematureAmountFixedDepositAccount` | Preview the amount that would be paid out on a premature close. |
+
+Unknown commands raise `UnrecognizedQueryParamException` (HTTP 400) with the accepted set.
+
+## POST request — submit application
+
+Mandatory: `productId`, `clientId` or `groupId`, `submittedOnDate`, `depositAmount`, `depositPeriod`, `depositPeriodFrequencyId`. Optional: `accountNo`, `externalId`, `interestRate`, `linkAccountId` (linked savings for sweep on maturity), `transferInterestToSavings`, `lockinPeriodFrequency`, `lockinPeriodFrequencyType`, `charges`, locale + dateFormat.
+
+Allowed `depositPeriodFrequencyId` values: 0 = Days, 1 = Weeks, 2 = Months, 3 = Years.
+
+## POST request — close at maturity
+
+```json
+{
+  "closedOnDate": "01 January 2025",
+  "onAccountClosureId": 100,   // Transfer to savings (200), Re‑invest (300), Withdraw (100)
+  "toSavingsAccountId": 21,    // when onAccountClosureId=Transfer
+  "transferDescription": "Sweep to linked savings",
+  "note": "Closure note",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+## GET `/calculate-fd-interest`
+
+Returns the projected maturity amount and effective interest rate given the supplied parameters — useful for pre‑sale calculators.
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | Unknown command, validation errors, illegal state transition (e.g. close before activate). |
+| 401 | Not authenticated. |
+| 403 | Permission missing. |
+| 404 | Account not found. |
+| 409 | Optimistic locking. |
+
+## Related
+
+- [FD products](/api/fixed-deposit-products)
+- [FD transactions](/api/fixed-deposit-transactions)
+- [Interest rate charts](/api/interest-rate-charts)
+- [Savings overview / FD](/savings/fixed-deposit)
+- [Entity model](/models/fixed-deposit-entities)

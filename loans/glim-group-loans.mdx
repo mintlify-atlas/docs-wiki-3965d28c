@@ -1,0 +1,179 @@
+---
+title: "GLIM — Group Loan with Individual Monitoring"
+description: "GroupLoanIndividualMonitoringAccount: how parent + child loans cooperate."
+---
+
+GLIM (Group Loan with Individual Monitoring) lets a microfinance group apply for one loan that, internally,
+is tracked as one parent record plus N individual child `Loan` accounts (one per member). Bulk operations
+— approve, undo approval, reject, disburse, repay — fan out over all children and roll up to the parent.
+
+## `GroupLoanIndividualMonitoringAccount`
+
+`fineract-loan/.../loanaccount/domain/GroupLoanIndividualMonitoringAccount.java`, table `glim_accounts`.
+
+```java
+@Entity
+@Table(name = "glim_accounts",
+       uniqueConstraints = { @UniqueConstraint(columnNames = { "account_number" }, name = "FK_glim_id") })
+public class GroupLoanIndividualMonitoringAccount extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne
+    @JoinColumn(name = "group_id", nullable = false)
+    private Group group;
+
+    @Column(name = "account_number", nullable = false) private String accountNumber;
+    @Column(name = "principal_amount")                 private BigDecimal principalAmount;
+    @Column(name = "child_accounts_count")             private Long childAccountsCount;
+    @Column(name = "accepting_child")                  private Boolean isAcceptingChild;
+
+    @OneToMany
+    private Set<Loan> childLoan;
+
+    @Column(name = "loan_status_id", nullable = false) private Integer loanStatus;
+    @Column(name = "application_id",  nullable = true) private BigDecimal applicationId;
+}
+```
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `group_id` | `group` | The borrowing group |
+| `account_number` | `accountNumber` | Unique parent account number |
+| `principal_amount` | `principalAmount` | Sum of child loan principals |
+| `child_accounts_count` | `childAccountsCount` | How many child loans roll up |
+| `accepting_child` | `isAcceptingChild` | True while the parent is still open for new children |
+| `loan_status_id` | `loanStatus` | Mirror of `LoanStatus.getValue()` — set when all children share a status |
+| `application_id` | `applicationId` | Free-form application reference |
+| (reverse) | `childLoan` | The `Loan` rows pointing back via `glim_id` |
+
+## Repositories & services
+
+| Component | Role |
+| --- | --- |
+| `GLIMAccountInfoRepository` | JPA repository with custom finders: `findOneByIsAcceptingChild`, `findOneByIsAcceptingChildAndApplicationId`, `findOneByAccountNumber`. |
+| `GLIMAccountInfoWritePlatformServiceImpl` | Creates the parent (`createGLIMAccount`), toggles `isAcceptingChild` and increments `childAccountsCount`. |
+| `GLIMAccountInfoReadPlatformServiceImpl` | JDBC reads (`findGlimAccountsByGLIMId`, `findGlimAccountsByGroupId`, `findGlimAccountbyGroupAndAccount`, `findglimRepaymentTemplate`). |
+
+```java
+public class GLIMAccountInfoWritePlatformServiceImpl implements GLIMAccountInfoWritePlatformService {
+    @Override
+    public GroupLoanIndividualMonitoringAccount createGLIMAccount(String accountNumber, Group group,
+            BigDecimal principalAmount, Long childAccountsCount, Boolean isAcceptingChild,
+            Integer loanStatus, BigDecimal applicationId) {
+        GroupLoanIndividualMonitoringAccount glimAccountInfo = GroupLoanIndividualMonitoringAccount
+                .getInstance(accountNumber, group, principalAmount, childAccountsCount, isAcceptingChild,
+                             loanStatus, applicationId);
+        return glimAccountInfoRepository.saveAndFlush(glimAccountInfo);
+    }
+
+    @Override public void setIsAcceptingChild(...)      { /* flips flag */ }
+    @Override public void resetIsAcceptingChild(...)    { /* clears flag */ }
+    @Override public void incrementChildAccountCount(...){ /* +1 */ }
+}
+```
+
+## Submission flow
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant API as LoansApiResource
+    participant LAWS as LoanApplicationWritePlatformService
+    participant GWS as GLIMAccountInfoWritePlatformService
+
+    User->>API: POST /v1/loans (loanType="glim", glimMembers=[...])
+    loop For each member
+        API->>LAWS: submitApplication(memberCommand)
+        LAWS->>GWS: first member → createGLIMAccount(group, principalSum)
+        LAWS->>GWS: subsequent → incrementChildAccountCount
+        LAWS->>LAWS: persist child Loan with glim_id reference
+    end
+    LAWS->>GWS: resetIsAcceptingChild() when complete
+```
+
+The first child to submit creates the `GroupLoanIndividualMonitoringAccount`; each subsequent child joins
+the parent (by reusing `findOneByIsAcceptingChild`). Once the application is fully assembled,
+`isAcceptingChild` is flipped to `false`.
+
+## Bulk transitions
+
+`LoanApplicationWritePlatformServiceJpaRepositoryImpl` exposes three GLIM-aware approve / reject / undo
+operations. The pattern is the same — walk the children, apply the action to each, and when every child
+has reached the new status, mirror it on the parent:
+
+```java
+@Override
+public CommandProcessingResult undoGLIMLoanApplicationApproval(final Long loanId, final JsonCommand command) {
+    GroupLoanIndividualMonitoringAccount parentLoan = glimRepository.findById(loanId).orElseThrow();
+    List<Loan> childLoans = this.loanRepository.findByGlimId(loanId);
+
+    CommandProcessingResult result = null;
+    int count = 0;
+    for (Loan loan : childLoans) {
+        result = undoApplicationApproval(loan.getId(), command);
+        if (result.getLoanId() != null) {
+            count++;
+            if (count == parentLoan.getChildAccountsCount()) {
+                parentLoan.setLoanStatus(LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue());
+                glimRepository.save(parentLoan);
+            }
+        }
+    }
+    return result;
+}
+```
+
+Bulk endpoints on `LoansApiResource`:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/v1/loans/glimAccount/{glimId}` | GLIM repayment template — schedule + per-member apportionment |
+| POST | `/v1/loans/glimAccount/{glimId}?command=approve` | `approveGLIMLoanAppplication` |
+| POST | `/v1/loans/glimAccount/{glimId}?command=undoApproval` | `undoGLIMLoanApplicationApproval` |
+| POST | `/v1/loans/glimAccount/{glimId}?command=reject` | `rejectGLIMApplicationApproval` |
+| POST | `/v1/loans/glimAccount/{glimId}?command=disburse` | `disburseGLIMLoan` |
+| POST | `/v1/loans/glimAccount/{glimId}?command=repayment` | `repayGLIMLoan` (bulk repayment split across members) |
+
+Each child loan still goes through the normal lifecycle (`LoanLifecycleStateMachine`) — GLIM is purely a
+parent-level coordinator.
+
+## GLIM repayment apportionment
+
+`GLIMAccountInfoReadPlatformServiceImpl.findglimRepaymentTemplate(glimId)` returns a
+`GlimRepaymentTemplate` per member, with each member's principal share, interest share, and total. The
+UI uses this to display a "who-owes-what" breakdown of an incoming repayment.
+
+When `repayGLIMLoan` executes, the controller divides the incoming amount across the children based on
+either:
+- equal split, or
+- pro-rata principal split, or
+- the explicit per-child `paidByAmount` from the request body.
+
+Each piece is then submitted as an individual repayment through
+`LoanWritePlatformService.makeLoanRepayment` on the corresponding child loan.
+
+## Status mirroring
+
+The parent's `loanStatus` is best-effort. It is updated only when **every** child has reached the new
+status; if children diverge (e.g. one is rejected, others are approved), the parent stays in whatever
+last fully-uniform status it had — by convention, the most recent fully-shared status.
+
+## Read API
+
+`GLIMAccountInfoReadPlatformServiceImpl` exposes:
+
+| Method | Returns |
+| --- | --- |
+| `findGlimAccountsByGLIMId(Long)` | `Collection<GroupLoanIndividualMonitoringAccountData>` |
+| `findGlimAccountsByGroupId(String)` | by group |
+| `findGlimAccountByGroupId(String)` | one |
+| `findGlimAccountByParentAccountId(String)` | children of a given parent account number |
+| `findGlimAccountByGroupIdandAccountNo(String, String)` | uniqueness lookup |
+| `findGlimAccount(Long groupId)` | `Collection<GLIMContainer>` (with embedded child loan data) |
+| `findGlimAccountbyGroupAndAccount(Long groupId, String accountNo)` | a single GLIM container |
+| `findglimRepaymentTemplate(Long glimId)` | per-member breakdown for repayment |
+
+## Cross references
+
+- [Loan application & approval](/loans/loan-application-and-approval) — child loans use the normal flow.
+- [Loan domain model](/loans/loan-domain-model) — `Loan.glim_id` foreign key.
+- [Loan API](/loans/loan-api) — bulk GLIM routes.

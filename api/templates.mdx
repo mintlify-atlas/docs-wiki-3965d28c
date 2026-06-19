@@ -1,0 +1,140 @@
+---
+title: "Templates API"
+sidebarTitle: "Templates"
+description: "TemplatesApiResource — register and render Mustache-style User Generated Documents (DOCUMENT or SMS templates) bound to a client/loan context, at /v1/templates."
+---
+
+`TemplatesApiResource` (`fineract-provider/.../template/api/TemplatesApiResource.java`) administers **User Generated Documents (UGDs)** — Mustache-style templates that join a fixed set of mapper queries against a client or loan and emit either an HTML/PDF document or an SMS body.
+
+```java
+@Path("/v1/templates")
+@Component
+@Tag(name = "User Generated Documents", description = "User Generated Documents (also known as UGDs) are *Templates* that can be used to generate documents — based on Mustache syntax")
+@RequiredArgsConstructor
+public class TemplatesApiResource {
+```
+
+Each template binds:
+
+- a **target entity** — `CLIENT` (`entity=0`) or `LOAN` (`entity=1`),
+- a **type** — `DOCUMENT` (`type=0`, served back to the caller) or `SMS` (`type=2`, used by SMS campaigns),
+- a Mustache `text` body, and
+- a list of **mappers** — `{ mappersorder, mapperskey, mappersvalue }` rows. Each `mappersvalue` is a REST URL that gets fetched at render time, the response becomes a context variable named `mapperskey` available inside the Mustache template.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant API as TemplatesApiResource
+    participant Mappers as Each mapper URL
+    participant Mustache as Mustache.java
+
+    User->>API: POST /v1/templates/7?clientId=42
+    API->>Mappers: GET /clients/42/identifiers
+    Mappers-->>API: JSON
+    API->>Mustache: render(text, {clientId:42, identifiers:[…]})
+    Mustache-->>API: HTML
+    API-->>User: text/html
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../template/api/TemplatesApiResource.java` | JAX-RS resource. |
+| `.../template/domain/Template.java` | JPA entity backing `m_template`. |
+| `.../template/domain/TemplateEntity.java` | `CLIENT=0`, `LOAN=1`. |
+| `.../template/domain/TemplateType.java` | `DOCUMENT=0`, `SMS=2`. |
+| `.../template/domain/TemplateMapper.java` | `{ mapperorder, mapperskey, mappersvalue }`. |
+| `.../template/service/TemplateMergeService.java` | Pulls each mapper URL and renders. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/v1/templates` | `retrieveAll` | Filter by `typeId` (`-1` = all). |
+| `GET` | `/v1/templates/template` | `template` | Pickers (entities, types). |
+| `GET` | `/v1/templates/{templateId}` | `retrieveOne` | Definition. |
+| `GET` | `/v1/templates/{templateId}/template` | `getTemplateByTemplate` | Definition + pickers. |
+| `POST` | `/v1/templates` | `createTemplate` | Create. |
+| `PUT` | `/v1/templates/{templateId}` | `saveTemplate` | Update. |
+| `DELETE` | `/v1/templates/{templateId}` | `deleteTemplate` | Delete. |
+| `POST` | `/v1/templates/{templateId}` | `mergeTemplate` | **Render**; query params are passed straight to the Mustache context. |
+
+## `GET /v1/templates`
+
+```json
+[
+  { "id": 1, "name": "Welcome letter",   "entity": "client", "type": "Document" },
+  { "id": 2, "name": "Loan reminder",    "entity": "loan",   "type": "SMS" }
+]
+```
+
+## `POST /v1/templates`
+
+```json
+{
+  "name":   "Welcome letter",
+  "entity": 0,
+  "type":   0,
+  "text":   "<h1>Welcome, {{client.displayName}}!</h1>\n{{#identifiers}}<p>{{documentType.name}}: {{documentKey}}</p>{{/identifiers}}",
+  "mappers": [
+    { "mappersorder": 1, "mapperskey": "client",      "mappersvalue": "clients/{{clientId}}" },
+    { "mappersorder": 2, "mapperskey": "identifiers", "mappersvalue": "clients/{{clientId}}/identifiers" }
+  ]
+}
+```
+
+`mappersvalue` may itself contain Mustache placeholders, resolved against the request query params; that's why the order matters — earlier mappers' outputs are available to later ones.
+
+### Response
+
+```json
+{ "resourceId": 1 }
+```
+
+## `GET /v1/templates/{templateId}`
+
+```json
+{
+  "id": 1,
+  "name": "Welcome letter",
+  "entity": "client",
+  "type":   "Document",
+  "text":   "<h1>Welcome, {{client.displayName}}!</h1>…",
+  "mappers": [
+    { "mappersorder": 1, "mapperskey": "client",      "mappersvalue": "clients/{{clientId}}" },
+    { "mappersorder": 2, "mapperskey": "identifiers", "mappersvalue": "clients/{{clientId}}/identifiers" }
+  ]
+}
+```
+
+## `POST /v1/templates/{templateId}`
+
+The render path. **Query parameters become Mustache context variables.**
+
+```
+POST /v1/templates/1?clientId=42
+```
+
+Response is the merged text (HTML for `DOCUMENT`, plain text for `SMS`):
+
+```html
+<h1>Welcome, Jane Doe!</h1>
+<p>National Id: A123456789</p>
+<p>Passport: P987654321</p>
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.template.name.cannot.be.blank` | Empty `name`. |
+| 400 | `error.msg.template.mustache.parse.error` | Bad Mustache syntax on render. |
+| 400 | `error.msg.template.mapper.fetch.failed` | A mapper URL returned non-200. |
+| 404 | `error.msg.template.id.invalid` | Unknown id. |
+
+## See also
+
+- [Hooks API](/api/hooks) — hooks can render payloads via templates.
+- [SMS Campaign API](/api/sms-campaign) and [Email Campaign API](/api/email-campaign) — campaigns reuse the mustache convention.
+- [Datatables API](/api/datatables) — mappers can target datatable rows.

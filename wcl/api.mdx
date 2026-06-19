@@ -1,0 +1,372 @@
+---
+title: "REST API reference"
+description: "Every WorkingCapital*ApiResource — the loan, transaction, schedule, breach catalogue, delinquency, product, and internal endpoints."
+---
+
+The working‑capital loan module ships **nine JAX‑RS resources** that together expose the WC loan lifecycle, its schedules, its delinquency actions, its product catalogue, and an internal test harness. All resources are `@Component`s under `org.apache.fineract.portfolio.workingcapitalloan.api`, `org.apache.fineract.portfolio.workingcapitalloanbreach.api`, or `org.apache.fineract.portfolio.workingcapitalloanproduct.api`. The CoB catch‑up resource lives in `fineract-provider`'s `cob/api` package.
+
+| Resource | Root path | Purpose |
+| :--- | :--- | :--- |
+| `WorkingCapitalLoanApiResource` | `/v1/working-capital-loans` | Loan lifecycle: submit, modify, approve, reject, disburse, undo. |
+| `WorkingCapitalLoanTransactionsApiResource` | `/v1/working-capital-loans` | Transactions list + execute (repayment). |
+| `WorkingCapitalLoanAmortizationScheduleApiResource` | `/v1/working-capital-loans` | Retrieve the projected amortisation schedule. |
+| `WorkingCapitalLoanBreachScheduleApiResource` | `/v1/working-capital-loans/{loanId}/breach-schedule` | Retrieve breach periods. |
+| `WorkingCapitalLoanDelinquencyRangeScheduleApiResource` | `/v1/working-capital-loans/{loanId}/delinquency-range-schedule` | Retrieve range‑schedule periods. |
+| `WorkingCapitalLoanDelinquencyActionApiResource` | `/v1/working-capital-loans` | Create + retrieve PAUSE / RESCHEDULE actions. |
+| `WorkingCapitalBreachApiResource` | `/v1/working-capital/breach` | CRUD the reusable breach catalogue. |
+| `WorkingCapitalLoanProductApiResource` | `/v1/working-capital-loan-products` | CRUD the loan product. |
+| `InternalWorkingCapitalLoanApiResource` | `/v1/internal/working-capital-loans` | Test‑only harness (disable in production). |
+| `WorkingCapitalLoanCOBCatchUpApiResource` | `/v1/working-capital-loans` | CoB catch‑up status and trigger (fineract‑provider). |
+
+The matching generated OpenAPI documentation pages live under [`/api/working-capital-loan`](/api/working-capital-loan) and siblings — this page covers the *resources themselves*: which class hosts which operation, what permission they check, and any surprising routing.
+
+## Permissions matrix
+
+| Resource | Permission resource name |
+| :--- | :--- |
+| Loan lifecycle, transactions, amortisation, breach schedule, range schedule, delinquency actions | `WORKINGCAPITALLOAN` (`WorkingCapitalLoanConstants.WCL_RESOURCE_NAME`) |
+| Breach catalogue, loan product | `WORKINGCAPITALLOANPRODUCT` (`WorkingCapitalLoanProductConstants.WCLP_RESOURCE_NAME`) |
+| Delinquency tag history (`/delinquencyrangetags`) | `DELINQUENCY_TAGS` |
+| Internal resource | None — refuses to start with a console warning in production. |
+
+All operations enforce permissions via `PlatformSecurityContext.authenticatedUser().validateHasReadPermission(...)` / `validateHasCreatePermission(...)` / `validateHasUpdatePermission(...)` / `validateHasDeletePermission(...)`. Command‑based mutations also flow through `PortfolioCommandSourceWritePlatformService`, which logs them in `m_portfolio_command_source` and dispatches to the matching `CommandHandler` in `handler/`.
+
+## 1. `WorkingCapitalLoanApiResource` — loan lifecycle
+
+`@Path("/v1/working-capital-loans")`. The aggregate root for loan operations.
+
+| Method | Path | Operation id | Purpose |
+| :--- | :--- | :--- | :--- |
+| GET | `template` | `retrieveWorkingCapitalLoanTemplate` | Empty loan + `productOptions`, `fundOptions`, `delinquencyBucketOptions`, `periodFrequencyTypeOptions`. |
+| GET | `/` | `retrieveAllWorkingCapitalLoans` | Paginated list (`Page<WorkingCapitalLoanData>`), Spring Data sort/page params. |
+| GET | `{loanId}` | `retrieveWorkingCapitalLoanById` | One loan by id. |
+| GET | `external-id/{loanExternalId}` | `retrieveWorkingCapitalLoanByExternalId` | One loan by external id. |
+| POST | `/` | `submitWorkingCapitalLoanApplication` | Create. Body validated by `WorkingCapitalLoanApplicationDataValidator`. |
+| PUT | `{loanId}` | `modifyWorkingCapitalLoanApplicationById` | Modify. Only when status is `SUBMITTED_AND_PENDING_APPROVAL`. |
+| PUT | `external-id/{loanExternalId}` | `modifyWorkingCapitalLoanApplicationByExternalId` | Same, by external id. |
+| DELETE | `{loanId}` | `deleteWorkingCapitalLoanApplication` | Delete. Only when status is `SUBMITTED_AND_PENDING_APPROVAL`. |
+| DELETE | `external-id/{loanExternalId}` | `deleteWorkingCapitalLoanApplicationByExternalId` | Same, by external id. |
+| POST | `{loanId}` | `stateTransitionWorkingCapitalLoanById` | **State transition** — `?command=` is one of `approve`, `reject`, `undoapproval`, `disburse`, `undodisbursal`. |
+| POST | `external-id/{loanExternalId}` | `stateTransitionWorkingCapitalLoanByExternalId` | Same, by external id. |
+| GET | `{loanId}/delinquencyrangetags` | `getDelinquencyRangeScheduleTagHistoryById` | History from `m_wc_loan_range_delinquency_tag`. |
+| GET | `external-id/{externalId}/delinquencyrangetags` | (same) | Same, by external id. |
+
+The single `POST {loanId}?command=...` endpoint is the **state‑transition hub** — five distinct command handlers (`ApproveWorkingCapitalLoanCommandHandler`, `UndoApproveWorkingCapitalLoanCommandHandler`, `RejectWorkingCapitalLoanCommandHandler`, `DisburseWorkingCapitalLoanCommandHandler`, `UndoDisburseWorkingCapitalLoanCommandHandler`) sit behind the same dispatch:
+
+```java
+@POST
+@Path("{loanId}")
+@Operation(summary = "Approve/Reject/Undo-approve/Disburse/Undo-disburse a Working Capital Loan",
+           description = "Mandatory command query parameter: approve, reject, undoapproval, disburse, or undodisbursal.")
+public CommandProcessingResult stateTransitionById(
+        @PathParam("loanId") final Long loanId,
+        @QueryParam("command") final String commandParam,
+        @Parameter(hidden = true) final String apiRequestBodyAsJson) {
+    return handleStateTransition(loanId, null, commandParam, apiRequestBodyAsJson);
+}
+```
+
+Each command builds a different `CommandWrapper` via the corresponding `CommandWrapperBuilder` method (`approveWorkingCapitalLoan(loanId)`, etc.), which routes to the right handler. `WorkingCapitalLoanWritePlatformServiceImpl` then mutates the loan, regenerates the schedule on approve/disburse/undo‑disburse (via `WorkingCapitalLoanAmortizationScheduleWriteService`), and publishes the matching business event (disburse / undo‑disburse).
+
+The `template` endpoint is the UI helper used to populate dropdowns when building a submission form — it returns the same `WorkingCapitalLoanTemplateData` shape that gets posted back.
+
+## 2. `WorkingCapitalLoanTransactionsApiResource` — transactions
+
+`@Path("/v1/working-capital-loans")`. All transaction read endpoints + the execute endpoint.
+
+| Method | Path | Operation id | Purpose |
+| :--- | :--- | :--- | :--- |
+| GET | `{loanId}/transactions` | `retrieveWorkingCapitalLoanTransactionsById` | Paginated transactions. |
+| GET | `external-id/{loanExternalId}/transactions` | `retrieveWorkingCapitalLoanTransactionsByExternalId` | Same, by external loan id. |
+| GET | `{loanId}/transactions/{transactionId}` | `retrieveWorkingCapitalLoanTransactionById` | One transaction. |
+| GET | `{loanId}/transactions/external-id/{externalTransactionId}` | `retrieveWorkingCapitalLoanTransactionByExternalTransactionId` | One transaction by external txn id. |
+| GET | `external-id/{loanExternalId}/transactions/{transactionId}` | `retrieveWorkingCapitalLoanTransactionByExternalLoanIdAndTransactionId` | External loan + txn id. |
+| GET | `external-id/{loanExternalId}/transactions/external-id/{externalTransactionId}` | `retrieveWorkingCapitalLoanTransactionByExternalLoanIdAndExternalTransactionId` | Both external. |
+| GET | `{loanId}/template` | `retrieveWorkingCapitalLoanTemplate` | Action template (returns `WorkingCapitalLoanCommandTemplateData`). |
+| POST | `{loanId}/transactions` | `executeWorkingCapitalLoanTransactionById` | **Execute** — `?command=repayment`. |
+| POST | `external-id/{loanExternalId}/transactions` | `executeWorkingCapitalLoanTransactionByExternalId` | Same, by external id. |
+
+```java
+@POST
+@Path("{loanId}/transactions")
+@Operation(summary = "Execute Working Capital Loan transaction",
+           description = "Supported command query parameter: repayment")
+public CommandProcessingResult executeLoanTransactionById(
+        @PathParam("loanId") final Long loanId,
+        @QueryParam("command") final String commandParam,
+        @Parameter(hidden = true) final String apiRequestBodyAsJson) { ... }
+```
+
+The only documented command is `repayment` (`WorkingCapitalLoanConstants.REPAYMENT_LOAN_COMMAND`), backed by `RepaymentWorkingCapitalLoanCommandHandler` and ultimately `WorkingCapitalLoanWritePlatformServiceImpl.repayment(...)`. That method:
+
+1. Creates the `WorkingCapitalLoanTransaction` and its `WorkingCapitalLoanTransactionAllocation`.
+2. Updates `WorkingCapitalLoanBalance` (`principalOutstanding`, `totalPaidPrincipal`, `realizedIncome`).
+3. Calls `WorkingCapitalLoanBreachScheduleService.applyRepayment(loanId, txnDate, amount)`.
+4. Calls `WorkingCapitalLoanDelinquencyRangeScheduleService.applyRepayment(loanId, txnDate, amount)`.
+5. Calls `WorkingCapitalLoanAmortizationScheduleWriteService.applyRepayment(loan, txnDate, amount)`.
+6. Transitions to `CLOSED_OBLIGATIONS_MET` if outstanding is zero, or `OVERPAID` if applied amount exceeds outstanding.
+7. Publishes a `WorkingCapitalLoanRepaymentTransactionBusinessEvent`.
+
+## 3. `WorkingCapitalLoanAmortizationScheduleApiResource` — schedule
+
+`@Path("/v1/working-capital-loans")`. Single GET:
+
+```java
+@GET
+@Path("{loanId}/amortization-schedule")
+@Operation(summary = "Retrieve Projected Amortization Schedule")
+public ProjectedAmortizationScheduleData retrieveAmortizationSchedule(
+        @PathParam("loanId") final Long loanId) { ... }
+```
+
+`ProjectedAmortizationScheduleData` exposes the calculator's `ProjectedAmortizationScheduleModel` as a flat DTO with the model parameters (`originationFeeAmount`, `netDisbursementAmount`, `totalPaymentValue`, `expectedPaymentAmount`, `loanTerm`, `effectiveInterestRate`, `expectedDisbursementDate`) plus a `List<ProjectedAmortizationSchedulePaymentData>` of rows — one record per `ProjectedPayment` from the model.
+
+The reader is `WorkingCapitalLoanAmortizationScheduleReadServiceImpl`, which:
+
+1. Loads the `ProjectedAmortizationLoanModel` row from `m_wc_loan_amortization_model`.
+2. Deserialises `json_model` via `ProjectedAmortizationScheduleModelParserServiceGsonImpl` (using `ProjectedAmortizationScheduleModel.forDeserialization(mc, currency)` as the Gson skeleton).
+3. Maps the resulting model + payments to the DTO via `ProjectedAmortizationScheduleMapper`.
+
+A 404 (`ProjectedAmortizationScheduleNotFoundException`) is thrown if the loan exists but has no persisted schedule yet (e.g. it is still in `SUBMITTED_AND_PENDING_APPROVAL`).
+
+## 4. `WorkingCapitalLoanBreachScheduleApiResource` — breach periods
+
+`@Path("/v1/working-capital-loans/{loanId}/breach-schedule")`. Single GET:
+
+```java
+@GET
+@Operation(summary = "Retrieve Breach Schedule",
+           description = "Retrieves the breach schedule periods for a Working Capital loan")
+public List<WorkingCapitalLoanBreachScheduleData> retrieveBreachSchedule(
+        @PathParam("loanId") final Long loanId) { ... }
+```
+
+Backed by `WorkingCapitalLoanBreachScheduleServiceImpl.retrieveBreachSchedule(loanId)`, which loads `m_wc_loan_breach_schedule` rows ordered by `periodNumber` and maps to records:
+
+```java
+public record WorkingCapitalLoanBreachScheduleData(
+        Long id, Long loanId, Integer periodNumber, LocalDate fromDate, LocalDate toDate,
+        Integer numberOfDays, BigDecimal minPaymentAmount, BigDecimal outstandingAmount,
+        Boolean nearBreach, Boolean breach) { }
+```
+
+A non‑existent loan id raises `WorkingCapitalLoanNotFoundException` → HTTP 404. See [breach & delinquency](/wcl/breach-and-delinquency#per-loan-breach-schedule) for the data model.
+
+## 5. `WorkingCapitalLoanDelinquencyRangeScheduleApiResource` — range periods
+
+`@Path("/v1/working-capital-loans/{loanId}/delinquency-range-schedule")`. Single GET:
+
+```java
+@GET
+@Operation(summary = "Retrieve Delinquency Range Schedule",
+           description = "Retrieves the delinquency range schedule periods for a Working Capital loan")
+public List<WorkingCapitalLoanDelinquencyRangeScheduleData> retrieveDelinquencyRangeSchedule(
+        @PathParam("loanId") final Long loanId) { ... }
+```
+
+Returns the current state of the loan's `m_wc_loan_delinquency_range_schedule` rows, with `expectedAmount`, `paidAmount`, `outstandingAmount`, `minPaymentCriteriaMet`, `delinquentDays`, and `delinquentAmount` for each period.
+
+## 6. `WorkingCapitalLoanDelinquencyActionApiResource` — PAUSE / RESCHEDULE
+
+`@Path("/v1/working-capital-loans")`. Four endpoints, two by id and two by external id:
+
+| Method | Path | Operation id |
+| :--- | :--- | :--- |
+| POST | `{loanId}/delinquency-actions` | (default — "Create Delinquency Action") |
+| POST | `external-id/{loanExternalId}/delinquency-actions` | `createDelinquencyActionByExternalId` |
+| GET | `{loanId}/delinquency-actions` | (default — "Retrieve Delinquency Actions") |
+| GET | `external-id/{loanExternalId}/delinquency-actions` | `retrieveDelinquencyActionsByExternalId` |
+
+The POST body schema is `WorkingCapitalLoanDelinquencyActionApiResourceSwagger.PostWorkingCapitalLoansDelinquencyActionRequest`:
+
+```java
+public static final class PostWorkingCapitalLoansDelinquencyActionRequest {
+    public String action;             // "PAUSE" or "RESCHEDULE"
+    public String startDate;          // PAUSE: required
+    public String endDate;            // PAUSE: required
+    public String minimumPaymentType; // RESCHEDULE: paired with minimumPayment
+    public String frequencyType;      // RESCHEDULE: paired with frequency
+    public String dateFormat;
+    public String locale;
+}
+```
+
+Validation is delegated to `WorkingCapitalLoanDelinquencyActionParseAndValidator` (see [breach & delinquency](/wcl/breach-and-delinquency#delinquency-actions----m_wc_loan_delinquency_action)). On success, `WorkingCapitalLoanDelinquencyActionWriteServiceImpl` saves the action and immediately invokes the range‑schedule side effect (`extendPeriodsForPause` or `rescheduleMinimumPayment`).
+
+## 7. `WorkingCapitalBreachApiResource` — breach catalogue
+
+`@Path("/v1/working-capital/breach")` — note the **different root**, scoped under `working-capital/breach` (not `working-capital-loans`), and gated by `WORKINGCAPITALLOANPRODUCT`.
+
+| Method | Path | Operation id |
+| :--- | :--- | :--- |
+| GET | `template` | `retrieveWorkingCapitalBreachTemplate` |
+| GET | `breaches` | `retrieveAllWorkingCapitalBreaches` |
+| GET | `breaches/{breachId}` | `retrieveWorkingCapitalBreach` |
+| POST | `breaches` | `createWorkingCapitalBreach` |
+| PUT | `breaches/{breachId}` | `updateWorkingCapitalBreach` |
+| DELETE | `breaches/{breachId}` | `deleteWorkingCapitalBreach` |
+
+POST and PUT take a `WorkingCapitalBreachRequest`:
+
+```java
+public record WorkingCapitalBreachRequest(
+        String name, Integer breachFrequency, String breachFrequencyType,
+        String breachAmountCalculationType, BigDecimal breachAmount) { }
+```
+
+Handlers in `workingcapitalloanbreach/handler/` route through `WorkingCapitalBreachWritePlatformServiceImpl` and the parser/validator. The catalogue is global — a breach config is referenced from a product, and through the embedded `WorkingCapitalLoanProductRelatedDetails.breach` on every loan that uses that product.
+
+## 8. `WorkingCapitalLoanProductApiResource` — product CRUD
+
+`@Path("/v1/working-capital-loan-products")`. Standard CRUD plus an `external-id` mirror:
+
+| Method | Path | Operation id |
+| :--- | :--- | :--- |
+| GET | `template` | `retrieveTemplateWorkingCapitalLoanProduct` |
+| GET | `/` | `retrieveAllWorkingCapitalLoanProducts` |
+| GET | `{productId}` | `retrieveOneWorkingCapitalLoanProduct` |
+| GET | `external-id/{externalProductId}` | `retrieveOneWorkingCapitalLoanProductByExternalId` |
+| POST | `/` | `createWorkingCapitalLoanProduct` |
+| PUT | `{productId}` | `updateWorkingCapitalLoanProduct` |
+| PUT | `external-id/{externalProductId}` | `updateWorkingCapitalLoanProductByExternalId` |
+| DELETE | `{productId}` | `deleteWorkingCapitalLoanProduct` |
+| DELETE | `external-id/{externalProductId}` | `deleteWorkingCapitalLoanProductByExternalId` |
+
+The Swagger payloads live in `WorkingCapitalLoanProductApiResourceSwagger`. The validator (`WorkingCapitalLoanProductDataValidator`) enforces uniqueness on name, short name, and external id; the dedicated exceptions are `WorkingCapitalLoanProductDuplicateNameException`, `…DuplicateShortNameException`, `…DuplicateExternalIdException`, `…NotFoundException`, and `…CannotBeDeletedException`.
+
+Product configuration covers currency, principal min/max, periodPaymentRate, npvDayCount, amortization type, payment allocation rules, delinquency bucket, breach reference, accounting rule type, and GL account mappings via `WorkingCapitalProductAccountingMappingService`.
+
+## 9. `InternalWorkingCapitalLoanApiResource` — test harness
+
+`@Path("v1/internal/working-capital-loans")`. **Disabled in production** — the resource implements `InitializingBean` and logs a five‑line warning banner on startup:
+
+```java
+log.warn("------------------------------------------------------------");
+log.warn("                                                            ");
+log.warn("DO NOT USE THIS IN PRODUCTION!");
+log.warn("Internal client services mode is enabled");
+log.warn("DO NOT USE THIS IN PRODUCTION!");
+log.warn("                                                            ");
+log.warn("------------------------------------------------------------");
+```
+
+Four endpoints:
+
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| POST | `{loanId}/amortization-schedule` | Generate + save an amortisation schedule from raw parameters (bypasses the lifecycle hooks). |
+| POST | `{loanId}/activate` | Force the loan into `ACTIVE` for tests. |
+| POST | `{loanId}/generate-next-delinquency-period` | Advance the range‑schedule by one period without running CoB. |
+| POST | `{loanId}/internalMakePayment` | Apply a payment directly through `InternalWorkingCapitalLoanPaymentService` (skips the command source). |
+
+The endpoints are deliberately omitted from generated client libraries; they exist for end‑to‑end test scaffolding only — see `WorkingCapitalLoanAmortizationScheduleWriteServiceImpl`'s `TODO` comment marking the standalone generation entry point as temporary.
+
+## 10. `WorkingCapitalLoanCOBCatchUpApiResource` — CoB catch‑up
+
+`@Path("/v1/working-capital-loans")`. Lives in `fineract-provider/src/main/java/org/apache/fineract/cob/api/`:
+
+```java
+@Path("/v1/working-capital-loans")
+@Tag(name = "Working Capital Loan COB Catch Up", description = "")
+public class WorkingCapitalLoanCOBCatchUpApiResource {
+
+    private final Optional<WorkingCapitalLoanCOBCatchUpServiceImpl> loanCOBCatchUpServiceOp;
+
+    @GET @Path("oldest-cob-closed")
+    @Operation(summary = "Retrieves the oldest COB processed Working Capital Loan",
+               description = "Retrieves the COB business date and the oldest COB processed loan")
+    public OldestCOBProcessedLoanDTO getOldestCOBProcessedLoan() { ... }
+
+    @POST @Path("catch-up")
+    @Operation(summary = "Executes Working Capital Loan COB Catch Up",
+               description = "Executes the Working Capital Loan COB job on every day from the oldest Loan to the current COB business date")
+    @ApiResponse(responseCode = "200", description = "All loans are up to date")
+    @ApiResponse(responseCode = "202", description = "Catch Up has been started")
+    @ApiResponse(responseCode = "400", description = "Catch Up is already running")
+    public Response executeLoanCOBCatchUp() { ... }
+
+    @GET @Path("is-catch-up-running")
+    @Operation(summary = "Retrieves whether Working Capital Loan COB catch up is running",
+               description = "Retrieves whether Working Capital Loan COB catch up is running, and the current execution date if it is running.")
+    public IsCatchUpRunningDTO isCatchUpRunning() { ... }
+}
+```
+
+| Method | Path | Notes |
+| :--- | :--- | :--- |
+| GET | `oldest-cob-closed` | Returns the oldest `lastClosedBusinessDate` across all WC loans. |
+| POST | `catch-up` | Kicks off async re‑run of WC CoB up to the current business date. 200 if nothing to do, 202 on start, 400 if already running. |
+| GET | `is-catch-up-running` | Boolean status + the currently executing business date. |
+
+The service `WorkingCapitalLoanCOBCatchUpServiceImpl` is optional — if the WC CoB feature is disabled, all three endpoints raise `JobIsNotFoundOrNotEnabledException(JobName.LOAN_COB.name())`. The catch‑up algorithm replays the `WC_LOAN_COB` Spring Batch job for each day from oldest to current business date — see [Working‑capital loan CoB](/cob/working-capital-loan-cob).
+
+## Routing summary
+
+```mermaid
+flowchart LR
+  subgraph WC_LOANS [/v1/working-capital-loans]
+    direction TB
+    LR1[WorkingCapitalLoanApiResource\nlifecycle + state transitions]
+    LR2[WorkingCapitalLoanTransactionsApiResource\n/{id}/transactions]
+    LR3[WorkingCapitalLoanAmortizationScheduleApiResource\n/{id}/amortization-schedule]
+    LR4[WorkingCapitalLoanBreachScheduleApiResource\n/{id}/breach-schedule]
+    LR5[WorkingCapitalLoanDelinquencyRangeScheduleApiResource\n/{id}/delinquency-range-schedule]
+    LR6[WorkingCapitalLoanDelinquencyActionApiResource\n/{id}/delinquency-actions]
+    LR7[WorkingCapitalLoanCOBCatchUpApiResource\ncatch-up + status]
+  end
+  subgraph PROD [/v1/working-capital-loan-products]
+    PR[WorkingCapitalLoanProductApiResource]
+  end
+  subgraph BR [/v1/working-capital/breach]
+    BC[WorkingCapitalBreachApiResource\nbreach catalogue]
+  end
+  subgraph INT [/v1/internal/working-capital-loans]
+    IR[InternalWorkingCapitalLoanApiResource\nTEST ONLY]
+  end
+```
+
+All ten classes are loadable in a single tenant; the JAX‑RS dispatcher routes paths to resources by their `@Path` annotations.
+
+## End‑to‑end happy path
+
+```mermaid
+sequenceDiagram
+    actor Client
+    participant API as WorkingCapitalLoanApiResource
+    participant TXN as WorkingCapitalLoanTransactionsApiResource
+    participant SVC as WritePlatformService(Impl)
+    participant CALC as ProjectedAmortizationScheduleModel
+    participant BREACH as BreachScheduleService
+    participant EVT as Business event bus
+
+    Client->>API: POST /v1/working-capital-loans  (submit)
+    API->>SVC: submitLoanApplication(json)
+    SVC->>CALC: generate(model)
+    SVC-->>Client: 201 + loanId
+
+    Client->>API: POST /{id}?command=approve
+    API->>SVC: approve(loanId)
+    SVC->>CALC: regenerate(approved amount)
+
+    Client->>API: POST /{id}?command=disburse
+    API->>SVC: disburse(loanId)
+    SVC->>CALC: regenerate(actual amount, actual date)
+    SVC->>EVT: WorkingCapitalLoanDisbursalTransactionBusinessEvent
+
+    Client->>TXN: POST /{id}/transactions?command=repayment
+    TXN->>SVC: repayment(loanId, amount, date)
+    SVC->>CALC: applyPayment(date, amount)
+    SVC->>BREACH: applyRepayment(loanId, date, amount)
+    SVC->>EVT: WorkingCapitalLoanRepaymentTransactionBusinessEvent
+    SVC-->>Client: 200 + transactionId
+```
+
+## See also
+
+- [WC loan overview](/wcl/overview) — concepts, lifecycle, and inventory.
+- [Domain & amortisation engine](/wcl/domain-and-amortization) — what `applyPayment` mutates.
+- [Breach & delinquency](/wcl/breach-and-delinquency) — semantics of the schedule/action endpoints.
+- [CoB business steps](/wcl/cob-business-steps) — what the CoB catch‑up endpoint re‑runs.
+- [Working‑capital loan CoB pipeline](/cob/working-capital-loan-cob) — Spring Batch wiring.
+- [`/api/working-capital-loan`](/api/working-capital-loan), [`/api/working-capital-loan-product`](/api/working-capital-loan-product), [`/api/working-capital-loan-transactions`](/api/working-capital-loan-transactions), [`/api/working-capital-loan-amortization-schedule`](/api/working-capital-loan-amortization-schedule), [`/api/working-capital-loan-breach-schedule`](/api/working-capital-loan-breach-schedule), [`/api/working-capital-loan-delinquency`](/api/working-capital-loan-delinquency), [`/api/working-capital-loan-cob-catchup`](/api/working-capital-loan-cob-catchup), [`/api/internal-working-capital-loan`](/api/internal-working-capital-loan) — generated reference pages.
+- [Loan API](/loans/loan-api) — for contrast with the classic `/v1/loans` surface.

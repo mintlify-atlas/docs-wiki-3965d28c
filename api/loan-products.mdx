@@ -1,0 +1,198 @@
+---
+title: "Loan products — Product CRUD, templates, and accounting wiring"
+sidebarTitle: "Loan products"
+description: "Apache Fineract /v1/loanproducts — define loan products, charges, fund mappings, payment allocation, and accounting rules with the full PostLoanProductsRequest schema."
+---
+
+Loan products are the templates from which individual loan accounts are minted. They
+define the currency, principal range, schedule strategy, interest-recalculation rules,
+payment-allocation matrix, accounting wiring, allowed charges, and the host of feature
+flags (down-payment, capitalised income, buy-down fee, interest pauses, etc.) that the
+loan engine will enforce on every child account. This page documents
+`/v1/loanproducts` — the canonical product CRUD surface.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Admin
+    participant API as LoanProductsApiResource
+    participant CmdSvc as PortfolioCommandSourceWritePlatformService
+    participant Product as LoanProduct
+    Admin->>API: POST /v1/loanproducts { name, shortName, currency, terms, charges, accounting }
+    API->>CmdSvc: createLoanProduct
+    CmdSvc->>Product: assemble & validate
+    Product-->>Admin: 200 OK { resourceId }
+    Admin->>API: GET /v1/loanproducts/{productId}
+    API-->>Admin: 200 OK { GetLoanProductsProductIdResponse }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/loanproduct/api/LoanProductsApiResource.java` | fineract-provider |
+| `fineract-loan/.../portfolio/loanproduct/api/LoanProductsApiResourceSwagger.java` | fineract-loan |
+
+Class: `org.apache.fineract.portfolio.loanproduct.api.LoanProductsApiResource`,
+`@Path("/v1/loanproducts")`, `@Tag(name = "Loan Products")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| POST | `/v1/loanproducts` | `createLoanProduct` | `CREATE_LOANPRODUCT` | Body = `PostLoanProductsRequest` |
+| GET | `/v1/loanproducts` | `retrieveAllLoanProducts` | `READ_LOANPRODUCT` | `?fields=name,description,...` projects subset |
+| GET | `/v1/loanproducts/template` | `retrieveTemplate` | `READ_LOANPRODUCT` | Drop-down data: currencies, charges, funds, accounting heads |
+| GET | `/v1/loanproducts/{productId}` | `retrieveLoanProductDetails` | `READ_LOANPRODUCT` | `?template=true` to include UI dropdowns |
+| PUT | `/v1/loanproducts/{productId}` | `updateLoanProduct` | `UPDATE_LOANPRODUCT` | Body = `PutLoanProductsProductIdRequest` |
+| GET | `/v1/loanproducts/external-id/{externalProductId}` | by ext id | `READ_LOANPRODUCT` | |
+| PUT | `/v1/loanproducts/external-id/{externalProductId}` | by ext id | `UPDATE_LOANPRODUCT` | |
+
+## Create a product
+
+`POST /v1/loanproducts` — body is `LoanProductsApiResourceSwagger.PostLoanProductsRequest`.
+A minimal accrual-accounting example:
+
+```json
+{
+  "name": "LP Accrual Accounting",
+  "shortName": "LPAA",
+  "externalId": "2075e308-d4a8-44d9-8203-f5a947b8c2f4",
+  "description": "non-interest bearing product",
+  "startDate": "10 July 2022",
+  "currencyCode": "USD",
+  "digitsAfterDecimal": 2,
+  "inMultiplesOf": 1,
+  "installmentAmountInMultiplesOf": 1,
+  "principal": 10000.00,
+  "minPrincipal": 5000.00,
+  "maxPrincipal": 15000.00,
+  "numberOfRepayments": 12,
+  "minNumberOfRepayments": 1,
+  "maxNumberOfRepayments": 1,
+  "interestRatePerPeriod": 1.75,
+  "minInterestRatePerPeriod": 0,
+  "maxInterestRatePerPeriod": 23.4,
+  "repaymentEvery": 1,
+  "repaymentFrequencyType": 2,
+  "interestRateFrequencyType": 2,
+  "amortizationType": 1,
+  "interestType": 0,
+  "interestCalculationPeriodType": 1,
+  "transactionProcessingStrategyCode": "mifos-standard-strategy",
+  "daysInYearType": 1,
+  "daysInMonthType": 1,
+  "accountingRule": 3,
+  "isInterestRecalculationEnabled": false,
+  "fundSourceAccountId": 1,
+  "loanPortfolioAccountId": 2,
+  "interestOnLoanAccountId": 3,
+  "incomeFromFeeAccountId": 4,
+  "incomeFromPenaltyAccountId": 5,
+  "writeOffAccountId": 6,
+  "receivableInterestAccountId": 7,
+  "receivableFeeAccountId": 8,
+  "receivablePenaltyAccountId": 9,
+  "transfersInSuspenseAccountId": 10,
+  "overpaymentLiabilityAccountId": 11,
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+The full request supports:
+
+- **Terms**: `principal`/`min`/`max`, `numberOfRepayments`, `repaymentEvery`,
+  `repaymentFrequencyType`, `interestRatePerPeriod`, `fixedLength`,
+  `fixedPrincipalPercentagePerInstallment`, `canDefineInstallmentAmount`.
+- **Borrower cycle**: `useBorrowerCycle`, `principalVariationsForBorrowerCycle`,
+  `interestRateVariationsForBorrowerCycle`,
+  `numberOfRepaymentVariationsForBorrowerCycle`.
+- **Settings**: `amortizationType`, `interestType`, `interestCalculationPeriodType`,
+  `transactionProcessingStrategyCode`, `paymentAllocation`, `creditAllocation`,
+  `daysInYearType`, `daysInMonthType`, `daysInYearCustomStrategy`,
+  `loanScheduleType` (CUMULATIVE | PROGRESSIVE), `loanScheduleProcessingType`.
+- **Down-payment**: `enableDownPayment`, `disbursedAmountPercentageDownPayment`,
+  `enableAutoRepaymentForDownPayment`.
+- **Interest recalculation**: `isInterestRecalculationEnabled`,
+  `interestRecalculationCompoundingMethod`, `rescheduleStrategyMethod`,
+  `recalculationRestFrequencyType`, `preClosureInterestCalculationStrategy`,
+  `isArrearsBasedOnOriginalSchedule`.
+- **Capitalised income / buy-down fee**: `enableIncomeCapitalization`,
+  `capitalizedIncomeCalculationType`, `capitalizedIncomeStrategy`,
+  `capitalizedIncomeType`, `enableBuyDownFee`, `buyDownFeeCalculationType`,
+  `buyDownFeeStrategy`, `buyDownFeeIncomeType`.
+- **Multi-disbursal**: `multiDisburseLoan`, `maxTrancheCount`,
+  `outstandingLoanBalance`, `disallowExpectedDisbursements`,
+  `allowApprovedDisbursedAmountsOverApplied`, `overAppliedCalculationType`,
+  `overAppliedNumber`.
+- **Charges & mappings**: `charges`, `paymentChannelToFundSourceMappings`,
+  `feeToIncomeAccountMappings`, `penaltyToIncomeAccountMappings`,
+  `chargeOffReasonToExpenseAccountMappings`, `writeOffReasonToExpenseAccountMappings`.
+- **NPA, guarantor, fraud**: `overdueDaysForNPA`,
+  `accountMovesOutOfNPAOnlyOnArrearsCompletion`, `holdGuaranteeFunds`,
+  `mandatoryGuarantee`, `minimumGuaranteeFromOwnFunds`,
+  `minimumGuaranteeFromGuarantor`.
+
+The full Swagger description on the `createLoanProduct` operation enumerates which
+optional fields become mandatory under each `accountingRule` choice (cash `2`, periodic
+accrual `3`, upfront accrual `4`).
+
+Response (`PostLoanProductsResponse`):
+
+```json
+{ "resourceId": 1 }
+```
+
+## Read a product
+
+```
+GET /v1/loanproducts/{productId}?template=true
+```
+
+Returns the fully-hydrated `LoanProductData` — currency, fund, transaction processing
+strategy, charges, payment allocation rules, accounting heads, NPA settings, plus the
+template payload (drop-down options) when `template=true`. The external-id variant is
+`GET /v1/loanproducts/external-id/{externalProductId}`.
+
+`GET /v1/loanproducts` lists all products. Use `?fields=` to project a subset:
+
+```
+GET /v1/loanproducts?fields=name,description,interestRateFrequencyType,amortizationType
+```
+
+`GET /v1/loanproducts/template` returns drop-down data only — currencies, repayment
+frequency options, amortization types, accounting heads, charges, funds — without any
+product instance.
+
+For a slimmer per-product list used by listing UIs see
+[/api/loan-products-details](/api/loan-products-details).
+
+## Update
+
+```
+PUT /v1/loanproducts/{productId}
+```
+
+Accepts a partial `PutLoanProductsProductIdRequest`. Only the fields included in the
+body are validated and applied — the underlying command writer carries a diff. Some
+fields (such as currency or short name) are guarded against change after the product has
+loan accounts.
+
+Response: `{ "resourceId": 1, "changes": { … fields changed … } }`.
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 400 | `validation.msg.loanproduct.…` | Field validation failure |
+| 403 | `error.msg.permission.denied` | Missing `CREATE_LOANPRODUCT` / `UPDATE_LOANPRODUCT` |
+| 404 | `error.msg.loanproduct.id.invalid` | Unknown productId |
+| 409 | `error.msg.loanproduct.shortname.duplicate` | `shortName` clash |
+
+## See also
+
+- Product reference: [/loans/loan-products](/loans/loan-products)
+- Payment allocation: [/loans/transactions-and-processors](/loans/transactions-and-processors)
+- Data model: [/models/loan-product-entities](/models/loan-product-entities)
+- Slim list endpoint: [/api/loan-products-details](/api/loan-products-details)

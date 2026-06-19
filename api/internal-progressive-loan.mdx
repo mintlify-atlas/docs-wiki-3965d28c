@@ -1,0 +1,84 @@
+---
+title: "Internal progressive loan — Test helpers for the interest schedule model"
+sidebarTitle: "Internal progressive loan"
+description: "Apache Fineract /v1/internal/loan/progressive — TEST-PROFILE-ONLY endpoints to fetch, update or delete the embedded ProgressiveLoanInterestScheduleModel for a loan."
+---
+
+<Warning>
+`@Profile(FineractProfiles.TEST)` only. The tag description reads literally
+*"internal loan testing API. This API should be disabled in production!!!"*. Use it
+from integration tests to exercise the embeddable progressive-loan schedule
+generator (`fineract-progressive-loan-embeddable-schedule-generator`).
+</Warning>
+
+```mermaid
+flowchart LR
+  Loan[Loan] -->|owns| Model[ProgressiveLoanInterestScheduleModel]
+  Model -->|persisted in| Table[(m_loan_progressive_interest_model)]
+  API[InternalProgressiveLoanApiResource] -->|GET / POST / DELETE| Model
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-progressive-loan/.../portfolio/loanaccount/service/InternalProgressiveLoanApiResource.java` | fineract-progressive-loan |
+| `fineract-progressive-loan/.../portfolio/loanaccount/domain/ProgressiveLoanInterestScheduleModel.java` | fineract-progressive-loan |
+
+Class: `org.apache.fineract.portfolio.loanaccount.service.InternalProgressiveLoanApiResource`,
+`@Path("v1/internal/loan/progressive")`, `@Tag(name = "Progressive Loan")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/internal/loan/progressive/{loanId}/model` | `fetchModel` | Returns the persisted model |
+| POST | `/v1/internal/loan/progressive/{loanId}/model` | `updateModel` | Regenerates and saves the model |
+| DELETE | `/v1/internal/loan/progressive/{loanId}/model` | `deleteModel` | Deletes the model and returns the loan id |
+
+## Fetch
+
+```
+GET /v1/internal/loan/progressive/107/model
+```
+
+Returns the `ProgressiveLoanInterestScheduleModel` JSON — periods, principal and
+interest balances, interest accrual snapshots used by the progressive interest
+calculator.
+
+```json
+{
+  "loanId": 107,
+  "currency": { "code": "USD", "decimalPlaces": 2 },
+  "interestRecalculationModel": {
+    "periods": [
+      { "from": "2024-04-12", "to": "2024-05-12", "interestRate": "12.0", "outstandingBalance": "1000.00" }
+    ]
+  }
+}
+```
+
+## Update (regenerate)
+
+```
+POST /v1/internal/loan/progressive/107/model
+```
+
+Generates a fresh model from the current loan state and saves it. Use it from tests
+that perturb loan transactions and need the embedded model rewritten without going
+through normal recalc flow.
+
+## Delete
+
+```
+DELETE /v1/internal/loan/progressive/107/model
+```
+
+Returns the deleted `loanId` as a JSON long.
+
+## See also
+
+- [Progressive loan overview](/progressive-loan/overview)
+- [Embeddable schedule generator](/progressive-loan/schedule-generator)
+- [Loans API](/api/loans), [Loan schedule](/api/loan-schedule)
+- [Internal loan information API](/api/internal-loan-information)

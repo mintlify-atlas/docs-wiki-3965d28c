@@ -1,0 +1,97 @@
+---
+title: "Loan Originator and mapping entities"
+sidebarTitle: "Loan Origination"
+description: "Persistent model for third-party loan originators and the per-loan originator mapping that ties them to a Loan account."
+---
+
+The Loan Origination module tracks the *origin* of every loan — the channel or partner that brought
+the application. An *originator* is a tenant-wide entity (a fintech partner, a branch, an external
+broker), each loan is then mapped to exactly one originator at submission via the mapping table. The
+module is a small bounded context that lives in its own Gradle module (`fineract-loan-origination`).
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_code_value ||--o{ m_loan_originator : "originator_type_cv_id"
+    m_code_value ||--o{ m_loan_originator : "channel_type_cv_id"
+    m_loan_originator ||--o{ m_loan_originator_mapping : "originator_id"
+    m_loan ||--o{ m_loan_originator_mapping : "loan_id"
+```
+
+## `LoanOriginator` — `m_loan_originator`
+
+- Source: `fineract-loan-origination/src/main/java/org/apache/fineract/portfolio/loanorigination/domain/LoanOriginator.java`
+- Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `external_id` | `externalId` | `VARCHAR(100)` | NO | Unique — partner-provided id |
+| `name` | `name` | `VARCHAR(255)` | YES | Display name |
+| `status` | `status` | `VARCHAR(20)` | NO | `LoanOriginatorStatus` (`ACTIVE`/`PENDING`/`INACTIVE`) stored as string |
+| `originator_type_cv_id` | `originatorType` → `CodeValue` | `BIGINT` | YES | Code: `LoanOriginatorType` |
+| `channel_type_cv_id` | `channelType` → `CodeValue` | `BIGINT` | YES | Code: `LoanOriginatorChannel` |
+
+`unique=true` on `external_id` makes it the natural key — tenant code looks originators up by external
+id when wiring an inbound API call to a partner.
+
+## `LoanOriginatorStatus` enum
+
+- Source: `fineract-loan-origination/src/main/java/org/apache/fineract/portfolio/loanorigination/domain/LoanOriginatorStatus.java`
+- Stored as a `VARCHAR(20)` because the column type is plain `String` — values use the enum's `value`
+  field, not its `ordinal()`.
+
+| Code | dbValue |
+| --- | --- |
+| `ACTIVE` | `ACTIVE` |
+| `PENDING` | `PENDING` |
+| `INACTIVE` | `INACTIVE` |
+
+The enum exposes a `values` `HashSet<String>` static field for fast validation of incoming JSON
+payloads (`LoanOriginatorStatus.values` contains the raw strings).
+
+## `LoanOriginatorMapping` — `m_loan_originator_mapping`
+
+- Source: `fineract-loan-origination/src/main/java/org/apache/fineract/portfolio/loanorigination/domain/LoanOriginatorMapping.java`
+- Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `loan_id` | `loanId` | `BIGINT` | NO | Plain column, **not** a JPA association |
+| `originator_id` | `originator` → `LoanOriginator` | `BIGINT` | NO | `@ManyToOne` LAZY |
+
+`LoanOriginatorMapping.loanId` is intentionally typed as `Long` and **not** as a `@ManyToOne Loan` — the
+module avoids a hard cross-module compile dependency on `fineract-loan`. The relation is logical; the
+`m_loan_originator_mapping.loan_id → m_loan.id` foreign key is enforced at the schema level by the
+Liquibase changelog and resolved through the loan repository when needed.
+
+A static factory `LoanOriginatorMapping.create(Long loanId, LoanOriginator originator)` is the only
+construction path used by `LoanOriginatorAssemblerImpl`.
+
+## Indexes and constraints
+
+| Table | Constraint | Columns |
+| --- | --- | --- |
+| `m_loan_originator` | `unique=true` (column-level) | `external_id` |
+| `m_loan_originator_mapping` | FK | `loan_id` (→ `m_loan.id`), `originator_id` (→ `m_loan_originator.id`) |
+
+There is no JPA-declared compound unique constraint on the mapping table. Application code requires at
+most one active mapping per `loan_id` and creates a new row each time the relation is changed; the
+schema does not enforce uniqueness.
+
+## How origination is wired
+
+1. The user creates a `LoanOriginator` via the
+   [Loan Originators](/api/loan-originators) endpoint and receives the new `id` + `external_id`.
+2. When submitting a new loan, the JSON payload includes either `originatorId` or `originatorExternalId`.
+3. `LoanOriginatorAssemblerImpl` resolves the `LoanOriginator` and persists a `LoanOriginatorMapping`
+   row linking the new loan to the originator.
+4. Downstream — reporting, settlement, partner-fee accruals — reads the mapping through the
+   `LoanOriginatorMappingRepository` query methods.
+
+## Cross-references
+
+- The loan that gets mapped: [Loan entities](/models/loan-entities)
+- Code values used as `originator_type` and `channel_type`: see `m_code_value` reference data
+- Domain narrative: [Loan origination](/origination/overview)
+- REST API: [Loan originators](/api/loan-originators)

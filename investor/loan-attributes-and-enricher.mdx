@@ -1,0 +1,451 @@
+---
+title: "Loan Product Attributes & Data Enrichers"
+description: "The `ExternalAssetOwnerLoanProductAttributes` table used to flip a loan product into delayed-settlement mode, plus the `DataEnricher` chain that injects the active investor's external id into outgoing loan, transaction and charge Avro events."
+---
+
+The investor module piggy-backs on two extension points that exist in `fineract-core` and `fineract-loan`:
+
+1. **Loan-product attributes** — a generic key/value table on `m_external_asset_owner_loan_product_configurable_attributes` that today drives the **delayed-settlement** workflow but is designed for additional flags in the future.
+2. **`DataEnricher`** — a strategy SPI consumed by the [external event publishing pipeline](/events/overview) that lets the investor module decorate `LoanAccountDataV1`, `LoanTransactionDataV1`, `LoanTransactionAdjustmentDataV1` and `LoanChargeDataV1` payloads with the active external owner's id **without** patching the loan module.
+
+## Loan product attributes
+
+### Entity
+
+```java
+// fineract-investor/.../domain/ExternalAssetOwnerLoanProductAttributes.java
+@Getter @Setter
+@Entity @NoArgsConstructor
+@Table(name = "m_external_asset_owner_loan_product_configurable_attributes")
+public class ExternalAssetOwnerLoanProductAttributes extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @Column(name = "loan_product_id", nullable = false)
+    private Long loanProductId;
+
+    @Column(name = "attribute_key", nullable = false)
+    private String attributeKey;
+
+    @Column(name = "attribute_value", nullable = false)
+    private String attributeValue;
+}
+```
+
+A composite uniqueness rule lives in the write service rather than the DB schema: at most one row may exist per `(loan_product_id, attribute_key)` pair. The write service `validateLoanProductAttributeDoesNotExist` enforces it on every create.
+
+### What "attribute keys" are valid?
+
+Anything that compiles against `ExternalAssetOwnerLoanProductAttribute` and lives under `org.apache.fineract.investor` is automatically discovered by **reflection** when the write service starts:
+
+```java
+// fineract-investor/.../service/ExternalAssetOwnerLoanProductAttributesWriteServiceImpl.java
+private static final String INVESTOR_PATH = "org.apache.fineract.investor";
+
+private final Set<Class<?>> implementingClasses =
+    new Reflections(INVESTOR_PATH)
+        .get(SubTypes.of(ExternalAssetOwnerLoanProductAttribute.class).asClass());
+```
+
+`ExternalAssetOwnerLoanProductAttribute` is a tiny SPI:
+
+```java
+// fineract-investor/.../data/attribute/ExternalAssetOwnerLoanProductAttribute.java
+public interface ExternalAssetOwnerLoanProductAttribute {
+    String getAttributeKey();
+    String getAttributeValue();
+}
+```
+
+The single implementation today is the settlement-model enum:
+
+```java
+// fineract-investor/.../data/attribute/SettlementModelExternalAssetOwnerLoanProductAttribute.java
+public enum SettlementModelExternalAssetOwnerLoanProductAttribute implements ExternalAssetOwnerLoanProductAttribute {
+
+    DEFAULT_SETTLEMENT("DEFAULT_SETTLEMENT"),
+    DELAYED_SETTLEMENT("DELAYED_SETTLEMENT");
+
+    private final String attributeKey;
+    private final String attributeValue;
+
+    SettlementModelExternalAssetOwnerLoanProductAttribute(String attributeValue) {
+        this.attributeKey = "SETTLEMENT_MODEL";
+        this.attributeValue = attributeValue;
+    }
+    // …getters
+}
+```
+
+Validation walks every enum constant of every implementing class and refuses anything that does not match an `(attributeKey, attributeValue)` pair declared somewhere in the codebase:
+
+```java
+private void validateExternalAssetOwnerLoanProductAttribute(String attributeKey, String attributeValue) {
+    for (Class<?> implementingClass : implementingClasses) {
+        if (implementingClass.isEnum()) {
+            for (Object obj : implementingClass.getEnumConstants()) {
+                ExternalAssetOwnerLoanProductAttribute objEnum = (ExternalAssetOwnerLoanProductAttribute) obj;
+                if (objEnum.getAttributeKey().equals(attributeKey)
+                        && objEnum.getAttributeValue().equals(attributeValue.toUpperCase())) {
+                    return;
+                }
+            }
+        }
+    }
+    throw new ExternalAssetOwnerLoanProductAttributeInvalidSettlementAttributeException(
+        "The given attribute key or attribute value is not valid.");
+}
+```
+
+Adding a new attribute is therefore as simple as adding another enum that implements the SPI — no schema migration, no extra REST endpoint, no validator change.
+
+<Info>
+    Attribute values are compared **after upper-casing the input**, so callers can send `"delayed_settlement"` or `"Delayed_Settlement"`. The stored value, however, is whatever the client posted: `attribute.setAttributeValue(attributeValue)` does not normalise.
+</Info>
+
+### REST surface
+
+The attributes resource is a small CRUD facade mounted under `/v1/external-asset-owners/loan-product`:
+
+```java
+// fineract-investor/.../api/ExternalAssetOwnerLoanProductAttributesApiResource.java
+@Path("/v1/external-asset-owners/loan-product")
+@Component
+@Tag(name = "External Asset Owner Loan Product Attributes",
+     description = "External Asset Owner Loan Product Attributes")
+@RequiredArgsConstructor
+@Conditional(InvestorModuleIsEnabledCondition.class)
+public class ExternalAssetOwnerLoanProductAttributesApiResource {
+
+    @POST @Path("/{loanProductId}/attributes")
+    public CommandProcessingResult postExternalAssetOwnerLoanProductAttribute(
+            @PathParam("loanProductId") final Long loanProductId,
+            final String apiRequestBodyAsJson) {
+        platformUserRightsContext.isAuthenticated();
+        final CommandWrapperBuilder builder = new CommandWrapperBuilder().withJson(apiRequestBodyAsJson);
+        CommandWrapper request = builder.createExternalAssetOwnerLoanProductAttribute(loanProductId).build();
+        return commandsSourceWritePlatformService.logCommandSource(request);
+    }
+
+    @GET @Path("/{loanProductId}/attributes")
+    public Page<ExternalTransferLoanProductAttributesData> getExternalAssetOwnerLoanProductAttributes(
+            @Context final UriInfo uriInfo,
+            @PathParam("loanProductId") final Long loanProductId,
+            @QueryParam("attributeKey") final String attributeKey) {
+        platformUserRightsContext.isAuthenticated();
+        return externalAssetOwnerLoanProductAttributesReadService
+            .retrieveAllLoanProductAttributesByLoanProductId(loanProductId, attributeKey);
+    }
+
+    @PUT @Path("/{loanProductId}/attributes/{id}")
+    public CommandProcessingResult updateLoanProductAttribute(
+            @PathParam("loanProductId") final Long loanProductId,
+            @PathParam("id") final Long attributeId,
+            final String apiRequestBodyAsJson) {
+        platformUserRightsContext.isAuthenticated();
+        final CommandWrapperBuilder builder = new CommandWrapperBuilder().withJson(apiRequestBodyAsJson);
+        CommandWrapper request = builder.updateExternalAssetOwnerLoanProductAttribute(loanProductId, attributeId).build();
+        return commandsSourceWritePlatformService.logCommandSource(request);
+    }
+}
+```
+
+The two mutating endpoints log through the [command source pipeline](/command/overview) — meaning they participate in maker-checker and audit. The dispatched commands map onto:
+
+| Command type | Handler | Service method |
+| --- | --- | --- |
+| `EXTERNAL_ASSET_OWNER_LOAN_PRODUCT_ATTRIBUTE` × `CREATE` | `CreateExternalAssetOwnerLoanProductAttributeHandler` | `createExternalAssetOwnerLoanProductAttribute` |
+| `EXTERNAL_ASSET_OWNER_LOAN_PRODUCT_ATTRIBUTE` × `UPDATE` | `UpdateExternalAssetOwnerLoanProductAttributeHandler` | `updateExternalAssetOwnerLoanProductAttribute` |
+
+Request body (`POST`):
+
+```json
+{ "attributeKey": "SETTLEMENT_MODEL", "attributeValue": "DELAYED_SETTLEMENT" }
+```
+
+Request body (`PUT`):
+
+```json
+{ "attributeKey": "SETTLEMENT_MODEL", "attributeValue": "DEFAULT_SETTLEMENT" }
+```
+
+The write service refuses an update if `attributeKey` differs from the row's stored key — you cannot rebrand a row as a different attribute:
+
+```java
+private void validateLoanProductAttributeKeysMatch(String attributeKeyFromRequest, String attributeKeyFromDB) {
+    if (!attributeKeyFromRequest.equals(attributeKeyFromDB)) {
+        throw new ExternalAssetOwnerLoanProductAttributesException(
+            "The attribute key of requested update attribute does not match the attribute key from database.");
+    }
+}
+```
+
+`PUT` is also marked with `@CacheEvict(cacheNames = "externalAssetOwnerLoanProductAttributes", …)` so the read-side cache is invalidated on every change.
+
+### Reading is cached
+
+`ExternalAssetOwnerLoanProductAttributesReadServiceImpl` is annotated `@Transactional(readOnly = true)` and its single-row lookup is `@Cacheable` keyed on tenant + loan-product + attribute key. Hot paths like `DelayedSettlementAttributeService.isEnabled` therefore execute one cache hit per request, not a SQL round-trip.
+
+```java
+// fineract-investor/.../service/DelayedSettlementAttributeServiceImpl.java
+@Override
+public boolean isEnabled(final Long loanProductId) {
+    Page<ExternalTransferLoanProductAttributesData> attributesDataPage =
+        externalAssetOwnerLoanProductAttributesReadService
+            .retrieveAllLoanProductAttributesByLoanProductId(loanProductId,
+                DELAYED_SETTLEMENT.getAttributeKey());
+    String attributeValue = attributesDataPage.getPageItems().stream().findFirst()
+        .map(ExternalTransferLoanProductAttributesData::getAttributeValue).orElse(null);
+    return DELAYED_SETTLEMENT.getAttributeValue().equals(attributeValue);
+}
+```
+
+### How delayed settlement changes behaviour
+
+`DelayedSettlementAttributeService.isEnabled` is consulted by four call sites:
+
+```mermaid
+flowchart LR
+    Flag[DelayedSettlementAttributeService.isEnabled]
+    Write[ExternalAssetOwnersWriteServiceImpl]
+    Step[LoanAccountOwnerTransferBusinessStep]
+    Trans[LoanTransferabilityServiceImpl]
+    Buyback[fetchAndValidateEffectiveTransferForBuyback]
+
+    Write -->|intermediarySale must be enabled| Flag
+    Write --> Buyback
+    Buyback -->|delayed-aware buyback validation| Flag
+    Step -->|chooses previous-owner strategy| Flag
+    Trans -->|skips outstanding-balance check on the second hop| Flag
+```
+
+Concretely:
+
+- **`saleLoanByLoanId`** — chooses `validateLoanStatus` vs `validateLoanStatusForDelayedSettlement`; chooses `validateEffectiveTransferForSale` vs `validateEffectiveTransferForDelayedSettlementSale`.
+- **`intermediarySaleLoanByLoanId`** — refuses outright if the flag is off.
+- **`buybackLoanByLoanId`** — routes through `fetchAndValidateEffectiveTransferForBuybackWithDelayedSettlement` if on, which adds the two extra forbidden state-set checks.
+- **COB step `determinePreviousOwnerAndCleanupIfNeeded`** — when the flag is on **and** the pending row is not `PENDING_INTERMEDIATE`, the previous owner is the **intermediate** owner (looked up by `ACTIVE_INTERMEDIATE` status), not the loan's current active mapping.
+- **`LoanTransferabilityServiceImpl.shouldValidateTransferable`** — skips the outstanding-balance check when transferring from intermediate to final investor (the intermediate has already vetted the loan).
+
+```java
+// fineract-investor/.../service/LoanTransferabilityServiceImpl.java
+private boolean shouldValidateTransferable(final Loan loan,
+        final ExternalAssetOwnerTransfer externalAssetOwnerTransfer) {
+    if (!delayedSettlementAttributeService.isEnabled(loan.getLoanProduct().getId())) {
+        // Direct sale to investor — must validate.
+        return true;
+    }
+    // Sale to intermediate — must validate.
+    return ExternalTransferStatus.PENDING_INTERMEDIATE == externalAssetOwnerTransfer.getStatus();
+    // Sale from intermediate to investor — no validation needed.
+}
+```
+
+## Data enricher chain
+
+The investor module never has to reach into the loan module's serialisation code. Instead it implements the `DataEnricher<T>` SPI from `fineract-core` and registers four enrichers as plain `@Component` beans. The external-event pipeline picks them up automatically and runs them after the base Avro mapping but **before** the bytes are written to the wire.
+
+```mermaid
+flowchart LR
+    subgraph LoanModule
+        L1[LoanBusinessEvent emitted]
+        L2[Avro mapper → LoanAccountDataV1]
+    end
+    subgraph InvestorEnrichers
+        E1[LoanAccountDataV1Enricher]
+        E2[LoanChargeDataV1Enricher]
+        E3[LoanTransactionDataV1Enricher]
+        E4[LoanTransactionAdjustmentDataV1Enricher]
+    end
+    L1 --> L2 --> E1
+    L2 --> E3
+    L2 --> E2
+    E4 --> E3
+    E1 --> Out[(External event publisher)]
+    E2 --> Out
+    E3 --> Out
+    E4 --> Out
+```
+
+The enrichers do all share a tiny pattern: look up the **active** transfer for the loan, and if it exists, copy the owner's external id (and a few other fields) into the Avro DTO.
+
+### `LoanAccountDataV1Enricher`
+
+The richest of the four — it stamps the owner id **and** the settlement date and purchase-price ratio onto the top-level loan account, and propagates the owner id to every charge in the payload:
+
+```java
+// fineract-investor/.../enricher/LoanAccountDataV1Enricher.java
+@Component
+@RequiredArgsConstructor
+public class LoanAccountDataV1Enricher implements DataEnricher<LoanAccountDataV1> {
+
+    private final ExternalAssetOwnerTransferRepository externalAssetOwnerTransferRepository;
+    private final ExternalIdMapper externalIdMapper;
+    private final AvroDateTimeMapper avroDateTimeMapper;
+
+    @Override
+    public boolean isDataTypeSupported(Class<LoanAccountDataV1> dataType) {
+        return dataType.isAssignableFrom(LoanAccountDataV1.class);
+    }
+
+    @Override
+    public void enrich(LoanAccountDataV1 data) {
+        externalAssetOwnerTransferRepository.findActiveByLoanId(data.getId()).ifPresent(transfer -> {
+            ExternalId transferOwnerExternalId = transfer.getOwner().getExternalId();
+            data.setExternalOwnerId(externalIdMapper.mapExternalId(transferOwnerExternalId));
+            data.setSettlementDate(avroDateTimeMapper.mapLocalDate(transfer.getSettlementDate()));
+            data.setPurchasePriceRatio(transfer.getPurchasePriceRatio());
+            if (data.getCharges() != null) {
+                data.getCharges().forEach(charge ->
+                    charge.setExternalOwnerId(externalIdMapper.mapExternalId(transferOwnerExternalId)));
+            }
+        });
+    }
+}
+```
+
+Two details to call out:
+
+- **`findActiveByLoanId`** joins through `ExternalAssetOwnerTransferLoanMapping`, so only the *active* transfer is returned. Pending, declined and cancelled transfers contribute nothing to the event.
+- The owner id is copied onto every entry in `data.getCharges()` so downstream consumers do not have to re-correlate loan charges with the parent loan's owner.
+
+### `LoanTransactionDataV1Enricher`
+
+The transaction enricher is identical in pattern but uses the convenience query `findActiveOwnerByLoanId` that returns only the owner row:
+
+```java
+// fineract-investor/.../enricher/LoanTransactionDataV1Enricher.java
+@Component
+@RequiredArgsConstructor
+public class LoanTransactionDataV1Enricher implements DataEnricher<LoanTransactionDataV1> {
+
+    private final ExternalAssetOwnerTransferRepository externalAssetOwnerTransferRepository;
+    private final ExternalIdMapper externalIdMapper;
+
+    @Override
+    public boolean isDataTypeSupported(Class<LoanTransactionDataV1> dataType) {
+        return dataType.isAssignableFrom(LoanTransactionDataV1.class);
+    }
+
+    @Override
+    public void enrich(LoanTransactionDataV1 data) {
+        externalAssetOwnerTransferRepository.findActiveOwnerByLoanId(data.getLoanId())
+            .ifPresent(owner ->
+                data.setExternalOwnerId(externalIdMapper.mapExternalId(owner.getExternalId())));
+    }
+}
+```
+
+### `LoanTransactionAdjustmentDataV1Enricher`
+
+An adjustment payload contains two embedded transactions: the original `transactionToAdjust` and the `newTransactionDetail`. The adjustment enricher does not query anything itself — it just delegates to the transaction enricher for each non-null sub-payload:
+
+```java
+// fineract-investor/.../enricher/LoanTransactionAdjustmentDataV1Enricher.java
+@Component
+@RequiredArgsConstructor
+public class LoanTransactionAdjustmentDataV1Enricher implements DataEnricher<LoanTransactionAdjustmentDataV1> {
+
+    private final LoanTransactionDataV1Enricher loanTransactionDataV1Enricher;
+
+    @Override
+    public boolean isDataTypeSupported(Class<LoanTransactionAdjustmentDataV1> dataType) {
+        return dataType.isAssignableFrom(LoanTransactionAdjustmentDataV1.class);
+    }
+
+    @Override
+    public void enrich(LoanTransactionAdjustmentDataV1 data) {
+        if (data.getTransactionToAdjust() != null) {
+            loanTransactionDataV1Enricher.enrich(data.getTransactionToAdjust());
+        }
+        if (data.getNewTransactionDetail() != null) {
+            loanTransactionDataV1Enricher.enrich(data.getNewTransactionDetail());
+        }
+    }
+}
+```
+
+This composition keeps the owner-lookup logic in one place. If `findActiveOwnerByLoanId` is ever changed (for example, to disambiguate between two simultaneous transfers on a same-day buyback), all transaction-shaped Avro payloads inherit the fix automatically.
+
+### `LoanChargeDataV1Enricher`
+
+The charge enricher is needed because loan charges can be emitted in their own event (independent of `LoanAccountDataV1`):
+
+```java
+// fineract-investor/.../enricher/LoanChargeDataV1Enricher.java
+@Component
+@RequiredArgsConstructor
+public class LoanChargeDataV1Enricher implements DataEnricher<LoanChargeDataV1> {
+
+    private final ExternalAssetOwnerTransferRepository externalAssetOwnerTransferRepository;
+    private final ExternalIdMapper externalIdMapper;
+
+    @Override
+    public boolean isDataTypeSupported(Class<LoanChargeDataV1> dataType) {
+        return dataType.isAssignableFrom(LoanChargeDataV1.class);
+    }
+
+    @Override
+    public void enrich(LoanChargeDataV1 data) {
+        externalAssetOwnerTransferRepository.findActiveOwnerByLoanId(data.getLoanId())
+            .ifPresent(owner ->
+                data.setExternalOwnerId(externalIdMapper.mapExternalId(owner.getExternalId())));
+    }
+}
+```
+
+### Why is the enricher chain safe?
+
+Three properties make it safe to bolt the enrichers on as plain `@Component` beans:
+
+| Concern | How it is handled |
+| --- | --- |
+| The investor module is opt-in | The enrichers do nothing if `findActiveOwnerByLoanId` returns empty. They are harmless even when the module is enabled but no loans are externally owned. |
+| The owner can change over time | Each invocation queries the active mapping fresh, so an event published the day a buyback settles will carry the *new* owner (`null` if returned internally). |
+| Performance | `findActiveOwnerByLoanId` is a single indexed lookup on `ExternalAssetOwnerTransferLoanMapping(loan_id)`; no extra JPQL is run per charge or transaction inside the same Avro DTO. |
+
+## Putting it together
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Admin
+    participant Attr as ExternalAssetOwnerLoanProductAttributesApiResource
+    participant DSvc as DelayedSettlementAttributeServiceImpl
+    participant Write as ExternalAssetOwnersWriteServiceImpl
+    participant COB as LoanAccountOwnerTransferBusinessStep
+    participant Enrich as LoanAccountDataV1Enricher
+
+    Admin->>Attr: POST /v1/external-asset-owners/loan-product/12/attributes<br/>{ key=SETTLEMENT_MODEL, value=DELAYED_SETTLEMENT }
+    Attr->>Write: command logged, attribute saved
+    Note over Attr,DSvc: cache invalidated on UPDATE
+
+    Admin->>Write: POST /transfers/loans/777?command=intermediarySale
+    Write->>DSvc: isEnabled(loanProductId=12)
+    DSvc-->>Write: true
+    Write->>Write: createIntermediarySaleTransfer (status=PENDING_INTERMEDIATE)
+
+    Note over COB: At settlement date during Loan COB
+    COB->>DSvc: isEnabled(loanProductId)
+    DSvc-->>COB: true
+    COB->>COB: promote PENDING_INTERMEDIATE → ACTIVE_INTERMEDIATE<br/>create mapping row
+
+    Note over Enrich: Next LoanAccountBusinessEvent published
+    Enrich->>Enrich: findActiveByLoanId(777) → ACTIVE_INTERMEDIATE
+    Enrich-->>Enrich: stamp externalOwnerId / settlementDate / purchasePriceRatio
+```
+
+## Cross-references
+
+<CardGroup cols={2}>
+<Card title="Investor overview" icon="map" href="/investor/overview">
+    The full module diagram, the status enums and where this page fits in.
+</Card>
+<Card title="External Asset Owner Attributes API" icon="plug" href="/api/external-asset-owner-attributes">
+    REST reference for create / read / update of `SETTLEMENT_MODEL` and any future attributes.
+</Card>
+<Card title="COB & accounting" icon="calculator" href="/investor/investor-cob-and-accounting">
+    How the COB step branches on `DelayedSettlementAttributeService.isEnabled` when picking the previous owner.
+</Card>
+<Card title="External events" icon="bolt" href="/events/overview">
+    The pipeline that picks up the `DataEnricher` beans and runs them on every outgoing Avro DTO.
+</Card>
+</CardGroup>

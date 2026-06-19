@@ -1,0 +1,399 @@
+---
+title: "SavingsAccount domain"
+description: "The SavingsAccount aggregate root: fields, status enum, transaction & charge collections, SavingsAccountAssembler and SavingsAccountDomainServiceJpa."
+---
+
+`SavingsAccount` is the JPA aggregate root for every deposit-type account in Fineract — regular
+savings, fixed deposits and recurring deposits all live in `m_savings_account` and inherit from this
+class via single-table inheritance.
+
+## Class declaration
+
+```java
+// fineract-savings/.../portfolio/savings/domain/SavingsAccount.java
+@Entity
+@Table(name = "m_savings_account",
+    uniqueConstraints = {
+        @UniqueConstraint(columnNames = { "account_no" },   name = "sa_account_no_UNIQUE"),
+        @UniqueConstraint(columnNames = { "external_id" }, name = "sa_external_id_UNIQUE")
+    })
+@Inheritance(strategy = InheritanceType.SINGLE_TABLE)
+@DiscriminatorColumn(name = "deposit_type_enum", discriminatorType = DiscriminatorType.INTEGER)
+@DiscriminatorValue("100")
+public class SavingsAccount extends AbstractAuditableWithUTCDateTimeCustom<Long>
+        implements IDepositAccountType {
+```
+
+A few facts to keep in mind:
+
+- The discriminator column `deposit_type_enum` is also exposed on the entity as a read-only column
+  named `depositType`. Regular savings stores `100`, fixed deposits `200`, recurring deposits `300`.
+- Both `account_no` and `external_id` are unique across all deposit types because they share the
+  same table.
+- The class extends `AbstractAuditableWithUTCDateTimeCustom<Long>`, so every row carries
+  `createdBy / createdDate / lastModifiedBy / lastModifiedDate` in UTC and a numeric `id`.
+
+## Relationships
+
+```mermaid
+classDiagram
+    class SavingsAccount {
+      Long id
+      String accountNumber
+      ExternalId externalId
+      Integer status
+      Integer sub_status
+      LocalDate submittedOnDate
+      LocalDate approvedOnDate
+      LocalDate activatedOnDate
+      LocalDate closedOnDate
+      MonetaryCurrency currency
+      BigDecimal nominalAnnualInterestRate
+      Integer interestCompoundingPeriodType
+      Integer interestPostingPeriodType
+      Integer interestCalculationType
+      Integer interestCalculationDaysInYearType
+      BigDecimal minRequiredOpeningBalance
+      Integer lockinPeriodFrequency
+      LocalDate lockedInUntilDate
+      boolean allowOverdraft
+      BigDecimal overdraftLimit
+      boolean enforceMinRequiredBalance
+      boolean lienAllowed
+      BigDecimal onHoldFunds
+      boolean withHoldTax
+      LocalDate accruedTillDate
+      LocalDate lastClosedBusinessDate
+    }
+    SavingsAccount "1" --> "1" Client : client
+    SavingsAccount "1" --> "1" Group : group
+    SavingsAccount "n" --> "1" SavingsProduct : product
+    SavingsAccount "1" --> "0..1" Staff : savingsOfficer
+    SavingsAccount "1" --> "0..1" GroupSavingsIndividualMonitoring : gsim
+    SavingsAccount "1" --> "1" SavingsAccountSummary : summary (embedded)
+    SavingsAccount "1" --> "*" SavingsAccountTransaction : transactions
+    SavingsAccount "1" --> "*" SavingsAccountCharge : charges
+    SavingsAccount "1" --> "*" SavingsOfficerAssignmentHistory : history
+    SavingsAccount "1" --> "*" InteropIdentifier : identifiers
+    SavingsAccount "1" --> "0..1" TaxGroup : taxGroup
+```
+
+### Owning client or group (or both)
+
+```java
+@ManyToOne(optional = true) @JoinColumn(name = "client_id") protected Client client;
+@ManyToOne(optional = true, fetch = FetchType.LAZY) @JoinColumn(name = "group_id") protected Group group;
+@ManyToOne(fetch = FetchType.LAZY) @JoinColumn(name = "gsim_id") private GroupSavingsIndividualMonitoring gsim;
+```
+
+A savings account belongs to a client, a group, or both (centre/JLG accounts). GSIM (Group Savings
+Individual Monitoring) is a special "parent" GSIM account that aggregates one row per group member —
+the parent points at each child via `gsim_id`.
+
+### Product
+
+```java
+@ManyToOne
+@JoinColumn(name = "product_id", nullable = false)
+protected SavingsProduct product;
+```
+
+The product is mandatory and supplies defaults for every interest, charge and accounting parameter
+(see [Savings products](/savings/savings-products)).
+
+### Transactions and charges
+
+The aggregate eagerly owns its child collections (lazily fetched) with cascade-all + orphan-removal:
+
+```java
+@OrderBy(value = "dateOf, createdDate, id")
+@OneToMany(cascade = CascadeType.ALL, mappedBy = "savingsAccount",
+           orphanRemoval = true, fetch = FetchType.LAZY)
+protected List<SavingsAccountTransaction> transactions = new ArrayList<>();
+
+@OneToMany(cascade = CascadeType.ALL, mappedBy = "savingsAccount",
+           orphanRemoval = true, fetch = FetchType.LAZY)
+protected Set<SavingsAccountCharge> charges = new HashSet<>();
+```
+
+A separate transient list — `savingsAccountTransactions` — holds transactions that were loaded
+through the "pivot date" config (only transactions on or after a configured pivot date are loaded for
+high-volume accounts). The aggregate keeps both lists consistent.
+
+## Status and sub-status
+
+The lifecycle status is stored as a `status_enum` integer that maps to `SavingsAccountStatusType`:
+
+```java
+public enum SavingsAccountStatusType {
+    INVALID(0, ...),
+    SUBMITTED_AND_PENDING_APPROVAL(100, ...),
+    APPROVED(200, ...),
+    ACTIVE(300, ...),
+    TRANSFER_IN_PROGRESS(303, ...),
+    TRANSFER_ON_HOLD(304, ...),
+    WITHDRAWN_BY_APPLICANT(400, ...),
+    REJECTED(500, ...),
+    CLOSED(600, ...),
+    PRE_MATURE_CLOSURE(700, ...),
+    MATURED(800, ...);
+}
+```
+
+The sub-status (`sub_status_enum`) carries the **dormancy** dimension — it transitions across
+`NONE → INACTIVE → DORMANT → ESCHEAT` driven by
+`UpdateSavingsDormantAccountsTasklet`. The product carries the `daysToInactive`, `daysToDormancy`
+and `daysToEscheat` thresholds (see [Savings products](/savings/savings-products)).
+
+<Tip>
+  Each status transition stamps a date (`submittedOnDate`, `approvedOnDate`, `activatedOnDate`,
+  `closedOnDate`, `rejectedOnDate`, `withdrawnOnDate`) **and** an `AppUser` reference
+  (`submittedBy` …). The `validateNewApplicationState` / `activate` / `close` methods on the
+  aggregate are the only safe entry points — they update both fields atomically.
+</Tip>
+
+## Interest configuration
+
+Four enums fully describe how interest is computed and posted on a savings account:
+
+| Field on `SavingsAccount`           | Enum                                          | Meaning                                              |
+| ----------------------------------- | --------------------------------------------- | ---------------------------------------------------- |
+| `interestCompoundingPeriodType`     | `SavingsCompoundingInterestPeriodType`        | Daily, monthly, quarterly, biannual, annual…         |
+| `interestPostingPeriodType`         | `SavingsPostingInterestPeriodType`            | Monthly, quarterly, biannual, annual.                |
+| `interestCalculationType`           | `SavingsInterestCalculationType`              | Daily balance vs. average daily balance.             |
+| `interestCalculationDaysInYearType` | `SavingsInterestCalculationDaysInYearType`    | 360 vs. 365 days.                                    |
+
+The annual nominal rate is `nominalAnnualInterestRate`. When the product has
+`startInterestCalculationDate` set, the entity stores it on the account itself so future product
+changes do not retro-actively shift the interest series.
+
+## Overdraft and minimum-balance enforcement
+
+Regular savings can be configured for **overdraft** (the account can go negative up to
+`overdraftLimit` and earn negative interest at `nominalAnnualInterestRateOverdraft`):
+
+```java
+@Column(name = "allow_overdraft")                                private boolean allowOverdraft;
+@Column(name = "overdraft_limit")                                private BigDecimal overdraftLimit;
+@Column(name = "nominal_annual_interest_rate_overdraft")         protected BigDecimal nominalAnnualInterestRateOverdraft;
+@Column(name = "min_overdraft_for_interest_calculation")         private BigDecimal minOverdraftForInterestCalculation;
+@Column(name = "enforce_min_required_balance")                   private boolean enforceMinRequiredBalance;
+@Column(name = "min_required_balance")                           private BigDecimal minRequiredBalance;
+```
+
+A separate lien feature lets the account block a fraction of its own balance:
+
+```java
+@Column(name = "is_lien_allowed")        private boolean lienAllowed;
+@Column(name = "max_allowed_lien_limit") private BigDecimal maxAllowedLienLimit;
+@Column(name = "on_hold_funds_derived")  private BigDecimal onHoldFunds;
+```
+
+`onHoldFunds` is the running total of un-reversed `DepositAccountOnHoldTransaction` rows for the
+account (used by guarantee, lien and similar holds).
+
+## Lock-in period
+
+`lockinPeriodFrequency` + `lockinPeriodFrequencyType` define a no-withdrawal window after activation.
+The derived field `lockedInUntilDate` is stamped once on activation and consulted on every withdrawal:
+
+```java
+@Column(name = "lockin_period_frequency")            protected Integer lockinPeriodFrequency;
+@Column(name = "lockin_period_frequency_enum")       protected Integer lockinPeriodFrequencyType;
+@Column(name = "lockedin_until_date_derived")        protected LocalDate lockedInUntilDate;
+```
+
+## Tax (TDS / WHT)
+
+When `withHoldTax = true`, the account references a `TaxGroup` and every interest posting writes a
+`SavingsAccountTransactionTaxDetails` child row. The withholding-tax debit is itself a
+`SavingsAccountTransactionType.WITHHOLD_TAX` transaction.
+
+## Summary embeddable
+
+`SavingsAccountSummary` is an `@Embedded` rollup of balance, deposits, withdrawals, charges paid,
+interest earned and withheld tax — kept in sync by the aggregate after every transaction so reads
+don't need to re-aggregate the transaction list:
+
+```java
+@Embedded
+protected SavingsAccountSummary summary;
+```
+
+## Constructing an aggregate — `SavingsAccountAssembler`
+
+`SavingsAccountAssembler`
+(`fineract-provider/.../savings/domain/SavingsAccountAssembler.java`) is the single entry point that
+builds a new `SavingsAccount` from a JSON command and hydrates one from the repository. Three core
+methods:
+
+```java
+public SavingsAccount assembleFrom(final JsonCommand command, final AppUser submittedBy) {
+    // ... resolves clientId / groupId / productId from JSON
+    final SavingsAccount account = SavingsAccount.createNewApplicationForSubmittal(
+        client, group, product, fieldOfficer, accountNo, externalId, accountType,
+        submittedOnDate, submittedBy, interestRate, ...);
+    return account;
+}
+
+public SavingsAccount assembleFrom(final Long savingsId, final boolean backdatedTxnsAllowedTill) {
+    // loads via SavingsAccountRepositoryWrapper, attaches transient services and
+    // optionally only the post-pivot-date transactions.
+}
+
+public SavingsAccount assembleFrom(final Client client, final Group group, final Long productId,
+        final LocalDate appliedonDate, final AppUser appliedBy) {
+    // internal callers (e.g. account-transfer, transfer-to-savings) that already
+    // have client/group resolved.
+}
+```
+
+`SavingsAccount.createNewApplicationForSubmittal` is the only valid way to build a new aggregate —
+it runs all "new application" validations (currency vs product, lock-in vs activation date, etc.)
+and stamps `status = SUBMITTED_AND_PENDING_APPROVAL`.
+
+The assembler also hydrates **transient** helpers on the aggregate so subsequent business operations
+have access to runtime services:
+
+- `savingsAccountTransactionSummaryWrapper`
+- `savingsHelper`
+- `configurationDomainService`
+
+## Domain service — `SavingsAccountDomainServiceJpa`
+
+`SavingsAccountDomainServiceJpa`
+(`fineract-provider/.../savings/domain/SavingsAccountDomainServiceJpa.java`) is the transactional
+write service that wraps individual money-moving operations. It is the seam where validation,
+journal entries and business events meet.
+
+```java
+@Service
+public class SavingsAccountDomainServiceJpa implements SavingsAccountDomainService {
+
+    private final PlatformSecurityContext context;
+    private final SavingsAccountRepositoryWrapper savingsAccountRepository;
+    private final SavingsAccountTransactionRepository savingsAccountTransactionRepository;
+    private final ApplicationCurrencyRepositoryWrapper applicationCurrencyRepositoryWrapper;
+    private final JournalEntryWritePlatformService journalEntryWritePlatformService;
+    private final ConfigurationDomainService configurationDomainService;
+    private final BusinessEventNotifierService businessEventNotifierService;
+    // ...
+}
+```
+
+### `handleDeposit`
+
+```java
+@Transactional
+@Override
+public SavingsAccountTransaction handleDeposit(final SavingsAccount account,
+        final DateTimeFormatter fmt, final LocalDate transactionDate,
+        final BigDecimal transactionAmount, final PaymentDetail paymentDetail,
+        final boolean isAccountTransfer, final boolean isRegularTransaction,
+        final boolean backdatedTxnsAllowedTill) {
+    final SavingsAccountTransactionType type = SavingsAccountTransactionType.DEPOSIT;
+    return handleDeposit(account, fmt, transactionDate, transactionAmount, paymentDetail,
+        isAccountTransfer, isRegularTransaction, type, backdatedTxnsAllowedTill);
+}
+```
+
+The private overload:
+
+1. Validates account / credit blocks.
+2. Reads pivot-date and "interest at current period end" config.
+3. Throws `DepositAccountTransactionNotAllowedException` if `account.allowDeposit()` says no.
+4. Delegates to the aggregate's `deposit(...)` for the actual posting.
+5. Either re-posts interest (`account.postInterest(...)`) or just recalculates it
+   (`account.calculateInterestUsing(...)`) depending on whether the new transaction falls inside or
+   before the last interest posting period.
+6. Persists transactions through `saveTransactionToGenerateTransactionId` then `savingsAccountRepository.save`.
+7. Posts journal entries via `JournalEntryWritePlatformService`.
+8. Fires `SavingsDepositBusinessEvent`.
+
+### `handleWithdrawal`
+
+The withdrawal path follows the same shape but additionally:
+
+- Checks **debit** blocks instead of credit blocks.
+- Walks `DepositAccountOnHoldTransaction`s to subtract on-hold funds before computing the available
+  balance.
+- Calls `validateAccountBalanceDoesNotBecomeNegative(...)`. A "force withdrawal" flag short-circuits
+  this check and instead emits a `SavingsAccountForceWithdrawalBusinessEvent`.
+
+```java
+account.validateAccountBalanceDoesNotBecomeNegative(transactionAmount,
+        transactionBooleanValues.isExceptionForBalanceCheck(),
+        depositAccountOnHoldTransactions, backdatedTxnsAllowedTill,
+        transactionBooleanValues.isForceWithdrawal());
+```
+
+### Recompute vs re-post
+
+A subtle but important rule that the service applies on both deposits and withdrawals:
+
+```java
+if (account.isBeforeLastPostingPeriod(transactionDate, backdatedTxnsAllowedTill)) {
+    account.postInterest(...);            // backdated into a closed period → re-post
+} else {
+    account.calculateInterestUsing(...);  // current open period → just recompute
+}
+```
+
+This keeps closed posting periods stable while letting backdated entries re-derive the interest line
+they belong to.
+
+### Business events fired
+
+`SavingsAccountDomainServiceJpa` is the canonical publisher for the savings business-event stream:
+
+- `SavingsDepositBusinessEvent`
+- `SavingsWithdrawalBusinessEvent`
+- `SavingsAccountForceWithdrawalBusinessEvent`
+
+Downstream listeners (notifications, Kafka outbox) plug in via the
+`BusinessEventNotifierService`. The Avro schemas are documented under
+[Savings & deposit events](/avro/savings-and-deposit-events).
+
+## Account-level operations on the aggregate
+
+The aggregate itself exposes a wide set of domain-level operations. The most commonly used ones:
+
+| Operation                              | Method                                                          |
+| -------------------------------------- | --------------------------------------------------------------- |
+| Approve / undo approval                | `approveApplication`, `undoApplicationApproval`                 |
+| Reject / withdraw application          | `rejectApplication`, `applicantWithdrawsFromApplication`        |
+| Activate                               | `activate`                                                      |
+| Close                                  | `close`                                                         |
+| Money in / out                         | `deposit`, `withdraw`                                           |
+| Block / unblock account, credit, debit | `block`, `unblock`, `blockCredits`, `unblockCredits`, `blockDebits`, `unblockDebits` |
+| Interest                               | `calculateInterestUsing`, `postInterest`, `isBeforeLastPostingPeriod` |
+| Charges                                | `addCharge`, `payCharge`, `waiveCharge`                         |
+| Officer history                        | `assignSavingsOfficer`, `unassignSavingsOfficer`                |
+| Balance validation                     | `validateAccountBalanceDoesNotBecomeNegative`                   |
+
+Each of those validates the current status and the requested transition; reading the body of any one
+of them is the easiest way to discover the full set of business invariants on a savings account.
+
+## Repositories
+
+Two repositories own this aggregate:
+
+- `SavingsAccountRepository` — Spring Data JPA repository, used internally by write services and
+  jobs.
+- `SavingsAccountRepositoryWrapper` — wraps the repository with `findOneWithNotFoundDetection`
+  and other convenience finders that throw the correct domain exceptions.
+
+`SavingsAccountTransactionRepository` is the equivalent low-level repository for transaction rows.
+
+## See also
+
+- [Savings products](/savings/savings-products) — the parent product entity.
+- [Savings transactions](/savings/savings-transactions) — every transaction type and the deposit /
+  withdraw flow in detail.
+- [Fixed deposit](/savings/fixed-deposit) and [Recurring deposit](/savings/recurring-deposit) —
+  what the FD/RD subclasses add on top of this aggregate.
+- [Savings CoB & jobs](/savings/savings-cob-and-jobs) — how the lock-in, dormancy and interest
+  postings are driven by Spring Batch.
+- [Accounting overview](/accounting/overview) — where `JournalEntryWritePlatformService` lands the
+  journal entries fired by this domain service.
+- [Clients](/portfolio/client) — the owning parties on a savings account.

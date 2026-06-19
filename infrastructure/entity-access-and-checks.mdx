@@ -1,0 +1,121 @@
+---
+title: "Entity access and entity-to-entity checks"
+sidebarTitle: "Entity access & checks"
+description: "Office-specific products, FineractEntityToEntityMapping, and EntityDatatableChecks — the two related mechanisms that gate which products an office can sell and which datatables must be filled before a workflow step."
+---
+
+`infrastructure/entityaccess/` plus the `EntityDatatableChecks` machinery in `infrastructure/dataqueries/` together implement Fineract's *access* layer. They restrict which **entity-to-entity** relationships are allowed (e.g. "only office *X* may use loan product *Y*") and which **datatable rows** must exist before a workflow step (e.g. "client cannot be activated unless KYC datatable has a row").
+
+The two machineries solve different problems but are deliberately wired together: the master code `Entity to Entity Access Types` (see [Codes](/infrastructure/codes-and-code-values)) defines which kinds of `FineractEntityRelation` exist.
+
+## File inventory
+
+```
+entityaccess/
+├── FineractEntityAccessConstants.java                          (ENTITY_ACCESS_CODENAME = "Entity to Entity Access Types")
+├── api/
+│   ├── FineractEntityApiResource.java                          (/v1/entitytoentitymapping)
+│   └── FineractEntityApiResourceConstants.java
+├── data/
+│   ├── FineractEntityAccessData.java
+│   ├── FineractEntityDataValidator.java
+│   ├── FineractEntityRelationData.java
+│   └── FineractEntityToEntityMappingData.java
+├── domain/
+│   ├── FineractEntity.java
+│   ├── FineractEntityAccess(.java|Repository|RepositoryWrapper)
+│   ├── FineractEntityAccessType.java
+│   ├── FineractEntityRelation(.java|Repository|RepositoryWrapper)
+│   ├── FineractEntityToEntityMapping(.java|Repository|RepositoryWrapper)
+│   └── FineractEntityType.java
+├── exception/
+│   ├── FineractEntityAccessConfigurationException.java
+│   ├── FineractEntityAccessNotFoundException.java
+│   ├── FineractEntityMappingConfigurationException.java
+│   ├── FineractEntityToEntityMappingDateException.java
+│   ├── FineractEntityToEntityMappingNotFoundException.java
+│   └── NotOfficeSpecificProductException.java
+├── handler/{Create|Update|Delete}EntityToEntityMappingCommandHandler.java
+└── service/
+    ├── FineractEntityAccessReadService(Impl)
+    ├── FineractEntityAccessUtil.java
+    └── FineractEntityAccessWriteService(Impl)
+```
+
+## Domain model
+
+### `FineractEntityType` (typed constants)
+
+```java
+public static final FineractEntityType OFFICE         = new FineractEntityType().setType("office")        .setTableName("m_office");
+public static final FineractEntityType LOAN_PRODUCT   = new FineractEntityType().setType("loan_product")  .setTableName("m_product_loan");
+public static final FineractEntityType SAVINGS_PRODUCT= new FineractEntityType().setType("savings_product").setTableName("m_savings_product");
+public static final FineractEntityType CHARGE         = new FineractEntityType().setType("charge")        .setTableName("m_charge");
+public static final FineractEntityType SHARE_PRODUCT  = new FineractEntityType().setType("shares_product").setTableName("m_share_product");
+```
+
+### `FineractEntityRelation` (`m_entity_relation`)
+
+Pre-seeded relation rows. Examples: `office_access_to_loan_products`, `office_access_to_savings_products`, `office_access_to_fees_charges`, `office_access_to_share_products`. Each row carries the `from_entity_type` / `to_entity_type` pair.
+
+### `FineractEntityToEntityMapping` (`m_entity_to_entity_mapping`)
+
+The actual access grant: `(rel_id, from_id, to_id, start_date, end_date)`. A row says: between `start_date` and `end_date`, `from_id` (an office) is allowed access to `to_id` (a product / charge).
+
+### `FineractEntityAccessType`
+
+A coarse-grained classifier used by the `FineractEntityAccessUtil` to bulk-check "can this office use this product right now?".
+
+## REST endpoints — `/v1/entitytoentitymapping`
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `GET` | `/v1/entitytoentitymapping` | List all relations. |
+| `GET` | `/v1/entitytoentitymapping/{mapId}` | One relation. |
+| `GET` | `/v1/entitytoentitymapping/{mapId}/{fromId}/{toId}` | Resolve a specific access tuple. |
+| `POST` | `/v1/entitytoentitymapping/{relId}` | Create a mapping under a relation. |
+| `PUT` | `/v1/entitytoentitymapping/{mapId}` | Update start/end dates. |
+| `DELETE` | `/v1/entitytoentitymapping/{mapId}` | Remove. |
+
+The handlers go through the command bus as `createEntityToEntityMapping`, `updateEntityToEntityMapping`, `deleteEntityToEntityMapping`.
+
+## Two related flags
+
+| Flag in `m_configuration` | Effect |
+| --- | --- |
+| `office-specific-products-enabled` | Activates the whole entity-to-entity machinery for product↔office relations. |
+| `restrict-products-to-user-office` | Filters list responses by the calling user's office. |
+
+When `office-specific-products-enabled` is **off**, every office can use every product and `FineractEntityAccessUtil.checkOfficeProductAccess(...)` short-circuits to *allow*. When **on**, the validator walks `m_entity_to_entity_mapping` rows for the relevant relation; a missing or expired mapping throws `NotOfficeSpecificProductException`.
+
+```mermaid
+flowchart TB
+  REQ[Loan create<br/>productId=42] --> CHK[FineractEntityAccessUtil]
+  CHK --> CFG{office-specific-products-enabled?}
+  CFG -- no --> OK[Allow]
+  CFG -- yes --> Q[Query m_entity_to_entity_mapping<br/>relation=office_access_to_loan_products]
+  Q --> H{Row found and current?}
+  H -- no --> ERR[NotOfficeSpecificProductException]
+  H -- yes --> OK
+```
+
+## Entity datatable checks (the workflow gate)
+
+`EntityDatatableChecks` lives under `infrastructure/dataqueries/` but is conceptually part of "entity access". A check row says "before a Loan can move to status `APPROVE`, the datatable `loan_kyc_dt` must have at least one row for that loan id". The validator wired into each lifecycle command queries `m_entity_datatable_check` and throws `EntityDatatableCheckNotAllowException` when violated.
+
+| Column | Sample |
+| --- | --- |
+| `application_table_name` | `m_loan` |
+| `x_registered_table_name` | `loan_kyc_dt` |
+| `status_enum` | `200` (APPROVE) |
+| `system_defined` | `false` |
+| `product_id` | optional, restricts the check to one product |
+
+See [data-queries & datatables](/infrastructure/data-queries-and-datatables) for the resource that manages these rows (`/v1/entityDatatableChecks`).
+
+## Cross-references
+
+- [Codes & code values](/infrastructure/codes-and-code-values) — `Entity to Entity Access Types` code.
+- [Global configuration](/infrastructure/global-configuration) — the two flags above.
+- [Data queries & datatables](/infrastructure/data-queries-and-datatables) — companion gate.
+- [Branches & offices](/organisation/offices) — `m_office` is the canonical `OFFICE` entity.

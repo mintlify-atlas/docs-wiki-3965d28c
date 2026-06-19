@@ -1,0 +1,161 @@
+---
+title: "Bulk import (Excel / ODS upload)"
+sidebarTitle: "Bulk import"
+description: "Excel-driven import pipeline — ImportFormatType, BulkImportApiResource, the per-entity import handlers, ImportDocument tracking and the BulkImportEventListener that drives them asynchronously."
+---
+
+`infrastructure/bulkimport/` is Fineract's spreadsheet-driven onboarding pipeline. Operators upload an `.xls`/`.xlsx`/`.ods` workbook containing one of the supported entity types; the server stores the file as an `ImportDocument`, validates the rows, replays each row through the **command bus**, and writes back a workbook with success/failure columns that can be downloaded.
+
+It is split into three responsibilities:
+
+1. **Template population** — pre-fill a workbook with reference data (offices, products, code values).
+2. **Workbook upload + parsing** — turn rows into JSON `CommandWrapper`s.
+3. **Status tracking** — `ImportDocument` row per upload, with `total`, `success`, `failure` counters and a download link to the annotated output.
+
+## File inventory
+
+```
+bulkimport/
+├── api/BulkImportApiResource.java          (Jersey resource — /v1/imports)
+├── constants/                              (per-entity column constants — Client, Loan, …)
+├── data/
+│   ├── BulkImportEvent.java                (ApplicationEvent — async listener trigger)
+│   ├── Count.java                          (success/error counters)
+│   └── ImportFormatType.java               (XLSX / XLS / ODS)
+├── domain/ImportDocument(.java|Repository) (m_import_document tracking row)
+├── exceptions/ImportTypeNotFoundException
+├── importhandler/                          (one sub-package per entity type)
+│   ├── ImportHandler.java                  (functional contract)
+│   ├── ImportHandlerUtils.java
+│   ├── center/ chartofaccounts/ client/ fixeddeposits/
+│   ├── group/ guarantor/ helper/ journalentry/
+│   ├── loan/ loanrepayment/ office/
+│   ├── recurringdeposit/ savings/ sharedaccount/ staff/ users/
+├── mapping/                                (cell→DTO mappers per entity)
+├── populator/                              (workbook→template populators)
+└── service/
+    ├── BulkImportEventListener.java        (async dispatch by GlobalEntityType)
+    ├── BulkImportWorkbookPopulatorServiceImpl.java
+    └── BulkImportWorkbookServiceImpl.java
+```
+
+## Domain model — `ImportDocument`
+
+`ImportDocument` is one row per upload, persisted in `m_import_document`. Fields include `name`, `importTime`, `endTime`, `completed`, `totalRecords`, `successCount`, `failureCount` and a back-pointer to the `Document` row that stores the actual file blob.
+
+## `GlobalEntityType` (core enum)
+
+Every importable entity is identified by a `GlobalEntityType` (lives in `fineract-core/.../bulkimport/data/GlobalEntityType.java`). Concrete values:
+
+| Id | Code | Sheet template |
+| --- | --- | --- |
+| 1 | `clients.person` | Client (person) workbook |
+| 2 | `clients.entity` | Client (entity) workbook |
+| 3 | `groups` | Group |
+| 4 | `centers` | Centre |
+| 5 | `offices` | Office |
+| 6 | `staff` | Staff |
+| 7 | `users` | App user |
+| 8 | `sms` | SMS messages |
+| 9 | `documents` | Documents |
+| 10 | `templates` | Document template |
+| 11 | `templates` (notes) | Notes |
+| 12 | `calendar` | Calendar |
+| 13 | `meetings` | Meetings |
+| 14 | `holidays` | Holidays |
+| 15 | `loans` | Loan application |
+| 16 | `loancharges` | Loan product (legacy "LOAN_PRODUCTS") |
+| 18 | `loantransactions` | Loan repayments / transactions |
+| 19 | `guarantors` | Guarantor |
+| 20 | `collaterals` | Collateral |
+| 21 | `funds` | Funds |
+| 22 | `currencies` | Currency |
+| 23 | `savingsaccount` | Savings account |
+| 24 | `savingscharges` | Savings charges |
+| 25 | `savingstransactions` | Savings transactions |
+| 26 | `savingsproducts` | Savings products |
+| 27 | `gljournalentries` | GL journal entries |
+| 28 | `codevalue` | Code value |
+| 29 | `code` | Code |
+| 30 | `chartofaccounts` | Chart of accounts |
+| 31 | `fixeddepositaccounts` | Fixed deposit accounts |
+| 32 | `fixeddeposittransactions` | Fixed deposit transactions |
+| 33 | `shareaccounts` | Share accounts |
+| 34 | `recurringdeposits` | Recurring deposit accounts |
+| 35 | `recurringdepositstransactions` | Recurring deposit transactions |
+| 36 | `client` | Single client |
+
+## `ImportFormatType`
+
+```java
+public enum ImportFormatType {
+    XLSX("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    XLS ("application/vnd.ms-excel"),
+    ODS ("application/vnd.oasis.opendocument.spreadsheet");
+}
+```
+
+`ImportFormatType.of(name)` is used by the resource to validate the uploaded file extension; an unsupported extension throws `error.msg.invalid.file.extension`.
+
+## REST endpoints — `/v1/imports`
+
+| Method | Path | Operation |
+| --- | --- | --- |
+| `GET` | `/v1/imports?entityType={code}` | `retrieveImportDocuments` — list previous uploads, optionally filtered by `GlobalEntityType.code`. |
+| `GET` | `/v1/imports/getOutputTemplateLocation?importDocumentId={id}` | Returns the storage URL of the annotated output workbook. |
+| `GET` | `/v1/imports/downloadOutputTemplate?importDocumentId={id}` | Streams the file as `Response`. |
+
+Upload, template download and per-entity create endpoints are not on this resource: each entity exposes its own `/template` and `/uploadtemplate` endpoints (e.g. `/v1/clients/uploadtemplate`) which delegate to `BulkImportWorkbookService.importWorkbook(entity, file, locale, dateFormat)`. That service stores the `ImportDocument` and fires a `BulkImportEvent`.
+
+## Async dispatch
+
+```mermaid
+flowchart LR
+  R[Per-entity API<br/>/v1/clients/uploadtemplate] --> S[BulkImportWorkbookService.importWorkbook]
+  S --> D[(m_import_document)]
+  S --> E[publish BulkImportEvent]
+  E --> L[BulkImportEventListener]
+  L --> H{getEntityType}
+  H -->|CLIENTS_PERSON| HC[ClientPersonImportHandler]
+  H -->|LOANS| HL[LoanImportHandler]
+  H -->|… etc| HX[…]
+  HC --> CMD[Command bus]
+  HL --> CMD
+  HX --> CMD
+  CMD --> X[Update success/failure cells]
+  X --> O[Persist annotated workbook<br/>and update ImportDocument]
+```
+
+The listener runs on a Spring `@Async` executor so the calling HTTP request returns immediately with the `ImportDocument` id; the workbook keeps being processed in the background.
+
+## `ImportHandler` contract
+
+```java
+public interface ImportHandler {
+    Count process(Workbook workbook, String locale, String dateFormat);
+}
+```
+
+Each concrete handler:
+
+1. Iterates the sheet, building entity DTOs via the matching `mapping/` class.
+2. Calls the relevant write platform service or command source service.
+3. Records `success` or writes the error message into the `Error` column.
+4. Returns a `Count(successCount, errorCount)` that the listener uses to update the `ImportDocument`.
+
+## Configuration & flags
+
+Bulk import does not read flags from `m_configuration`. It does honour:
+
+| Spring property | Effect |
+| --- | --- |
+| `fineract.content.regex-whitelist` | File-extension safety net (shared with documents). |
+| `fineract.content.filesystem.root-folder` | Where the annotated output workbook is written when the document store is file-system based. |
+
+When the document store is S3 (see [S3 content](/infrastructure/s3-content)), the annotated workbook is uploaded back to the same bucket using the tenant's `S3CredentialsData`.
+
+## Cross-references
+
+- [Command bus](/command/overview) — every row results in a `CommandWrapper`.
+- [Documents subsystem](/documents/overview) — `ImportDocument` is backed by an actual `Document` blob.
+- [S3 content](/infrastructure/s3-content) — output workbook storage.

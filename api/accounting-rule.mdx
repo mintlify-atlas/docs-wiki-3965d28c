@@ -1,0 +1,222 @@
+---
+title: "Accounting Rule API"
+sidebarTitle: "Accounting rule"
+description: "AccountingRuleApiResource — define templated debit/credit pairs with optional tag-based account selection scoped to an office hierarchy."
+---
+
+`AccountingRuleApiResource` (`fineract-accounting/.../accounting/rule/api/AccountingRuleApiResource.java`) defines **manual-journal-entry templates** so non-accountants can post common transactions without picking GL accounts every time. A rule pins one or both sides of a journal entry to a specific account (or a tag-filtered list of accounts) and can be scoped to a single office's hierarchy.
+
+```java
+@Path("/v1/accountingrules")
+@Component
+@Tag(name = "Accounting Rules", description = """
+        It is typical scenario in MFI's that non accountants pass journal entries on a regular basis...
+        Enter accounting rules, an abstraction on top of manual journal entries for enabling simpler data entry.""")
+@RequiredArgsConstructor
+public class AccountingRuleApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSION = "ACCOUNTINGRULE";
+```
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as AccountingRuleApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateAccountingRuleCommandHandler
+    participant Repo as AccountingRuleRepository
+
+    Client->>API: POST /v1/accountingrules {name, officeId, accountToDebit, creditTags}
+    API->>API: authenticatedUser().validateHasReadPermission(ACCOUNTINGRULE)
+    API->>CB: createAccountingRule().withJson(...)
+    CB-->>API: CommandWrapper(CREATE_ACCOUNTINGRULE)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>Repo: save(AccountingRule + AccountingTagRule(s))
+    H-->>Bus: CommandProcessingResult(resourceId=1)
+    API-->>Client: 200 OK { "resourceId": 1 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-accounting/.../accounting/rule/api/AccountingRuleApiResource.java` | JAX-RS resource. |
+| `fineract-accounting/.../accounting/rule/api/AccountingRuleApiResourceSwagger.java` | Response schemas. |
+| `fineract-accounting/.../accounting/rule/api/AccountingRuleJsonInputParams.java` | Allowed JSON parameter names. |
+| `fineract-accounting/.../accounting/rule/data/request/AccountRuleRequest.java` | DTO bound from JSON. |
+| `fineract-accounting/.../accounting/rule/domain/AccountingRule.java` | JPA entity. |
+
+## Allowed JSON parameters
+
+```java
+public enum AccountingRuleJsonInputParams {
+    ID("id"), OFFICE_ID("officeId"), ACCOUNT_TO_DEBIT("accountToDebit"), ACCOUNT_TO_CREDIT("accountToCredit"),
+    NAME("name"), DESCRIPTION("description"), SYSTEM_DEFINED("systemDefined"),
+    DEBIT_ACCOUNT_TAGS("debitTags"), CREDIT_ACCOUNT_TAGS("creditTags"),
+    ALLOW_MULTIPLE_CREDIT_ENTRIES("allowMultipleCreditEntries"),
+    ALLOW_MULTIPLE_DEBIT_ENTRIES("allowMultipleDebitEntries");
+```
+
+Any parameter outside this set is rejected.
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/accountingrules/template` | `retrieveTemplateAccountingRule` | `READ_ACCOUNTINGRULE` | Dropdowns: offices, accounts, tags. |
+| `GET` | `/v1/accountingrules` | `retrieveAllAccountingRules` | `READ_ACCOUNTINGRULE` | Office-hierarchy filtered. `?associations=all` adds tag rows. |
+| `GET` | `/v1/accountingrules/{accountingRuleId}` | `retrieveOneAccountingRule` | `READ_ACCOUNTINGRULE` | `?template=true` merges allowed lists. |
+| `POST` | `/v1/accountingrules` | `createAccountingRule` | `CREATE_ACCOUNTINGRULE` | Specify exactly one of (`accountToDebit`, `debitTags`) and one of (`accountToCredit`, `creditTags`). |
+| `PUT` | `/v1/accountingrules/{accountingRuleId}` | `updateAccountingRule` | `UPDATE_ACCOUNTINGRULE` | |
+| `DELETE` | `/v1/accountingrules/{accountingRuleId}` | `deleteAccountingRule` | `DELETE_ACCOUNTINGRULE` | |
+
+## `GET /v1/accountingrules`
+
+```java
+public List<AccountingRuleData> retrieveAllAccountingRules(@Context final UriInfo uriInfo) {
+    final AppUser currentUser = context.authenticatedUser();
+    currentUser.validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSION);
+    final String hierarchy = currentUser.getOffice().getHierarchy();
+    final String hierarchySearchString = hierarchy + "%";
+    ...
+    return accountingRuleReadPlatformService.retrieveAllAccountingRules(hierarchySearchString, isAssociationParametersExists);
+}
+```
+
+The result is filtered by the **caller's office hierarchy** — head-office users see every rule; branch users see only their branch and any rules scoped to ancestor offices.
+
+### Response
+
+```json
+[
+  {
+    "id": 1,
+    "officeId": 1,
+    "officeName": "Head Office",
+    "name": "Cash deposit to bank",
+    "description": "End-of-day cash deposit",
+    "systemDefined": false,
+    "allowMultipleCreditEntries": false,
+    "allowMultipleDebitEntries": false,
+    "debitAccountHead": { "id": 10, "name": "Bank of America", "glCode": "100200" },
+    "creditAccountHead": { "id": 12, "name": "Cash", "glCode": "100001" }
+  }
+]
+```
+
+## `GET /v1/accountingrules/template`
+
+Returns the empty `AccountingRuleData` with `allowedOffices`, `allowedAccounts` (every enabled DETAIL account) and `allowedDebitTagOptions` / `allowedCreditTagOptions` (every asset/liability/equity/income/expense tag code value).
+
+## `POST /v1/accountingrules`
+
+```java
+@Operation(summary = "Create/Define a Accounting rule", operationId = "createAccountingRule",
+    description = "Define a new Accounting rule.\n\nMandatory Fields\nname, officeId,\naccountToDebit OR debitTags,\naccountToCredit OR creditTags.\n\nOptional Fields\ndescription")
+@RequestBody(content = @Content(schema = @Schema(implementation = AccountRuleRequest.class)))
+```
+
+### Request body — fixed-account variant
+
+```json
+{
+  "name": "Cash deposit to bank",
+  "officeId": 1,
+  "description": "End-of-day cash deposit",
+  "accountToDebit": 10,
+  "accountToCredit": 12
+}
+```
+
+### Request body — tag-based variant
+
+```json
+{
+  "name": "Branch expense",
+  "officeId": 1,
+  "description": "Generic expense booking",
+  "debitTags": [ { "tag": 7 }, { "tag": 8 } ],
+  "creditTags": [ { "tag": 1 } ],
+  "allowMultipleDebitEntries": true,
+  "allowMultipleCreditEntries": false
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `name` | string | yes | Unique. |
+| `officeId` | long | yes | Scopes the rule to that office's hierarchy. |
+| `accountToDebit` | long | conditional | Set if no `debitTags`. |
+| `debitTags` | object[] | conditional | Each `tag` is a `m_code_value.id` from the asset/liability/equity/income/expense lists. |
+| `accountToCredit` | long | conditional | Set if no `creditTags`. |
+| `creditTags` | object[] | conditional | |
+| `allowMultipleDebitEntries` | bool | no | If `true`, the rule lets the consumer post several debit lines. |
+| `allowMultipleCreditEntries` | bool | no | |
+| `description` | string | no | |
+
+### Response
+
+```json
+{ "officeId": 1, "resourceId": 1 }
+```
+
+## `PUT /v1/accountingrules/{accountingRuleId}`
+
+Same body as create. Successful response surfaces a `changes` map:
+
+```json
+{
+  "officeId": 1,
+  "resourceId": 1,
+  "changes": {
+    "name": "Employee Salary posting rule"
+  }
+}
+```
+
+System-defined rules (`systemDefined=true`) cannot be updated or deleted — the validator rejects with `error.msg.accountingrule.cannot.modify.system.rule`.
+
+## `DELETE /v1/accountingrules/{accountingRuleId}`
+
+```json
+{ "resourceId": 1 }
+```
+
+## Using a rule from `POST /v1/journalentries`
+
+The journal-entries endpoint accepts an `accountingRule` field. When present:
+
+```json
+{
+  "officeId": 1,
+  "accountingRule": 1,
+  "transactionDate": "01 July 2024",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "currencyCode": "USD",
+  "amount": 500
+}
+```
+
+The journal entry handler reads the rule, infers the debit and credit accounts and the `amount`, and skips the `debits[]` / `credits[]` payload. If the rule uses tag-filtered accounts, the request must include `accountToDebit` / `accountToCredit` chosen from the allowed list.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.accountingrule.name.cannot.be.blank` | Missing `name`. |
+| 400 | `error.msg.accountingrule.debit.account.or.tags.required` | Neither `accountToDebit` nor `debitTags` supplied. |
+| 400 | `error.msg.accountingrule.credit.account.or.tags.required` | Neither `accountToCredit` nor `creditTags` supplied. |
+| 400 | `error.msg.accountingrule.cannot.modify.system.rule` | Modifying `systemDefined=true`. |
+| 403 | `error.msg.no.permission` | Missing `*_ACCOUNTINGRULE`. |
+| 404 | `error.msg.accountingrule.id.invalid` | Unknown id. |
+| 409 | `error.msg.accountingrule.duplicate.name` | `name` collision. |
+
+## See also
+
+- [Accounting → Accounting rules](/accounting/accounting-rules) for the domain model and tag selection logic.
+- [Journal entries API](/api/journal-entries) — the consumer of a rule.
+- [GL accounts API](/api/gl-accounts) for the accounts referenced by `accountToDebit` / `accountToCredit`.
+- [Offices API](/api/offices) for `officeId`.

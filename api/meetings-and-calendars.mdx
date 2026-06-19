@@ -1,0 +1,285 @@
+---
+title: "Meetings and Calendars APIs — Recurrence and Attendance"
+sidebarTitle: "Meetings & calendars"
+description: "REST endpoints under /v1/{entityType}/{entityId}/calendars and /meetings — define recurring meeting schedules and record attendance against clients, groups, centers, loans and savings."
+---
+
+Calendars and meetings are owned by polymorphic parents — a calendar can hang off a client, group,
+center, loan or savings account. Both resources express that polymorphism by embedding the parent's
+type and id directly into the URL: `/v1/{entityType}/{entityId}/calendars/...` and
+`/v1/{entityType}/{entityId}/meetings/...`. Calendars define the recurrence rule (RFC 5545
+RRULE); meetings are the materialised occurrences plus attendance records.
+
+## Representative call: create a weekly center meeting and record attendance
+
+```mermaid
+sequenceDiagram
+    participant U as UI
+    participant CAL as /v1/centers/11/calendars
+    participant MTG as /v1/centers/11/meetings
+    participant CB as Command bus
+    participant DB as m_calendar / m_meeting
+    U->>CAL: POST { startDate, frequency:WEEKLY, interval:1, repeatsOnDay:MONDAY }
+    CAL->>CB: createCalendar(CENTERS, 11)
+    CB->>DB: INSERT m_calendar, link via m_calendar_instance
+    CB-->>CAL: { calendarId:4 }
+    CAL-->>U: 200
+    U->>MTG: POST { meetingDate, calendarId:4 }
+    MTG->>CB: MeetingCreateCommand
+    CB->>DB: INSERT m_meeting
+    CB-->>MTG: { resourceId:21 }
+    MTG-->>U: 200
+    U->>MTG: POST /21?command=updateAttendance { clientsAttendance:[{clientId:1, attendanceType:PRESENT}] }
+    MTG-->>U: 200
+```
+
+## Source files
+
+| Resource | File |
+| --- | --- |
+| Calendars | `fineract-provider/src/main/java/org/apache/fineract/portfolio/calendar/api/CalendarsApiResource.java` |
+| Meetings  | `fineract-provider/src/main/java/org/apache/fineract/portfolio/meeting/api/MeetingsApiResource.java` |
+| Entity types | `fineract-core/src/main/java/org/apache/fineract/portfolio/calendar/domain/CalendarEntityType.java` |
+| Calendars permission | `CALENDAR` (`CREATE_CALENDAR`, `READ_CALENDAR`, `UPDATE_CALENDAR`, `DELETE_CALENDAR`) |
+| Meetings permission | `MEETING` (`CREATE_MEETING`, `READ_MEETING`, `UPDATE_MEETING`, `DELETE_MEETING`, `SAVEORUPDATEATTENDANCE_MEETING`) |
+
+## Accepted `{entityType}` values
+
+`CalendarEntityType` enumerates the parents that can own a calendar or a meeting. The URL segment
+must be one of these (case-insensitive):
+
+| `{entityType}` | Enum value | Notes |
+| --- | --- | --- |
+| `clients` | `CLIENTS` (1) | Individual client. |
+| `groups` | `GROUPS` (2) | A group. |
+| `loans` | `LOANS` (3) | A loan account — used for ad-hoc repayment dates. |
+| `centers` | `CENTERS` (4) | A center. Most common. |
+| `savings` | `SAVINGS` (5) | A savings account. |
+
+A request with an unknown `{entityType}` is rejected with
+`CalendarEntityTypeNotSupportedException` → HTTP 400 `error.msg.calendar.entityType.not.supported`.
+
+## Calendars endpoint table
+
+Paths are relative to `/api/v1/{entityType}/{entityId}`.
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| GET  | `/calendars` | List calendars for an entity | `READ_CALENDAR` |
+| GET  | `/calendars/template` | Calendar template (frequency/days enums) | `READ_CALENDAR` |
+| GET  | `/calendars/{calendarId}` | Retrieve a calendar | `READ_CALENDAR` |
+| POST | `/calendars` | Create a calendar | `CREATE_CALENDAR` |
+| PUT  | `/calendars/{calendarId}` | Update a calendar | `UPDATE_CALENDAR` |
+| DELETE | `/calendars/{calendarId}` | Delete a calendar | `DELETE_CALENDAR` |
+
+### Calendar list query parameters
+
+| Param | Type | Notes |
+| --- | --- | --- |
+| `calendarType` | string | Comma-separated: `collection`, `training`, `audit`, `general`, `birthday`, `schedule`. |
+
+### Create a calendar — POST /v1/{entityType}/{entityId}/calendars
+
+Body is a `CalendarRequest`. The most common pattern is a weekly center meeting:
+
+```json
+{
+  "title": "Pacific Center weekly meeting",
+  "typeId": 1,
+  "startDate": "04 March 2024",
+  "frequency": 2,
+  "interval": 1,
+  "repeatsOnDay": 1,
+  "remindById": 1,
+  "firstReminder": 2,
+  "secondReminder": 1,
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `title` | string | Human label. |
+| `typeId` | int | Code from `CalendarType` (1=Collection, 2=Training, 3=Audit, 4=General). |
+| `startDate` | date | First occurrence. |
+| `frequency` | int | 1=DAILY, 2=WEEKLY, 3=MONTHLY, 4=YEARLY. |
+| `interval` | int | Repeat every `interval` units of `frequency`. |
+| `repeatsOnDay` | int | 1=MONDAY … 7=SUNDAY. WEEKLY only. |
+| `repeatsOnNthDayOfMonth` | int | MONTHLY only. |
+| `remindById` | int | 1=Email, 2=SMS. |
+
+### Response — CommandProcessingResult
+
+```json
+{
+  "officeId": 1,
+  "centerId": 11,
+  "resourceId": 4,
+  "clientId": null,
+  "groupId": null
+}
+```
+
+### Retrieve a calendar — GET /v1/{entityType}/{entityId}/calendars/{calendarId}
+
+```json
+{
+  "id": 4,
+  "calendarInstanceId": 7,
+  "entityId": 11,
+  "entityType": { "id": 4, "code": "calendarEntityType.centers", "value": "Centers" },
+  "title": "Pacific Center weekly meeting",
+  "startDate": [2024, 3, 4],
+  "type": { "id": 1, "code": "calendarTypeType.collection", "value": "Collection" },
+  "repeating": true,
+  "recurrence": "FREQ=WEEKLY;INTERVAL=1;BYDAY=MO",
+  "frequency": { "id": 2, "value": "Weekly" },
+  "interval": 1,
+  "repeatsOnDay": { "id": 1, "value": "MONDAY" },
+  "nextTenRecurringDates": [
+    [2024, 3, 4], [2024, 3, 11], [2024, 3, 18], [2024, 3, 25]
+  ]
+}
+```
+
+## Meetings endpoint table
+
+Paths are relative to `/api/v1/{entityType}/{entityId}`.
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| GET  | `/meetings/template` | Meeting template (attendance options + calendar template) | `READ_MEETING` |
+| GET  | `/meetings` | List meetings | `READ_MEETING` |
+| GET  | `/meetings/{meetingId}` | Retrieve a meeting (with attendance) | `READ_MEETING` |
+| POST | `/meetings` | Create a meeting | `CREATE_MEETING` |
+| PUT  | `/meetings/{meetingId}` | Update a meeting | `UPDATE_MEETING` |
+| DELETE | `/meetings/{meetingId}` | Delete a meeting | `DELETE_MEETING` |
+| POST | `/meetings/{meetingId}` | Update meeting attendance (`?command=updateAttendance`) | `SAVEORUPDATEATTENDANCE_MEETING` |
+
+### Meeting list query parameters
+
+| Param | Type | Notes |
+| --- | --- | --- |
+| `limit` | int | Number of meetings to return; defaults to the platform default. |
+
+### Create a meeting — POST /v1/{entityType}/{entityId}/meetings
+
+Body is `MeetingCreateRequest`:
+
+```json
+{
+  "calendarId": 4,
+  "meetingDate": "04 March 2024",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en"
+}
+```
+
+Response is `MeetingCreateResponse` — note this resource uses typed responses instead of the
+generic `CommandProcessingResult`:
+
+```json
+{
+  "officeId": 1,
+  "entityId": 11,
+  "entityType": "CENTERS",
+  "resourceId": 21
+}
+```
+
+### Retrieve a meeting — GET /v1/{entityType}/{entityId}/meetings/{meetingId}
+
+Returns a `MeetingData` enriched with the calendar metadata, the clients eligible to attend and the
+existing attendance rows.
+
+```json
+{
+  "id": 21,
+  "meetingDate": [2024, 3, 4],
+  "calendarData": {
+    "id": 4,
+    "title": "Pacific Center weekly meeting",
+    "recurrence": "FREQ=WEEKLY;INTERVAL=1;BYDAY=MO"
+  },
+  "clients": [
+    { "id": 1, "displayName": "small k ravi" },
+    { "id": 7, "displayName": "John Doe" }
+  ],
+  "clientsAttendance": [
+    { "clientId": 1, "attendanceType": { "id": 1, "code": "attendanceType.present" } }
+  ],
+  "attendanceTypeOptions": [
+    { "id": 1, "code": "attendanceType.present",      "value": "Present" },
+    { "id": 2, "code": "attendanceType.absent",       "value": "Absent" },
+    { "id": 3, "code": "attendanceType.approved",     "value": "Approved" },
+    { "id": 4, "code": "attendanceType.leave",        "value": "Leave" }
+  ]
+}
+```
+
+### Update attendance — POST /v1/{entityType}/{entityId}/meetings/{meetingId}
+
+Body is a `MeetingAttendanceUpdateRequest`:
+
+```json
+{
+  "clientsAttendance": [
+    { "clientId": 1, "attendanceType": 1 },
+    { "clientId": 7, "attendanceType": 2 }
+  ]
+}
+```
+
+Response is `MeetingAttendanceUpdateResponse`:
+
+```json
+{
+  "officeId": 1,
+  "entityId": 11,
+  "resourceId": 21,
+  "changes": {
+    "clientsAttendance": [
+      { "clientId": 1, "attendanceType": "PRESENT" },
+      { "clientId": 7, "attendanceType": "ABSENT" }
+    ]
+  }
+}
+```
+
+### Delete a meeting — DELETE /v1/{entityType}/{entityId}/meetings/{meetingId}
+
+Removes the meeting row. Returns `MeetingDeleteResponse`:
+
+```json
+{ "officeId": 1, "entityId": 11, "resourceId": 21 }
+```
+
+## Architectural note — dispatcher pattern
+
+`MeetingsApiResource` uses an in-process command **dispatcher** (`MeetingCreateCommand`,
+`MeetingUpdateCommand`, …) rather than the platform's `PortfolioCommandSourceWritePlatformService`.
+That is why the request/response types are typed POJOs (`MeetingCreateRequest`,
+`MeetingCreateResponse`) instead of raw JSON. `CalendarsApiResource` continues to use the standard
+command bus and therefore returns a generic `CommandProcessingResult`.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.calendar.entityType.not.supported` | Unknown `{entityType}` segment. |
+| 400 | `validation.msg.calendar.startDate.cannot.be.blank` | Missing start date on create. |
+| 400 | `validation.msg.meeting.meetingDate.must.fall.on.calendar.recurrence` | Meeting date does not align with the recurrence rule. |
+| 404 | `error.msg.calendar.id.invalid` | Unknown calendarId. |
+| 404 | `error.msg.meeting.id.invalid` | Unknown meetingId. |
+| 409 | `error.msg.platform.service.calendar.conflict` | Concurrent modification. |
+
+See [/api/error-model](/api/error-model).
+
+## Related pages
+
+- [Calendar & meetings subsystem](/portfolio/calendar-and-meetings)
+- [Centers API](/api/centers)
+- [Groups API](/api/groups)
+- [Clients API](/api/clients)
+- [Conventions & pagination](/api/conventions-and-pagination)

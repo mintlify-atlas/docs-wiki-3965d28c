@@ -1,0 +1,424 @@
+---
+title: "Spring Batch — manager/worker remote partitioning"
+sidebarTitle: "Spring Batch"
+description: "Manager and Worker config, ContextualMessage carrying FineractContext across the channel, plus Kafka, JMS and Spring-event transport bridges for partitioned jobs."
+---
+
+`infrastructure/springbatch/` wires Fineract's **remote partitioned** Spring Batch jobs. The package is independent of the Quartz scheduler half (covered in [Jobs & scheduler](/infrastructure/jobs-and-scheduler)): once a Spring Batch `Job` is launched, partitioned steps fan out `StepExecutionRequest` messages onto Spring Integration `MessageChannel`s. This package provides the channels, the `ContextualMessage` envelope that propagates the tenant `FineractContext` across the wire, and three pluggable transports — Apache Kafka, JMS (ActiveMQ), and an in-JVM Spring-event channel.
+
+A manager node submits step-execution requests. Worker nodes consume them, execute the matching `Step`, and persist the resulting `StepExecution` into the shared Spring Batch metadata tables. Because the metadata tables sit in Fineract's main `RoutingDataSource`, the manager and the workers must share a database.
+
+## File inventory
+
+```
+infrastructure/springbatch/
+├── ManagerConfig.java                       outbound DirectChannel + OutputChannelInterceptor (batch-manager-enabled)
+├── WorkerConfig.java                        inbound QueueChannel + InputChannelInterceptor (batch-worker-enabled)
+├── PropertyServiceImpl.java                 read partition-size, chunk-size, retry-limit per job
+├── ContextualMessage.java                   { StepExecutionRequest, FineractContext }
+├── OutputChannelInterceptor.java            wraps outgoing StepExecutionRequest in ContextualMessage
+├── InputChannelInterceptor.java             unwraps incoming ContextualMessage, init/reset ThreadLocalContextUtil
+└── messagehandler/
+    ├── MessageHandlerConfig.java             BeanFactoryStepLocator (batch-worker-enabled)
+    ├── StepExecutionRequestHandler.java      dispatches a request to the matching Step
+    ├── conditions/
+    │   ├── jms/{JmsManagerCondition, JmsWorkerCondition}
+    │   ├── kafka/{KafkaManagerCondition, KafkaWorkerCondition, KafkaRemoteJobTopicAutoCreateCondition}
+    │   └── spring/{SpringEventManagerCondition, SpringEventWorkerCondition}
+    ├── jms/
+    │   ├── JmsBrokerConfiguration.java
+    │   ├── JmsManagerConfig.java             outbound IntegrationFlow → JMS queue
+    │   ├── JmsWorkerConfig.java
+    │   └── JmsBatchWorkerMessageListener.java
+    ├── kafka/
+    │   ├── KafkaJobTopicConfig.java          KafkaAdmin + NewTopic auto-create
+    │   ├── KafkaManagerConfig.java           KafkaProducerMessageHandler outbound
+    │   ├── KafkaWorkerConfig.java            ConsumerFactory + listener container
+    │   └── KafkaRemoteMessageListener.java   @KafkaListener
+    └── spring/
+        ├── SpringEventManagerConfig.java     ApplicationEventPublishingMessageHandler
+        └── SpringEventWorkerConfig.java
+```
+
+## Mode gating
+
+Every bean in this package is `@ConditionalOnProperty` or `@Conditional` on **`fineract.mode.batch-manager-enabled`** or **`fineract.mode.batch-worker-enabled`**. See [Instance mode](/infrastructure/instance-mode) for the full property model. The matrix:
+
+| Property | Beans activated |
+|---|---|
+| `fineract.mode.batch-manager-enabled=true` | `ManagerConfig`, manager-side flows in `jms/`, `kafka/`, `spring/` |
+| `fineract.mode.batch-worker-enabled=true` | `WorkerConfig`, `MessageHandlerConfig`, `StepExecutionRequestHandler`, worker-side flows |
+| `fineract.remote-job-message-handler.kafka.enabled=true` (paired with `batch-manager-enabled` or `batch-worker-enabled`) | Kafka manager or worker bridge |
+| `fineract.remote-job-message-handler.jms.enabled=true` (paired) | JMS manager or worker bridge |
+| `fineract.remote-job-message-handler.spring-events.enabled=true` (paired) | In-JVM Spring-event bridge |
+
+The transport choice is exclusive in practice — picking two of `kafka`/`jms`/`spring-events` would register two `IntegrationFlow`s on the same channel and produce duplicate sends.
+
+## `ManagerConfig` and `WorkerConfig`
+
+```java
+// springbatch/ManagerConfig.java
+@Configuration
+@EnableBatchIntegration
+@ConditionalOnProperty(value = "fineract.mode.batch-manager-enabled", havingValue = "true")
+public class ManagerConfig {
+
+    @Bean
+    public DirectChannel outboundRequests() { return new DirectChannel(); }
+
+    @Bean
+    public OutputChannelInterceptor outputInterceptor() { return new OutputChannelInterceptor(); }
+}
+
+// springbatch/WorkerConfig.java
+@Configuration
+@ConditionalOnProperty(value = "fineract.mode.batch-worker-enabled", havingValue = "true")
+public class WorkerConfig {
+
+    @Bean
+    public QueueChannel inboundRequests() { return new QueueChannel(); }
+
+    @Bean
+    public InputChannelInterceptor inputInterceptor() { return new InputChannelInterceptor(); }
+}
+```
+
+- **`outboundRequests`** — `DirectChannel` on the manager. Spring Batch's `RemotePartitioningManagerStepBuilder` writes `StepExecutionRequest` messages here.
+- **`inboundRequests`** — `QueueChannel` on the worker. The transport bridge (`KafkaRemoteMessageListener`, `JmsBatchWorkerMessageListener`, …) feeds this channel and `StepExecutionRequestHandler` reads from it.
+
+`@EnableBatchIntegration` (Spring Batch 5) registers the `RemotePartitioningManagerStepBuilderFactory` and `RemotePartitioningWorkerStepBuilderFactory` beans that the actual partitioned step definitions consume — search for `JOURNAL_ENTRY_AGGREGATION` and `LOAN_COB` partitioner configurations to see them in use.
+
+## `ContextualMessage` — the tenancy envelope
+
+```java
+// springbatch/ContextualMessage.java
+@Data
+public class ContextualMessage implements Serializable {
+    private StepExecutionRequest stepExecutionRequest;
+    private FineractContext context;
+}
+```
+
+A `StepExecutionRequest` alone does not carry the tenant identifier, business date, or authenticated user. Sending it across a network boundary would land on the worker with an empty `ThreadLocalContextUtil` — JPA queries would fail to resolve the right `DataSource`. The envelope solves this by piggybacking `FineractContext`.
+
+### `OutputChannelInterceptor`
+
+```java
+// springbatch/OutputChannelInterceptor.java
+public class OutputChannelInterceptor extends StepExecutionInterceptor {
+
+    @Override
+    public Message<?> preSend(Message<?> message, @NonNull MessageChannel channel) {
+        StepExecutionRequest stepExecutionRequest = (StepExecutionRequest) message.getPayload();
+        ContextualMessage contextualMessage = new ContextualMessage();
+        contextualMessage.setStepExecutionRequest(stepExecutionRequest);
+        contextualMessage.setContext(ThreadLocalContextUtil.getContext());
+        return new GenericMessage<>(contextualMessage);
+    }
+}
+```
+
+Runs on the **manager** side. It snapshots `ThreadLocalContextUtil.getContext()` (tenant, business date, authenticated user, action context) and replaces the channel payload.
+
+### `InputChannelInterceptor`
+
+```java
+// springbatch/InputChannelInterceptor.java
+@Slf4j
+public class InputChannelInterceptor implements ExecutorChannelInterceptor {
+
+    public StepExecutionRequest beforeHandleMessage(ContextualMessage contextualMessage) {
+        log.debug("Initializing ThreadLocal context for message handling: {}", contextualMessage);
+        ThreadLocalContextUtil.init(contextualMessage.getContext());
+        ThreadLocalContextUtil.setActionContext(ActionContext.COB);
+        return contextualMessage.getStepExecutionRequest();
+    }
+
+    public void afterHandleMessage() {
+        log.debug("Cleaning up ThreadLocal context after message handling");
+        ThreadLocalContextUtil.reset();
+    }
+}
+```
+
+Runs on the **worker** side. It restores the snapshot before the `StepExecutionRequest` is executed and resets the thread-local on completion. The `ActionContext.COB` override marks the work as a close-of-business action (so [auditing](/core/auditing) flags it correctly).
+
+## Spring Batch metadata
+
+`@EnableBatchProcessing` is declared in [`ScheduledJobRunnerConfig`](/infrastructure/jobs-and-scheduler) (in `infrastructure/jobs/`), not here. That class builds:
+
+- `JobRepository` — pointing at the **same `RoutingDataSource`** as the rest of Fineract. The Batch tables (`BATCH_JOB_INSTANCE`, `BATCH_JOB_EXECUTION`, `BATCH_STEP_EXECUTION`, `BATCH_STEP_EXECUTION_CONTEXT`, `BATCH_JOB_EXECUTION_PARAMS`, `BATCH_JOB_EXECUTION_CONTEXT`) are tenanted via the same connection-routing.
+- `JobExplorer` — read access to the same tables.
+- `JobLauncher` (`TaskExecutorJobLauncher`) — launches synchronously on the calling thread.
+- `DataFieldMaxValueIncrementerFactory` — patched (`FineractDataFieldMaxValueIncrementerFactory`) because Spring 6 introduced a MariaDB incrementer that's incompatible with Spring Batch 4.x.
+
+```java
+// jobs/ScheduledJobRunnerConfig.java
+@Configuration(proxyBeanMethods = false)
+@EnableBatchProcessing
+public class ScheduledJobRunnerConfig {
+
+    @Bean
+    public PlatformTransactionManager transactionManager(
+            ObjectProvider<TransactionManagerCustomizers> customizers,
+            List<TransactionLifecycleCallback> callbacks) {
+        ExtendedJpaTransactionManager tx = new ExtendedJpaTransactionManager();
+        tx.setLifecycleCallbacks(callbacks);
+        tx.setValidateExistingTransaction(true);
+        customizers.ifAvailable(c -> c.customize(tx));
+        return tx;
+    }
+
+    @Bean
+    public JobRepository jobRepository(RoutingDataSource routingDataSource, PlatformTransactionManager tm,
+            Jackson2ExecutionContextStringSerializer ser,
+            DataFieldMaxValueIncrementerFactory incrementerFactory) throws Exception {
+        JobRepositoryFactoryBean factory = new JobRepositoryFactoryBean();
+        factory.setDataSource(routingDataSource);
+        factory.setTransactionManager(tm);
+        factory.setIsolationLevelForCreate("ISOLATION_READ_COMMITTED");
+        factory.setSerializer(ser);
+        factory.setIncrementerFactory(incrementerFactory);
+        factory.afterPropertiesSet();
+        return factory.getObject();
+    }
+}
+```
+
+Two consequences worth highlighting:
+
+- **Transaction manager** — `ExtendedJpaTransactionManager` is shared with JPA. The Spring Batch metadata commits inside the same physical transaction as the business work *of a chunk-oriented step*. That keeps job-execution state aligned with the data the step wrote.
+- **No per-tenant batch schema**. Every tenant lives in the same physical `BATCH_*` tables (routed by `RoutingDataSource` based on `ThreadLocalContextUtil.getTenant()`). Worker nodes must therefore share the same database as the manager.
+
+## Per-job partition properties
+
+```java
+// springbatch/PropertyServiceImpl.java
+@Service
+public class PropertyServiceImpl implements PropertyService {
+
+    private final FineractProperties fineractProperties;
+
+    @Override public Integer getPartitionSize(String jobName) { return getProperty(jobName, FineractProperties.PartitionedJobProperty::getPartitionSize); }
+    @Override public Integer getChunkSize(String jobName)     { return getProperty(jobName, FineractProperties.PartitionedJobProperty::getChunkSize); }
+    @Override public Integer getRetryLimit(String jobName)    { return getProperty(jobName, FineractProperties.PartitionedJobProperty::getRetryLimit); }
+    @Override public Integer getThreadPoolCorePoolSize(String jobName)    { ... }
+    @Override public Integer getThreadPoolMaxPoolSize(String jobName)     { ... }
+    @Override public Integer getThreadPoolQueueCapacity(String jobName)   { ... }
+    @Override public Integer getPollInterval(String jobName)              { ... }
+    // ...
+}
+```
+
+Tuning maps onto `application.properties`:
+
+```properties
+fineract.partitioned-job.partitioned-job-properties[0].job-name=LOAN_COB
+fineract.partitioned-job.partitioned-job-properties[0].partition-size=10
+fineract.partitioned-job.partitioned-job-properties[0].chunk-size=100
+fineract.partitioned-job.partitioned-job-properties[0].retry-limit=3
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-core-pool-size=4
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-max-pool-size=8
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-queue-capacity=50
+fineract.partitioned-job.partitioned-job-properties[0].poll-interval=1000
+```
+
+Missing entries default to `1`. The set of *partitioned* jobs is the `PartitionedJob` enum (currently just `LOAN_COB`).
+
+## Transports
+
+### Apache Kafka
+
+```java
+// springbatch/messagehandler/conditions/kafka/KafkaManagerCondition.java
+public class KafkaManagerCondition extends AllNestedConditions {
+
+    public KafkaManagerCondition() { super(ConfigurationPhase.PARSE_CONFIGURATION); }
+
+    @ConditionalOnProperty(value = "fineract.mode.batch-manager-enabled", havingValue = "true")
+    static class ManagerCondition {}
+
+    @ConditionalOnProperty(value = "fineract.remote-job-message-handler.kafka.enabled", havingValue = "true")
+    static class KafkaCondition {}
+}
+```
+
+The manager-side `IntegrationFlow`:
+
+```java
+// springbatch/messagehandler/kafka/KafkaManagerConfig.java
+@Bean
+public IntegrationFlow outboundFlow(KafkaTemplate<?, ?> kafkaTemplate) {
+    FineractProperties.KafkaTopicProperties topic = fineractProperties.getRemoteJobMessageHandler().getKafka().getTopic();
+
+    KafkaProducerMessageHandler<?, ?> messageHandler = new KafkaProducerMessageHandler<>(kafkaTemplate);
+    messageHandler.setTopicExpression(new LiteralExpression(topic.getName()));
+    messageHandler.setPartitionIdExpression(new FunctionExpression<GenericMessage<ContextualMessage>>(
+            message -> message.getPayload().getStepExecutionRequest().getStepExecutionId() % topic.getPartitions()));
+
+    return IntegrationFlow.from(outboundRequests)
+            .intercept(outputInterceptor)
+            .log(LoggingHandler.Level.DEBUG)
+            .handle(messageHandler).get();
+}
+```
+
+Partitioning expression: `stepExecutionId % topic.partitions` — sticky per step execution so retries hit the same partition.
+
+The worker-side listener:
+
+```java
+// springbatch/messagehandler/kafka/KafkaRemoteMessageListener.java
+@KafkaListener(topics = "${fineract.remote-job-message-handler.kafka.topic.name}")
+public void onMessage(@Payload ContextualMessage contextualMessage, Acknowledgment acknowledgment) {
+    try {
+        log.debug("Received Kafka partition message {}", contextualMessage);
+        StepExecutionRequest stepExecutionRequest = inputInterceptor.beforeHandleMessage(contextualMessage);
+        stepExecutionRequestHandler.handle(stepExecutionRequest);
+    } catch (Exception e) {
+        log.error("Exception while processing Kafka message", e);
+    } finally {
+        inputInterceptor.afterHandleMessage();
+    }
+    acknowledgment.acknowledge();
+}
+```
+
+Ack mode is `MANUAL` (set in `KafkaWorkerConfig`) so that exceptions in `StepExecutionRequestHandler.handle(...)` do not auto-acknowledge — but note that the `try/finally` block here **always** acknowledges, even on failure. Failed step requests are tracked through the `BATCH_STEP_EXECUTION` row, not via Kafka redelivery.
+
+Topic auto-creation: when `fineract.remote-job-message-handler.kafka.topic.auto-create=true`, `KafkaJobTopicConfig` (gated by `KafkaRemoteJobTopicAutoCreateCondition`) declares a `NewTopic` bean and Spring's `KafkaAdmin` provisions it on startup.
+
+### JMS (ActiveMQ)
+
+```java
+// springbatch/messagehandler/jms/JmsManagerConfig.java
+@Configuration
+@EnableBatchIntegration
+@Conditional(JmsManagerCondition.class)
+@Import(JmsBrokerConfiguration.class)
+public class JmsManagerConfig {
+
+    @Bean
+    public IntegrationFlow outboundFlow(ConnectionFactory connectionFactory) {
+        return IntegrationFlow.from(outboundRequests)
+                .intercept(outputInterceptor)
+                .log(LoggingHandler.Level.DEBUG)
+                .handle(Jms.outboundAdapter(connectionFactory)
+                        .destination(fineractProperties.getRemoteJobMessageHandler().getJms().getRequestQueueName()))
+                .get();
+    }
+}
+```
+
+`JmsBrokerConfiguration` builds a `PooledConnectionFactory` around an ActiveMQ Artemis (or classic) `ConnectionFactory`. The worker uses a plain `MessageListener`:
+
+```java
+// springbatch/messagehandler/jms/JmsBatchWorkerMessageListener.java
+@Component
+@Conditional(JmsWorkerCondition.class)
+public class JmsBatchWorkerMessageListener implements MessageListener, InitializingBean {
+
+    private final StepExecutionRequestHandler stepExecutionRequestHandler;
+    private final InputChannelInterceptor inputInterceptor;
+    private MessagingMessageConverter converter;
+
+    @Override
+    public void afterPropertiesSet() {
+        converter = new MessagingMessageConverter();
+    }
+    // onMessage: convert → inputInterceptor.beforeHandleMessage → stepExecutionRequestHandler.handle
+}
+```
+
+### Spring events (in-JVM bridge)
+
+For single-JVM topologies (or unit tests), the manager publishes via `ApplicationEventPublishingMessageHandler` and the worker subscribes through `SpringEventWorkerConfig`. Useful when you want the manager/worker split for code clarity without an actual network hop.
+
+## `StepExecutionRequestHandler` — common worker entry point
+
+```java
+// springbatch/messagehandler/StepExecutionRequestHandler.java
+@Component
+@ConditionalOnProperty(value = "fineract.mode.batch-worker-enabled", havingValue = "true")
+public class StepExecutionRequestHandler {
+
+    private final JobRepository jobRepository;
+    private final StepLocator stepLocator;
+    private final JobExplorer jobExplorer;
+
+    public void handle(StepExecutionRequest request) {
+        Long jobExecutionId = request.getJobExecutionId();
+        Long stepExecutionId = request.getStepExecutionId();
+        String stepName = request.getStepName();
+
+        StepExecution stepExecution = jobExplorer.getStepExecution(jobExecutionId, stepExecutionId);
+        if (stepExecution == null) {
+            // log and return — orphaned request
+        }
+        // resolve Step via stepLocator and execute
+    }
+}
+```
+
+The handler is the **transport-agnostic** worker entry point. Every listener (Kafka, JMS, Spring-event) ultimately calls `handle(request)`. The `StepLocator` is a `BeanFactoryStepLocator` registered by `MessageHandlerConfig`:
+
+```java
+// springbatch/messagehandler/MessageHandlerConfig.java
+@Configuration
+@ConditionalOnProperty(value = "fineract.mode.batch-worker-enabled", havingValue = "true")
+public class MessageHandlerConfig {
+
+    @Bean
+    public StepLocator stepLocator() {
+        return new BeanFactoryStepLocator();
+    }
+}
+```
+
+The `BeanFactoryStepLocator` looks up the `Step` bean by name from the worker's Spring context — so every partition step that may run remotely **must** be registered as a Spring bean on the worker's classpath.
+
+## End-to-end topology
+
+```mermaid
+flowchart LR
+    subgraph Manager[Manager pod  batch-manager-enabled=true]
+        JL[JobLauncher]
+        PStep[Partitioned Step]
+        OutC[outboundRequests DirectChannel]
+        OutInt[OutputChannelInterceptor]
+        ProducerH[Kafka/JMS producer]
+    end
+
+    subgraph Worker[Worker pod  batch-worker-enabled=true]
+        Listener[Kafka/JMS listener]
+        InInt[InputChannelInterceptor]
+        Handler[StepExecutionRequestHandler]
+        StepBean[Spring Bean Step]
+    end
+
+    DB[(Spring Batch + Fineract DB)]
+
+    JL --> PStep
+    PStep -- StepExecutionRequest --> OutC
+    OutC --> OutInt
+    OutInt -- ContextualMessage --> ProducerH
+    ProducerH -- Kafka/JMS --> Listener
+    Listener -- ContextualMessage --> InInt
+    InInt -- StepExecutionRequest --> Handler
+    Handler -- lookup --> StepBean
+    StepBean --> DB
+    PStep --> DB
+```
+
+## Recovery & retries
+
+The package itself does **no** message-level retries. Recovery happens at the **`JobExecution` level** via the [`StuckJobListener`](/infrastructure/jobs-and-scheduler#stuckjobexecutorserviceimpl-and-stuckjoblistener) — on application start, it scans every tenant for `STARTED` executions, waits for partition completion (for partitioned jobs), marks the orphaned partitioner step as `FAILED`, and calls `JobOperator.restart(...)`.
+
+## See also
+
+- [Instance mode](/infrastructure/instance-mode) — the `batch-manager-enabled` / `batch-worker-enabled` flags that gate everything in this package.
+- [Jobs & scheduler](/infrastructure/jobs-and-scheduler) — `@EnableBatchProcessing`, `JobRepository`, `JobLauncher`, `StuckJobListener`.
+- [Loan COB pipeline](/cob/loan-cob-pipeline) — the canonical partitioned job (`LOAN_COB`).
+- [External events](/infrastructure/external-events) — a separate Kafka/JMS path for *event* fan-out (not batch step fan-out).
+- [Boot & Spring config](/core/boot-and-spring-config) — `FineractProperties` binding for `fineract.remote-job-message-handler.*`.
+- [Multi-tenancy](/core/multi-tenancy) — `RoutingDataSource` that backs the shared Spring Batch tables.

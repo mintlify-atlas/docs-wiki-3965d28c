@@ -1,0 +1,233 @@
+---
+title: "Apache Fineract Repository Layout and Module Inventory"
+sidebarTitle: "Repository Layout"
+description: "Exhaustive map of every top-level directory and every fineract-* Gradle module to its main Java package and wiki page."
+---
+
+The Fineract repository is a Gradle multi‑project build with a flat layout — every business capability is a top‑level `fineract-*` folder, sibling to `custom/`, `integration-tests/`, `scripts/`, `docker/`, `kubernetes/` and the build infrastructure folders. The canonical list of subprojects is `settings.gradle`; the canonical packaging order is `build.gradle` (`fineractJavaProjects` and `fineractPublishProjects`). This page is the single index that maps every entry on disk to its main package and its wiki deep‑dive.
+
+<Note>
+Run `cat settings.gradle | grep '^include'` against `/home/daytona/repos/apache/fineract/` to confirm the 36 statically declared sub‑projects. Additional `custom/<company>/<category>/<module>` projects are picked up dynamically by the loop at the end of `settings.gradle`.
+</Note>
+
+## Top‑level directories
+
+| Path | Contents | Notes |
+| --- | --- | --- |
+| `fineract-core` | Cross‑cutting framework: tenant context, command DTOs, JPA base entities, infrastructure utilities. | Every other module depends on it. |
+| `fineract-security` | Authentication API, two‑factor, JWT token converter. | Filters themselves live in `fineract-provider`. |
+| `fineract-cob` | Close‑of‑Business Spring Batch readers, processors, writers and `LoanCOBApiFilter` integration. | |
+| `fineract-validation` | Reusable Bean Validation constraints and `DataValidatorBuilder`. | |
+| `fineract-command` | Command bus core: `CommandWrapper`, `NewCommandSourceHandler`, `@CommandType`. | |
+| `fineract-command-test` | Test fixtures for the command bus. | Test‑only, not published. |
+| `fineract-command-jdbc` | Default synchronous JDBC command store. | |
+| `fineract-command-audit` | Audit interceptor around command handlers. | |
+| `fineract-command-async` | `@Async` handler wrapper. | |
+| `fineract-command-disruptor` | LMAX `com.lmax:disruptor` ring buffer dispatcher. | |
+| `fineract-accounting` | GL accounts, journal entries, accounting rules, financial activity mapping. | |
+| `fineract-provider` | **The assembly module.** Contains `ServerApplication`, `application.properties`, Spring config, Jersey config, security config, every infrastructure feature (jobs, events, reports), and all top‑level integration glue. | Produces `bootJar` / `jibDockerBuild`. |
+| `fineract-branch` | Branch hierarchy under `org.apache.fineract.organisation`. | |
+| `fineract-document` | Generic document attachment service. | |
+| `fineract-investor` | External asset owner / loan transfer ledger. | |
+| `fineract-rates` | Interest‑rate look‑up tables. | |
+| `fineract-charge` | Charge definitions, charge application. | |
+| `fineract-tax` | Tax components, tax groups. | |
+| `fineract-loan-origination` | Loan application workflow before disbursal. | |
+| `fineract-loan` | Loan accounts, schedules, transactions, repayment. | Largest module. |
+| `fineract-savings` | Savings accounts, fixed and recurring deposits, interest posting. | |
+| `fineract-progressive-loan` | New progressive‑loan product engine. | |
+| `fineract-progressive-loan-embeddable-schedule-generator` | Standalone schedule generator usable outside Spring. | |
+| `fineract-working-capital-loan` | Working‑capital loan product extension. | |
+| `fineract-report` | Generic report runner, Pentaho/JasperReports glue. | |
+| `fineract-mix` | XBRL Mix Market reporting taxonomy. | |
+| `fineract-war` | Re‑packages `fineract-provider` as a Tomcat‑deployable WAR. | No Java sources, only a `build.gradle` and `setenv.sh`. |
+| `fineract-client` | Generated OpenAPI Java client (Retrofit/OkHttp). | Published artifact. |
+| `fineract-client-feign` | Alternative Feign‑based generated client. | Published artifact. |
+| `fineract-avro-schemas` | Avro schemas for external business events; generates `*.java` via `buildJavaSdk`. | `:fineract-provider:compileJava` depends on it. |
+| `fineract-doc` | Antora‑based platform documentation source (separate from this wiki). | |
+| `fineract-db` | SQL backups and one‑off scripts used by the tenants DB. | Not a Gradle subproject (no `build.gradle`). |
+| `integration-tests` | REST integration tests against a running Fineract server. | |
+| `oauth2-tests` | Integration tests exercising the OAuth2 flow. | |
+| `twofactor-tests` | Integration tests for 2FA. | |
+| `fineract-e2e-tests-core` | Shared test infrastructure for end‑to‑end suites. | |
+| `fineract-e2e-tests-runner` | The runner for end‑to‑end test scenarios. | |
+| `custom/` | Per‑company custom extensions, dynamically loaded by the `settings.gradle` loop. | Pattern: `custom/<company>/<category>/<module>`. |
+| `custom/docker/` | Custom Docker image that bundles all custom modules with the upstream `fineract-provider`. | |
+| `buildSrc/` | Gradle build‑logic plugins: dependency BOMs, release task. | `org.apache.fineract.dependencies.gradle`, `org.apache.fineract.release.gradle`. |
+| `gradle/` | Gradle wrapper jar and properties (`gradle/wrapper/`). | |
+| `config/` | Shared static config: `checkstyle/`, `spotbugs/`, `docker/`, `fineractdev-formatter.xml`, `fineractdev-cleanup.xml`, `fineractdev-eclipse-preferences.epf`. | |
+| `docker/` | Tomcat `server.xml` template baked into the Docker image. | |
+| `kubernetes/` | Plain‑YAML manifests (`fineract-server-deployment.yml`, `fineractmysql-deployment.yml`, etc.) and `kubectl-startup.sh` / `kubectl-shutdown.sh`. | |
+| `scripts/` | Maintenance shell scripts: `jpa-scanner-grouped.sh`, `split-features.sh`, `split-tests.sh`, `verify-signed-commits.sh`. | |
+| (root) | Eleven `docker-compose-*.yml` profiles (PostgreSQL/MySQL/MariaDB × ActiveMQ/Kafka/MSK/dev/community). | See `/build/gradle-build`. |
+| `static-weaving.gradle` | EclipseLink static‑weaving configuration applied to every Java subproject. | |
+| `gradlew` / `gradlew.bat` | Gradle 8.x wrapper. | |
+| `lombok.config` | Project‑wide Lombok settings. | |
+| `renovate.json` | Renovate Bot upgrade rules. | |
+
+## Detailed Gradle sub‑project table
+
+This table maps every Gradle `include` to its main Java package root and its wiki page. Where a module declares multiple top packages they are all listed.
+
+| Sub‑project (`settings.gradle`) | Main package(s) | Wiki page |
+| --- | --- | --- |
+| `:fineract-core` | `org.apache.fineract.accounting`, `org.apache.fineract.batch`, `org.apache.fineract.commands`, `org.apache.fineract.infrastructure`, `org.apache.fineract.interoperation`, `org.apache.fineract.notification`, `org.apache.fineract.organisation`, `org.apache.fineract.portfolio`, `org.apache.fineract.useradministration`, `org.apache.fineract.util` | [/core/overview](/core/overview) |
+| `:fineract-security` | `org.apache.fineract.infrastructure.security` | [/security/overview](/security/overview) |
+| `:fineract-cob` | `org.apache.fineract.cob`, `org.apache.fineract.cob.core` | [/cob/overview](/cob/overview) |
+| `:fineract-validation` | `org.apache.fineract.validation` | [/core/overview#validation](/core/overview) |
+| `:fineract-command` | `org.apache.fineract.command` | [/command/overview](/command/overview) |
+| `:fineract-command-test` | `org.apache.fineract.command` (tests) | [/command/overview](/command/overview) |
+| `:fineract-command-jdbc` | `org.apache.fineract.command` (JDBC store) | [/command/overview](/command/overview) |
+| `:fineract-command-audit` | `org.apache.fineract.command` (audit wrap) | [/command/overview](/command/overview) |
+| `:fineract-command-async` | `org.apache.fineract.command` (async dispatch) | [/command/overview](/command/overview) |
+| `:fineract-command-disruptor` | `org.apache.fineract.command` (LMAX) | [/command/overview](/command/overview) |
+| `:fineract-accounting` | `org.apache.fineract.accounting`, `org.apache.fineract.infrastructure` | [/accounting/overview](/accounting/overview) |
+| `:fineract-provider` | `org.apache.fineract` (root + `ServerApplication`), `accounting`, `adhocquery`, `batch`, `cob`, `commands`, `infrastructure`, `interoperation`, `notification`, `organisation`, `portfolio`, `spm`, `template`, `useradministration` | [/overview/runtime-and-entry-points](/overview/runtime-and-entry-points) |
+| `:fineract-branch` | `org.apache.fineract.organisation` | [/organisation/overview](/organisation/overview) |
+| `:fineract-document` | `org.apache.fineract.infrastructure` (documents) | [/core/overview#documents](/core/overview) |
+| `:fineract-investor` | `org.apache.fineract.investor` | [/investor/overview](/investor/overview) |
+| `:fineract-rates` | `org.apache.fineract.portfolio` (rates) | [/portfolio/overview](/portfolio/overview) |
+| `:fineract-charge` | `org.apache.fineract.portfolio` (charges) | [/portfolio/overview](/portfolio/overview) |
+| `:fineract-tax` | `org.apache.fineract.portfolio` (tax) | [/portfolio/overview](/portfolio/overview) |
+| `:fineract-loan-origination` | `org.apache.fineract.portfolio` (origination workflow) | [/loans/overview](/loans/overview) |
+| `:fineract-loan` | `org.apache.fineract.accounting`, `org.apache.fineract.cob`, `org.apache.fineract.infrastructure`, `org.apache.fineract.portfolio` (loanaccount, loanproduct) | [/loans/overview](/loans/overview) |
+| `:fineract-savings` | `org.apache.fineract.cob`, `org.apache.fineract.interoperation`, `org.apache.fineract.portfolio.savings` | [/savings/overview](/savings/overview) |
+| `:fineract-report` | `org.apache.fineract.infrastructure` (report) | [/reporting/overview](/reporting/overview) |
+| `:fineract-mix` | `org.apache.fineract.mix` | [/reporting/overview](/reporting/overview) |
+| `:fineract-war` | (no Java; WAR wrapper) | [/build/gradle-build#war](/build/gradle-build) |
+| `:integration-tests` | `org.apache.fineract` (tests) | [/testing/overview](/testing/overview) |
+| `:twofactor-tests` | tests | [/testing/overview](/testing/overview) |
+| `:oauth2-tests` | tests | [/security/overview](/security/overview) |
+| `:fineract-client` | `org.apache.fineract.client` (generated) | [/api/overview](/api/overview) |
+| `:fineract-client-feign` | `org.apache.fineract.client` (Feign variant) | [/api/overview](/api/overview) |
+| `:fineract-doc` | (Antora docs, not Java) | [/build/gradle-build#docs](/build/gradle-build) |
+| `:fineract-avro-schemas` | `org.apache.fineract.avro` (generated Java SDK) | [/api/overview#events](/api/overview) |
+| `:fineract-e2e-tests-core` | E2E framework | [/testing/overview](/testing/overview) |
+| `:fineract-e2e-tests-runner` | E2E runner | [/testing/overview](/testing/overview) |
+| `fineract-progressive-loan` | `org.apache.fineract.portfolio` (progressive loan engine) | [/loans/overview#progressive](/loans/overview) |
+| `fineract-progressive-loan-embeddable-schedule-generator` | `org.apache.fineract.portfolio` (standalone schedule gen) | [/loans/overview#progressive](/loans/overview) |
+| `fineract-working-capital-loan` | `org.apache.fineract.cob`, `org.apache.fineract.infrastructure`, `org.apache.fineract.portfolio` (working capital) | [/loans/overview](/loans/overview) |
+| `:custom:docker` | Custom Docker image (Jib) | [/build/gradle-build#custom](/build/gradle-build) |
+| `:custom:<company>:<category>:<module>` | Dynamic — e.g. `custom/acme/loan/{cob,job,processor,starter}` | (per‑module) |
+
+<Tip>
+The `custom/` tree is *intentionally* on the build classpath. Anything you drop under `custom/<company>/<category>/<module>` with a `build.gradle` becomes a Gradle sub‑project automatically — the loop at the bottom of `settings.gradle` does the discovery.
+</Tip>
+
+## What lives in `fineract-provider`
+
+`fineract-provider` is special: it is the only module that contains the Spring Boot `main()` and ships every cross‑cutting infrastructure feature that is not a clean business domain. Its Java tree:
+
+```
+fineract-provider/src/main/java/org/apache/fineract/
+├── ServerApplication.java                ← Spring Boot main()
+├── accounting/                           ← accounting REST resources + handlers
+├── adhocquery/                           ← runtime SQL query endpoint
+├── batch/                                ← Batch API resource (Jersey)
+├── cob/                                  ← provider-side CoB wiring
+├── commands/                             ← command bus integration
+├── infrastructure/
+│   ├── core/
+│   │   ├── boot/                         ← FineractWebApplicationConfiguration,
+│   │   │                                    FineractLiquibaseOnlyApplicationConfiguration,
+│   │   │                                    FineractProfiles
+│   │   ├── config/                       ← SecurityConfig, HikariCpConfig, JdbcConfig,
+│   │   │                                    JpaConfig, FineractProperties
+│   │   ├── jersey/                       ← JerseyConfig, JerseyJacksonConverterConfig
+│   │   ├── service/
+│   │   │   ├── tenant/                   ← TenantDetailsService, routing data source
+│   │   │   ├── migration/                ← Liquibase per-tenant runner
+│   │   │   └── database/                 ← DB type abstraction
+│   │   └── condition/                    ← FineractWebApplicationCondition, ...OnlyApp...
+│   ├── event/external/
+│   │   ├── config/                       ← ExternalEventJMSConfiguration,
+│   │   │                                    ExternalEventKafkaConfiguration
+│   │   └── producer/jms/                 ← JMSMultiExternalEventProducer
+│   ├── jobs/                             ← Quartz scheduler + Spring Batch jobs
+│   ├── reportmailingjob/                 ← Scheduled report mailing
+│   └── ...
+├── interoperation/                       ← Mojaloop interop endpoints
+├── notification/                         ← notification REST + delivery
+├── organisation/                         ← office, staff, holiday endpoints
+├── portfolio/                            ← thin wrappers for client/group/loan/savings APIs
+├── spm/                                  ← Social Performance Management
+├── template/                             ← Mustache templating endpoint
+└── useradministration/                   ← user/role/permission endpoints
+```
+
+The two boot configurations are mutually exclusive via `FineractProfiles` (declared in `fineract-core`). When the active profile is *not* `liquibase-only`, `FineractWebApplicationConfiguration` wins — Tomcat starts, Jersey scans for `@Path` beans, Security publishes its filter chain.
+
+## Where each piece of configuration lives
+
+| Concern | File | Notes |
+| --- | --- | --- |
+| Subproject list | `settings.gradle` | Single source of truth. |
+| Java toolchain, plugin versions | `build.gradle` | `JavaLanguageVersion.of(21)`, Spring Boot `3.5.6`, plugins block. |
+| Dependency BOM, third‑party versions | `buildSrc/src/main/groovy/org.apache.fineract.dependencies.gradle` | Lombok `1.18.36`, MapStruct `1.6.3`, JUnit `5.11.3`, Cucumber `7.20.1`, Hibernate Validator `9.0.1.Final`. |
+| Release task wiring | `buildSrc/src/main/groovy/org.apache.fineract.release.gradle` | ASF release ceremony. |
+| Static weaving | `static-weaving.gradle` | Applied to every Java subproject. |
+| Runtime properties | `fineract-provider/src/main/resources/application.properties` | All `FINERACT_*` env‑var overrides. |
+| Liquibase changelogs | `fineract-provider/src/main/resources/db/changelog/` | `tenant-store/` + `tenant/`. |
+| TLS keystore | `fineract-provider/src/main/resources/keystore.jks` | Self‑signed `openmf`. |
+| Docker base images | `fineract-provider/build.gradle` (`jib { from { image = 'azul/zulu-openjdk-alpine:21' } }`) | Plus 11 root‑level `docker-compose-*.yml`. |
+| Kubernetes manifests | `kubernetes/*.yml` | `fineract-server-deployment.yml`, `fineractmysql-deployment.yml`, ConfigMap. |
+| Checkstyle / Spotbugs / Spotless | `config/checkstyle/`, `config/spotbugs/`, root `build.gradle` `spotless { ... }` block | |
+
+## Custom extensions (`custom/`)
+
+`settings.gradle` loops every directory under `custom/` except `build` and `docker`:
+
+```groovy
+file("${rootDir}/custom").eachDir { companyDir ->
+    if('build' != companyDir.name && 'docker' != companyDir.name) {
+        file("${rootDir}/custom/${companyDir.name}").eachDir { categoryDir ->
+            if('build' != categoryDir.name) {
+                file("${rootDir}/custom/${companyDir.name}/${categoryDir.name}").eachDir { moduleDir ->
+                    if('build' != moduleDir.name) {
+                        include ":custom:${companyDir.name}:${categoryDir.name}:${moduleDir.name}"
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+The reference example shipped in the tree is `custom/acme`:
+
+| Path | Purpose |
+| --- | --- |
+| `custom/acme/loan/cob` | Custom CoB step plugged into the loan job. |
+| `custom/acme/loan/job` | Custom Quartz/Spring Batch job definition. |
+| `custom/acme/loan/processor` | Custom loan transaction processor. |
+| `custom/acme/loan/starter` | Spring Boot auto‑configuration starter that wires the above three. |
+| `custom/acme/event` | Custom external event payload. |
+| `custom/acme/note` | Trivial extension demonstrating the pattern. |
+| `custom/docker` | A Jib target (`:custom:docker`) that packages `fineract-provider` plus every `custom/*` jar into a single image. |
+
+## Test sub‑projects
+
+| Module | What it exercises | Driver |
+| --- | --- | --- |
+| `integration-tests/` | End‑to‑end REST tests against a live server. | JUnit 5 + REST Assured (`io.rest-assured:5.5.1` in `buildSrc/.../dependencies.gradle`). |
+| `twofactor-tests/` | 2FA scenarios. | Same. |
+| `oauth2-tests/` | OAuth2 authorisation‑server scenarios. | Same. |
+| `fineract-e2e-tests-core/` | Shared client + fixtures for E2E. | Cucumber 7.20.1. |
+| `fineract-e2e-tests-runner/` | The Cucumber runner pulling features and scenarios. | `se.thinkcode.cucumber-runner:0.0.11`. |
+| `fineract-command-test/` | Test harness used inside command modules. | Mockito. |
+
+See `/testing/overview`.
+
+## Cross‑references
+
+<CardGroup cols={3}>
+  <Card title="Architecture" href="/overview/architecture" icon="sitemap" />
+  <Card title="Module graph" href="/overview/module-graph" icon="diagram-project" />
+  <Card title="Tech stack" href="/overview/tech-stack" icon="layer-group" />
+  <Card title="Boot sequence" href="/overview/runtime-and-entry-points" icon="play" />
+  <Card title="Core" href="/core/overview" icon="cube" />
+  <Card title="Gradle build" href="/build/gradle-build" icon="gear" />
+  <Card title="API" href="/api/overview" icon="plug" />
+  <Card title="Database" href="/db/overview" icon="database" />
+  <Card title="Testing" href="/testing/overview" icon="vial" />
+</CardGroup>

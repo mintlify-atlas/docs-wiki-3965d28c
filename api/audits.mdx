@@ -1,0 +1,160 @@
+---
+title: "Audits API"
+sidebarTitle: "Audits"
+description: "AuditsApiResource — query the immutable audit log of every non-read command (CREATE / UPDATE / DELETE / business action) with filters by user, entity, dates and office, at /v1/audits."
+---
+
+`AuditsApiResource` (`fineract-provider/.../commands/api/AuditsApiResource.java`) is the **read-only** view of the command source. Every mutating command (CREATE, UPDATE, DELETE and named business actions like `DISBURSE`, `APPROVE`, `WRITEOFF`) is persisted in `m_portfolio_command_source` *whether or not* it required maker-checker. This resource is the query surface.
+
+```java
+@Path("/v1/audits")
+@Component
+@Tag(name = "Audits",
+     description = "Every non-read Mifos API request is audited. ... Permissions: ALL_FUNCTIONS, ALL_FUNCTIONS_READ or READ_AUDIT ...")
+@RequiredArgsConstructor
+public class AuditsApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "AUDIT";
+    private final AuditReadPlatformService auditReadPlatformService;
+```
+
+**Data scope**: a branch user can only see audits with `office_id` in their hierarchy. Head-office users see everything, including office-less product configuration audits.
+
+```mermaid
+flowchart LR
+    API1[Any business API] --> CS[(m_portfolio_command_source)]
+    Audit[/v1/audits/] --> CS
+    Inbox[/v1/makercheckers/] --> CS
+    CS -.audit row per command.-> Maker
+    CS -.optional approval/rejection.-> Checker
+```
+
+The `commandAsJson` column is the **verbatim request body** the maker submitted — useful for retrying or auditing what changed.
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../commands/api/AuditsApiResource.java` | JAX-RS resource. |
+| `.../commands/data/AuditData.java` | `{ id, actionName, entityName, resourceId, subresourceId, maker, madeOnDate, checker, checkedOnDate, processingResult, commandAsJson, officeName, ..., url, ip }`. |
+| `.../commands/data/AuditSearchData.java` | Pickers (appUsers, actionNames, entityNames, statuses). |
+| `.../commands/data/request/AuditRequest.java` | `@BeanParam` for query params. |
+| `.../commands/service/AuditReadPlatformService.java` | JDBC reader. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| `GET` | `/v1/audits` | `retrieveAuditEntries` | `READ_AUDIT` / `ALL_FUNCTIONS_READ` / `ALL_FUNCTIONS` |
+| `GET` | `/v1/audits/{auditId}` | `retrieveAuditEntry` | Same. |
+| `GET` | `/v1/audits/searchtemplate` | `retrieveAuditSearchTemplate` | Same. |
+
+## `GET /v1/audits`
+
+Query params accepted by `@BeanParam AuditRequest`:
+
+| Name | Notes |
+| --- | --- |
+| `actionName` | `CREATE`, `UPDATE`, `DELETE`, `DISBURSE`, `APPROVE`, … |
+| `entityName` | Prefix match (`LIKE 'X%'`) — `LOAN`, `CLIENT`, `LOANPRODUCT`, … |
+| `resourceId`, `makerId`, `checkerId`, `status`, `officeId`, `groupId`, `clientId`, `loanId`, `savingsAccountId` | Equality. |
+| `makerDateTimeFrom` / `makerDateTimeTo` | `yyyy-MM-dd HH:mm:ss`. Matched against both `made_on_date` and `made_on_date_utc`. |
+| `checkerDateTimeFrom` / `checkerDateTimeTo` | Same. |
+
+Pagination is opt-in via `paged=true` with `offset`, `limit`, `orderBy`, `sortOrder`.
+
+`?fields=…&includeJson=true` controls whether `commandAsJson` is returned.
+
+```
+GET /v1/audits?entityName=LOAN&actionName=DISBURSE&makerDateTimeFrom=2024-01-01 00:00:00&paged=true&offset=0&limit=50
+```
+
+### Unpaged response
+
+```json
+[
+  {
+    "id": 100123,
+    "actionName":  "DISBURSE",
+    "entityName":  "LOAN",
+    "resourceId":  17,
+    "subresourceId": 71,
+    "maker":  "jane",
+    "madeOnDate":  "2024-01-15T09:00:00Z",
+    "checker": "john",
+    "checkedOnDate": "2024-01-15T09:05:11Z",
+    "processingResult": "Processed",
+    "officeName":   "Head Office",
+    "clientName":   "Acme Co.",
+    "loanAccountNo": "000000045",
+    "clientId": 42,
+    "loanId":   17,
+    "url": "/loans/17?command=disburse",
+    "ip":  "10.0.0.4",
+    "commandAsJson": "{\"transactionAmount\":\"1500\",\"actualDisbursementDate\":\"15 January 2024\"}"
+  }
+]
+```
+
+### Paged response
+
+```json
+{
+  "totalFilteredRecords": 1,
+  "pageItems": [ /* as above */ ]
+}
+```
+
+## `GET /v1/audits/{auditId}`
+
+```json
+{
+  "id": 100123,
+  "actionName": "DISBURSE",
+  "entityName": "LOAN",
+  "resourceId": 17,
+  "subresourceId": 71,
+  "maker":   "jane",
+  "checker": "john",
+  "madeOnDate":    "2024-01-15T09:00:00Z",
+  "checkedOnDate": "2024-01-15T09:05:11Z",
+  "processingResult": "Processed",
+  "officeName":    "Head Office",
+  "clientName":    "Acme Co.",
+  "loanAccountNo": "000000045",
+  "commandAsJson": "{\"transactionAmount\":\"1500\",\"actualDisbursementDate\":\"15 January 2024\"}"
+}
+```
+
+## `GET /v1/audits/searchtemplate`
+
+```json
+{
+  "appUsers": [
+    { "id": 1, "username": "mifos",     "officeId": 1, "officeName": "Head Office" },
+    { "id": 5, "username": "jane",      "officeId": 1, "officeName": "Head Office" }
+  ],
+  "actionNames": [ "CREATE", "UPDATE", "DELETE", "DISBURSE", "APPROVE", "WRITEOFF", "REPAYMENT" ],
+  "entityNames": [ "LOAN", "LOANPRODUCT", "CLIENT", "SAVINGSACCOUNT", "OFFICE" ],
+  "statuses": [
+    { "id": 1, "processingResult": "Awaiting Approval" },
+    { "id": 2, "processingResult": "Processed" },
+    { "id": 3, "processingResult": "Rejected" },
+    { "id": 4, "processingResult": "Error" }
+  ]
+}
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 403 | `error.msg.no.permission` | Missing `READ_AUDIT`. |
+| 404 | `error.msg.audit.id.invalid` | Unknown `auditId`. |
+
+## See also
+
+- [Command → Audit trail](/command/audit-trail) — long-form reference.
+- [Maker Checkers API](/api/makercheckers) — the same rows in `AWAITING_APPROVAL` state.
+- [Maker-Checker](/command/maker-checker) — design.
+- [Users API](/api/users) — `maker` / `checker` resolve here.

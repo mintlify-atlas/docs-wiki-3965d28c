@@ -1,0 +1,312 @@
+---
+title: "fineract-command-disruptor — LMAX Disruptor Pipeline Reference"
+sidebarTitle: "Disruptor pipeline"
+description: "Ring-buffer-backed CommandDispatcher: producer publishes a CommandEvent into a 1024-slot Disruptor, a daemon consumer runs hooks + handler and completes a future the caller joins."
+---
+
+The `fineract-command-disruptor` module replaces the synchronous dispatcher with an [LMAX Disruptor](https://lmax-exchange.github.io/disruptor/) ring buffer. Callers publish a `CommandEvent` into a pre-allocated slot; a single consumer thread runs hooks, dispatches to the handler, and completes a `CompletableFuture` that the caller joins. This trades the simplicity of inline execution for a lock-free, batching pipeline tuned for high-throughput single-tenant workloads.
+
+<Warning>
+The dispatcher is annotated `// TODO: WIP - not ready yet for prime time` in source. Spring auto-config is in place and the design is clean, but production deployments should review the WaitStrategy, the default `IgnoreExceptionHandler`, and tenant context propagation before enabling.
+</Warning>
+
+## Module layout
+
+```
+fineract-command-disruptor/src/main/java/org/apache/fineract/command/disruptor/
+├── DisruptorCommandProperties.java
+├── implementation/
+│   └── DisruptorCommandDispatcher.java
+└── starter/
+    ├── DisruptorCommandAutoConfiguration.java
+    └── DisruptorCommandConfiguration.java
+```
+
+Four classes. The dispatcher carries two inner static classes (`CommandEvent`, `CompleteableCommandEventHandler`) so the Disruptor event type and the event handler stay co-located.
+
+## The configuration: `DisruptorCommandConfiguration`
+
+```java title="fineract-command-disruptor/.../starter/DisruptorCommandConfiguration.java"
+@Configuration
+class DisruptorCommandConfiguration {
+
+    @Bean
+    @ConditionalOnMissingBean
+    WaitStrategy waitStrategy() {
+        return new YieldingWaitStrategy();
+    }
+
+    @Bean
+    Disruptor<?> disruptor(DisruptorCommandProperties properties,
+                           WaitStrategy waitStrategy,
+                           CommandHookManager hookManager,
+                           CommandHandlerManager handlerManager) {
+
+        Disruptor<DisruptorCommandDispatcher.CommandEvent> disruptor =
+            new Disruptor<>(
+                DisruptorCommandDispatcher.CommandEvent::new,
+                properties.getRingBufferSize(),
+                DaemonThreadFactory.INSTANCE,
+                properties.getProducerType(),
+                waitStrategy);
+
+        disruptor.handleEventsWith(
+            new DisruptorCommandDispatcher.CompleteableCommandEventHandler(
+                hookManager, handlerManager));
+        disruptor.setDefaultExceptionHandler(new IgnoreExceptionHandler());
+
+        return disruptor;
+    }
+}
+```
+
+Five wiring choices, each with a knob:
+
+| Choice | Default | Knob |
+| --- | --- | --- |
+| `WaitStrategy` | `YieldingWaitStrategy` | Override the `@Bean WaitStrategy` (the `@ConditionalOnMissingBean` lets you swap it). |
+| Event factory | `CommandEvent::new` | Hard-coded. The event is a holder for the command + a `CompletableFuture`. |
+| Ring buffer size | `1024` | `fineract.command.disruptor.ring-buffer-size` (must be a power of 2 — the Disruptor enforces this). |
+| `ThreadFactory` | `DaemonThreadFactory.INSTANCE` | Hard-coded. Daemon threads die with the JVM, which is desirable for an in-process dispatcher. |
+| `ProducerType` | `SINGLE` | `fineract.command.disruptor.producer-type` (`SINGLE` or `MULTI`). |
+| Exception handler | `IgnoreExceptionHandler` | Hard-coded. **Logs and continues** on exceptions inside the consumer; per-event failures are surfaced via `CompletableFuture.completeExceptionally(...)`. |
+
+### Why `YieldingWaitStrategy`?
+
+The Disruptor offers several wait strategies — `BlockingWaitStrategy`, `BusySpinWaitStrategy`, `YieldingWaitStrategy`, `SleepingWaitStrategy`, etc. The chosen `YieldingWaitStrategy` spins for a configurable number of attempts, then `Thread.yield()`s. It trades a small amount of CPU for low latency without the brutal pinning of `BusySpin`. For most Fineract deployments — IO-bound, multi-tenant — `BlockingWaitStrategy` (signalling via `Lock.newCondition()`) is usually a better trade and can be swapped via a custom `@Bean WaitStrategy`.
+
+### Why `IgnoreExceptionHandler`?
+
+The Disruptor’s default `FatalExceptionHandler` would halt the ring on the first uncaught throwable. `IgnoreExceptionHandler` logs and continues. Combined with the explicit `completeExceptionally` inside `CompleteableCommandEventHandler.onEvent(...)`, errors are surfaced to callers via the `CompletableFuture` rather than poisoning the consumer thread.
+
+## The dispatcher: producer side
+
+```java title="fineract-command-disruptor/.../implementation/DisruptorCommandDispatcher.java"
+@Component
+@ConditionalOnProperty(value = "fineract.command.disruptor.enabled", havingValue = "true")
+public class DisruptorCommandDispatcher implements CommandDispatcher, Closeable {
+
+    private final Disruptor<CommandEvent> disruptor;
+
+    @Override
+    public <REQ, RES> Supplier<RES> dispatch(Command<REQ> command) {
+        requireNonNull(command, "Command must not be null");
+
+        CommandEvent<REQ, RES> processedEvent = next(command);
+        var future = processedEvent.getFuture();
+        return future::join;
+    }
+
+    @Override
+    public void close() throws IOException {
+        disruptor.shutdown();
+    }
+
+    @EventListener(ApplicationStartedEvent.class)
+    void onStartup() {
+        disruptor.start();
+    }
+
+    private <REQ, RES> CommandEvent<REQ, RES> next(Command<REQ> command) {
+        var ringBuffer = disruptor.getRingBuffer();
+
+        var sequenceId = ringBuffer.next();          // 1) claim a slot
+
+        CommandEvent<REQ, RES> event = ringBuffer.get(sequenceId);
+        event.setCommand(command);                   // 2) populate the slot
+        ringBuffer.publish(sequenceId);              // 3) publish
+
+        return event;
+    }
+```
+
+<Steps>
+<Step title="Claim, populate, publish">
+The classic Disruptor producer recipe. `ringBuffer.next()` returns the next sequence number — if the ring is full it blocks per the `WaitStrategy`. `ringBuffer.get(sequence)` returns the pre-allocated slot (the event factory creates these once at startup). `ringBuffer.publish(sequence)` releases the slot to the consumer.
+</Step>
+<Step title="Return the join Supplier">
+The same `CommandEvent` instance carries its own `CompletableFuture`. The caller gets back `future::join` as the supplier. `join` blocks indefinitely (unlike `get(timeout)`), so make sure handlers cannot stall the consumer.
+</Step>
+<Step title="Lifecycle as Spring events">
+`@EventListener(ApplicationStartedEvent.class)` starts the Disruptor after the application context is ready. `Closeable.close()` shuts it down on context close; Spring calls it because the bean implements `Closeable`.
+</Step>
+</Steps>
+
+## The event and the consumer
+
+```java title="fineract-command-disruptor/.../implementation/DisruptorCommandDispatcher.java (continued)"
+    @Getter
+    @Setter
+    public static class CommandEvent<REQ, RES> {
+        private Command<REQ> command;
+        private CompletableFuture<RES> future = new CompletableFuture<>();
+    }
+
+    @RequiredArgsConstructor
+    public static class CompleteableCommandEventHandler
+            implements EventHandler<CommandEvent> {
+
+        private final CommandHookManager hookManager;
+        private final CommandHandlerManager handlerManager;
+
+        @Override
+        public void onEvent(CommandEvent event, long sequence, boolean endOfBatch) {
+            var command = event.getCommand();
+
+            try {
+                hookManager.before(command);
+                var result = handlerManager.handle(command);
+                hookManager.after(command, result);
+                event.getFuture().complete(result);
+            } catch (Exception e) {
+                hookManager.error(command, e);
+                event.getFuture().completeExceptionally(e);
+            }
+        }
+    }
+}
+```
+
+Two design choices:
+
+- **The event is reused.** The same `CommandEvent` instances live for the lifetime of the Disruptor; each pass through the ring overwrites `command` and is given a fresh `CompletableFuture` (the `= new CompletableFuture<>()` initialiser runs only at event factory construction time — be aware of this if you alter the lifecycle).
+- **Hooks run on the consumer thread.** Before/after/error all execute on the single daemon consumer thread, which means `ThreadLocal`-based context (tenant, security, MDC) does not propagate from the producer for free. You must capture it on the producer thread, attach it to the event or the command, and apply it inside `onEvent` before calling hooks.
+
+## End-to-end sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Caller (producer thread)
+    participant D as DisruptorCommandDispatcher
+    participant RB as RingBuffer<CommandEvent>
+    participant Cn as Disruptor Consumer<br/>(daemon thread)
+    participant HM as CommandHookManager
+    participant CM as CommandHandlerManager
+    participant H as CommandHandler<REQ,RES>
+
+    C->>D: dispatch(command)
+    D->>RB: next() — claim slot N
+    RB-->>D: sequenceId
+    D->>RB: get(N), set command
+    D->>RB: publish(N)
+    D-->>C: Supplier (future::join)
+
+    par caller blocks
+        C->>D: supplier.get() == future.join()
+    and consumer processes ring
+        RB->>Cn: onEvent(event, N, endOfBatch)
+        Cn->>HM: before(command)
+        Cn->>CM: handle(command)
+        CM->>H: matches() + handle()
+        H-->>CM: response
+        CM-->>Cn: response
+        Cn->>HM: after(command, response)
+        Cn->>RB: future.complete(response)
+    end
+
+    RB-->>C: response
+```
+
+Two latency profiles to watch:
+
+- **Producer-side latency** is dominated by `RingBuffer.next()` when the buffer is full. With `YieldingWaitStrategy` the producer yields rather than blocks; under saturation that consumes CPU.
+- **Consumer-side latency** is dominated by the handler. Because there is a **single consumer thread**, a slow handler blocks every command behind it. The Disruptor compensates by passing `endOfBatch=true` to let consumers batch IO; the current handler does not exploit this.
+
+## Configuration
+
+```java title="fineract-command-disruptor/.../DisruptorCommandProperties.java"
+@ConfigurationProperties(prefix = "fineract.command.disruptor")
+public final class DisruptorCommandProperties implements Serializable {
+
+    @Builder.Default
+    private Boolean enabled = false;
+
+    @Builder.Default
+    private Integer ringBufferSize = 1024;
+
+    @Builder.Default
+    private ProducerType producerType = ProducerType.SINGLE;
+}
+```
+
+| Property | Default | Notes |
+| --- | --- | --- |
+| `fineract.command.disruptor.enabled` | `false` | Gate. Auto-config is `@ConditionalOnProperty`. |
+| `fineract.command.disruptor.ring-buffer-size` | `1024` | Must be a power of two; the Disruptor throws on construction otherwise. Sizing tip: roughly `peak_per_sec × p99_handler_latency_sec`. |
+| `fineract.command.disruptor.producer-type` | `SINGLE` | `SINGLE` if one thread ever publishes (best perf). `MULTI` for multi-threaded producers — Jersey on a thread-per-request container is `MULTI`. |
+
+## Boot wiring
+
+```java title="fineract-command-disruptor/.../starter/DisruptorCommandAutoConfiguration.java"
+@AutoConfiguration
+@EnableConfigurationProperties(DisruptorCommandProperties.class)
+@ComponentScan("org.apache.fineract.command.disruptor.implementation")
+@Import({ DisruptorCommandConfiguration.class })
+@ConditionalOnProperty(value = "fineract.command.disruptor.enabled", havingValue = "true")
+public class DisruptorCommandAutoConfiguration {}
+```
+
+- `@AutoConfiguration` so just having the module on the classpath wires the beans (provided the flag is on).
+- `@Import(DisruptorCommandConfiguration.class)` brings the `Disruptor<?>` and `WaitStrategy` beans.
+- `@ComponentScan(...implementation)` picks up `DisruptorCommandDispatcher` itself.
+
+## Benchmark
+
+A JMH benchmark lives at `fineract-command-disruptor/src/test/java/.../DisruptorCommandDispatcherBenchmark.java`. Pattern is the standard JMH single-shot/throughput pairing: a dummy `CommandHandler` that returns a precomputed response, the dispatcher in front, the benchmark thread driving `dispatch(...).get()` in a loop. Useful as a baseline before changing the wait strategy or producer type.
+
+## Operational considerations
+
+<CardGroup cols={2}>
+<Card title="Single consumer = head-of-line blocking" icon="hand">
+The default wiring uses `handleEventsWith(handler)` with **one** consumer. A pathological 5 s handler stalls the entire pipeline for 5 s. Either keep handlers fast or shard the bus (multiple Disruptors per command type) — Fineract does not ship the sharded variant yet.
+</Card>
+<Card title="MULTI producer for HTTP" icon="users">
+If Fineract’s Jetty/Tomcat thread pool can call the dispatcher in parallel — and it can — set `producer-type=MULTI`. `SINGLE` is faster but **breaks correctness** with multi-threaded producers (publishes can be lost or reordered).
+</Card>
+<Card title="Backpressure semantics" icon="diagram-project">
+A full ring causes the producer to wait per the `WaitStrategy`. `YieldingWaitStrategy` burns CPU; `BlockingWaitStrategy` parks the thread. Either way the HTTP request thread is blocked — which means HTTP timeouts become the **real** backpressure signal.
+</Card>
+<Card title="Shutdown order matters" icon="power-off">
+`Closeable.close()` calls `disruptor.shutdown()` which waits for in-flight events to drain. During Spring shutdown this happens **before** the Hikari connection pool closes, so handler DB writes are not cut off mid-statement.
+</Card>
+</CardGroup>
+
+## Tenant and security context propagation
+
+Just like the async dispatcher, the consumer runs on a different thread from the producer and does not inherit `ThreadLocal` context. Before enabling this in a multi-tenant deployment you need to either:
+
+- **Snapshot context on the producer thread and replay it on the consumer.** Attach a `Map<String,Object>` to the `Command` envelope (e.g. as a new field on `Command<T>`) carrying tenant, security, and MDC values; restore them in `CompleteableCommandEventHandler.onEvent(...)` before running hooks.
+- **Or run handlers in stateless mode.** If your command handler does not need tenant context (rare in Fineract), the existing wiring is correct.
+
+The legacy stack’s `ThreadLocalContextUtil` provides the helpers used by the sync path; mirroring that pattern is the natural next step here.
+
+## Comparison
+
+| Trait | Sync | Async | **Disruptor (this module)** |
+| --- | --- | --- | --- |
+| Threads | Caller | `ForkJoinPool.commonPool()` | One daemon consumer |
+| Producer back-pressure | None | Pool queue saturates | Ring full → `WaitStrategy` |
+| Caller block | Inline | `future.get(3, SECONDS)` | `future.join()` (no timeout) |
+| Batching | None | None | `endOfBatch` flag on `onEvent` |
+| Latency floor | ≈ 0 | Pool fork overhead | Spin-yield → microseconds |
+| Throughput ceiling | One thread per request | `ForkJoinPool.commonPool()` size | Tens of millions/s in theory; bounded by single consumer |
+| Exception path | Propagate | Wrap in `RuntimeException` | `completeExceptionally` |
+| Status | GA | WIP | WIP |
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Command core" href="/command/command-core" icon="cube">
+The `CommandDispatcher` SPI and the sync default this dispatcher replaces.
+</Card>
+<Card title="Async execution" href="/command/async-execution" icon="hourglass-half">
+The `CompletableFuture`-based sibling dispatcher.
+</Card>
+<Card title="JDBC backend" href="/command/jdbc-backend" icon="database">
+Pair the Disruptor with `JdbcCommandStore` to persist every event the consumer processes.
+</Card>
+<Card title="Cache and metrics" href="/core/cache-and-metrics" icon="gauge">
+Micrometer is the natural place to expose ring-buffer depth and consumer latency.
+</Card>
+</CardGroup>

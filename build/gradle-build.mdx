@@ -1,0 +1,479 @@
+---
+title: "Gradle Multi-Module Build"
+sidebarTitle: "Gradle Build"
+description: "Root settings.gradle, build.gradle, dependencies, EclipseLink static weaving, Lombok, JIB, Swagger, Cucumber and the bootRun / devRun / bootJar / createPGDB task surface."
+---
+
+Apache Fineract is a single Gradle build that aggregates ~35 Java sub-projects and three test-only sub-projects (`integration-tests`, `twofactor-tests`, `oauth2-tests`) plus two Cucumber test modules (`fineract-e2e-tests-core`, `fineract-e2e-tests-runner`). The root [`settings.gradle`](https://github.com/apache/fineract/blob/develop/settings.gradle) statically lists each sub-project and then dynamically scans `custom/<company>/<category>/<module>` for plugin modules — every Fineract subsystem you see on disk is wired through that one file. The root [`build.gradle`](https://github.com/apache/fineract/blob/develop/build.gradle) (940 lines) applies cross-cutting configuration — Spring Boot, JIB, Swagger, Cucumber, Spotless, Errorprone, SpotBugs, Modernizer, Checkstyle, Jacoco, Lombok — to every project in one place.
+
+This page is the developer entry point for the build: it enumerates every included module, walks the task surface (`devRun`, `bootRun`, `bootJar`, `createPGDB`), and explains the EclipseLink static-weaving step that runs after every `compileJava`.
+
+## settings.gradle layout
+
+`settings.gradle` is small but does three things: registers the Develocity build scan plugin, sets the local build cache, and `include`s every sub-project. The order matters because of project dependencies inside `dependencies.gradle` files. Each name below maps to a directory at the repo root that contains its own `build.gradle` and `dependencies.gradle`.
+
+<Note>
+Sub-project paths in Gradle use `:` (colon) as a separator. `:fineract-loan` is the top-level project at `/fineract-loan`. Custom modules use a four-level path such as `:custom:acme:loan:cob` — see [Custom Modules](/build/custom-modules).
+</Note>
+
+### Statically declared sub-projects
+
+The file lists every project explicitly so IDE imports are deterministic. The table groups the includes by role.
+
+| Gradle path | Directory | Role |
+| --- | --- | --- |
+| `:fineract-core` | `fineract-core/` | Domain primitives, JPA base classes, exceptions — see [Architecture](/overview/architecture) |
+| `:fineract-security` | `fineract-security/` | Authentication filters and platform user model |
+| `:fineract-cob` | `fineract-cob/` | Close-of-business engine and `LoanCOBBusinessStep` SPI |
+| `:fineract-validation` | `fineract-validation/` | Cross-module validation helpers |
+| `:fineract-command` | `fineract-command/` | Synchronous command bus, command sources |
+| `:fineract-command-test` | `fineract-command-test/` | Command bus test fixtures |
+| `:fineract-command-jdbc` | `fineract-command-jdbc/` | JDBC-backed command source persistence |
+| `:fineract-command-audit` | `fineract-command-audit/` | Audit trail for command-bus commands |
+| `:fineract-command-async` | `fineract-command-async/` | Spring `@Async` command-bus integration |
+| `:fineract-command-disruptor` | `fineract-command-disruptor/` | LMAX Disruptor-based command transport |
+| `:fineract-accounting` | `fineract-accounting/` | GL account, journal entries, financial activity |
+| `:fineract-provider` | `fineract-provider/` | JAX-RS API resources, Spring Boot entry point — see [Request Lifecycle](/flows/request-lifecycle) |
+| `:fineract-branch` | `fineract-branch/` | Branch / office hierarchy |
+| `:fineract-document` | `fineract-document/` | Document attachments and storage adapters |
+| `:fineract-investor` | `fineract-investor/` | External asset owner / investor module |
+| `:fineract-rates` | `fineract-rates/` | Reference rate management |
+| `:fineract-charge` | `fineract-charge/` | Fee and penalty domain |
+| `:fineract-tax` | `fineract-tax/` | Tax group / tax component domain |
+| `:fineract-loan-origination` | `fineract-loan-origination/` | Application-to-disbursal workflow |
+| `:fineract-loan` | `fineract-loan/` | Cumulative loan product domain |
+| `:fineract-savings` | `fineract-savings/` | Savings product domain |
+| `:fineract-report` | `fineract-report/` | Reporting subsystem |
+| `:fineract-mix` | `fineract-mix/` | MIX market reports |
+| `:fineract-war` | `fineract-war/` | Builds the deployable `fineract-provider.war` used by integration tests |
+| `:integration-tests` | `integration-tests/` | RestAssured / Feign integration tests — see [Integration Tests](/build/integration-tests) |
+| `:twofactor-tests` | `twofactor-tests/` | 2FA-enabled integration suite — see [2FA & OAuth2 Tests](/build/twofactor-and-oauth2-tests) |
+| `:oauth2-tests` | `oauth2-tests/` | OAuth2-enabled integration suite |
+| `:fineract-client` | `fineract-client/` | Generated OpenAPI Java client (Retrofit) |
+| `:fineract-client-feign` | `fineract-client-feign/` | Generated OpenAPI Java client (Feign) |
+| `:fineract-doc` | `fineract-doc/` | AsciiDoctor user documentation |
+| `:fineract-avro-schemas` | `fineract-avro-schemas/` | Avro IDL → Java for external events |
+| `:fineract-e2e-tests-core` | `fineract-e2e-tests-core/` | Cucumber step definitions and helpers — see [E2E Tests](/build/e2e-tests) |
+| `:fineract-e2e-tests-runner` | `fineract-e2e-tests-runner/` | Cucumber `.feature` runner (~90 files) |
+| `fineract-progressive-loan` | `fineract-progressive-loan/` | Progressive (advance-cycle) loan domain |
+| `fineract-progressive-loan-embeddable-schedule-generator` | `fineract-progressive-loan-embeddable-schedule-generator/` | Standalone schedule generator |
+| `fineract-working-capital-loan` | `fineract-working-capital-loan/` | Working capital / revolving credit loan domain |
+| `:custom:docker` | `custom/docker/` | JIB image that bundles all dynamic custom modules |
+
+### Dynamic custom-module scan
+
+After the static includes, `settings.gradle` walks `custom/` looking for the `company → category → module` pattern documented in [Custom Modules](/build/custom-modules):
+
+```groovy settings.gradle [expandable]
+file("${rootDir}/custom").eachDir { companyDir ->
+    if('build' != companyDir.name && 'docker' != companyDir.name) {
+        file("${rootDir}/custom/${companyDir.name}").eachDir { categoryDir ->
+            if('build' != categoryDir.name) {
+                file("${rootDir}/custom/${companyDir.name}/${categoryDir.name}").eachDir { moduleDir ->
+                    if('build' != moduleDir.name) {
+                        include ":custom:${companyDir.name}:${categoryDir.name}:${moduleDir.name}"
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+The shipped sample `custom/acme/...` adds nine sub-projects (`:custom:acme:event:externalevent`, `:custom:acme:event:starter`, `:custom:acme:loan:cob`, `:custom:acme:loan:job`, `:custom:acme:loan:processor`, `:custom:acme:loan:starter`, `:custom:acme:note:service`, `:custom:acme:note:starter`). Drop a new company directory in and it is picked up on the next `gradle projects`.
+
+## Root build.gradle responsibilities
+
+`build.gradle` at the repo root has four jobs:
+
+1. **Declare plugin versions** in the top-level `plugins { ... }` block (most with `apply false`, so each module opts in).
+2. **Define `fineractJavaProjects` and `fineractPublishProjects`** — two `subprojects.findAll { … }` lists used by the cross-cutting `configure(fineractJavaProjects) { … }` blocks lower down.
+3. **Apply common plugins** to every sub-project: Spotless, Errorprone, Rat (Apache license header check), JaCoCo, Checkstyle, SpotBugs, Modernizer, dependency-license-report.
+4. **Apply `static-weaving.gradle`** to every sub-project so any module with JPA entities gets bytecode-woven automatically.
+
+### Plugin inventory
+
+The plugin block in [`build.gradle`](https://github.com/apache/fineract/blob/develop/build.gradle) at lines 109-137 pins these versions:
+
+| Plugin | Version | Used by |
+| --- | --- | --- |
+| `me.qoomon.git-versioning` | 6.4.4 | Root — derives `project.version` from git tags |
+| `org.barfuin.gradle.taskinfo` | 2.2.0 | Root — `gradle tiTree` task graph dump |
+| `com.adarshr.test-logger` | 4.0.0 | All projects — pretty test output |
+| `com.diffplug.spotless` | 6.25.0 | All Java projects — format & license enforcement |
+| `org.nosphere.apache.rat` | 0.8.1 | All projects — Apache header audit |
+| `com.github.hierynomus.license` | 0.16.1 | All projects — license header insertion |
+| `com.github.jk1.dependency-license-report` | 2.9 | All projects — third-party license report |
+| `org.zeroturnaround.gradle.jrebel` | 1.2.0 | `fineract-provider` — JRebel hot-reload |
+| `org.springframework.boot` | 3.5.6 | `fineract-provider` — defines `bootRun`, `bootJar`, `springBoot` extension |
+| `net.ltgt.errorprone` | 4.1.0 | Java projects — Error Prone compile-time checks |
+| `io.swagger.core.v3.swagger-gradle-plugin` | 2.2.23 | `fineract-provider` — generates `fineract.json` OpenAPI spec from JAX-RS classes |
+| `com.gorylenko.gradle-git-properties` | 2.4.2 | `fineract-provider` — emits `git.properties` for actuator |
+| `org.asciidoctor.jvm.convert` / `org.asciidoctor.jvm.pdf` | 4.0.5 | `fineract-doc` — user manual rendering |
+| `com.google.cloud.tools.jib` | 3.4.5 | `fineract-provider`, `custom:docker` — builds container without Docker daemon |
+| `org.sonarqube` | 6.0.1.5171 | Root — quality scanning in CI |
+| `com.github.andygoossens.modernizer` | 1.10.0 | Java projects — disallow legacy APIs |
+| `com.github.spotbugs` | 6.0.26 | Java projects — bug-pattern static analysis |
+| `se.thinkcode.cucumber-runner` | 0.0.11 | `fineract-provider`, `fineract-e2e-tests-runner` — `cucumber` task |
+| `com.github.davidmc24.gradle.plugin.avro-base` | 1.9.1 | `fineract-avro-schemas` — IDL→Java codegen |
+| `org.openapi.generator` | 7.8.0 | `fineract-client`, `fineract-client-feign` — generates client SDKs from `fineract.json` |
+| `com.gradleup.shadow` | 9.3.2 | Selected modules — fat jars |
+| `me.champeau.jmh` | 0.7.1 | Selected modules — JMH benchmarks |
+| `org.cyclonedx.bom` | 3.1.0 | Selected modules — SBOM emission |
+| `com.docktape.swagger-brake` | 2.7.0 | `fineract-provider` — API compat check vs baseline |
+
+`buildscript.dependencies` also pulls `com.bmuschko:gradle-cargo-plugin:2.9.0` for `integration-tests` (deploys the WAR into embedded Tomcat) and `org.eclipse.persistence:eclipselink:4.0.6` for static weaving.
+
+### Compiler and quality gates
+
+Every Java project gets:
+
+```groovy build.gradle (root)
+tasks.withType(JavaCompile).configureEach {
+    options.compilerArgs << '-parameters'
+    options.encoding = 'UTF-8'
+    options.compilerArgs << '-Xlint:unchecked'
+    options.compilerArgs << '-Xlint:deprecation'
+    // ...
+    options.errorprone {
+        disableWarningsInGeneratedCode = true
+        disable("CanIgnoreReturnValueSuggester", "SameNameButDifferent", ...)
+        error("DefaultCharset", "StringSplitter", "MutablePublicArray",
+              "EqualsGetClass", "FutureReturnValueIgnored")
+    }
+}
+```
+
+So `gradle build` will fail if you write `new String(bytes)` without a charset, split a string with `String.split` (use `Splitter` or `StringTokenizer`), or override `.equals` using `instanceof` instead of `getClass`. The `devRun` task (see below) disables Errorprone for speed.
+
+## Static EclipseLink weaving
+
+JPA static weaving runs against compiled `.class` files to add lazy-loading proxies, change-tracking, and `FetchGroup` support without using a Java agent at runtime. Fineract opts for static weaving so production deployments don't need an `-javaagent:` flag.
+
+[`static-weaving.gradle`](https://github.com/apache/fineract/blob/develop/static-weaving.gradle) is applied to every sub-project by `subprojects { apply from: rootProject.file('static-weaving.gradle') }` in the root build. It runs in `project.afterEvaluate { … }` so the module's `java` plugin is already configured:
+
+```groovy static-weaving.gradle [expandable]
+project.afterEvaluate {
+    if (!project.plugins.hasPlugin('java')) { return }
+
+    def persistenceXmlFile = file("src/main/resources/jpa/static-weaving/module/${project.name}/persistence.xml")
+    def hasJpaEntities = persistenceXmlFile.exists()
+
+    if (hasJpaEntities) {
+        compileJava.doLast {
+            def source = sourceSets.main.java.classesDirectory.get()
+            File weavingRoot = new File(temporaryDir, "static-weaving")
+            File metaInf = new File(weavingRoot, "META-INF")
+            metaInf.mkdirs()
+            copy { from persistenceXmlFile.toPath(); into metaInf.toPath() }
+
+            javaexec {
+                mainClass.set("org.eclipse.persistence.tools.weaving.jpa.StaticWeave")
+                classpath = project.sourceSets.main.runtimeClasspath
+                args = ["-persistenceinfo", weavingRoot.absolutePath, source, source]
+            }
+        }
+    }
+}
+```
+
+### How to opt a module into weaving
+
+The contract is documented in [`STATIC_WEAVING.md`](https://github.com/apache/fineract/blob/develop/STATIC_WEAVING.md):
+
+1. Add JPA entities to `src/main/java`.
+2. Drop a `persistence.xml` at `src/main/resources/jpa/static-weaving/module/<module-name>/persistence.xml` listing those entities.
+3. `compileJava` will detect the file and weave automatically — no other change required.
+
+<Tip>
+The woven class files overwrite the originals in `build/classes/java/main`, so downstream `bootJar` and `jib` tasks pick up the woven bytecode without extra wiring. Check the build log for `Configuring EclipseLink static weaving for <module>` to confirm a module was woven.
+</Tip>
+
+## Lombok configuration
+
+[`lombok.config`](https://github.com/apache/fineract/blob/develop/lombok.config) at the repo root applies to every module:
+
+```properties lombok.config
+config.stopBubbling = true
+lombok.addLombokGeneratedAnnotation = true
+lombok.copyableAnnotations += org.springframework.beans.factory.annotation.Qualifier
+```
+
+* `stopBubbling = true` ensures Lombok stops scanning for parent `lombok.config` files above the repo root.
+* `addLombokGeneratedAnnotation = true` emits `@lombok.Generated` on synthesized methods so Jacoco coverage and SpotBugs exclude generated bytecode.
+* `copyableAnnotations += @Qualifier` so `@RequiredArgsConstructor` propagates `@Qualifier("...")` from the field onto the generated constructor parameter — required to make Spring's constructor injection pick the right bean.
+
+## Task surface
+
+The most useful tasks live on `:fineract-provider`. The root build registers a few helpers.
+
+### bootRun and devRun
+
+`fineract-provider/build.gradle` defines:
+
+```groovy fineract-provider/build.gradle
+bootRun {
+    jvmArgs = [ "-Dspring.output.ansi.enabled=ALWAYS" ]
+    dependencies {
+        implementation 'org.mariadb.jdbc:mariadb-java-client'
+        implementation 'org.postgresql:postgresql'
+    }
+}
+
+springBoot {
+    mainClass = 'org.apache.fineract.ServerApplication'
+}
+```
+
+`bootRun` is the standard Spring Boot task — it depends on the full `check` graph (Spotless, Checkstyle, SpotBugs, Modernizer, Errorprone), so on a cold cache it can take 5+ minutes. For inner-loop development, [`fineract-provider/build.gradle`](https://github.com/apache/fineract/blob/develop/fineract-provider/build.gradle) at line 371 registers `devRun`:
+
+```groovy fineract-provider/build.gradle
+tasks.register('devRun', org.springframework.boot.gradle.tasks.run.BootRun) {
+    description = 'Runs the application quickly for development by skipping quality checks'
+    group = 'Application'
+
+    gradle.taskGraph.whenReady { graph ->
+        if (graph.hasTask(devRun)) {
+            tasks.matching { task ->
+                task.name in ['checkstyle', 'checkstyleMain', 'checkstyleTest',
+                              'spotlessCheck', 'spotlessApply',
+                              'spotbugsMain', 'spotbugsTest',
+                              'javadoc', 'javadocJar',
+                              'modernizer',
+                              'testClasses']
+            }.configureEach { enabled = false }
+            tasks.withType(JavaCompile).configureEach {
+                options.errorprone.enabled = false
+            }
+        }
+    }
+
+    classpath = bootRun.classpath
+    mainClass = bootRun.mainClass
+    jvmArgs = bootRun.jvmArgs
+}
+```
+
+<Tip>
+Use `./gradlew :fineract-provider:devRun` instead of `bootRun` while iterating. It shares the same classpath and JVM args but disables Spotless, Checkstyle, SpotBugs, Modernizer, Errorprone, javadoc, and `testClasses`. Run `bootRun` (or `check`) before pushing.
+</Tip>
+
+### bootJar
+
+```groovy fineract-provider/build.gradle
+bootJar {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    manifest {
+        attributes('Main-Class': 'org.springframework.boot.loader.launch.PropertiesLauncher',
+                   'Implementation-Title': 'Apache Fineract',
+                   'Implementation-Version': project.version)
+    }
+    archiveClassifier = ''
+    dependsOn resolve
+}
+```
+
+The result is a layered Spring Boot fat-jar with `PropertiesLauncher` so extra JARs (custom modules) can be added to `loader.path`. The `dependsOn resolve` forces the Swagger `resolve` task to write `build/resources/main/static/fineract.json` before the jar is packed, so `/fineract-provider/swagger-ui/` works in the running container.
+
+### Database creation tasks
+
+[`fineract-provider/build.gradle`](https://github.com/apache/fineract/blob/develop/fineract-provider/build.gradle) lines 204-241 register Groovy-SQL tasks that create / drop developer databases on `localhost`:
+
+| Task | Behavior | Required `-P` |
+| --- | --- | --- |
+| `createPGDB` | `CREATE DATABASE $dbName` on `localhost:5432` as `pgUser/pgPassword` | `-PdbName=...` |
+| `dropPGDB` | `DROP DATABASE $dbName` on `localhost:5432` | `-PdbName=...` |
+| `createMySQLDB` | `CREATE DATABASE $dbName CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci` on `localhost:3306` | `-PdbName=...` |
+| `dropMySQLDB` | `DROP DATABASE $dbName` on `localhost:3306` | `-PdbName=...` |
+| `setBlankPassword` | Resets `fineract_tenants.tenants` row id=1 to `mifos / mysql` on localhost MariaDB | none |
+| `migrateDatabase` | Runs Liquibase upgrade pack from `db/changelog/tenant/upgrades/0000_upgrade_to_<dbVersion>.xml` | `-PdbVersion=...` `-PdbType=...` `-PdbHost=...` `-PdbPort=...` `-PdbName=...` |
+
+Typical bootstrap sequence:
+
+<Tabs>
+<Tab title="PostgreSQL">
+```bash
+./gradlew createPGDB -PdbName=fineract_tenants
+./gradlew createPGDB -PdbName=fineract_default
+./gradlew :fineract-provider:devRun \
+    -Dspring.datasource.hikari.driverClassName=org.postgresql.Driver \
+    -Dspring.datasource.hikari.jdbcUrl=jdbc:postgresql://localhost:5432/fineract_tenants
+```
+</Tab>
+<Tab title="MySQL">
+```bash
+./gradlew createMySQLDB -PdbName=fineract_tenants
+./gradlew createMySQLDB -PdbName=fineract_default
+./gradlew :fineract-provider:devRun
+```
+</Tab>
+<Tab title="MariaDB (default)">
+```bash
+./gradlew setBlankPassword
+./gradlew :fineract-provider:devRun
+```
+</Tab>
+</Tabs>
+
+See [Database Overview](/db/overview) for the actual Liquibase changelogs these databases consume.
+
+### Swagger generation
+
+`fineract-provider` applies `io.swagger.core.v3.swagger-gradle-plugin` and registers two tasks:
+
+* `prepareInputYaml` — copies `config/swagger/fineract-input.yaml.template` into `build/tmp/swagger/fineract-input.yaml`, substituting `@VERSION@`.
+* `resolve` — runs `io.swagger.v3.jaxrs2.integration.JaxrsApplicationAndAnnotationScanner` against the runtime classpath and emits `build/resources/main/static/fineract.json` and `fineract.yaml` (lines 78-94 of `fineract-provider/build.gradle`). The output is then packaged into `bootJar` so the running server can serve its own OpenAPI spec.
+
+`swaggerBrake` runs at `check` time, comparing `fineract.json` against `config/swagger/fineract-baseline.json` and failing on breaking changes (unless the baseline file is missing, in which case the check is skipped).
+
+### Cucumber unit tests inside fineract-provider
+
+`fineract-provider` also runs Cucumber Gherkin scenarios as part of `check` (line 55: `check.dependsOn('cucumber')`):
+
+```groovy fineract-provider/build.gradle
+cucumber {
+    tags = 'not @ignore'
+    main = 'io.cucumber.core.cli.Main'
+    shorten = 'argfile'
+    plugin = [
+        'pretty',
+        'html:build/reports/cucumber/report.html',
+        'json:build/reports/cucumber/report.json',
+        'junit:build/reports/cucumber/report.xml'
+    ]
+}
+```
+
+These are unit-level scenarios that exercise pure-domain logic (interest math, transaction processing) without booting Spring. The full end-to-end Cucumber suite is in `:fineract-e2e-tests-runner` — see [E2E Tests](/build/e2e-tests).
+
+### JIB container build
+
+`fineract-provider/build.gradle` lines 268-308:
+
+```groovy fineract-provider/build.gradle [expandable]
+jib {
+    from {
+        image = 'azul/zulu-openjdk-alpine:21'
+        platforms {
+            platform {
+                architecture = System.getProperty("os.arch").equals("aarch64")?"arm64":"amd64"
+                os = 'linux'
+            }
+        }
+    }
+    to {
+        image = 'fineract'
+        tags = [ "${project.version}", 'latest' ]
+    }
+    container {
+        creationTime = 'USE_CURRENT_TIMESTAMP'
+        mainClass = 'org.apache.fineract.ServerApplication'
+        extraClasspath = ['/app/plugins/*']
+        args = [
+            '-Duser.home=/tmp',
+            '-Dfile.encoding=UTF-8',
+            '-Duser.timezone=UTC',
+            '-Djava.security.egd=file:/dev/./urandom'
+        ]
+        ports = ['8080/tcp', '8443/tcp']
+        labels = [maintainer: 'Aleksandar Vidakovic <aleks@apache.org>']
+        user = 'nobody:nogroup'
+    }
+    allowInsecureRegistries = true
+    dependencies {
+        implementation 'org.mariadb.jdbc:mariadb-java-client'
+        implementation 'org.postgresql:postgresql'
+    }
+}
+
+tasks.jib.dependsOn(bootJar, resolve)
+tasks.jibDockerBuild.dependsOn(bootJar, resolve)
+```
+
+The `extraClasspath = ['/app/plugins/*']` line is what allows the [Custom Docker image](/build/custom-modules) to drop additional JARs into `/app/plugins` and have them picked up by `PropertiesLauncher`.
+
+| Task | Output |
+| --- | --- |
+| `:fineract-provider:jib` | Builds `fineract:<version>` + `fineract:latest` and pushes to the configured registry (`allowInsecureRegistries = true`) |
+| `:fineract-provider:jibDockerBuild` | Same image, loaded into the local Docker daemon |
+| `:custom:docker:jib` / `:custom:docker:jibDockerBuild` | Builds `fineract-custom:<version>` with all `custom/**` modules bundled |
+
+See [Docker & Compose](/build/docker-and-compose) for how the built images are consumed.
+
+## Root-level gradle.properties
+
+[`gradle.properties`](https://github.com/apache/fineract/blob/develop/gradle.properties) tunes the daemon for the size of this build:
+
+```properties gradle.properties
+org.gradle.jvmargs=-Xmx12g --add-exports jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED ...
+buildType=BUILD
+org.gradle.caching=true
+org.gradle.parallel=true
+# Keep worker concurrency below CPU count to avoid heap spikes from parallel project tasks
+# and forked Java compilation running alongside Avro code generation.
+org.gradle.workers.max=4
+org.gradle.daemon.idletimeout=10800000
+# Temporarily disabled until we fix configuration cache compatibility
+#org.gradle.configuration-cache=true
+org.gradle.vfs.watch=true
+```
+
+Key points:
+
+* **12 GB daemon heap** — the build needs it because of Errorprone, SpotBugs, and the in-memory project graph.
+* **`--add-exports` / `--add-opens`** — required for Errorprone (`com.sun.tools.javac.*`) and EclipseLink reflection on `java.base`, `java.naming`, `java.management`, `java.rmi`.
+* **`workers.max=4`** — caps parallel forked compilers so the Avro code generator does not OOM.
+* **Configuration cache is off** — still incompatible with the dynamic custom-module scan in `settings.gradle`.
+
+## buildSrc
+
+[`buildSrc/`](https://github.com/apache/fineract/blob/develop/buildSrc) is a separate Gradle build that hosts two convention scripts:
+
+| File | Lines | Purpose |
+| --- | --- | --- |
+| `buildSrc/src/main/groovy/org.apache.fineract.dependencies.gradle` | 310 | Spring `io.spring.dependency-management` setup — pins versions for every library used across the repo (Spring Boot 3.5.6, JUnit 5.11.4, Cucumber 7.20.1, Mockito, Liquibase, Hikari, EclipseLink, Retrofit, OkHttp, Cucumber, AssertJ, Jakarta Servlet 6.1, etc.). Sub-projects then declare unversioned dependencies. |
+| `buildSrc/src/main/groovy/org.apache.fineract.release.gradle` | 242 | Apache release engineering — signs source artifacts with GPG, prepares the SVN dist staging area, produces `LICENSE_RELEASE` / `NOTICE_RELEASE` for release tarballs. |
+
+The root `build.gradle` applies the release script at line 138 (`apply from: "${rootDir}/buildSrc/src/main/groovy/org.apache.fineract.release.gradle"`); the dependencies script is applied by every project via `apply from: "${rootDir}/buildSrc/src/main/groovy/org.apache.fineract.dependencies.gradle"`.
+
+## Common workflows
+
+<CardGroup cols={2}>
+<Card title="First clone" icon="folder-tree">
+```bash
+./gradlew :fineract-provider:devRun
+```
+Compiles every module with quality checks disabled, weaves JPA entities, generates Swagger, starts on port 8443.
+</Card>
+
+<Card title="Full CI build" icon="check-double">
+```bash
+./gradlew build
+```
+Runs `compile`, Spotless, Checkstyle, SpotBugs, Modernizer, Errorprone, Rat license check, JaCoCo, all `test` tasks (except cargo-driven integration suites), and `cucumber` on `fineract-provider`.
+</Card>
+
+<Card title="Local container" icon="docker">
+```bash
+./gradlew :fineract-provider:jibDockerBuild
+docker compose -f docker-compose-postgresql.yml up
+```
+See [Docker & Compose](/build/docker-and-compose).
+</Card>
+
+<Card title="Apply formatting" icon="wand-magic-sparkles">
+```bash
+./gradlew spotlessApply
+```
+Fixes line endings, indentation, license headers, and Groovy/Gradle formatting across the whole repo.
+</Card>
+</CardGroup>
+
+## Where to next
+
+* [Docker & Compose](/build/docker-and-compose) — how the `bootJar` / `jib` images are wired into runtime stacks.
+* [Kubernetes](/build/kubernetes) — minikube-style manifests for Fineract + MariaDB + Mifos UI.
+* [Custom Modules](/build/custom-modules) — the `custom/<company>/<category>/<module>` plugin pattern.
+* [Testing Strategy](/build/testing-strategy) — how unit, integration, Cucumber, 2FA, and OAuth2 tests fit together.
+* [Architecture](/overview/architecture) — how the modules listed above wire into the running application.
+* [Multi-tenancy](/core/multi-tenancy) — why every database task uses `fineract_tenants` + `fineract_default`.

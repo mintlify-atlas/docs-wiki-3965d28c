@@ -1,0 +1,282 @@
+---
+title: "Provisioning categories, criteria & history entries"
+sidebarTitle: "Provisioning"
+description: "Persistent model for loan loss provisioning — category, criteria, criteria-definition, loan-product mapping and the periodic history entries that drive provisioning journals."
+---
+
+Provisioning is Fineract's mechanism for setting aside expected credit loss against the loan
+portfolio. The cluster is built around five `@Entity` classes that together capture:
+
+1. **What categories** of provision exist (`ProvisioningCategory`).
+2. **Which rule set** applies — including overdue-day buckets and percentages
+   (`ProvisioningCriteria` + `ProvisioningCriteriaDefinition`).
+3. **Which loan products** use which rule set (`LoanProductProvisionCriteria`).
+4. **The historical snapshots** — one per provisioning run — and the per-product / per-bucket
+   amounts they produced (`ProvisioningEntry` + `LoanProductProvisioningEntry`).
+
+The journal-emitting step is optional: each `ProvisioningEntry` carries a
+`journal_entry_created` flag that, when `true`, triggers balanced debits against an expense GL
+and credits against a liability GL — both resolved per criteria definition.
+
+<Info>
+For the REST surface that manages categories, criteria and runs see the
+[Provisioning Category API](/api/provisioning-category),
+[Provisioning Criteria API](/api/provisioning-criteria) and
+[Provisioning Entries API](/api/provisioning-entries). For an end-user walkthrough see
+[Accounting › Provisioning](/accounting/provisioning).
+</Info>
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_provision_category ||--o{ m_provisioning_criteria_definition : "category_id"
+    m_provisioning_criteria ||--o{ m_provisioning_criteria_definition : "criteria_id"
+    m_provisioning_criteria ||--o{ m_loanproduct_provisioning_mapping : "criteria_id"
+    m_product_loan ||--|| m_loanproduct_provisioning_mapping : "product_id (unique)"
+    acc_gl_account ||--o{ m_provisioning_criteria_definition : "liability_account"
+    acc_gl_account ||--o{ m_provisioning_criteria_definition : "expense_account"
+    m_provisioning_history ||--o{ m_loanproduct_provisioning_entry : "history_id"
+    m_product_loan ||--o{ m_loanproduct_provisioning_entry : "product_id"
+    m_provision_category ||--o{ m_loanproduct_provisioning_entry : "category_id"
+    m_office ||--o{ m_loanproduct_provisioning_entry : "office_id"
+    acc_gl_account ||--o{ m_loanproduct_provisioning_entry : "liability_account"
+    acc_gl_account ||--o{ m_loanproduct_provisioning_entry : "expense_account"
+```
+
+## `ProvisioningCategory` — `m_provision_category`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/organisation/provisioning/domain/ProvisioningCategory.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint: `category_name`
+
+The "what kind of risk bucket" — typical seeded values are `Standard`, `Sub-standard`,
+`Doubtful`, `Loss`.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | NO | PK |
+| `category_name` | `categoryName` | `VARCHAR` | NO | **Unique** display name |
+| `description` | `categoryDescription` | `VARCHAR` | YES | Free text |
+
+`equals(Object)` and `hashCode()` are overridden in terms of `categoryName` and `id`, which
+allows categories to participate in `Set<ProvisioningCategory>` collections without surprising
+membership semantics across detached/persistent transitions.
+
+JSON wire names (handled in `fromJson` / `update`):
+
+| Wire name | Maps to |
+| --- | --- |
+| `categoryname` | `categoryName` |
+| `description` (create) / `categorydescription` (update) | `categoryDescription` |
+
+## `ProvisioningCriteria` — `m_provisioning_criteria`
+
+- Source: `fineract-provider/.../organisation/provisioning/domain/ProvisioningCriteria.java`
+- Extends `AbstractAuditableCustom` (`created_date`, `lastmodified_date`, `createdby_id`, `lastmodifiedby_id`)
+- Unique constraint: `criteria_name`
+
+The aggregate root of a "provisioning policy" — owns a set of bucket definitions and a set of
+loan products it applies to.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | NO | PK |
+| `criteria_name` | `criteriaName` | `VARCHAR` | NO | **Unique** display name |
+
+### Collections
+
+| Mapping | Target | Cascade |
+| --- | --- | --- |
+| `@OneToMany(mappedBy = "criteria", orphanRemoval = true, fetch = EAGER)` | `Set<ProvisioningCriteriaDefinition>` | `ALL` |
+| `@OneToMany(mappedBy = "criteria", orphanRemoval = true, fetch = EAGER)` | `Set<LoanProductProvisionCriteria>` | `ALL` |
+
+`update(JsonCommand, List<LoanProduct>)` reconciles the loan-product set: any existing mapping
+not present in the new product list is removed (via `orphanRemoval`), and any product in the new
+list not already mapped gets a fresh `LoanProductProvisionCriteria(this, product)`.
+
+`update(ProvisioningCriteriaDefinitionData, GLAccount liability, GLAccount expense)` is the
+in-place edit path for an existing bucket definition (identified by `data.getId()`).
+
+## `ProvisioningCriteriaDefinition` — `m_provisioning_criteria_definition`
+
+- Source: `fineract-provider/.../organisation/provisioning/domain/ProvisioningCriteriaDefinition.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+The bucket-by-bucket table: for criteria `C`, category `K`, loans whose overdue days fall in
+`[minimumAge, maximumAge]` reserve `provisioningPercentage`% of outstanding balance against the
+specified GL pair.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | NO | PK |
+| `criteria_id` | `criteria` → `ProvisioningCriteria` | `BIGINT` | NO | Owning criteria |
+| `category_id` | `provisioningCategory` → `ProvisioningCategory` | `BIGINT` | NO | The risk category this bucket applies to |
+| `min_age` | `minimumAge` | `BIGINT` | NO | Inclusive lower bound, in days overdue |
+| `max_age` | `maximumAge` | `BIGINT` | NO | Inclusive upper bound, in days overdue |
+| `provision_percentage` | `provisioningPercentage` | `DECIMAL` | NO | Percentage of outstanding to reserve |
+| `liability_account` | `liabilityAccount` → `GLAccount` | `BIGINT` | NO | Credited when provision is recorded |
+| `expense_account` | `expenseAccount` → `GLAccount` | `BIGINT` | NO | Debited when provision is recorded |
+
+The factory:
+
+```java
+public static ProvisioningCriteriaDefinition newPrivisioningCriteria(
+        ProvisioningCriteria criteria, ProvisioningCategory provisioningCategory,
+        Long minimumAge, Long maximumAge, BigDecimal provisioningPercentage,
+        GLAccount liabilityAccount, GLAccount expenseAccount) { ... }
+```
+
+The `isOverlapping(other)` guard (used when validating a criteria's definition set) is
+
+```java
+public boolean isOverlapping(ProvisioningCriteriaDefinition def) {
+    return this.minimumAge <= def.maximumAge && def.minimumAge <= this.maximumAge;
+}
+```
+
+so a criteria with two buckets `[0,30]` and `[30,60]` would be rejected — a loan exactly 30 days
+overdue would match both. Buckets must be strictly disjoint.
+
+## `LoanProductProvisionCriteria` — `m_loanproduct_provisioning_mapping`
+
+- Source: `fineract-provider/.../organisation/provisioning/domain/LoanProductProvisionCriteria.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint: `product_id` — **each loan product can be mapped to at most one criteria**
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | NO | PK |
+| `criteria_id` | `criteria` → `ProvisioningCriteria` | `BIGINT` | NO | The criteria this product follows |
+| `product_id` | `loanProduct` → `LoanProduct` | `BIGINT` | NO | Unique — drives the constraint |
+
+When a provisioning run executes, every loan whose product is present in
+`m_loanproduct_provisioning_mapping` is in scope; loans whose product is not mapped are ignored.
+
+## `ProvisioningEntry` — `m_provisioning_history`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/accounting/provisioning/domain/ProvisioningEntry.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+One row per run of the provisioning calculation — effectively a "snapshot" header that owns the
+per-product / per-bucket reservation rows.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | NO | PK |
+| `journal_entry_created` | `isJournalEntryCreated` | `BOOLEAN` | YES | `true` once the run's journal entries have been posted; `false` for "calculate-only" snapshots; `null` for un-finalised drafts. |
+| `createdby_id` | `createdBy` → `AppUser` | `BIGINT` | YES | Operator who triggered the run |
+| `created_date` | `createdDate` | `DATE` | YES | Business date the run was logged on |
+| `lastmodifiedby_id` | `lastModifiedBy` → `AppUser` | `BIGINT` | YES | Last operator to mutate this snapshot |
+| `lastmodified_date` | `lastModifiedDate` | `DATE` | YES | Last edit date |
+
+### Collection
+
+| Mapping | Target | Cascade |
+| --- | --- | --- |
+| `@OneToMany(mappedBy = "entry", orphanRemoval = true, fetch = EAGER)` | `Set<LoanProductProvisioningEntry>` | `ALL` |
+
+The collection accessor `getLoanProductProvisioningEntries()` exposes the rows; mutator
+`setProvisioningEntries(Collection<LoanProductProvisioningEntry>)` appends rather than replaces
+(it explicitly does not clear).
+
+<Note>
+The audit columns here are **not** inherited from `AbstractAuditableCustom` — they are declared
+directly as four separate fields with explicit `@OneToOne` joins. This is a quirk of the
+provisioning domain and means audit metadata is duplicated rather than picked up by the standard
+audit interceptor.
+</Note>
+
+## `LoanProductProvisioningEntry` — `m_loanproduct_provisioning_entry`
+
+- Source: `fineract-provider/.../accounting/provisioning/domain/LoanProductProvisioningEntry.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+The per-product / per-bucket detail row produced by a provisioning run.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | NO | PK |
+| `history_id` | `entry` → `ProvisioningEntry` | `BIGINT` | NO | Owning snapshot |
+| `criteria_id` | `criteriaId` | `BIGINT` | NO | The criteria id (not a JPA relation — stored as raw `Long`) |
+| `office_id` | `office` → `Office` | `BIGINT` | NO | Branch under which the loans were aggregated |
+| `currency_code` | `currencyCode` | `VARCHAR(3)` | YES | ISO 4217 |
+| `product_id` | `loanProduct` → `LoanProduct` | `BIGINT` | NO | Loan product being reserved against |
+| `category_id` | `provisioningCategory` → `ProvisioningCategory` | `BIGINT` | NO | Risk category for this bucket |
+| `overdue_in_days` | `overdueInDays` | `BIGINT` | NO | The matched `(min, max)` bucket — typically stored as the upper bound |
+| `reseve_amount` | `reservedAmount` | `DECIMAL` | NO | The reserved amount — sum of `outstanding × provisioning_percentage` across in-bucket loans. Column name is misspelled (`reseve_amount`) verbatim in the schema. |
+| `liability_account` | `liabilityAccount` → `GLAccount` | `BIGINT` | NO | Credited GL (snapshotted from the criteria definition at run time) |
+| `expense_account` | `expenseAccount` → `GLAccount` | `BIGINT` | NO | Debited GL (snapshotted from the criteria definition at run time) |
+
+### Equality & grouping helpers
+
+The entity overrides `equals(Object)` and `hashCode()` on its FK *ids* (rather than reference
+equality), and exposes a `partialHashCode()` that omits `reservedAmount` so multiple rows for
+the same `(snapshot, criteria, office, currency, product, category, overdueInDays, liabilityAcc,
+expenseAcc)` can be grouped to sum their amounts before journal posting.
+
+<Warning>
+The column `reseve_amount` is mis-spelled (missing `r`) in the schema and the JPA mapping. The
+Java field is `reservedAmount`. Database-level reports must use the misspelled name; API
+responses use the correct spelling.
+</Warning>
+
+## End-to-end provisioning run
+
+<Steps>
+<Step title="Pick a criteria">
+  The job (or API call) targets one or more `ProvisioningCriteria` rows. For each, the loans of
+  the linked products are read.
+</Step>
+<Step title="Bucket every active loan">
+  For each loan, the number of days overdue is computed and matched against the criteria's
+  `ProvisioningCriteriaDefinition` rows (`min_age ≤ daysOverdue ≤ max_age`). Loans not matching
+  any bucket are skipped.
+</Step>
+<Step title="Aggregate per (office, product, category)">
+  Outstanding balances are summed and multiplied by `provisioning_percentage`. One
+  `LoanProductProvisioningEntry` row is emitted per `(office, product, category, currency)`
+  tuple.
+</Step>
+<Step title="Persist the snapshot">
+  A new `ProvisioningEntry` (history row) is persisted with `isJournalEntryCreated = false` and
+  the detail rows attached.
+</Step>
+<Step title="Optionally post journals">
+  If the run was launched with `createJournalEntries = true` (or via a follow-up call), the
+  service emits one balanced `JournalEntry` pair per detail row: **debit `expenseAccount`**,
+  **credit `liabilityAccount`**, amount = `reservedAmount`, `entity_type_enum = 4`
+  (`PROVISIONING`). The history's `journal_entry_created` flag is flipped to `true`.
+</Step>
+<Step title="Closure guard">
+  As with every journal-producing path, the create checks the latest non-deleted
+  [`GLClosure`](/models/closure-entities) for the target office before persisting.
+</Step>
+</Steps>
+
+The reverse path is symmetric — re-running provisioning for a previously-run period writes a new
+history row and a new set of journals; the prior history row is left intact for audit.
+
+## JSON parameter constants
+
+`ProvisioningCriteriaConstants` (in `fineract-provider`) defines a handful of wire keys used by
+the criteria endpoints. Notably:
+
+| Wire key | Used for |
+| --- | --- |
+| `criterianame` (`JSON_CRITERIANAME_PARAM`) | `criteria_name` on create/update |
+| `definitions` (`JSON_PROVISIONING_DEFINITIONS_PARAM`) | Array of bucket definitions |
+| `provisioningPercentage` (`JSON_PROVISIONING_PERCENTAGE_PARAM`) | Per-bucket percentage |
+| `loanProducts` (`JSON_LOANPRODUCTS_PARAM`) | The set of loan-product ids mapped via `LoanProductProvisionCriteria` |
+
+## Cross-references
+
+- [GL Account entities](/models/gl-account-entities) — the FK target for `liability_account` / `expense_account`.
+- [Journal Entry entities](/models/journal-entry-entities) — where the optional provisioning journals land.
+- [Closure entities](/models/closure-entities) — the period lock that gates the optional journal step.
+- [Product mapping entities](/models/product-mapping-entities) — sibling cluster that resolves GL accounts for *normal* postings; provisioning bypasses that and stores its own GL pair on the criteria definition.
+- [Loan product entities](/models/loan-product-entities) — products that opt into provisioning via `LoanProductProvisionCriteria`.
+- [Accounting › Provisioning](/accounting/provisioning) — concept guide.
+- [Provisioning Category API](/api/provisioning-category) — manage categories.
+- [Provisioning Criteria API](/api/provisioning-criteria) — manage rule sets.
+- [Provisioning Entries API](/api/provisioning-entries) — trigger runs and post journals.

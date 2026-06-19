@@ -1,0 +1,204 @@
+---
+title: "Collateral management"
+description: "The modern catalog-driven CollateralManagementDomain + ClientCollateralManagement + LoanCollateralManagement, contrasted with the legacy free-form Collateral attached directly to a loan. Four REST resources, one shared write path."
+---
+
+Fineract carries **two parallel collateral models**, both still active in 5.x:
+
+1. The **modern** model — a *catalog* of collateral products (`m_collateral_management`), each
+   client pledges quantities of those products (`m_client_collateral_management`), and each loan
+   draws against the client's pledges (`m_loan_collateral_management`).
+2. The **legacy** model — a single `m_loan_collateral` row per loan with free-form description,
+   value, and code-value type.
+
+New deployments should use the modern flow; the legacy resource is left in place for compatibility
+and is the one used by the GLIM/older loan products.
+
+## Modern model
+
+```mermaid
+graph TB
+    CMD[CollateralManagementDomain<br/>m_collateral_management<br/>catalog row]
+    CCM[ClientCollateralManagement<br/>m_client_collateral_management<br/>quantity pledged by client]
+    LCM[LoanCollateralManagement<br/>m_loan_collateral_management<br/>quantity drawn by loan]
+
+    CMD -->|1:N| CCM
+    CCM -->|client_id| C[Client]
+    CCM -->|1:N| LCM
+    LCM -->|loan_id| L[Loan]
+```
+
+### `CollateralManagementDomain` (the catalog)
+
+```java
+// fineract-loan/.../portfolio/collateralmanagement/domain/CollateralManagementDomain.java
+@Entity
+@Table(name = "m_collateral_management")
+public class CollateralManagementDomain extends AbstractPersistableCustom<Long> {
+    @Column(name = "name",      length = 20)               private String name;
+    @Column(name = "quality",   length = 40, nullable = false) private String quality;
+    @Column(name = "base_price", scale = 5, precision = 20, nullable = false) private BigDecimal basePrice;
+    @Column(name = "unit_type", length = 10, nullable = false) private String unitType;     // "kg", "g", "qty"
+    @Column(name = "pct_to_base", scale = 5, precision = 20, nullable = false) private BigDecimal pctToBase;
+    // + currency
+}
+```
+
+A row represents *a thing that can be pledged* — e.g. "Gold 22ct, 1g, base price 5500, ltv 75%".
+`pct_to_base` is the loan-to-value percentage; the effective loanable amount per unit is
+`base_price * pct_to_base / 100`.
+
+### `ClientCollateralManagement`
+
+```java
+@Entity
+@Table(name = "m_client_collateral_management")
+public class ClientCollateralManagement extends AbstractPersistableCustom<Long> {
+    @Column(name = "quantity", scale = 5, precision = 20, nullable = false) private BigDecimal quantity;
+    @ManyToOne private CollateralManagementDomain collaterals;   // catalog FK
+    @ManyToOne private Client client;
+}
+```
+
+### `LoanCollateralManagement`
+
+```java
+// fineract-loan/.../portfolio/loanaccount/domain/LoanCollateralManagement.java
+@Entity
+@Table(name = "m_loan_collateral_management")
+public class LoanCollateralManagement extends AbstractPersistableCustom<Long> { … }
+```
+
+Each row records *how much* of a `ClientCollateralManagement` row a specific loan is using; the
+sum across active loans must not exceed the client's pledged quantity.
+
+## Legacy model
+
+```java
+// fineract-loan/.../portfolio/collateral/domain/LoanCollateral.java
+@Entity
+@Table(name = "m_loan_collateral")
+public class LoanCollateral extends AbstractPersistableCustom<Long> {
+    @ManyToOne private Loan loan;
+    @ManyToOne private CodeValue collateralType;
+    @Column(name = "value",       scale = 6, precision = 19) private BigDecimal value;
+    @Column(name = "description", length = 500)              private String description;
+}
+```
+
+There is no catalog — `collateralType` points at a code-value, the value is free-form, and there
+is no client-level pledge.
+
+## REST resources
+
+### `CollateralManagementApiResource` — `/v1/collateral-management`
+
+Maintains the **catalog**.
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `POST`   | `` | Create catalog row |
+| `GET`    | `/{collateralId}` | Retrieve one |
+| `GET`    | `` | List catalog |
+| `GET`    | `/template` | Field defaults / currency options |
+| `PUT`    | `/{collateralId}` | Update |
+| `DELETE` | `/{collateralId}` | Delete (if not pledged) |
+
+Handlers (`portfolio.collateralmanagement.handler`): `CreateCollateralProductCommandHandler`,
+`UpdateCollateralProductCommandHandler`, `DeleteCollateralProductHandler`.
+
+### `ClientCollateralManagementApiResource` — `/v1/clients/{clientId}/collaterals`
+
+Maintains the *client*-level pledge.
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `` | List pledges |
+| `GET`    | `/{clientCollateralId}` | Retrieve one |
+| `GET`    | `/template` | Available catalog rows |
+| `POST`   | `` | Pledge collateral |
+| `PUT`    | `/{collateralId}` | Update quantity |
+| `DELETE` | `/{collateralId}` | Remove pledge |
+
+Handlers: `AddClientCollateralProductCommandHandler`,
+`UpdateClientCollateralProductCommandHandler`, `DeleteClientCollateralProductCommandHandler`.
+
+This is the same resource referenced from the [client page](/portfolio/client#clientcollateralmanagementapiresource-v1clientsclientid-collaterals).
+
+### `LoanCollateralManagementApiResource` — `/v1/loan-collateral-management`
+
+Read-only access to *loan-level* collateral rows.
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `/{collateralId}` | Retrieve loan-collateral row |
+| `DELETE` | `/{id}` | Detach (if loan not active) |
+
+Loan-collateral *attachment* is performed through the loan resource itself (`POST /v1/loans` with a
+`collateral` array — see [loans/collateral-and-guarantors](/loans/collateral-and-guarantors)).
+
+Handler: `DeleteLoanCollateralManagement`.
+
+### `CollateralsApiResource` — `/v1/loans/{loanId}/collaterals` (legacy)
+
+Old free-form per-loan collateral.
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `/template` | Code-value collateral types |
+| `GET`    | `` | List legacy collaterals on a loan |
+| `GET`    | `/{collateralId}` | Retrieve one |
+| `POST`   | `` | Add legacy collateral |
+| `PUT`    | `/{collateralId}` | Update |
+| `DELETE` | `/{collateralId}` | Remove |
+
+Handlers (`portfolio.collateral.handler`): `CreateCollateralCommandHandler`,
+`UpdateCollateralCommandHandler`, `DeleteCollateralCommandHandler`.
+
+## Sample lifecycle
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant Officer
+    participant Borrower
+    participant API1 as /v1/collateral-management
+    participant API2 as /v1/clients/{id}/collaterals
+    participant API3 as /v1/loans (POST with collateral[])
+
+    Admin->>API1: POST {name:"Gold 22ct", basePrice, pctToBase}
+    API1-->>Admin: collateralId=42
+
+    Officer->>API2: POST clientId=7 {collateralId:42, quantity:50}
+    API2-->>Officer: clientCollateralId=11
+
+    Borrower->>API3: POST loan { …, collateral:[{clientCollateralId:11, quantity:30}]}
+    API3-->>Borrower: loanId, m_loan_collateral_management row
+```
+
+## Validation rules
+
+The write services enforce:
+
+- `quantity > 0`.
+- Sum of `LoanCollateralManagement.quantity` for active loans referencing the same
+  `ClientCollateralManagement` ≤ `ClientCollateralManagement.quantity`.
+- Currency on `CollateralManagementDomain` must match the loan currency.
+- A pledged `ClientCollateralManagement` row cannot be deleted while any loan still references it.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Loan collateral & guarantors" icon="hand-holding-dollar" href="/loans/collateral-and-guarantors">
+    Loan-side write-path that creates `LoanCollateralManagement` rows.
+  </Card>
+  <Card title="Client aggregate" icon="user" href="/portfolio/client">
+    The client owns the pledged quantities.
+  </Card>
+  <Card title="Charges" icon="receipt" href="/loans/charges-and-fees">
+    Loan charges, distinct from collateral but on the same loan record.
+  </Card>
+  <Card title="Code values" icon="tags" href="/organisation/offices">
+    The legacy resource keys its types off `m_code_value`.
+  </Card>
+</CardGroup>

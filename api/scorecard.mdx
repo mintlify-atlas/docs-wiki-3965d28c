@@ -1,0 +1,113 @@
+---
+title: "SPM Scorecard — Record survey responses and scores"
+sidebarTitle: "SPM scorecard"
+description: "Apache Fineract /v1/surveys/scorecards — record responses against an SPM survey for a given client and list scorecard entries by survey or client."
+---
+
+A **scorecard entry** is one fulfilment of an [SPM survey](/api/spm) by a client: the
+selected response for each question, the user that captured it, and the date. The
+scorecard table is the input to PPI scoring, [likelihood](/api/likelihood) lookup, and
+[poverty-line](/api/poverty-line) categorisation.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant FO as Field officer
+    participant API as ScorecardApiResource
+    participant Svc as ScorecardService
+    participant DB as m_survey_scorecard
+    FO->>API: POST /v1/surveys/scorecards/7 { clientId, questionId, responseId }
+    API->>Svc: createScorecard(7, payload)
+    FO->>API: GET /v1/surveys/scorecards/7/clients/14
+    Svc->>DB: SELECT * FROM m_survey_scorecard WHERE survey_id=7 AND client_id=14
+    API-->>FO: List<ScorecardData>
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../spm/api/ScorecardApiResource.java` | fineract-provider |
+| `fineract-provider/.../spm/data/ScorecardData.java` | fineract-provider |
+| `fineract-provider/.../spm/service/ScorecardService.java` | fineract-provider |
+
+Class: `org.apache.fineract.spm.api.ScorecardApiResource`,
+`@Path("/v1/surveys/scorecards")`, `@Tag(name = "Score Card")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/surveys/scorecards/{surveyId}` | `findBySurvey` | All scorecards for a survey |
+| POST | `/v1/surveys/scorecards/{surveyId}` | `createScorecard` | Record one fulfilment |
+| GET | `/v1/surveys/scorecards/{surveyId}/clients/{clientId}` | `findBySurveyAndClient` | All fulfilments by client |
+| GET | `/v1/surveys/scorecards/clients/{clientId}` | `findByClient` | All scorecards across surveys for a client |
+
+## Create scorecard entry
+
+```
+POST /v1/surveys/scorecards/7
+Content-Type: application/json
+
+{
+  "userId":     1,
+  "clientId":   14,
+  "staffId":    3,
+  "createdOn":  "2024-04-12T09:30:00Z",
+  "scorecardValues": [
+    { "questionId": 51, "responseId": 202, "value": 8 },
+    { "questionId": 52, "responseId": 215, "value": 4 },
+    { "questionId": 53, "responseId": 230, "value": 12 }
+  ]
+}
+```
+
+Mandatory fields per the source documentation: `userId`, `clientId`, `staffId`,
+`createdOn`, and one or more `scorecardValues` carrying the chosen `responseId` for
+each question.
+
+## List by survey
+
+```
+GET /v1/surveys/scorecards/7
+```
+
+```json
+[
+  {
+    "surveyId": 7,
+    "clientId": 14,
+    "staffId":  3,
+    "userId":   1,
+    "createdOn": "2024-04-12T09:30:00Z",
+    "score":    24,
+    "values": [
+      { "questionId": 51, "responseId": 202, "value": 8 }
+    ]
+  }
+]
+```
+
+## List by survey + client
+
+```
+GET /v1/surveys/scorecards/7/clients/14
+```
+
+Returns every scorecard entry for client 14 against survey 7 — typically one per
+visit/cycle.
+
+## List by client
+
+```
+GET /v1/surveys/scorecards/clients/14
+```
+
+Cross-survey roll-up — useful when building a client dashboard.
+
+## See also
+
+- [SPM surveys API](/api/spm)
+- [Lookup tables](/api/lookup-table) — surveyId-scoped lookup keys
+- [Likelihood](/api/likelihood) and [Poverty line](/api/poverty-line)
+- [SPM overview](/spm/overview)

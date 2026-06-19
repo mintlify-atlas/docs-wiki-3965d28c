@@ -1,0 +1,348 @@
+---
+title: "Working‑capital loan CoB"
+description: "The third CoB flavour — the WC_LOAN_COB pipeline, its four built‑in business steps, and the m_wc_loan_account_locks table."
+---
+
+Working‑capital loans are a separate JPA aggregate from ordinary loans (`org.apache.fineract.portfolio.workingcapitalloan.domain.WorkingCapitalLoan`). They have their own product, schedule generator, delinquency engine — and their own CoB pipeline.
+
+The code lives in two places:
+
+- `fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/` — the manager/worker config, partitioner, locking, retrieve service, and the four business‑step `@Component`s.
+- `fineract-provider/src/main/java/org/apache/fineract/cob/api/WorkingCapitalLoanCOBCatchUpApiResource.java` plus the matching async/catch‑up services.
+
+The pipeline is a near‑clone of the loan CoB documented in [Loan CoB pipeline](/cob/loan-cob-pipeline). This page focuses on what's specific to working‑capital loans.
+
+## Job identifiers — `WorkingCapitalLoanCOBConstant`
+
+```java
+public final class WorkingCapitalLoanCOBConstant extends COBConstant {
+
+    public static final String WORKING_CAPITAL_JOB_NAME = "WC_LOAN_COB";
+    public static final String WORKING_CAPITAL_JOB_HUMAN_READABLE_NAME = "Working Capital Loan COB";
+    public static final String WORKING_CAPITAL_LOAN_COB_JOB_NAME = "WORKING_CAPITAL_LOAN_CLOSE_OF_BUSINESS";
+
+    public static final String WORKING_CAPITAL_LOAN_COB_STEP          = "workingCapitalLoanCOBStep";
+    public static final String WORKING_CAPITAL_LOAN_COB_BUSINESS_STEP = "workingCapitalLoanCOBBusinessStep";
+    public static final String WORKING_CAPITAL_LOAN_COB_PARTITIONER   = "workingCapitalLoanCOBPartitioner";
+    public static final String WORKING_CAPITAL_LOAN_COB_WORKER_STEP   = "workingCapitalLoanCOBWorkerStep";
+    public static final String WORKING_CAPITAL_LOAN_COB_FLOW          = "workingCapitalLoanCOBFlow";
+
+    public static final String INLINE_WORKING_CAPITAL_LOAN_COB_JOB_NAME = "INLINE_WORKING_CAPITAL_LOAN_COB";
+    public static final String WORKING_CAPITAL_LOAN_IDS_PARAMETER_NAME  = "LoanIds";
+
+    public static final String WORKING_CAPITAL_LOAN_COB_PARTITIONER_STEP = "Working Capital Loan COB partition - Step";
+}
+```
+
+Three names matter:
+
+- `WC_LOAN_COB` — the scheduler job name (matches `JobName.WORKING_CAPITAL_LOAN_COB_JOB`).
+- `WORKING_CAPITAL_LOAN_CLOSE_OF_BUSINESS` — the `m_batch_business_steps.job_name` value for step ordering.
+- `INLINE_WORKING_CAPITAL_LOAN_COB` — the on‑demand inline variant.
+
+## Locking entity — `WorkingCapitalLoanAccountLock`
+
+Reuses the abstract `AccountLock` from `fineract-cob`:
+
+```java
+@Entity
+@Table(name = "m_wc_loan_account_locks")
+public class WorkingCapitalLoanAccountLock extends AccountLock {
+
+    public WorkingCapitalLoanAccountLock(Long loanId, LockOwner lockOwner, LocalDate lockPlacedOnCobBusinessDate) {
+        super(loanId, lockOwner, lockPlacedOnCobBusinessDate);
+    }
+}
+```
+
+| Column                                  | Origin                | Notes                                  |
+| --------------------------------------- | --------------------- | -------------------------------------- |
+| `loan_id` (PK)                          | inherited `loanId`    | The working‑capital loan being locked. |
+| `version`                               | inherited             | JPA optimistic lock token.             |
+| `lock_owner`                            | inherited             | Same `LockOwner` enum as ordinary loans. |
+| `lock_placed_on`                        | inherited             |                                        |
+| `lock_placed_on_cob_business_date`      | inherited             |                                        |
+| `error`, `stacktrace`                   | inherited             | Populated when a step throws.          |
+
+Custom repository support lives in `WorkingCapitalAccountLockRepository` and `CustomWorkingCapitalLoanAccountLockRepositoryImpl` (which materialises the "promote lock data into the loan row and delete the lock" logic the loan side calls `updateLoanFromAccountLocks`).
+
+`WorkingCapitalAccountLockServiceImpl` is the `AccountLockService<WorkingCapitalLoanAccountLock>` implementation — it answers `isLoanHardLocked(id)`, `isLockOverrulable(id)`, etc. for the catch‑up service.
+
+`WorkingCapitalLoanLockingConfiguration` produces the `LockingService<WorkingCapitalLoanAccountLock>` bean via `WorkingCapitalLoanLockingServiceImpl extends AbstractLockingService<WorkingCapitalLoanAccountLock>`.
+
+## Manager — `WorkingCapitalLoanCOBManagerConfiguration`
+
+Gated by `@Conditional(BatchManagerCondition.class)`. The job:
+
+```java
+@Bean(WORKING_CAPITAL_JOB_HUMAN_READABLE_NAME)
+public Job workingCapitalLoanCOBJob(
+        WorkingCapitalLoanCOBPartitioner partitioner,
+        ExecutionContextPromotionListener customJobParametersPromotionListener) {
+    return new JobBuilder(WORKING_CAPITAL_LOAN_COB_JOB.name(), jobRepository)
+            .start(resolveCustomJobParametersForWorkingCapitalStep(customJobParametersPromotionListener))
+            .next(workingCapitalLoanCOBStep(partitioner))
+            .incrementer(new RunIdIncrementer())
+            .build();
+}
+
+@Bean(WORKING_CAPITAL_LOAN_COB_STEP)
+public Step workingCapitalLoanCOBStep(WorkingCapitalLoanCOBPartitioner partitioner) {
+    return stepBuilderFactory.get(WORKING_CAPITAL_LOAN_COB_PARTITIONER_STEP)
+            .partitioner(WORKING_CAPITAL_LOAN_COB_WORKER_STEP, partitioner)
+            .pollInterval(propertyService.getPollInterval(WORKING_CAPITAL_JOB_NAME))
+            .outputChannel(outboundRequests).build();
+}
+```
+
+Two steps only:
+
+1. **Resolve custom job parameters** — `WorkingCapitalLoanCOBCustomJobParametersResolverTasklet` reads `BusinessDate` / `IS_CATCH_UP` out of the `CUSTOM_JOB_PARAMETER_ID` and promotes them so the partitioner can see them.
+2. **Partitioner step** — fans partitions out to workers.
+
+<Info>
+Unlike `LoanCOBManagerConfiguration`, the WC pipeline currently has **no `stayedLockedStep` in the manager job** — the WC catch‑up flow handles abandoned `m_wc_loan_account_locks` rows directly via `WorkingCapitalLoanCOBCatchUpServiceImpl.unlockHardLockedLoans()`.
+</Info>
+
+## Partitioner — `WorkingCapitalLoanCOBPartitioner`
+
+```java
+public class WorkingCapitalLoanCOBPartitioner extends CommonPartitioner implements Partitioner {
+
+    @NonNull
+    @Override
+    public Map<String, ExecutionContext> partition(int gridSize) {
+        int partitionSize = propertyService.getPartitionSize(WORKING_CAPITAL_JOB_NAME);
+        Set<BusinessStepNameAndOrder> cobBusinessSteps = cobBusinessStepService.getCOBBusinessSteps(
+                WorkingCapitalLoanCOBBusinessStep.class, WORKING_CAPITAL_LOAN_COB_JOB_NAME);
+        return getPartitions(partitionSize, cobBusinessSteps);
+    }
+}
+```
+
+Same template as the loan side — but the bean‑type passed to `getCOBBusinessSteps` is `WorkingCapitalLoanCOBBusinessStep`, and the job name is `WORKING_CAPITAL_LOAN_CLOSE_OF_BUSINESS`. The retrieve service is `WorkingCapitalLoanRetrieveIdService` (which extends the common `RetrieveIdService`).
+
+## Worker — `WorkingCapitalLoanCOBWorkerConfiguration`
+
+Gated by `@Conditional(BatchWorkerCondition.class)`. The flow:
+
+```java
+@Bean(WORKING_CAPITAL_LOAN_COB_FLOW)
+public Flow workingCapitalLoanCOBFlow(
+        Step initialisationStep, Step applyWorkingCapitalLockStep,
+        Step workingCapitalLoanCOBBusinessStep, Step resetContextStep) {
+    return new FlowBuilder<Flow>(WORKING_CAPITAL_LOAN_COB_FLOW)
+            .start(initialisationStep)
+            .next(applyWorkingCapitalLockStep)
+            .next(workingCapitalLoanCOBBusinessStep)
+            .next(resetContextStep).build();
+}
+```
+
+```mermaid
+flowchart LR
+    Q[inboundRequests] --> WS[workingCapitalLoanCOBWorkerStep]
+    WS --> I[initialisationStep<br/>InitialisationTasklet]
+    I --> L["applyWorkingCapitalLockStep<br/>ApplyWorkingCapitalLoanLockTasklet"]
+    L --> B["workingCapitalLoanCOBBusinessStep<br/>chunk(reader, processor, writer)"]
+    B --> R[resetContextStep]
+```
+
+Reader/processor/writer triad (defined inline in the worker config):
+
+```java
+.reader(new WorkingCapitalLoanCOBWorkerItemReader(workingCapitalLoanRepository,
+        new BeforeStepLockingItemReaderHelper<>(retrieveIdService, wpcLoanLockingService)))
+.processor(new WorkingCapitalLoanCOBWorkerItemProcessor(cobBusinessStepService))
+.writer(new WorkingCapitalLoanCOBWorkerItemWriter(wpcLoanLockingService, workingCapitalLoanRepository))
+```
+
+Plus the same fault‑tolerant chain as the loan side:
+
+```java
+.faultTolerant()
+.retry(Exception.class).retryLimit(propertyService.getRetryLimit(WORKING_CAPITAL_JOB_NAME))
+.skip(Exception.class).skipLimit(propertyService.getChunkSize(WORKING_CAPITAL_JOB_NAME) + 1)
+.listener(workingCapitalLoanItemListener())
+```
+
+`WorkingCapitalLoanCOBWorkerItemListener extends WorkingCapitalChunkProcessingLoanItemListener` — on skip, it writes `error` + `stacktrace` onto the `m_wc_loan_account_locks` row inside a fresh transaction.
+
+### Apply‑lock tasklet
+
+```java
+public class ApplyWorkingCapitalLoanLockTasklet extends ApplyCommonLockTasklet<WorkingCapitalLoanAccountLock> {
+
+    @Override public String getCOBParameter() { return WorkingCapitalLoanCOBConstant.COB_PARAMETER; }
+    @Override public LockOwner getLockOwner() { return LockOwner.LOAN_COB_CHUNK_PROCESSING; }
+}
+```
+
+Reuses the `LockOwner.LOAN_COB_CHUNK_PROCESSING` enum value (since WC loans don't define their own owner enum) — the discriminator is the *table*, not the owner.
+
+### Thread pool
+
+```java
+@Bean
+public TaskExecutor workingCapitalCobTaskExecutor() {
+    if (propertyService.getThreadPoolMaxPoolSize(WORKING_CAPITAL_JOB_NAME) == 1) {
+        return new SyncTaskExecutor();
+    }
+    ThreadPoolTaskExecutor taskExecutor = new ThreadPoolTaskExecutor();
+    taskExecutor.setThreadNamePrefix("COB-Thread-");
+    // ... + setTaskDecorator(new ContextAwareTaskDecorator());
+    return taskExecutor;
+}
+```
+
+Same `ContextAwareTaskDecorator` from `fineract-loan` is reused — it clones `FineractContext` so worker threads see the same tenant, security principal, and business dates.
+
+## The four built‑in business steps
+
+All extend the abstract base `WorkingCapitalLoanCOBBusinessStep`:
+
+```java
+public abstract class WorkingCapitalLoanCOBBusinessStep
+        implements COBBusinessStep<WorkingCapitalLoan> {}
+```
+
+| Class                                                  | `getEnumStyledName`                  | `getHumanReadableName`                                         | What it does |
+| ------------------------------------------------------ | ------------------------------------ | -------------------------------------------------------------- | ------------ |
+| `BreachScheduleBusinessStep`                           | `WC_BREACH_SCHEDULE`                 | WC Breach Schedule                                             | Generates / advances / evaluates the breach‑schedule periods. Skips loans that are not yet disbursed or whose product has no breach configuration. |
+| `DelinquencyRangeScheduleBusinessStep`                 | `WC_DELINQUENCY_RANGE_SCHEDULE`      | WC Delinquency Range Schedule                                  | Maintains the per‑loan range‑schedule used by the delinquency engine. Skips loans not yet disbursed. |
+| `WorkingCapitalLoanDelinquencyClassificationBusinessStep` | `WC_LOAN_DELINQUENCY_CLASSIFICATION` | Working Capital Loan Delinquency Classification Business Step  | Recomputes the loan's delinquency bucket tags via `WorkingCapitalLoanDelinquencyClassificationService.classifyDelinquency(loan, businessDate.plusDays(1), bucket)`. |
+| `DummyBusinessStep`                                    | `DUMMY_BUSINESS_STEP`                | Dummy Business Step                                            | No‑op step used for integration tests and as the "default" step you can configure when nothing else is required. |
+
+Excerpt from `BreachScheduleBusinessStep`:
+
+```java
+@Component
+@RequiredArgsConstructor
+public class BreachScheduleBusinessStep extends WorkingCapitalLoanCOBBusinessStep {
+
+    private final WorkingCapitalLoanBreachScheduleService breachScheduleService;
+
+    @Override
+    public WorkingCapitalLoan execute(final WorkingCapitalLoan input) {
+        final boolean isDisbursed = input.getDisbursementDetails().stream()
+                .map(WorkingCapitalLoanDisbursementDetails::getActualDisbursementDate)
+                .anyMatch(Objects::nonNull);
+        if (!isDisbursed) {
+            return input;                          // ← idle step for undisbursed loans
+        }
+        final WorkingCapitalLoanProductRelatedDetails details = input.getLoanProductRelatedDetails();
+        if (details == null || details.getBreach() == null) {
+            return input;                          // ← idle when no breach configuration
+        }
+        final LocalDate businessDate = DateUtils.getBusinessLocalDate();
+        if (!breachScheduleService.hasSchedule(input.getId())) {
+            breachScheduleService.generateInitialPeriod(input);
+        }
+        breachScheduleService.generateNextPeriodIfNeeded(input, businessDate);
+        breachScheduleService.evaluateExpiredPeriods(input, businessDate.plusDays(1L));
+        return input;
+    }
+    // ...
+}
+```
+
+And `WorkingCapitalLoanDelinquencyClassificationBusinessStep`:
+
+```java
+@Override
+public WorkingCapitalLoan execute(WorkingCapitalLoan loan) {
+    if (loan == null) return null;
+    String externalId = Optional.ofNullable(loan.getExternalId()).map(ExternalId::getValue).orElse(null);
+    measure(() -> setDelinquencyBucketTags(loan, externalId), duration -> { /* log */ });
+    return loan;
+}
+
+public void setDelinquencyBucketTags(WorkingCapitalLoan loan, String externalId) {
+    if (loan.getLoanProductRelatedDetails() != null
+            && loan.getLoanProductRelatedDetails().getDelinquencyBucket() != null) {
+        delinquencyClassificationService.classifyDelinquency(
+                loan,
+                ThreadLocalContextUtil.getBusinessDate().plusDays(1),    // ← classifies against tomorrow
+                loan.getLoanProductRelatedDetails().getDelinquencyBucket());
+    }
+}
+```
+
+Notice the `plusDays(1)` — the delinquency classifier is asked "where will this loan be tomorrow morning?", consistent with the CoB invariant of `BUSINESS_DATE == COB_DATE + 1`.
+
+### Suggested ordering
+
+```mermaid
+flowchart LR
+    A["WC_BREACH_SCHEDULE<br/>10"] --> B["WC_DELINQUENCY_RANGE_SCHEDULE<br/>20"]
+    B --> C["WC_LOAN_DELINQUENCY_CLASSIFICATION<br/>30"]
+```
+
+Breach schedule first so that delinquency calculation sees up‑to‑date breach periods; range schedule next so the classifier has its lookup table; classification last. `DUMMY_BUSINESS_STEP` is omitted from production configurations.
+
+## Inline working‑capital CoB
+
+The WC pipeline has its own inline job, `INLINE_WORKING_CAPITAL_LOAN_COB`, wired by `WorkingCapitalLoanInlineCOBConfig` (in the provider). It mirrors `LoanInlineCOBConfig`:
+
+- `WorkingCapitalInlineCOBLoanItemReader` reads the loan IDs out of the job execution context (key `COBConstant.COB_PARAMETER`) and queues them for the chunked processor.
+- `WorkingCapitalLoanInlineCOBWorkerItemProcessor` calls `COBBusinessStepService.run(...)` with the `WORKING_CAPITAL_LOAN_CLOSE_OF_BUSINESS` step ordering.
+- `InlineWorkingCapitalLoanCOBWorkerItemWriter` saves and unlocks.
+- `InlineWorkingCapitalLoanCOBWorkerItemListener` writes errors back to the lock row on skip.
+
+See [Inline CoB](/cob/inline-cob) for the broader inline mechanism.
+
+## Catch‑up
+
+`WorkingCapitalLoanCOBCatchUpApiResource` exposes the WC catch‑up endpoints (parallel of the loan catch‑up API):
+
+| Verb | Path                                          | Purpose                                                  |
+| ---- | --------------------------------------------- | -------------------------------------------------------- |
+| GET  | `/v1/wcloans/oldest-cob-closed`               | Returns the oldest WC loan and its `last_closed_business_date`. |
+| POST | `/v1/wcloans/catch-up`                        | Triggers the WC catch‑up driver. 200 if already up to date; 202 if started; 400 if already running. |
+| GET  | `/v1/wcloans/is-catch-up-running`             | Reports running state and current execution date.        |
+
+The implementation is `WorkingCapitalLoanCOBCatchUpServiceImpl extends CommonCOBCatchUpService<WorkingCapitalLoanAccountLock>`:
+
+```java
+@Service
+@Conditional(LoanCOBEnabledCondition.class)
+public class WorkingCapitalLoanCOBCatchUpServiceImpl
+        extends CommonCOBCatchUpService<WorkingCapitalLoanAccountLock>
+        implements WorkingCapitalLoanCOBCatchUpService {
+    // ...
+}
+```
+
+`AsyncWorkingCapitalLoanCOBExecutorServiceImpl` drives the day‑by‑day re‑run, advancing the COB date each iteration until it catches the current business date. See [Catch‑up and locking](/cob/catch-up-and-locking).
+
+## Putting it all together
+
+```mermaid
+flowchart TB
+    subgraph Mgr["WC_LOAN_COB manager"]
+        R[resolveCustomJobParametersStep] --> P[workingCapitalLoanCOBStep<br/>WorkingCapitalLoanCOBPartitioner]
+    end
+    P -->|outboundRequests| Q[(Channel)]
+    Q -->|inboundRequests| W
+    subgraph Wkr["WC worker — workingCapitalLoanCOBFlow"]
+        W[workingCapitalLoanCOBWorkerStep] --> I[initialisationStep]
+        I --> AL["applyWorkingCapitalLockStep<br/>writes m_wc_loan_account_locks"]
+        AL --> CB["workingCapitalLoanCOBBusinessStep<br/>chunk runs:"]
+        CB -.-> S1[BreachScheduleBusinessStep]
+        CB -.-> S2[DelinquencyRangeScheduleBusinessStep]
+        CB -.-> S3[WorkingCapitalLoanDelinquencyClassificationBusinessStep]
+        CB --> Reset[resetContextStep]
+    end
+    subgraph Inline["On-demand"]
+        Inl[INLINE_WORKING_CAPITAL_LOAN_COB] -.uses same steps via.-> CB
+        Cu[WorkingCapitalLoanCOBCatchUpApiResource] --> AsyncWC[AsyncWorkingCapitalLoanCOBExecutorService]
+        AsyncWC --> Mgr
+    end
+```
+
+## See also
+
+- [Loan CoB pipeline](/cob/loan-cob-pipeline) — every plumbing detail described once and reused here.
+- [Inline CoB](/cob/inline-cob) — on‑demand catch‑up for both loan flavours.
+- [Catch‑up and locking](/cob/catch-up-and-locking) — recovering stuck WC loans.
+- [WCL CoB business steps](/wcl/cob-business-steps) — the WCL‑focused walkthrough.

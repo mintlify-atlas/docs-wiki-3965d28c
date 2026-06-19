@@ -1,0 +1,249 @@
+---
+title: "GCM / FCM push notifications via NotificationSenderService"
+sidebarTitle: "GCM push"
+description: "FCM notification dispatcher reused by the SMS scheduler — Sender, Message, Notification helpers and NotificationSenderService driven by external service properties."
+---
+
+`infrastructure/gcm/` is a self-contained Java client for **Firebase Cloud Messaging (FCM)** — historically Google Cloud Messaging (GCM), hence the package name. It does **not** maintain its own device-registration entity. Instead it is invoked by the [SMS scheduler](/infrastructure/sms) for messages whose campaign type is *notification*, fanning out one push per client through an `HttpURLConnection`-based JSON sender. The server key and HTTPS endpoint are pulled from the encrypted `c_external_service_properties` rows for the `Notification` external service.
+
+The package mirrors the layout of Google's deprecated `gcm-server-java` library: a `Sender` that knows how to POST to FCM, a `Message`/`Notification` pair of builder DTOs, a `Result`/`MulticastResult` pair for the JSON response, and a single `NotificationSenderService` that adapts the FCM library to Fineract's `SmsMessage` entity.
+
+## File inventory
+
+```
+infrastructure/gcm/
+├── GcmConstants.java                                JSON payload field names and defaults
+├── domain/
+│   ├── Sender.java                                  HTTPS POST to FCM with exponential back-off
+│   ├── Message.java                                 Outbound message DTO (builder)
+│   ├── Notification.java                            Notification block DTO (builder)
+│   ├── Result.java                                  Single-recipient result
+│   ├── MulticastResult.java                         Multi-recipient result
+│   └── NotificationConfigurationData.java           serverKey + gcmEndPoint + fcmEndPoint holder
+├── exception/InvalidRequestException.java
+└── service/NotificationSenderService.java           Driver used by the SMS scheduler
+```
+
+There is **no API resource and no JPA entity** under `gcm/`. Configuration values live in the generic `c_external_service` / `c_external_service_properties` tables read by `ExternalServicesPropertiesReadPlatformServiceImpl.getNotificationConfiguration()` ([`configuration/service/.../ExternalServicesPropertiesReadPlatformServiceImpl.java`](https://github.com/apache/fineract/blob/develop/fineract-provider/src/main/java/org/apache/fineract/infrastructure/configuration/service/ExternalServicesPropertiesReadPlatformServiceImpl.java)).
+
+## Configuration lookup
+
+The notification service is one of the predefined entries in `c_external_service` (constant `ExternalServicesConstants.NOTIFICATION_SERVICE_NAME`). Its three properties are `server-key`, `gcm-end-point`, `fcm-end-point`:
+
+```java
+// ExternalServicesPropertiesReadPlatformServiceImpl
+@Override
+public NotificationConfigurationData getNotificationConfiguration() {
+    final ResultSetExtractor<NotificationConfigurationData> resultSetExtractor = new NotificationDataExtractor();
+    final String sql = "SELECT esp.name, esp.value FROM c_external_service_properties esp "
+            + "inner join c_external_service es on esp.external_service_id = es.id "
+            + "where es.name = '" + ExternalServicesConstants.NOTIFICATION_SERVICE_NAME + "'";
+    return this.jdbcTemplate.query(sql, resultSetExtractor, new Object[] {});
+}
+```
+
+The resulting holder is a four-field POJO:
+
+```java
+// gcm/domain/NotificationConfigurationData.java
+@Data @NoArgsConstructor @Accessors(chain = true)
+public class NotificationConfigurationData {
+    private Long id;
+    private String serverKey;
+    private String gcmEndPoint;
+    private String fcmEndPoint;
+}
+```
+
+`serverKey` is the **FCM Server Key** issued via the Firebase Web Console. `fcmEndPoint` is the FCM HTTP v1 send URL (typically `https://fcm.googleapis.com/fcm/send`). `gcmEndPoint` is kept for legacy reasons but `NotificationSenderService` uses `fcmEndPoint` exclusively.
+
+Updating these settings goes through the standard external-services configuration write path — see [Global configuration](/infrastructure/global-configuration) and `UpdateExternalServicePropertiesHandler` for the audited command.
+
+## The `Sender`
+
+`Sender` is a faithful port of Google's `com.google.android.gcm.server.Sender`. It opens an `HttpURLConnection`, sets `Authorization: key=<serverKey>` and `Content-Type: application/json`, serialises the `Message` to FCM's wire format, and parses the JSON response into a `Result` or `MulticastResult`.
+
+```java
+// gcm/domain/Sender.java
+public class Sender {
+    protected static final int BACKOFF_INITIAL_DELAY = 1000;
+    protected static final int MAX_BACKOFF_DELAY = 1024000;
+
+    private final String key;
+    private String endpoint;
+    private int connectTimeout;
+    private int readTimeout;
+
+    public Sender(String key, String endpoint) {
+        this.key = nonNull(key);
+        this.endpoint = nonNull(endpoint);
+    }
+    // ...
+}
+```
+
+Behaviour highlights from `Sender`:
+
+- `send(Message, String to, int retries)` retries on `IOException` with **exponential back-off**: `nextAttempt = backoff/2 + random(backoff)`, capped at `MAX_BACKOFF_DELAY` (≈17 minutes), starting at `BACKOFF_INITIAL_DELAY` (1 second).
+- The single-target variant returns a `Result` with `message_id`, `canonical_registration_id`, and `error`. The multi-target variant (`send(Message, List<String> registrationIds, int retries)`) returns a `MulticastResult` aggregating per-token outcomes and a `multicast_id`.
+- `getEndpoint()` is exposed so callers can override the default URL for tests (e.g. against a local stub).
+
+`Sender` is intentionally library-style: it has no Spring annotations and is allocated fresh on every send by `NotificationSenderService`.
+
+## The `Message` and `Notification` builders
+
+`Message` models the *transport* envelope and `Notification` models the *display* payload. Both use immutable builder objects so callers can fluently compose a request:
+
+```java
+// NotificationSenderService.sendNotification
+Notification notification = new Notification.Builder(GcmConstants.defaultIcon)
+        .title(GcmConstants.title)
+        .body(smsMessage.getMessage())
+        .build();
+
+Message message = new Message.Builder()
+        .notification(notification)
+        .dryRun(false)
+        .contentAvailable(true)
+        .timeToLive(GcmConstants.TIME_TO_LIVE)
+        .priority(Priority.HIGH)
+        .delayWhileIdle(true)
+        .build();
+```
+
+Message-level fields supported by the builder (see `gcm/domain/Message.java`):
+
+| Field | FCM key | Notes |
+|---|---|---|
+| `collapseKey` | `collapse_key` | At-most-one delivery per key while device offline |
+| `priority` | `priority` | `NORMAL` or `HIGH` |
+| `contentAvailable` | `content_available` | Wakes iOS apps |
+| `delayWhileIdle` | `delay_while_idle` | Hold until device active |
+| `timeToLive` | `time_to_live` | Seconds, default in `GcmConstants.TIME_TO_LIVE` |
+| `restrictedPackageName` | `restricted_package_name` | Android package name restriction |
+| `dryRun` | `dry_run` | Validate-only |
+| `data` | `data` | Free-form key/value payload |
+| `notification` | `notification` | Display block (see below) |
+
+Notification-level fields (`Notification.Builder`): `title`, `body`, `icon`, `sound`, `tag`, `color`, `clickAction`, `bodyLocKey`, `bodyLocArgs`, `titleLocKey`, `titleLocArgs`, `badge`. All map onto the keys defined in `GcmConstants` (`JSON_NOTIFICATION_TITLE`, `JSON_NOTIFICATION_BODY`, …).
+
+## `GcmConstants`
+
+All wire-format keys and a handful of defaults live in `GcmConstants`:
+
+```java
+// gcm/GcmConstants.java
+public static final String title = "Hello !";
+public static final String defaultIcon = "default";
+public static final String TOPIC_PREFIX = "/topics/";
+
+// HTTP request parameters
+public static final String PARAM_COLLAPSE_KEY = "collapse_key";
+public static final String PARAM_DELAY_WHILE_IDLE = "delay_while_idle";
+public static final String PARAM_DRY_RUN = "dry_run";
+public static final String PARAM_RESTRICTED_PACKAGE_NAME = "restricted_package_name";
+public static final String PARAM_TIME_TO_LIVE = "time_to_live";
+public static final String PARAM_PRIORITY = "priority";
+public static final String PARAM_CONTENT_AVAILABLE = "content_available";
+
+// JSON response parsing
+public static final String JSON_RESULTS = "results";
+public static final String JSON_MULTICAST_ID = "multicast_id";
+public static final String JSON_SUCCESS = "success";
+public static final String JSON_FAILURE = "failure";
+public static final String JSON_CANONICAL_IDS = "canonical_ids";
+public static final String JSON_MESSAGE_ID = "message_id";
+public static final String JSON_ERROR = "error";
+// ...
+```
+
+`TOKEN_CANONICAL_REG_ID` and `TOKEN_MESSAGE_ID` are response-prefix tokens used by the legacy plain-text response parser; the JSON-style parser used here ignores them.
+
+## `NotificationSenderService` — the SmsMessage adapter
+
+This is the only Spring bean in the package. It is consumed by:
+
+- `infrastructure/sms/scheduler/SmsMessageScheduledJobServiceImpl` — for the `SEND_MESSAGES_TO_SMS_GATEWAY` job when a campaign is configured as notification-only.
+- `infrastructure/campaigns/jobs/sendmessagetosmsgateway/SendMessageToSmsGatewayTasklet` — the Spring Batch tasklet variant used by the same job.
+
+```java
+// gcm/service/NotificationSenderService.java
+@Service
+@RequiredArgsConstructor
+public class NotificationSenderService {
+
+    private final SmsMessageRepository smsMessageRepository;
+    private final ExternalServicesPropertiesReadPlatformService propertiesReadPlatformService;
+
+    public void sendNotification(List<SmsMessage> smsMessages) {
+        Map<Long, List<SmsMessage>> notificationByEachClient = getNotificationListByClient(smsMessages);
+        for (Map.Entry<Long, List<SmsMessage>> entry : notificationByEachClient.entrySet()) {
+            sendNotification(entry.getKey(), entry.getValue());
+        }
+    }
+    // ...
+}
+```
+
+Flow per invocation:
+
+1. `getNotificationListByClient(...)` groups the input `SmsMessage` rows by **client id**, skipping any with no client (campaign messages destined for staff or group recipients fall through here).
+2. For each client, `getNotificationConfiguration()` retrieves the FCM credentials.
+3. For each `SmsMessage` in the client's list, a `Notification` + `Message` are built (using the message body as the notification body, `defaultIcon`, `Priority.HIGH`, `contentAvailable=true`, `delayWhileIdle=true`).
+4. A fresh `Sender` is constructed with `(serverKey, fcmEndPoint)` and `send(message, registrationId, 3)` is called — note: `registrationId` is presently **always `null`** in the source. The intent is that a downstream extension supplies it from a per-client device-registration table, but the current upstream code only records the dispatch attempt in `sms_messages_outbound`.
+5. The `Result` is mapped to `SmsMessageStatusType.SENT` on success or `FAILED` on failure / `IOException`, and the batch is persisted via `smsMessageRepository.saveAll(smsList)`.
+
+```mermaid
+sequenceDiagram
+    participant Job as SEND_MESSAGES_TO_SMS_GATEWAY
+    participant SMSSvc as SmsMessageScheduledJobServiceImpl
+    participant NSS as NotificationSenderService
+    participant Props as ExternalServicesPropertiesReadPlatformService
+    participant FCM as Firebase Cloud Messaging
+
+    Job->>SMSSvc: tick (cron)
+    SMSSvc->>NSS: sendNotification(List<SmsMessage>)
+    NSS->>NSS: group by client id
+    loop per client
+        NSS->>Props: getNotificationConfiguration()
+        Props-->>NSS: serverKey + fcmEndPoint
+        loop per message
+            NSS->>NSS: build Notification + Message
+            NSS->>FCM: Sender.send(message, null, retries=3)
+            FCM-->>NSS: Result(success/failure)
+        end
+        NSS->>NSS: SmsMessage.setStatusType(SENT|FAILED)
+    end
+    NSS-->>SMSSvc: saveAll(SmsMessage)
+```
+
+## What is intentionally absent
+
+- **No `GcmRegistration` entity.** There is no `gcm_registration` table in the canonical Liquibase changelog. Downstream forks that expose mobile push typically add their own client-side registration store and override the `registrationId` lookup.
+- **No REST endpoint.** Push delivery is internal: it happens as a side-effect of the SMS pipeline. Operators trigger it by activating a campaign of type `NOTIFICATION` (see [Campaigns](/infrastructure/campaigns-sms-and-email)).
+- **No retry queue.** A permanent failure flips `status_enum` to `FAILED` on the SMS row; only the transient `IOException` path retries (inside `Sender`).
+
+## Operator checklist
+
+<Steps>
+<Step title="Provision the Notification external service">
+Update the three rows under `c_external_service_properties` for service `Notification` — `server-key`, `gcm-end-point`, `fcm-end-point` — via the configuration UI or `PUT /v1/externalservice/{name}`. Only `serverKey` and `fcmEndPoint` are actually used by `NotificationSenderService`.
+</Step>
+<Step title="Create a NOTIFICATION-type SmsCampaign">
+Set `campaignType = NOTIFICATION` on the SmsCampaign (see [Campaigns](/infrastructure/campaigns-sms-and-email)). The campaign's stretchy report must return a client id per row so `NotificationSenderService.getNotificationListByClient` can group correctly.
+</Step>
+<Step title="Activate the scheduled jobs">
+Ensure `UPDATE_SMS_OUTBOUND_WITH_CAMPAIGN_MESSAGE` and `SEND_MESSAGES_TO_SMS_GATEWAY` are active in the [Scheduler](/api/scheduler). The first hydrates `sms_messages_outbound`; the second routes notification-type rows through `NotificationSenderService`.
+</Step>
+<Step title="Verify delivery">
+Query `sms_messages_outbound` filtered by campaign id. `status_enum = 300` (SENT) means FCM returned a success response; `status_enum = 400` (FAILED) means FCM rejected the message or threw an `IOException`. The body of the failure is not persisted — enable `DEBUG` on `org.apache.fineract.infrastructure.gcm` to see the raw `Result.getErrorCodeName()`.
+</Step>
+</Steps>
+
+## See also
+
+- [SMS](/infrastructure/sms) — `SmsMessage` lifecycle and the scheduler tasklet that calls `NotificationSenderService`.
+- [Campaigns (SMS + email)](/infrastructure/campaigns-sms-and-email) — campaign types, including the `NOTIFICATION` flavour.
+- [Global configuration](/infrastructure/global-configuration) — `c_external_service` / `c_external_service_properties` model.
+- [Scheduler API](/api/scheduler) — driving the SMS jobs.
+- [Messaging & events](/core/messaging-and-events) — distinct from FCM push; that page covers in-process business events.

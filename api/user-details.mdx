@@ -1,0 +1,137 @@
+---
+title: "User Details API"
+sidebarTitle: "User Details"
+description: "UserDetailsApiResource — OAuth-only endpoint that returns the authenticated user's office, staff, roles, permissions and the bearer token, at /v1/userdetails."
+---
+
+`UserDetailsApiResource` (`fineract-security/.../infrastructure/security/api/UserDetailsApiResource.java`) is the **OAuth2** counterpart of `/v1/authentication` (basic auth). It does not authenticate — by the time it is invoked, Spring Security has already validated the bearer token. The resource simply unpacks the principal and returns the data shape the web client expects.
+
+```java
+@Path("/v1/userdetails")
+@Component
+@ConditionalOnProperty("fineract.security.oauth2.enabled")
+@Tag(name = "Fetch authenticated user details", description = "")
+@RequiredArgsConstructor
+public class UserDetailsApiResource {
+
+    private final ToApiJsonSerializer<AuthenticatedOauthUserData> apiJsonSerializerService;
+    private final SpringSecurityPlatformSecurityContext springSecurityPlatformSecurityContext;
+
+    @Value("${fineract.security.2fa.enabled}")
+    private boolean twoFactorEnabled;
+```
+
+The `@ConditionalOnProperty("fineract.security.oauth2.enabled")` means the bean is **only registered when OAuth2 is on**. On a basic-auth deployment this path simply does not exist.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Keycloak
+    participant API as UserDetailsApiResource
+    participant Sec as Spring Security
+
+    Client->>Keycloak: POST /token (PKCE)
+    Keycloak-->>Client: access_token (JWT)
+
+    Client->>API: GET /v1/userdetails<br/>Authorization: Bearer <jwt>
+    API->>Sec: SecurityContext.getAuthentication()
+    Sec-->>API: FineractJwtAuthenticationToken
+    API->>API: principal.getRoles() / principal.getOffice() / principal.getStaff()
+    API-->>Client: { username, officeId, roles, permissions, accessToken, ... }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-security/.../infrastructure/security/api/UserDetailsApiResource.java` | JAX-RS resource. |
+| `fineract-security/.../infrastructure/security/api/UserDetailsApiResourceSwagger.java` | Schemas. |
+| `fineract-security/.../infrastructure/security/data/AuthenticatedOauthUserData.java` | The response DTO. |
+| `fineract-security/.../infrastructure/security/data/FineractJwtAuthenticationToken.java` | Spring Security token. |
+| `fineract-security/.../infrastructure/security/constants/TwoFactorConstants.java` | `BYPASS_TWO_FACTOR_PERMISSION`. |
+| `fineract-provider/.../useradministration/domain/AppUser.java` | `getRoles()`, `getOffice()`, `getStaffId()`, `organisationalRoleData()`. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Auth |
+| --- | --- | --- | --- |
+| `GET` | `/v1/userdetails` | `fetchAuthenticatedUserData` | OAuth2 bearer token; resource is only registered when `fineract.security.oauth2.enabled=true`. |
+
+## `GET /v1/userdetails`
+
+### Normal response
+
+```json
+{
+  "username":  "jane",
+  "userId":    42,
+  "accessToken": "eyJhbGciOiJSUzI1NiIs…",
+  "authenticated": true,
+  "officeId":  1,
+  "officeName":"Head Office",
+  "staffId":   5,
+  "staffDisplayName": "Jane Doe",
+  "organisationalRole": null,
+  "roles": [
+    { "id": 1, "name": "Super user", "description": "All permissions" }
+  ],
+  "permissions": [
+    "ALL_FUNCTIONS"
+  ],
+  "shouldRenewPassword": false,
+  "isTwoFactorAuthenticationRequired": false
+}
+```
+
+### Password-renewal response
+
+When `SpringSecurityPlatformSecurityContext.doesPasswordHasToBeRenewed(principal)` returns true, the resource short-circuits to a trimmed body — the client must call the change-password endpoint before any other API will work.
+
+```json
+{
+  "username": "jane",
+  "userId":   42,
+  "accessToken": "eyJhbGciOi…",
+  "authenticated":        true,
+  "shouldRenewPassword":  true,
+  "isTwoFactorAuthenticationRequired": false
+}
+```
+
+### 2FA gating
+
+`isTwoFactorAuthenticationRequired = twoFactorEnabled && !principal.hasSpecificPermissionTo(BYPASS_TWO_FACTOR_PERMISSION)`. When it's true the bearer token is **provisional** — the caller must complete the 2FA challenge on `/v1/twofactor` before sensitive APIs accept it.
+
+## Field reference
+
+| Field | Source | Meaning |
+| --- | --- | --- |
+| `username` | `principal.getUsername()` | The login name. |
+| `userId` | `principal.getId()` | PK of `m_appuser`. |
+| `accessToken` | `authentication.getToken().getTokenValue()` | The same JWT the client submitted — echoed for convenience. |
+| `authenticated` | hardcoded `true` | The endpoint only runs if Spring Security accepted the token. |
+| `officeId` / `officeName` | `principal.getOffice()` | Home office; data scope flows from this. |
+| `staffId` / `staffDisplayName` | `principal.getStaff()` | Optional — null for back-office users not in `m_staff`. |
+| `organisationalRole` | `principal.organisationalRoleData()` | Optional badge for the user inside the org (LO, manager, …). |
+| `roles` | `principal.getRoles()` mapped via `Role.toData()` | Full role list. |
+| `permissions` | `authentication.getAuthorities()` | Flattened list of permission codes. |
+| `shouldRenewPassword` | password-policy check | Forces a password-change flow. |
+| `isTwoFactorAuthenticationRequired` | property + permission | Forces a 2FA flow. |
+
+## Errors
+
+This resource has no business errors of its own:
+
+| HTTP | When |
+| --- | --- |
+| 200 | Authenticated request. |
+| 200 | Returns `null` if there is no `SecurityContext` / no `Authentication` / no principal. |
+| 401 | Token missing/expired — produced by Spring Security before the resource is hit. |
+| 404 | Endpoint disabled because `fineract.security.oauth2.enabled=false`. |
+
+## See also
+
+- [Authentication endpoints](/api/authentication-endpoints) — basic-auth equivalent.
+- [Users API](/api/users) — administer the underlying `AppUser`.
+- [User administration → Permissions, roles, users](/useradmin/permissions) for the long-form reference.
+- [User administration → 2FA](/useradmin/2fa) — what `isTwoFactorAuthenticationRequired=true` means.

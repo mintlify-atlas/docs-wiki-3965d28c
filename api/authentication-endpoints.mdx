@@ -1,0 +1,195 @@
+---
+title: "Authentication, Two-Factor and OAuth2 Endpoints"
+sidebarTitle: "Authentication"
+description: "The /v1/authentication, /v1/self/authentication, /v1/twofactor and /v1/userdetails REST endpoints — verifying credentials, requesting OTPs, validating tokens and reading the principal."
+---
+
+Fineract's authentication surface is small but layered. `AuthenticationApiResource` validates a
+username/password pair and returns the principal's permissions; `UserDetailsApiResource` does the
+same when an OAuth2 JWT has already been verified by Spring Security; and `TwoFactorApiResource`
+handles OTP delivery and token issuance for tenants that require 2FA. All three live in the
+`fineract-security` module and are conditionally enabled — `UserDetailsApiResource` only loads
+when the `oauth` profile is active, `TwoFactorApiResource` only when
+`fineract.security.2fa.enabled=true`.
+
+## Source files
+
+| Resource | File | Conditional |
+| --- | --- | --- |
+| Basic auth | `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/api/AuthenticationApiResource.java` | always loaded |
+| Two-factor | `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/api/TwoFactorApiResource.java` | `@ConditionalOnProperty("fineract.security.2fa.enabled")` |
+| OAuth2 user details | `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/api/UserDetailsApiResource.java` | `@ConditionalOnProperty("fineract.security.oauth2.enabled")` |
+| Swagger schemas | `AuthenticationApiResourceSwagger`, `UserDetailsApiResourceSwagger` |  |
+
+## Request flow — Basic + 2FA
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as /v1/authentication
+    participant T as /v1/twofactor
+    participant R as /v1/clients (protected)
+    C->>A: POST username/password JSON
+    A-->>C: 200 base64EncodedAuthenticationKey + permissions
+    C->>T: POST ?deliveryMethod=EMAIL
+    T-->>C: 200 OTP delivery metadata (SMS/email)
+    C->>T: POST /validate?token=123456
+    T-->>C: 200 TFAccessTokenData { token, validFrom, validTo }
+    C->>R: GET with Authorization: Basic + Fineract-Platform-TFA-Token
+    R-->>C: 200 payload
+```
+
+## Endpoint table
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| POST | `/v1/authentication` | `Verify authentication` | none (open) | Authenticates and returns base64 key + roles + permissions. |
+| GET  | `/v1/twofactor` | List OTP delivery methods | authenticated | Returns the channels available to the principal (e.g. EMAIL, SMS). |
+| POST | `/v1/twofactor` | Request an OTP | authenticated | `deliveryMethod`, `extendedToken` query params. |
+| POST | `/v1/twofactor/validate` | Validate OTP and issue TFA token | authenticated | `token` query param. |
+| POST | `/v1/twofactor/invalidate` | Invalidate an existing TFA token | `INVALIDATETOKEN_TWOFACTOR_ACCESSTOKEN` | Command-bus backed. |
+| GET  | `/v1/userdetails` | Fetch authenticated OAuth2 user | OAuth2 authenticated | Reads the JWT principal and returns the same shape as `/v1/authentication`. |
+
+There is no `/oauth/token` endpoint shipped in `fineract-provider` — that endpoint is provided by
+whichever external authorisation server you wire into the `oauth` profile (Keycloak, Spring
+Authorization Server, etc.). The platform only consumes the resulting JWT.
+
+## POST /v1/authentication
+
+Verifies credentials against the `AppUser` repository through the
+`customAuthenticationProvider` (`DaoAuthenticationProvider`).
+
+### Request
+
+```json
+{
+  "username": "mifos",
+  "password": "password"
+}
+```
+
+The body is parsed manually with Gson inside `authenticate(...)` because Jersey's JSON converter
+is not active for this endpoint (see the FINERACT-819 TODO). Sending the credentials as
+query parameters is no longer supported (FINERACT-726).
+
+### Response
+
+The response is built from `AuthenticatedUserData`. A successful authentication for a user with
+no password renewal pending looks like:
+
+```json
+{
+  "username": "mifos",
+  "userId": 1,
+  "base64EncodedAuthenticationKey": "bWlmb3M6cGFzc3dvcmQ=",
+  "authenticated": true,
+  "officeId": 1,
+  "officeName": "Head Office",
+  "roles": [ { "id": 1, "name": "Super user", "description": "This role provides all application permissions.", "disabled": false } ],
+  "permissions": [ "ALL_FUNCTIONS" ],
+  "shouldRenewPassword": false,
+  "isTwoFactorAuthenticationRequired": false
+}
+```
+
+### Errors
+
+| Status | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.not.authenticated` | Wrong credentials, missing username/password. |
+| 401 | `error.msg.invalid.tenant.identifier` | Missing/unknown `Fineract-Platform-TenantId`. |
+| 403 | password renewal required | The user must change their password before further calls. A `PasswordResetRequiredException` is thrown carrying the `AuthenticatedUserData` so the UI can route the user to a reset screen. |
+
+## GET /v1/twofactor — list delivery methods
+
+Returns the OTP delivery methods configured for the current user (`twoFactorService.getDeliveryMethodsForUser`).
+
+```json
+[
+  { "name": "email", "target": "te****@example.com" },
+  { "name": "sms",   "target": "+1******1234" }
+]
+```
+
+## POST /v1/twofactor — request OTP
+
+Generates an OTP and dispatches it via the requested delivery channel. Returns the
+`OTPRequest.metadata` describing how the OTP will be delivered.
+
+| Query param | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `deliveryMethod` | string | first method available | Must match one of the names returned by `GET /v1/twofactor`. |
+| `extendedToken` | bool | `false` | When `true`, the resulting access token has an extended TTL — useful for long-running CLI sessions. |
+
+```json
+{
+  "deliveryMethod": { "name": "email", "target": "te****@example.com" },
+  "tokenLiveTimeInSec": 300,
+  "extendedAccessToken": false
+}
+```
+
+## POST /v1/twofactor/validate
+
+Exchanges an OTP for a `TFAccessToken`. Returns a `AccessTokenData` payload:
+
+```json
+{
+  "token": "f6c5ad29-bc1c-4f0d-b3a2-87b6d3a4c9e1",
+  "validFrom": "2024-03-04T10:00:00",
+  "validTo":   "2024-03-04T10:30:00"
+}
+```
+
+The returned `token` must be sent on subsequent requests in the `Fineract-Platform-TFA-Token`
+header — every protected endpoint will reject the request with `403 invalid.token` otherwise (when
+2FA is enabled and the principal does not have the
+`BYPASS_TWO_FACTOR_PERMISSION`).
+
+## POST /v1/twofactor/invalidate
+
+Invalidates a previously issued TFA access token. Body is the standard command JSON:
+
+```json
+{ "token": "f6c5ad29-bc1c-4f0d-b3a2-87b6d3a4c9e1" }
+```
+
+Returns a `CommandProcessingResult` envelope. Permission code:
+`INVALIDATETOKEN_TWOFACTOR_ACCESSTOKEN`.
+
+## GET /v1/userdetails
+
+Available only with the `oauth` profile. Reads the `FineractJwtAuthenticationToken` placed on the
+`SecurityContextHolder` by the JWT decoder filter and returns an `AuthenticatedOauthUserData` with
+the same fields as `/v1/authentication` minus the `base64EncodedAuthenticationKey`. Use it as a
+"who am I" probe from a UI that has just received a JWT from the authorisation server.
+
+```json
+{
+  "username": "mifos",
+  "userId": 1,
+  "accessToken": "eyJhbGciOiJSUzI1NiIs...",
+  "authenticated": true,
+  "officeId": 1,
+  "officeName": "Head Office",
+  "roles": [ { "id": 1, "name": "Super user" } ],
+  "permissions": [ "ALL_FUNCTIONS" ],
+  "isTwoFactorAuthenticationRequired": false
+}
+```
+
+## Self-service authentication
+
+The self-service module ships a parallel `/v1/self/authentication` endpoint backed by
+`SelfAuthenticationApiResource`. Its body and response are identical to `/v1/authentication`, but
+it only accepts users that have the self-service role and routes them through the self-service
+permission set. See [/security/users-roles-permissions](/security/users-roles-permissions) for the
+permission map and [/portfolio/client](/portfolio/client) for how clients link to self-service
+users.
+
+## Related pages
+
+- [Basic auth and OAuth2](/security/basic-and-oauth2)
+- [Two-factor auth](/security/two-factor-auth)
+- [Users, roles, permissions](/security/users-roles-permissions)
+- [Error model](/api/error-model)

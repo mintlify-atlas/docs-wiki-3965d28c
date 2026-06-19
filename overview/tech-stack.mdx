@@ -1,0 +1,238 @@
+---
+title: "Apache Fineract Technology Stack and Versions Reference"
+sidebarTitle: "Tech Stack"
+description: "Every framework, runtime and tool in Fineract — Spring Boot 3, Java 21, EclipseLink, Liquibase, Quartz, Kafka — mapped to the build file where it is pinned."
+---
+
+Fineract pins its third‑party versions in three places: the Gradle plugin block in the root `build.gradle`, the dependency catalogue in `buildSrc/src/main/groovy/org.apache.fineract.dependencies.gradle`, and per‑module `dependencies.gradle` files. This page is the index of "what version is used and where to find it". Every row in every table below cites a real file path so you can grep the source and validate.
+
+<Note>
+The Renovate Bot config (`renovate.json` at repo root) auto‑opens PRs against the version literals in `buildSrc/.../dependencies.gradle`. If a version surprises you, check that file first.
+</Note>
+
+## Headline runtime
+
+| Technology | Version | Where it is pinned |
+| --- | --- | --- |
+| Java | **21** | `build.gradle` line ~402: `toolchain { languageVersion = JavaLanguageVersion.of(21) }`. The README explicitly says "Java >= 21 (Azul Zulu JVM is tested by our CI)". |
+| Spring Boot | **3.5.6** | `build.gradle` plugins block: `id 'org.springframework.boot' version '3.5.6' apply false`. |
+| Spring Framework | (matches Spring Boot 3.5.6, plus pinned overrides for CVE‑2025‑41248/41249) | `buildSrc/.../dependencies.gradle` notes on `// Force Spring Framework version: CVE-2025-41249`. |
+| Embedded servlet container | **Tomcat 10** (via `spring-boot-starter-tomcat`) | `fineract-provider/dependencies.gradle`: `providedRuntime("org.springframework.boot:spring-boot-starter-tomcat")`. |
+| Build tool | **Gradle 8.x wrapper** | `gradlew`, `gradle/wrapper/`. |
+| Container base image | `azul/zulu-openjdk-alpine:21` | `fineract-provider/build.gradle` `jib { from { image = 'azul/zulu-openjdk-alpine:21' } }`. |
+| Target database (production) | **PostgreSQL ≥ 18.0** | README "REQUIREMENTS"; `application.properties` defaults to MariaDB driver for legacy reasons, override with `FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME=org.postgresql.Driver`. |
+
+## Web layer
+
+| Technology | Purpose | File |
+| --- | --- | --- |
+| Spring Boot Starter Web | DispatcherServlet & Tomcat config | `fineract-provider/dependencies.gradle` line ~62 |
+| Spring Boot Starter Jersey | Bridges Spring Boot to Jersey, mounts the JerseyServlet | `fineract-provider/dependencies.gradle` (with `exclude` for `hk2-runlevel`, `hibernate-validator`) |
+| Jakarta WS RS API | `@Path`, `@GET`, `@POST` annotations | `jakarta.ws.rs:jakarta.ws.rs-api` in `fineract-provider/dependencies.gradle` |
+| Jersey Media Multipart | File upload (CSV import, document attachments) | `org.glassfish.jersey.media:jersey-media-multipart` |
+| `JerseyConfig` | Application path `/api`, dynamic `@Path` bean discovery | `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/jersey/JerseyConfig.java` |
+| SpringDoc OpenAPI | Swagger UI at `/fineract-provider/swagger-ui/` | `org.springdoc:springdoc-openapi-starter-webmvc-ui` |
+| Swagger Annotations | OpenAPI annotations on resources | `io.swagger.core.v3:swagger-annotations-jakarta` (replacing non‑jakarta variant via `modules { module(...) { replacedBy(...) } }`) |
+| Spring Boot Starter Validation | Bean Validation on request DTOs | `fineract-provider/dependencies.gradle` |
+| Hibernate Validator | Bean Validation implementation **9.0.1.Final** | `buildSrc/.../dependencies.gradle`: `dependency 'org.hibernate.validator:hibernate-validator:9.0.1.Final'` |
+| Resilience4j | Circuit breakers, rate limiters | `io.github.resilience4j:resilience4j-spring-boot3` |
+| Reflections | Classpath scanning for command handlers | `org.reflections:reflections` |
+| Micrometer | Metrics (`-prometheus`, `-otlp`, `-cloudwatch2` registries) | `fineract-provider/dependencies.gradle` |
+
+## Persistence layer
+
+| Technology | Version | File |
+| --- | --- | --- |
+| Spring Data JPA | Bundled with Spring Boot 3.5.6 | `fineract-provider/dependencies.gradle`: `'org.springframework.boot:spring-boot-starter-data-jpa'` with `exclude group: 'org.hibernate'` |
+| **EclipseLink** JPA | `4.0.6` | Root `build.gradle` `buildscript.dependencies`: `classpath 'org.eclipse.persistence:eclipselink:4.0.6'`. Runtime: `implementation('org.eclipse.persistence:org.eclipse.persistence.jpa')` in `fineract-provider/dependencies.gradle`. |
+| Static weaving | Compile‑time bytecode enhancement of `@Entity` classes | `static-weaving.gradle`; applied to every Java sub‑project from root `build.gradle` |
+| HikariCP | Connection pool, configured from `application.properties` `spring.datasource.hikari.*` lines 397‑415 | bundled with Spring Boot starter |
+| PostgreSQL JDBC | runtime driver | `fineract-provider/build.gradle` `bootRun { dependencies { implementation 'org.postgresql:postgresql' } }` and `jib { dependencies { implementation 'org.postgresql:postgresql' } }` |
+| MariaDB JDBC | runtime driver (deprecated path) | same as above (`org.mariadb.jdbc:mariadb-java-client`) |
+| Spring Boot Starter Data JDBC | `JdbcTemplate` for read services | `fineract-provider/dependencies.gradle` |
+
+## Schema migration
+
+| Technology | Purpose | File |
+| --- | --- | --- |
+| Liquibase | Per‑tenant schema migration. Auto‑configuration **excluded** so Fineract drives it manually. | `org.liquibase:liquibase-core` in `fineract-provider/dependencies.gradle`; exclusion in `FineractWebApplicationConfiguration.java` |
+| `db.changelog-master.xml` | Master changelog | `fineract-provider/src/main/resources/db/changelog/db.changelog-master.xml` |
+| `tenant-store/` changelogs | Run once against `fineract_tenants` | `fineract-provider/src/main/resources/db/changelog/tenant-store/` |
+| `tenant/` changelogs | Run against every tenant DB | `fineract-provider/src/main/resources/db/changelog/tenant/` |
+
+## Security layer
+
+| Technology | Purpose | File |
+| --- | --- | --- |
+| Spring Boot Starter Security | Filter chain plumbing | `fineract-provider/dependencies.gradle` |
+| Spring Boot Starter OAuth2 Authorization Server | Issues access tokens for first‑party clients | `fineract-provider/dependencies.gradle`: `'org.springframework.boot:spring-boot-starter-oauth2-authorization-server'` |
+| Spring Boot Starter OAuth2 Resource Server | Validates incoming JWTs | `fineract-provider/dependencies.gradle` |
+| `SecurityConfig` | `SecurityFilterChain` bean wiring all custom filters | `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java` |
+| OWASP ESAPI | Output encoding | `'org.owasp.esapi:esapi'` in `fineract-provider/dependencies.gradle` |
+| Frontend OAuth2 client | Default `frontend-client` registration | `application.properties` lines ~37‑41 |
+| Two‑factor authentication | OTP delivery, `TwoFactorAuthenticationFilter` | `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/...` and config‑gated by `fineract.security.2fa.enabled` |
+
+## Batch and scheduling
+
+| Technology | Version / Purpose | File |
+| --- | --- | --- |
+| Spring Boot Starter Batch | Spring Batch core | `fineract-provider/dependencies.gradle` and `fineract-core/dependencies.gradle` |
+| Spring Batch Integration | Remote partitioning (manager ↔ worker) | `fineract-provider/dependencies.gradle`: `'org.springframework.batch:spring-batch-integration'` |
+| Spring Integration | Channels, event bus | `'org.springframework.integration:spring-integration-event'` |
+| Spring Integration JMS | ActiveMQ remote partitioning | `'org.springframework.integration:spring-integration-jms'` |
+| Spring Integration Kafka | Kafka remote partitioning | `'org.springframework.integration:spring-integration-kafka'` |
+| Spring Kafka | Kafka templates / listeners | `'org.springframework.kafka:spring-kafka'` |
+| **Quartz Scheduler** | Cron-style scheduling of Spring Batch jobs | `'org.quartz-scheduler:quartz'` in `fineract-provider/dependencies.gradle` with `exclude group: 'com.zaxxer', module: 'HikariCP-java7'` |
+| CoB job partitioning properties | Per‑job tuning | `application.properties` lines ~83‑91 (`fineract.partitioned-job.partitioned-job-properties[0].*`) |
+
+## Messaging and events
+
+| Technology | Purpose | File |
+| --- | --- | --- |
+| **LMAX Disruptor** | In‑process ring buffer for the optional disruptor command dispatcher | `'com.lmax:disruptor'` in `fineract-command-disruptor/dependencies.gradle` |
+| **Apache Avro** | Schema language for external business events | `'org.apache.avro:avro'` in `fineract-provider/dependencies.gradle` and `fineract-core/dependencies.gradle`; schemas in `fineract-avro-schemas/src/main/avro/` |
+| Avro Gradle plugin | Generates Java SDK from `.avsc` | `id "com.github.davidmc24.gradle.plugin.avro-base" version "1.9.1"` in root `build.gradle` |
+| **Apache Kafka** client | Event producer / consumer | via `spring-kafka` and `spring-integration-kafka` |
+| AWS MSK IAM auth | IAM auth for AWS MSK | `'software.amazon.msk:aws-msk-iam-auth'` in `fineract-provider/dependencies.gradle` |
+| **ActiveMQ Client** | JMS broker client | `'org.apache.activemq:activemq-client'` in `fineract-provider/dependencies.gradle` |
+| Jakarta JMS API | JMS interfaces | `'jakarta.jms:jakarta.jms-api'` |
+| External event producers | JMS / Kafka implementations | `fineract-provider/src/main/java/org/apache/fineract/infrastructure/event/external/producer/jms/JMSMultiExternalEventProducer.java` and `infrastructure/event/external/config/ExternalEventKafkaConfiguration.java` |
+
+## Cloud / storage
+
+| Technology | Purpose | File |
+| --- | --- | --- |
+| Spring Cloud AWS | Property binding for AWS services | `'io.awspring.cloud:spring-cloud-aws-starter'` in `fineract-provider/dependencies.gradle` |
+| AWS SDK v2 S3 | Document storage | `'software.amazon.awssdk:s3'` |
+| AWS SDK v2 Auth | Credentials provider chain | `'software.amazon.awssdk:auth'` |
+| Google Cloud SQL connector | Optional GCP MySQL connector | `'com.google.cloud.sql:mysql-socket-factory-connector-j-8'` |
+| AWS endpoint properties | `spring.cloud.aws.*` | `application.properties` lines ~371‑378 |
+| AWS S3 / region defaults | `spring.cloud.aws.region.static=us-east-1` | `application.properties` |
+
+## Code generation / mapping
+
+| Technology | Version | File |
+| --- | --- | --- |
+| **Lombok** | `1.18.36` | `buildSrc/.../dependencies.gradle`: `dependency "org.projectlombok:lombok:1.18.36"`; project‑wide config: `lombok.config` |
+| **MapStruct** | `1.6.3` | `buildSrc/.../dependencies.gradle`: `dependency 'org.mapstruct:mapstruct:1.6.3'` and `'org.mapstruct:mapstruct-processor:1.6.3'` |
+| OpenAPI Generator | Generates `fineract-client` / `fineract-client-feign` | `id 'org.openapi.generator' version '7.8.0' apply false` in root `build.gradle` |
+| Swagger Gradle plugin | Produces `fineract.json` / `fineract.yaml` | `id 'io.swagger.core.v3.swagger-gradle-plugin' version '2.2.23' apply false` |
+| Retrofit2 + OkHttp | Client transport (used by generated `fineract-client`) | `retrofitVersion = '2.9.0'`, `okhttpVersion = '4.9.3'` in root `build.gradle` `buildscript.ext` |
+| Janino | Runtime Java compiler for dynamic SQL fragments | `'org.codehaus.janino:janino'` |
+| Classgraph | Fast classpath scanning | `'io.github.classgraph:classgraph'` |
+
+## Templates, PDFs, documents
+
+| Technology | Purpose | File |
+| --- | --- | --- |
+| Mustache | Server‑side templating (`/template` endpoints) | `'com.github.spullara.mustache.java:compiler'` in `fineract-provider/dependencies.gradle` |
+| Thymeleaf | Mail body templates | `'org.springframework.boot:spring-boot-starter-thymeleaf'` |
+| OpenPDF | PDF rendering | `'com.github.librepdf:openpdf'` |
+| Apache POI | XLS/XLSX report generation | `'org.apache.poi:poi'` and `'org.apache.poi:poi-ooxml'` |
+| Apache Tika | Document type detection | `'org.apache.tika:tika-core'`, plus parser modules |
+| iCal4j | ICS calendar generation (holidays) | `'org.mnode.ical4j:ical4j'` |
+| Commons Email | SMTP sending | `'org.apache.commons:commons-email'` |
+| Jakarta Mail | Mail transport | `'com.sun.mail:jakarta.mail'` |
+| Commons CSV | CSV import/export | `'org.apache.commons:commons-csv'` |
+
+## Caching
+
+| Technology | Purpose | File |
+| --- | --- | --- |
+| Spring Boot Starter Cache | Cache abstraction | `'org.springframework.boot:spring-boot-starter-cache'` |
+| Ehcache 3 | Default in‑process cache | `'org.ehcache:ehcache'` |
+| JCache API | JSR‑107 facade | `'javax.cache:cache-api'` |
+
+## Observability
+
+| Technology | Purpose | File |
+| --- | --- | --- |
+| Spring Boot Actuator | `/actuator/health`, `/actuator/info`, etc. | `'org.springframework.boot:spring-boot-starter-actuator'` |
+| Micrometer Prometheus registry | Scrape endpoint | `'io.micrometer:micrometer-registry-prometheus'` |
+| Micrometer OTLP registry | OpenTelemetry export | `'io.micrometer:micrometer-registry-otlp'` |
+| Micrometer CloudWatch2 registry | AWS CloudWatch | `'io.micrometer:micrometer-registry-cloudwatch2'` |
+| Logback JSON encoder | Structured logs | `'ch.qos.logback.contrib:logback-json-classic'`, `'ch.qos.logback.contrib:logback-jackson'` |
+| Spring Boot Git Properties plugin | Emits `git.properties` into actuator/info | `id 'com.gorylenko.gradle-git-properties' version '2.4.2' apply false` |
+
+## Test stack
+
+| Technology | Version | File |
+| --- | --- | --- |
+| **JUnit BOM** | `5.11.3` | `buildSrc/.../dependencies.gradle`: `mavenBom 'org.junit:junit-bom:5.11.3'` |
+| **Cucumber BOM** | `7.20.1` | `buildSrc/.../dependencies.gradle`: `mavenBom 'io.cucumber:cucumber-bom:7.20.1'` and explicit `cucumber-spring`, `-java`, `-java8`, `-junit-platform-engine` |
+| Spring Boot Starter Test | unit/integration | `fineract-provider/dependencies.gradle` `testImplementation` |
+| Mockito | `mockito-inline` | `fineract-provider/dependencies.gradle` |
+| REST Assured | `5.5.1` | `buildSrc/.../dependencies.gradle`: `dependencySet(group: 'io.rest-assured', version: '5.5.1')` |
+| GreenMail JUnit5 | `2.0.1` | `buildSrc/.../dependencies.gradle` |
+| MockServer JUnit Jupiter | `5.15.0` | `buildSrc/.../dependencies.gradle` |
+| Cucumber Gradle runner | `0.0.11` | root `build.gradle` plugins: `id 'se.thinkcode.cucumber-runner' version '0.0.11' apply false` |
+| Apache HTTP Client | `runtimeOnly` for TestRestTemplate | `fineract-provider/dependencies.gradle` |
+
+## Quality plugins (build‑time only)
+
+| Plugin | Version | Role |
+| --- | --- | --- |
+| Spotless | `6.25.0` | Formatting check (Groovy & misc files) |
+| Apache RAT (Rapid Application Tools) | `0.8.1` | License header audit |
+| License Gradle | `0.16.1` | Per‑file license headers |
+| Dependency License Report | `2.9` | `licenseReport` task |
+| Errorprone | `4.1.0` | Static analysis at javac time, configured globally in `build.gradle` |
+| SpotBugs | `6.0.26` | Static analysis on bytecode |
+| Modernizer | `1.10.0` | Detects outdated APIs |
+| Swagger Brake | `2.7.0` | OpenAPI backwards‑compat check (`checkBreakingChanges`) |
+| JRebel | `1.2.0` | Hot‑swap during dev |
+| Sonar | `6.0.1.5171` | SonarCloud integration |
+| Shadow | `9.3.2` | Fat JAR for clients |
+| JMH | `0.7.1` | Microbenchmarks (used by `fineract-command-disruptor`) |
+| CycloneDX | `3.1.0` | SBOM generation |
+| Develocity | `3.18.2` | Build‑scan upload (in `settings.gradle`) |
+| Common Custom User Data | `2.0.2` | Develocity metadata enrichment |
+| Asciidoctor | `4.0.5` | `fineract-doc` rendering |
+| Jib | `3.4.5` | OCI image build without Docker daemon |
+| Test Logger | `4.0.0` | Pretty test output |
+| Task Info | `2.2.0` | Inspect Gradle task graph |
+| Git Versioning | `6.4.4` | Derives version from git tag |
+
+All of the above are declared in the root `build.gradle` `plugins { ... }` block.
+
+## Operational concerns
+
+| Concern | Where configured |
+| --- | --- |
+| Graceful shutdown | `application.properties`: `server.shutdown=graceful`, `spring.lifecycle.timeout-per-shutdown-phase=${FINERACT_TIMEOUT_PER_SHUTDOWN:30s}` |
+| TLS | `server.ssl.enabled=${FINERACT_SERVER_SSL_ENABLED:true}`; keystore `classpath:keystore.jks`, password `openmf` |
+| Tomcat thread pool | `server.tomcat.threads.max=200`, `server.tomcat.threads.min-spare=10` |
+| Forward headers | `server.forward-headers-strategy=framework` (FINERACT-914) |
+| Correlation ID | `fineract.correlation.enabled` + `fineract.correlation.header-name=X-Correlation-ID` |
+| Instance mode flags | `fineract.mode.read-enabled`, `write-enabled`, `batch-worker-enabled`, `batch-manager-enabled` |
+| Remote job handler | `fineract.remote-job-message-handler.{spring-events,jms,kafka}.enabled` |
+
+## Quick "where do I find X?" cheat sheet
+
+<CardGroup cols={2}>
+  <Card title="A new Spring Boot starter version" icon="leaf">
+    Root `build.gradle` `plugins { id 'org.springframework.boot' version '...' }`.
+  </Card>
+  <Card title="A library version (Lombok, MapStruct, JUnit, etc.)" icon="book">
+    `buildSrc/src/main/groovy/org.apache.fineract.dependencies.gradle`.
+  </Card>
+  <Card title="Which modules a sub-project depends on" icon="diagram-project">
+    That module's `dependencies.gradle` (e.g. `fineract-loan/dependencies.gradle`).
+  </Card>
+  <Card title="A runtime tuning knob" icon="sliders">
+    `fineract-provider/src/main/resources/application.properties` and the `FINERACT_*` env var that overrides it.
+  </Card>
+</CardGroup>
+
+## Cross‑references
+
+<CardGroup cols={3}>
+  <Card title="Architecture" href="/overview/architecture" icon="sitemap" />
+  <Card title="Repository layout" href="/overview/repository-layout" icon="folder-tree" />
+  <Card title="Module graph" href="/overview/module-graph" icon="diagram-project" />
+  <Card title="Boot sequence" href="/overview/runtime-and-entry-points" icon="play" />
+  <Card title="Gradle build" href="/build/gradle-build" icon="gear" />
+  <Card title="Database" href="/db/overview" icon="database" />
+  <Card title="Security" href="/security/overview" icon="shield" />
+  <Card title="API" href="/api/overview" icon="plug" />
+</CardGroup>

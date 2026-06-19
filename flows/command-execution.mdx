@@ -1,0 +1,329 @@
+---
+title: "Command Execution"
+description: "How a CommandWrapper becomes a persisted CommandSource row: builder, handler dispatch, retries, audit hooks, and the maker-checker side path."
+---
+
+Every write in Fineract — create a loan, disburse it, post a journal entry, change a global config — runs through the **command bus**. The pattern is uniform:
+
+1. The JAX‑RS resource builds a `CommandWrapper`.
+2. `PortfolioCommandSourceWritePlatformService` validates permission, builds a `JsonCommand`, and asks the processing service to execute it.
+3. `SynchronousCommandProcessingService` resolves the idempotency key, persists the initial `CommandSource` row, looks up a `NewCommandSourceHandler`, runs it under `resilience4j` retry, captures the result, and emits hook events.
+4. The handler — a 5-line class — delegates to a domain write service (e.g. `LoanWritePlatformServiceJpaRepositoryImpl`).
+
+This page is the canonical reference for what happens between steps 2 and 4.
+
+## Big picture
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as JAX-RS Resource
+    participant B as CommandWrapperBuilder
+    participant P as PortfolioCommandSourceWritePlatformServiceImpl
+    participant CS as CommandSourceService
+    participant DB as CommandSourceRepository (m_portfolio_command_source)
+    participant S as SynchronousCommandProcessingService
+    participant IK as IdempotencyKeyResolver
+    participant HP as CommandHandlerProvider
+    participant H as NewCommandSourceHandler (e.g. DisburseLoanCommandHandler)
+    participant WS as Write platform service
+    participant HK as HookEvent registry
+
+    R->>B: builder.disburseLoanApplication(loanId).withJson(json).build()
+    B-->>R: CommandWrapper
+    R->>P: logCommandSource(wrapper)
+    P->>P: authenticatedUser(wrapper).validateHasPermissionTo(taskPermissionName)
+    P->>P: validateIsUpdateAllowed()  // batch job + maker-checker gates
+    P->>S: executeCommand(wrapper, JsonCommand, isApprovedByChecker)
+    S->>IK: resolve(wrapper)
+    IK-->>S: idempotencyKey
+    S->>CS: saveInitialNewTransaction(wrapper, command, user, idempotencyKey)
+    CS->>DB: INSERT m_portfolio_command_source (status=UNDER_PROCESSING)
+    S->>HP: findHandler(entityName, actionName)
+    HP-->>S: handler bean
+    S->>H: processCommand(command)
+    H->>WS: writeService.disburseLoan(...)
+    WS-->>H: CommandProcessingResult
+    H-->>S: result
+    S->>CS: setCommandSource fields (resourceId, result JSON, statusCode=200)
+    CS->>DB: UPDATE m_portfolio_command_source (status=PROCESSED)
+    S->>HK: publishHookEvent(PRE/POST/ERROR)
+    S-->>P: CommandProcessingResult
+    P-->>R: result
+```
+
+## The CommandWrapper data model
+
+`fineract-core/.../commands/domain/CommandWrapper.java` is an immutable value object. It is what travels over the bus:
+
+| Field | Purpose |
+| --- | --- |
+| `actionName` | e.g. `DISBURSE`, `REPAYMENT`, `CREATE` |
+| `entityName` | e.g. `LOAN`, `SAVINGSACCOUNT`, `CLIENT` |
+| `entityId` | Primary resource id |
+| `subentityId` / `transactionId` | Nested resource ids |
+| `groupId`, `clientId`, `loanId`, `savingsId` | Cross-references |
+| `href` | Original URI |
+| `json` | Raw request body |
+| `idempotencyKey` | Header value resolved by `IdempotencyKeyResolver` |
+| `loanExternalId` | External id (used by `external-id` endpoints) |
+
+`CommandWrapperBuilder` exposes one fluent method per action — e.g. `disburseLoanApplication(loanId)`, `loanRepaymentTransaction(loanId)`, `createSavingsAccount()`, etc. Each method stamps the right `actionName` / `entityName` constants so the **handler lookup key is implicit in the builder call**.
+
+## Permission gate
+
+```java
+this.context.authenticatedUser(wrapper).validateHasPermissionTo(wrapper.getTaskPermissionName());
+```
+
+`CommandWrapper.getTaskPermissionName()` derives the permission code by concatenating action and entity, e.g. `DISBURSE_LOAN`, `REPAYMENT_LOAN`, `CREATE_CLIENT`. The `AppUser.validateHasPermissionTo(...)` call checks `m_role_permission` and throws `NoAuthorizationException` (HTTP 403) on failure. Permissions are seeded by Liquibase and managed under [Users, roles, permissions](/security/users-roles-permissions).
+
+Update-allowed checks (`validateIsUpdateAllowed`) reject the command if a batch job currently holds the global lock or if the configured maker-checker constraint requires a separate approval.
+
+## Idempotency key resolution
+
+`fineract-core/.../commands/service/IdempotencyKeyResolver` resolves the key in this order:
+
+1. The header named by `fineract.idempotency-key-header-name` (default `Idempotency-Key`).
+2. A query parameter with the same name.
+3. A generated UUID if nothing is provided.
+
+`CommandSource.idempotencyKey` is **unique per (tenant, action, entity, resourceId)**. If `saveInitialNewTransaction` collides with an existing key, the service queries the previous record:
+
+- If it succeeded → throw `IdempotentCommandProcessSucceedException` (returns the original 200 body via `IdempotencyStoreFilter`).
+- If it failed permanently → throw `IdempotentCommandProcessFailedException`.
+- If it is still `UNDER_PROCESSING` → throw `IdempotentCommandProcessUnderProcessingException` (HTTP 409).
+
+This is the mechanism that lets payment-rail integrations safely retry POSTs without double-spending.
+
+## Initial CommandSource persistence
+
+The first row write happens in a **new transaction** (`saveInitialNewTransaction`) so that the row exists even if the inner handler transaction is later rolled back. The columns recorded at this stage:
+
+| Column | Source |
+| --- | --- |
+| `action_name` | `wrapper.getActionName()` |
+| `entity_name` | `wrapper.getEntityName()` |
+| `resource_id` | `wrapper.getEntityId()` |
+| `subresource_id` | `wrapper.getSubentityId()` |
+| `command_as_json` | request body |
+| `made_on_date` | `Instant.now()` |
+| `maker_id` | authenticated AppUser |
+| `status` | `UNDER_PROCESSING` |
+| `idempotency_key` | resolved value |
+| `tenant_id`, `office_id`, `client_id`, `group_id`, `loan_id`, `savings_id`, `transaction_id`, `product_id`, `credit_bureau_id`, `loan_external_id` | denormalised from wrapper |
+
+The store is exposed via the `m_portfolio_command_source` table created by Liquibase changeset `0001_initial_schema.xml`.
+
+## Handler dispatch
+
+`CommandHandlerProvider.findHandler(entityName, actionName)` searches Spring for a bean annotated `@CommandType(entity=ENTITY, action=ACTION)`. Annotations are defined in `fineract-core/.../commands/annotation/CommandType.java`. Handlers always implement `NewCommandSourceHandler`:
+
+```java
+public interface NewCommandSourceHandler {
+    CommandProcessingResult processCommand(JsonCommand command);
+}
+```
+
+Example: `DisburseLoanCommandHandler`:
+
+```java
+@Service
+@CommandType(entity = "LOAN", action = "DISBURSE")
+@RequiredArgsConstructor
+public class DisburseLoanCommandHandler implements NewCommandSourceHandler {
+
+    private final LoanWritePlatformService writePlatformService;
+
+    @Override
+    @Transactional
+    public CommandProcessingResult processCommand(JsonCommand command) {
+        return writePlatformService.disburseLoan(command.entityId(), command, false);
+    }
+}
+```
+
+The `@CommandType` registry is built at startup; missing handlers throw `UnsupportedCommandException` (HTTP 405).
+
+## Retry wrapper
+
+`SynchronousCommandProcessingService` wraps every execution in `resilience4j`:
+
+```java
+private CommandProcessingResult retryWrapper(Supplier<CommandProcessingResult> supplier) {
+    try {
+        if (!BatchRequestContextHolder.isEnclosingTransaction()) {
+            return retryConfigurationAssembler.getRetryConfigurationForExecuteCommand().executeSupplier(supplier);
+        }
+        return supplier.get();
+    } catch (RuntimeException e) {
+        return fallbackExecuteCommand(e);
+    }
+}
+```
+
+The retry instance `executeCommand` is configured in `application.properties`:
+
+```properties
+fineract.retry.instances.executeCommand.max-attempts=${FINERACT_COMMAND_EXECUTE_RETRY_MAX_ATTEMPTS:3}
+fineract.retry.instances.executeCommand.wait-duration=${...:1s}
+fineract.retry.instances.executeCommand.enable-exponential-backoff=${...:true}
+fineract.retry.instances.executeCommand.exponential-backoff-multiplier=${...:2}
+fineract.retry.instances.executeCommand.retryExceptions=...ConcurrencyFailureException,...OptimisticLockException,...JpaOptimisticLockingFailureException
+```
+
+Per-entity overrides exist for nearly every action (loan create, charge add, interest rate chart update, staff create/update/upload, meeting CRUD, …). Each of these has its own `commandXxxYyy.max-attempts` / `wait-duration` / `enable-exponential-backoff` / `exponential-backoff-multiplier` / `retryExceptions` block in `application.properties`. The full list is in [Application properties](/config/application-properties).
+
+The retry only fires when the call is **not** inside a Spring Batch enclosing transaction (so CoB doesn't loop). All retry exceptions are JPA optimistic-locking signals, which means Fineract treats stale-write collisions as transient and replays them.
+
+## Result persistence
+
+After the handler returns, `SynchronousCommandProcessingService.executeCommand(...)`:
+
+1. Copies `result.getResourceId()`, `result.getSubResourceId()`, the changes map, and the HTTP status (200) onto `commandSource`.
+2. Saves via `commandSourceService.saveResultNewTransaction(commandSource)` using `resilience4j` retry `commandStore` (configured by `FINERACT_COMMAND_STORE_RETRY_*`).
+3. On retry attempts > 1, the service **re-fetches** the row to avoid stale optimistic-lock failures:
+
+   ```java
+   if (attemptNumber.get() > 1 && commandSource.getId() != null) {
+       log.info("Retrying command result save - attempt {} for command ID {}", attemptNumber, finalCommandSource.getId());
+       currentSource = commandSourceService.getCommandSource(finalCommandSource.getId());
+   }
+   ```
+
+4. Stores the command id and idempotency attribute on `FineractRequestContextHolder` so `IdempotencyStoreFilter` can replay the response on retry.
+
+## Audit hooks
+
+`fineract.command.hooks.*` flags (all default `true`) toggle three lifecycle hooks:
+
+| Property | Hook | Effect |
+| --- | --- | --- |
+| `fineract.command.hooks.audit-pre` | pre-execute | Insert a row before dispatch (used by maker-checker pipeline) |
+| `fineract.command.hooks.audit-post` | post-execute | Emit `HookEvent.entity=PROCESSED` for downstream webhooks |
+| `fineract.command.hooks.audit-error` | on error | Emit `HookEvent.entity=ERROR` with `ErrorInfo` payload |
+| `fineract.command.hooks.servlet-header-pre` | pre-execute | Stamp servlet headers (correlation id, idempotency) into command |
+| `fineract.command.hooks.timestamp-pre` | pre-execute | Stamp `made_on_date` |
+| `fineract.command.hooks.username-pre` | pre-execute | Stamp `maker_id` |
+
+The `HookEvent` records flow into the hook registry (`m_hook` / `m_hook_resource`) where REST or template hooks can fire. See [Audit trail](/command/audit-trail).
+
+## Failure path
+
+```java
+} catch (Throwable t) {
+    RuntimeException mappable = ErrorHandler.getMappable(t);
+    ErrorInfo errorInfo = commandSourceService.generateErrorInfo(mappable);
+    Integer statusCode = errorInfo.getStatusCode();
+    commandSource.setResultStatusCode(statusCode);
+    commandSource.setResult(errorInfo.getMessage());
+    if (statusCode != SC_OK) {
+        commandSource.setStatus(ERROR);
+    }
+    if (!isEnclosingTransaction) {
+        commandSourceService.saveResultNewTransaction(commandSource);
+    }
+    publishHookErrorEvent(wrapper, command, errorInfo);
+    throw mappable;
+}
+```
+
+Key invariants:
+
+- The inner handler transaction is already marked rollback-only — that's why the error row is saved in a fresh transaction.
+- `ErrorHandler.getMappable(t)` flattens nested exceptions to a domain-meaningful one with a status code.
+- The original `mappable` is rethrown so Jersey's `ExceptionMapper` family writes the standard JSON envelope.
+
+## Maker–Checker side path
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as Resource
+    participant P as PortfolioCommandSourceWritePlatformServiceImpl
+    participant CS as CommandSourceService
+    participant DB as m_portfolio_command_source
+    participant R2 as MakerCheckerApiResource
+    participant U as Checker user
+
+    R->>P: logCommandSource(wrapper)
+    P->>CS: save (status=AWAITING_APPROVAL)
+    CS->>DB: INSERT
+    P-->>R: 200 with commandId (action queued)
+    Note over R,R2: Original maker sees the queued command in the inbox
+    U->>R2: PUT /makercheckers/{id} (approve)
+    R2->>P: approveEntry(makerCheckerId)
+    P->>CS: build wrapper from CommandSource row
+    P->>P: executeCommand(wrapper, command, isApprovedByChecker=true)
+    P->>DB: UPDATE row -> PROCESSED
+```
+
+The decision is gated by:
+
+- `c_configuration.maker-checker` (global toggle).
+- `m_permission.maker_checker_enabled` (per-permission toggle).
+- `c_configuration.enable-same-maker-checker` (global override allowing self-approval).
+
+See [Maker–checker](/command/maker-checker) for the operational guide and [Global configuration flags](/config/global-configuration-flags) for the list of toggles.
+
+The `PortfolioCommandSourceWritePlatformServiceImpl.deleteEntry(...)` method clears a queued command without execution; it requires its own permission.
+
+## Batch + enclosing transactions
+
+`BatchRequestContextHolder.isEnclosingTransaction()` is set true when the `BatchApiResource` runs a multi-call batch under a single transaction. In that mode:
+
+- Retry is disabled (the outer transaction owns the retry semantics).
+- The initial CommandSource row participates in the outer transaction (`getInitialCommandSource` instead of `saveInitialNewTransaction`).
+- On error, the rollback unwinds everything — there is no orphan row.
+
+See [Batch API](/api/batch-api) and [Async execution](/command/async-execution).
+
+## CommandSource row lifecycle
+
+| Status | Set by | Meaning |
+| --- | --- | --- |
+| `UNDER_PROCESSING` | `saveInitialNewTransaction` | Initial insert |
+| `AWAITING_APPROVAL` | Maker-checker gate | Queued for checker |
+| `PROCESSED` | Success path | Handler returned, result persisted |
+| `ERROR` | Failure path | `statusCode != 200` |
+
+The table is purged by the `Purge Processed Commands` job (`days = c_configuration.purge-processed-commands-older-than-days`).
+
+## Properties matrix
+
+The complete command-bus toggles live in `application.properties`:
+
+```properties
+fineract.command.enabled=true
+fineract.command.jdbc.enabled=${FINERACT_COMMAND_JDBC_ENABLED:true}
+fineract.command.jdbc.file-dead-letter-queue-enabled=${FINERACT_COMMAND_JDBC_FILE_DEAD_LETTER_QUEUE_ENABLED:false}
+fineract.command.jdbc.file-dead-letter-queue-path=${FINERACT_COMMAND_JDBC_FILE_DEAD_LETTER_QUEUE_PATH:/tmp/fineract/dlq}
+fineract.command.audit.enabled=${FINERACT_COMMAND_AUDIT_ENABLED:true}
+fineract.command.hooks.audit-pre=${FINERACT_COMMAND_PROCESSORS_AUDIT_PRE:true}
+fineract.command.hooks.audit-post=${FINERACT_COMMAND_PROCESSORS_AUDIT_POST:true}
+fineract.command.hooks.audit-error=${FINERACT_COMMAND_PROCESSORS_AUDIT_ERROR:true}
+fineract.command.hooks.servlet-header-pre=${FINERACT_COMMAND_PROCESSORS_SERVLET_HEADER_PRE:true}
+fineract.command.hooks.timestamp-pre=${FINERACT_COMMAND_PROCESSORS_TIMESTAMP_PRE:true}
+fineract.command.hooks.username-pre=${FINERACT_COMMAND_PROCESSORS_USERNAME_PRE:true}
+fineract.command.idempotency-key-header-name=${FINERACT_IDEMPOTENCY_KEY_HEADER_NAME:Idempotency-Key}
+```
+
+The async + disruptor pipelines are stubbed out in source (commented):
+
+```properties
+# fineract.command.async.enabled=${FINERACT_COMMAND_ASYNC_ENABLED:false}
+# fineract.command.disruptor.enabled=${FINERACT_COMMAND_DISRUPTOR_ENABLED:false}
+# fineract.command.disruptor.ring-buffer-size=${FINERACT_COMMAND_RING_BUFFER_SIZE:1024}
+```
+
+See [Async execution](/command/async-execution) and [Disruptor pipeline](/command/disruptor-pipeline) for the experimental modes.
+
+## Where to read next
+
+- [Command core](/command/command-core) — domain model
+- [JDBC backend](/command/jdbc-backend) — `m_portfolio_command_source` schema
+- [Handlers & annotations](/command/handlers-and-annotations)
+- [Maker–checker](/command/maker-checker)
+- [Audit trail](/command/audit-trail)
+- [Request lifecycle](/flows/request-lifecycle)
+- [Loan disbursal flow](/flows/loan-disbursal-flow)

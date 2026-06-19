@@ -1,0 +1,103 @@
+---
+title: "Notifications — In-app notification feed"
+sidebarTitle: "Notifications"
+description: "Apache Fineract /v1/notifications — list a user's in-app notifications (read or unread) and mark them as read."
+---
+
+The Notifications API exposes the per-user in-app notification feed — the same one
+that drives the bell icon in the community webapp. Notifications are produced by
+business events (loan approved, savings transaction posted, COB completed, etc.) and
+delivered through the `NotificationGenerator` pipeline.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as Web app
+    participant API as NotificationApiResource
+    participant Svc as NotificationReadPlatformService
+    participant DB as notification_mapper, notification
+    UI->>API: GET /v1/notifications?isRead=false&limit=20
+    API->>Svc: getAllUnreadNotifications(searchParams)
+    Svc->>DB: SELECT ... WHERE userId=? AND is_read=false
+    API-->>UI: Page<NotificationData>
+    UI->>API: PUT /v1/notifications
+    API->>Svc: updateNotificationReadStatus()
+    Svc->>DB: UPDATE notification_mapper SET is_read=true WHERE userId=?
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../notification/api/NotificationApiResource.java` | fineract-provider |
+| `fineract-provider/.../notification/data/NotificationData.java` | fineract-provider |
+| `fineract-provider/.../notification/service/NotificationReadPlatformService.java` | fineract-provider |
+
+Class: `org.apache.fineract.notification.api.NotificationApiResource`,
+`@Path("/v1/notifications")`, `@Tag(name = "Notification")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Auth | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/notifications` | `getAllNotifications` | Authenticated | Paged read for the current user |
+| PUT | `/v1/notifications` | `update` | Authenticated | Marks all unread notifications as read |
+
+## List notifications
+
+```
+GET /v1/notifications?isRead=false&offset=0&limit=20&orderBy=createdAt&sortOrder=DESC
+```
+
+| Query | Default | Notes |
+| --- | --- | --- |
+| `isRead` | `false` | `true` returns all; `false` returns only unread |
+| `offset` | — | Zero-based row offset |
+| `limit` | — | Page size |
+| `orderBy` | — | Column name (validated by `SqlValidator`) |
+| `sortOrder` | — | `ASC` / `DESC` |
+
+Response (`Page<NotificationData>`):
+
+```json
+{
+  "totalFilteredRecords": 42,
+  "pageItems": [
+    {
+      "id":         1024,
+      "objectType": "LOAN",
+      "objectId":   107,
+      "action":     "approved",
+      "actorId":    1,
+      "content":    "Loan #107 has been approved",
+      "isRead":     false,
+      "createdAt":  "2024-04-12T09:15:00Z"
+    }
+  ]
+}
+```
+
+The query is scoped to the **authenticated user** (`PlatformSecurityContext.authenticatedUser()`)
+— there is no `userId` parameter; you cannot read another user's feed.
+
+When `isRead=true` the resource calls `getAllNotifications(...)` returning both read
+and unread items. When `false` (the default), it calls `getAllUnreadNotifications(...)`.
+
+## Mark all as read
+
+```
+PUT /v1/notifications
+```
+
+No body required. Calls `updateNotificationReadStatus()` which sets
+`is_read = true` on every `notification_mapper` row for the current user.
+
+There is no per-id "mark as read" endpoint — the platform treats the bell as a
+bulk acknowledge.
+
+## See also
+
+- [Messaging and events](/core/messaging-and-events) — where notifications come from
+- [External events (Avro)](/avro/overview) — out-of-process side
+- [Conventions and pagination](/api/conventions-and-pagination)
+- [Security overview](/security/overview)

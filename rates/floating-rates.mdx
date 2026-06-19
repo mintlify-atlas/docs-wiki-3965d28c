@@ -1,0 +1,684 @@
+---
+title: "Floating rates"
+description: "FloatingRate and FloatingRatePeriod — the time-indexed reference-rate aggregate that drives variable-interest loan products. CRUD via FloatingRatesApiResource, validation, and how loans consume them through FloatingRateDTO."
+---
+
+A **floating rate** in Fineract is a named, time-indexed series of interest rates that a loan product can
+follow. It lives in `fineract-rates` (NOT in the older `m_rate` aggregate behind the flat
+[charge-style rates](/rates/overview)). The model is:
+
+- One `FloatingRate` ("CBE Base Rate", "Prime", "MFI Index") with a unique name.
+- Many `FloatingRatePeriod` rows, each pinned to a `from_date` and an `interest_rate`. A period is the
+  rate that applies *from* that date *until* the next period starts.
+- A loan product opts in through `m_product_loan_floating_rates` (entity
+  `LoanProductFloatingRates`) which references one `FloatingRate` and carries a per-product differential
+  band (min / default / max) plus the per-product offset.
+- At schedule time the loan packages everything into a `FloatingRateDTO`, the floating rate computes the
+  ordered list of `FloatingRatePeriodData` instances that apply over the loan term, and the loan engine
+  translates each rate change into a `LoanTermVariation` so that interest recalculation can pick it up.
+
+This page walks the floating-rate aggregate end to end: schema, REST surface, validation rules, and the
+consumer path in the loan domain.
+
+## Module shape
+
+```
+fineract-rates/src/main/java/org/apache/fineract/portfolio/floatingrates/
+├── api/             FloatingRatesApiResource (+ Swagger schemas)
+├── data/            FloatingRateData, FloatingRatePeriodData, FloatingRateDTO,
+│                    FloatingRateRequest, FloatingRatePeriodRequest, InterestRatePeriodData
+├── domain/          FloatingRate, FloatingRatePeriod, repository + wrapper
+├── exception/       FloatingRateNotFoundException
+├── handler/         CreateFloatingRateCommandHandler, UpdateFloatingRateCommandHandler
+├── serialization/   FloatingRateDataValidator
+├── service/         FloatingRatesReadPlatformService(Impl), FloatingRateWritePlatformService(Impl)
+└── starter/         FloatingRatesConfiguration (Spring Boot auto-config)
+```
+
+The auto-configuration is `ConditionalOnMissingBean` so downstream packages can substitute alternative
+implementations:
+
+```java title="fineract-rates/.../starter/FloatingRatesConfiguration.java"
+@Configuration
+public class FloatingRatesConfiguration {
+
+    @Bean
+    @ConditionalOnMissingBean(FloatingRatesReadPlatformService.class)
+    public FloatingRatesReadPlatformService floatingRatesReadPlatformService(JdbcTemplate jdbcTemplate) {
+        return new FloatingRatesReadPlatformServiceImpl(jdbcTemplate);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(FloatingRateWritePlatformService.class)
+    public FloatingRateWritePlatformService floatingRateWritePlatformService(FloatingRateDataValidator fromApiJsonDeserializer,
+            FloatingRateRepositoryWrapper floatingRateRepository) {
+        return new FloatingRateWritePlatformServiceImpl(fromApiJsonDeserializer, floatingRateRepository);
+    }
+}
+```
+
+## The aggregate
+
+### `FloatingRate` — m_floating_rates
+
+```java title="fineract-rates/.../domain/FloatingRate.java"
+@Entity
+@Table(name = "m_floating_rates", uniqueConstraints = { @UniqueConstraint(columnNames = { "name" }, name = "unq_name") })
+public class FloatingRate extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @Column(name = "name", length = 200, unique = true, nullable = false)
+    private String name;
+
+    @Column(name = "is_base_lending_rate", nullable = false)
+    private boolean isBaseLendingRate;
+
+    @Column(name = "is_active", nullable = false)
+    private boolean isActive;
+
+    @OrderBy(value = "fromDate,id")
+    @OneToMany(cascade = CascadeType.ALL, mappedBy = "floatingRate", orphanRemoval = true, fetch = FetchType.EAGER)
+    private List<FloatingRatePeriod> floatingRatePeriods;
+    …
+}
+```
+
+Notable details:
+
+- **Unique name** (`unq_name`) — duplicate-name attempts surface as a `PlatformDataIntegrityException`
+  with code `error.msg.floatingrates.duplicate.name`.
+- **`isBaseLendingRate`** — at most **one** `FloatingRate` row may carry `true`. The data validator
+  enforces that on create; the read service exposes a dedicated `retrieveBaseLendingRate()` lookup.
+- **`isActive`** — a soft "available for new loan products" flag. Existing loans that already linked the
+  rate continue to use it.
+- **`floatingRatePeriods`** — eager `@OneToMany` with `orphanRemoval`. Periods are always loaded with the
+  parent; deleting the parent cascades through the periods.
+
+### `FloatingRatePeriod` — m_floating_rates_periods
+
+```java title="fineract-rates/.../domain/FloatingRatePeriod.java"
+@Entity
+@Table(name = "m_floating_rates_periods")
+public class FloatingRatePeriod extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @ManyToOne
+    @JoinColumn(name = "floating_rates_id", nullable = false)
+    private FloatingRate floatingRate;
+
+    @Column(name = "from_date", nullable = false)
+    private LocalDate fromDate;
+
+    @Column(name = "interest_rate", scale = 6, precision = 19, nullable = false)
+    private BigDecimal interestRate;
+
+    @Column(name = "is_differential_to_base_lending_rate", nullable = false)
+    private boolean isDifferentialToBaseLendingRate;
+
+    @Column(name = "is_active", nullable = false)
+    private boolean isActive;
+    …
+}
+```
+
+Two things to flag:
+
+- **`isDifferentialToBaseLendingRate`** — when `true`, this period's `interest_rate` is interpreted as a
+  spread on top of the base-lending rate at the corresponding date. It is only legal on
+  *non-base-lending* floating rates (the validator refuses it on rows where `isBaseLendingRate = true`).
+- **`isActive`** — periods can be deactivated. The update flow sets future-dated periods to
+  `isActive = false` rather than deleting them, so audit trails stay intact.
+
+### Project shape
+
+```mermaid
+erDiagram
+    FLOATING_RATE ||--o{ FLOATING_RATE_PERIOD : "1..N (orphanRemoval)"
+    FLOATING_RATE {
+      bigint   id
+      varchar  name "UNIQUE"
+      boolean  is_base_lending_rate
+      boolean  is_active
+    }
+    FLOATING_RATE_PERIOD {
+      bigint   id
+      bigint   floating_rates_id
+      date     from_date
+      decimal  interest_rate
+      boolean  is_differential_to_base_lending_rate
+      boolean  is_active
+    }
+
+    LOAN_PRODUCT ||--o| LOAN_PRODUCT_FLOATING_RATES : "0..1"
+    LOAN_PRODUCT_FLOATING_RATES }o--|| FLOATING_RATE : "links"
+    LOAN_PRODUCT_FLOATING_RATES {
+      bigint   loan_product_id
+      bigint   floating_rates_id
+      decimal  interest_rate_differential
+      decimal  min_differential_lending_rate
+      decimal  default_differential_lending_rate
+      decimal  max_differential_lending_rate
+      boolean  is_floating_interest_rate_calculation_allowed
+    }
+```
+
+## REST surface — /v1/floatingrates
+
+```java title="fineract-rates/.../api/FloatingRatesApiResource.java"
+@Path("/v1/floatingrates")
+@Component
+@Tag(name = "Floating Rates", description = "It lets you create, list, retrieve and upload the floating rates")
+@RequiredArgsConstructor
+public class FloatingRatesApiResource {
+
+    private static final String RESOURCE_NAME = "FLOATINGRATE";
+    private final PlatformSecurityContext context;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    private final DefaultToApiJsonSerializer<FloatingRateData> toApiJsonSerializer;
+    private final FloatingRatesReadPlatformService floatingRatesReadPlatformService;
+    …
+}
+```
+
+| Method | Path                              | Operation                    | Permission         |
+| ------ | --------------------------------- | ---------------------------- | ------------------ |
+| POST   | `/v1/floatingrates`               | `createFloatingRate`         | `FLOATINGRATE.CREATE` |
+| GET    | `/v1/floatingrates`               | `retrieveAllFloatingRates`   | `READ_FLOATINGRATE`   |
+| GET    | `/v1/floatingrates/{floatingRateId}` | `retrieveOneFloatingRate` | `READ_FLOATINGRATE`   |
+| PUT    | `/v1/floatingrates/{floatingRateId}` | `updateFloatingRate`      | `FLOATINGRATE.UPDATE` |
+
+Notably **there is no DELETE**. Once a floating rate has any loan products linked, removing it would
+invalidate historical schedules; the `isActive` flag is the soft-delete instead.
+
+### Create
+
+```java title="FloatingRatesApiResource.createFloatingRate"
+@POST
+@Consumes({ MediaType.APPLICATION_JSON })
+@Produces({ MediaType.APPLICATION_JSON })
+@Operation(summary = "Create a new Floating Rate", operationId = "createFloatingRate",
+        description = "Creates a new Floating Rate\n"
+            + "Mandatory Fields: name\n"
+            + "Optional Fields: isBaseLendingRate, isActive, ratePeriods")
+public CommandProcessingResult createFloatingRate(@Parameter(hidden = true) final FloatingRateRequest floatingRateRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().createFloatingRate()
+            .withJson(toApiJsonSerializer.serialize(floatingRateRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+The DTO is `FloatingRateRequest` (typed JSON binding), but it is immediately re-serialized to a JSON
+string and wrapped in a `FLOATINGRATE / CREATE` command. The command source pipeline (see
+[Command framework](/command/overview)) routes the command to:
+
+```java title="fineract-rates/.../handler/CreateFloatingRateCommandHandler.java"
+@Service
+@CommandType(entity = "FLOATINGRATE", action = "CREATE")
+public class CreateFloatingRateCommandHandler implements NewCommandSourceHandler {
+
+    private final FloatingRateWritePlatformService writePlatformService;
+    …
+    @Transactional
+    @Override
+    public CommandProcessingResult processCommand(final JsonCommand command) {
+        return this.writePlatformService.createFloatingRate(command);
+    }
+}
+```
+
+### Update
+
+```java title="FloatingRatesApiResource.updateFloatingRate"
+@PUT
+@Path("{floatingRateId}")
+@Operation(summary = "Update Floating Rate", operationId = "updateFloatingRate",
+        description = "Updates new Floating Rate. Rate Periods in the past cannot be modified. "
+            + "All the future rateperiods would be replaced with the new ratePeriods data sent.")
+public CommandProcessingResult updateFloatingRate(
+        @PathParam("floatingRateId") final Long floatingRateId,
+        @Parameter(hidden = true) final FloatingRateRequest floatingRateRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().updateFloatingRate(floatingRateId)
+            .withJson(toApiJsonSerializer.serialize(floatingRateRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+The Swagger description states the rule the entity enforces in code: **past periods are immutable**.
+Looking at the entity:
+
+```java title="FloatingRate.updateRatePeriods"
+private void updateRatePeriods(final List<FloatingRatePeriod> newRatePeriods) {
+    final LocalDate today = DateUtils.getBusinessLocalDate();
+    if (this.floatingRatePeriods != null) {
+        for (FloatingRatePeriod ratePeriod : this.floatingRatePeriods) {
+            LocalDate fromDate = ratePeriod.getFromDate();
+            if (DateUtils.isAfter(fromDate, today)) {
+                ratePeriod.setActive(false);
+            }
+        }
+    }
+    for (FloatingRatePeriod newRatePeriod : newRatePeriods) {
+        newRatePeriod.updateFloatingRate(this);
+        this.floatingRatePeriods.add(newRatePeriod);
+    }
+}
+```
+
+The contract:
+
+- Every existing period whose `fromDate` is **strictly after today** is deactivated (`isActive = false`).
+- The new periods are appended.
+- Existing past / today periods are left untouched.
+
+The result is an audit-friendly history where the rate that applied on any given historical date is still
+visible, even after edits.
+
+### Read services
+
+```java title="FloatingRatesReadPlatformServiceImpl.retrieveOne (excerpt)"
+@Override
+public FloatingRateData retrieveOne(final Long floatingRateId) {
+    try {
+        FloatingRateRowMapper rateMapper = new FloatingRateRowMapper(true);
+        final String sql = "select " + rateMapper.schema() + " where rate.id = ?";
+        return this.jdbcTemplate.queryForObject(sql, rateMapper, new Object[] { floatingRateId });
+    } catch (final EmptyResultDataAccessException e) {
+        throw new FloatingRateNotFoundException(floatingRateId, e);
+    }
+}
+```
+
+The row mapper joins to `m_appuser` for the createdBy/modifiedBy names and, when the boolean
+`addRatePeriods` flag is set, runs a second query against `m_floating_rates_periods` ordered by
+`from_date DESC` so the most recent period is first:
+
+```java title="FloatingRatesReadPlatformServiceImpl.FloatingRateRowMapper.mapRow (excerpt)"
+if (addRatePeriods) {
+    FloatingRatePeriodRowMapper ratePeriodMapper = new FloatingRatePeriodRowMapper();
+    final String sql = "select " + ratePeriodMapper.schema()
+            + " where period.is_active = true and period.floating_rates_id = ? "
+            + " order by period.from_date desc ";
+    ratePeriods = jdbcTemplate.query(sql, ratePeriodMapper, id);
+}
+```
+
+So `GET /v1/floatingrates/{id}` returns full period history; `GET /v1/floatingrates` (list) does not — it
+uses `new FloatingRateRowMapper(false)`.
+
+There is also a dedicated lookup for product UI drop-downs:
+
+```java title="FloatingRatesReadPlatformServiceImpl.retrieveLookupActive (excerpt)"
+public List<FloatingRateData> retrieveLookupActive() {
+    FloatingRateLookupMapper rateMapper = new FloatingRateLookupMapper();
+    final String sql = "select " + rateMapper.schema() + " where rate.is_active = true ";
+    return this.jdbcTemplate.query(sql, rateMapper);
+}
+```
+
+…and one for the loan-product template page that returns the rate's *current* applicable periods:
+
+```java title="FloatingRatesReadPlatformServiceImpl.retrieveInterestRatePeriods (excerpt)"
+public List<InterestRatePeriodData> retrieveInterestRatePeriods(final Long productId) { … }
+```
+
+## Validation
+
+`FloatingRateDataValidator` is the imperative `DataValidatorBuilder` deserializer used by the write
+service. The supported parameter set is fixed:
+
+```java title="fineract-rates/.../serialization/FloatingRateDataValidator.java"
+public static final String NAME = "name";
+public static final String IS_BASE_LENDING_RATE = "isBaseLendingRate";
+public static final String IS_ACTIVE = "isActive";
+public static final String RATE_PERIODS = "ratePeriods";
+public static final String FROM_DATE = "fromDate";
+public static final String INTEREST_RATE = "interestRate";
+public static final String IS_DIFFERENTIAL_TO_BASE_LENDING_RATE = "isDifferentialToBaseLendingRate";
+public static final String LOCALE = "locale";
+public static final String DATE_FORMAT = "dateFormat";
+public static final String FLOATINGRATE = "floatingrate";
+
+private static final Set<String> SUPPORTED_PARAMETERS_FOR_FLOATING_RATES = new HashSet<>(
+        Arrays.asList(NAME, IS_BASE_LENDING_RATE, IS_ACTIVE, RATE_PERIODS));
+private static final Set<String> SUPPORTED_PARAMETERS_FOR_FLOATING_RATE_PERIODS = new HashSet<>(
+        Arrays.asList(FROM_DATE, INTEREST_RATE, IS_DIFFERENTIAL_TO_BASE_LENDING_RATE, LOCALE, DATE_FORMAT));
+```
+
+### Top-level rules
+
+```java title="FloatingRateDataValidator.validateForCreate (excerpt)"
+final String name = this.fromApiJsonHelper.extractStringNamed(NAME, element);
+baseDataValidator.reset().parameter(NAME).value(name).notBlank().notExceedingLengthOf(200);
+
+Boolean isBaseLendingRate = null;
+if (this.fromApiJsonHelper.parameterExists(IS_BASE_LENDING_RATE, element)) {
+    isBaseLendingRate = this.fromApiJsonHelper.extractBooleanNamed(IS_BASE_LENDING_RATE, element);
+    baseDataValidator.reset().parameter(IS_BASE_LENDING_RATE).value(isBaseLendingRate).notNull();
+    if (isBaseLendingRate == null) {
+        baseDataValidator.reset().parameter(IS_BASE_LENDING_RATE).trueOrFalseRequired(false);
+    } else if (isBaseLendingRate) {
+        FloatingRate baseLendingRate = this.floatingRateRepository.retrieveBaseLendingRate();
+        if (baseLendingRate != null) {
+            baseDataValidator.reset().parameter(IS_BASE_LENDING_RATE).value(isBaseLendingRate)
+                    .failWithCode("baselendingrate.duplicate", "Base Lending Rate already exists");
+        }
+    }
+}
+```
+
+- `name` — mandatory, ≤ 200 characters (matches the column length).
+- `isBaseLendingRate = true` triggers a uniqueness check against `floatingRateRepository.retrieveBaseLendingRate()`. The second attempt to declare a base-lending rate fails with `baselendingrate.duplicate`.
+
+### Period rules
+
+```java title="FloatingRateDataValidator.validateRatePeriods (excerpt)"
+final LocalDate fromDate = this.fromApiJsonHelper.extractLocalDateNamed(FROM_DATE, ratePeriod);
+baseDataValidator.reset().parameter(FROM_DATE).parameterAtIndexArray(FROM_DATE, i + 1).value(fromDate).notBlank()
+        .validateDateAfter(DateUtils.getBusinessLocalDate().plusDays(1));
+if (fromDate != null) {
+    fromDates.add(fromDate);
+}
+
+final BigDecimal interestRatePerPeriod = this.fromApiJsonHelper.extractBigDecimalWithLocaleNamed(INTEREST_RATE, ratePeriod);
+baseDataValidator.reset().parameter(INTEREST_RATE).parameterAtIndexArray(INTEREST_RATE, i + 1)
+        .value(interestRatePerPeriod).notNull().zeroOrPositiveAmount();
+
+if (this.fromApiJsonHelper.parameterExists(IS_DIFFERENTIAL_TO_BASE_LENDING_RATE, ratePeriod)) {
+    final Boolean isDifferentialToBaseLendingRate = this.fromApiJsonHelper
+            .extractBooleanNamed(IS_DIFFERENTIAL_TO_BASE_LENDING_RATE, ratePeriod);
+    if (isDifferentialToBaseLendingRate == null) {
+        baseDataValidator.reset().parameter(IS_DIFFERENTIAL_TO_BASE_LENDING_RATE)
+                .parameterAtIndexArray(IS_DIFFERENTIAL_TO_BASE_LENDING_RATE, i + 1).trueOrFalseRequired(false);
+    } else if (isDifferentialToBaseLendingRate) {
+        FloatingRate baseLendingRate = this.floatingRateRepository.retrieveBaseLendingRate();
+        if (baseLendingRate == null || isBLRModifiedAsNonBLR) {
+            baseDataValidator.reset().parameter(IS_DIFFERENTIAL_TO_BASE_LENDING_RATE)
+                    .parameterAtIndexArray(IS_DIFFERENTIAL_TO_BASE_LENDING_RATE, i + 1)
+                    .value(isDifferentialToBaseLendingRate)
+                    .failWithCode("no.baselending.rate.defined", "Base Lending Rate doesn't exists");
+        }
+        if (isBaseLendingRate) {
+            baseDataValidator.reset().parameter(IS_DIFFERENTIAL_TO_BASE_LENDING_RATE)
+                    .parameterAtIndexArray(IS_DIFFERENTIAL_TO_BASE_LENDING_RATE, i + 1)
+                    .value(isDifferentialToBaseLendingRate).failWithCode("cannot.be.true.for.baselendingrate",
+                            "isDifferentialToBaseLendingRate cannot be true for floating rate marked as Base Lending Rate.");
+        }
+    }
+}
+…
+Set<LocalDate> uniqueFromDates = new HashSet<>(fromDates);
+if (fromDates.size() != uniqueFromDates.size()) {
+    baseDataValidator.reset().parameter(FROM_DATE).failWithCode("multiple.same.date",
+            "More than one entry in ratePeriods have same fromDate.");
+}
+```
+
+Per-period rules:
+
+- **`fromDate`** must be strictly after today (`validateDateAfter(today + 1)`). You cannot back-date a
+  new period.
+- **`interestRate`** must be present and `≥ 0`.
+- **`isDifferentialToBaseLendingRate = true`** requires (a) a base-lending floating rate to already
+  exist, and (b) the current floating rate to **not** be the base-lending rate itself.
+- Within a single request, **`fromDate` must be unique across periods**.
+
+The repository also enforces `UNIQUE (floating_rates_id, from_date)` via the `unq_rate_period` index;
+the write service maps that integrity error to `error.msg.floatingrates.duplicate.active.fromdate`:
+
+```java title="FloatingRateWritePlatformServiceImpl.handleDataIntegrityIssues (excerpt)"
+if (realCause.getMessage().contains("unq_name")) {
+    final String name = command.stringValueOfParameterNamed("name");
+    throw new PlatformDataIntegrityException("error.msg.floatingrates.duplicate.name",
+            "Floating Rate with name `" + name + "` already exists", "name", name);
+}
+if (realCause.getMessage().contains("unq_rate_period")) {
+    throw new PlatformDataIntegrityException("error.msg.floatingrates.duplicate.active.fromdate", …);
+}
+```
+
+## How loans consume floating rates
+
+The aggregate becomes interesting at loan-schedule time. The chain is:
+
+1. The loan product references the floating rate via `LoanProductFloatingRates`.
+2. The loan-account write service builds a `FloatingRateDTO` carrying the disbursement date, the
+   product's interest-rate differential, and the base-lending rate's full period series.
+3. The loan product's `fetchInterestRates(...)` delegates to the floating rate's `fetchInterestRates(...)`
+   which returns the ordered list of `FloatingRatePeriodData` instances that apply over the schedule.
+4. `LoanTermVariationsMapper` turns each rate change into a `LoanTermVariation` so that progressive /
+   interest-recalculation schedules consume the changes.
+
+### Product opt-in
+
+```java title="fineract-loan/.../loanproduct/domain/LoanProductFloatingRates.java"
+@Entity
+@Table(name = "m_product_loan_floating_rates")
+public class LoanProductFloatingRates extends AbstractPersistableCustom<Long> {
+
+    @OneToOne
+    @JoinColumn(name = "loan_product_id", nullable = false)
+    private LoanProduct loanProduct;
+
+    @ManyToOne
+    @JoinColumn(name = "floating_rates_id", nullable = false)
+    private FloatingRate floatingRate;
+
+    @Column(name = "interest_rate_differential", nullable = false)
+    private BigDecimal interestRateDifferential;
+
+    @Column(name = "min_differential_lending_rate", nullable = false)
+    private BigDecimal minDifferentialLendingRate;
+
+    @Column(name = "default_differential_lending_rate", nullable = false)
+    private BigDecimal defaultDifferentialLendingRate;
+
+    @Column(name = "max_differential_lending_rate", nullable = false)
+    private BigDecimal maxDifferentialLendingRate;
+
+    @Column(name = "is_floating_interest_rate_calculation_allowed", nullable = false)
+    private boolean isFloatingInterestRateCalculationAllowed;
+    …
+}
+```
+
+A loan product carries:
+
+- A reference to the **named floating rate** it follows (e.g. "Prime").
+- An **interest-rate differential** added on top of the indexed rate.
+- A **min / default / max differential band** for per-loan adjustments at origination.
+- A flag indicating whether per-installment **recalculation** is enabled.
+
+### Period resolution
+
+```java title="fineract-rates/.../domain/FloatingRate.fetchInterestRates"
+public Collection<FloatingRatePeriodData> fetchInterestRates(final FloatingRateDTO floatingRateDTO) {
+    Collection<FloatingRatePeriodData> applicableRates = new ArrayList<>();
+    FloatingRatePeriod previousPeriod = null;
+    boolean addPeriodData = false;
+    for (FloatingRatePeriod floatingRatePeriod : this.floatingRatePeriods) {
+        if (floatingRatePeriod.isActive()) {
+            if (applicableRates.isEmpty() && DateUtils.isBefore(floatingRateDTO.getStartDate(), floatingRatePeriod.fetchFromDate())) {
+                if (floatingRateDTO.isFloatingInterestRate()) {
+                    addPeriodData = true;
+                }
+                if (previousPeriod != null) {
+                    applicableRates.add(previousPeriod.toData(floatingRateDTO));
+                } else if (!addPeriodData) {
+                    applicableRates.add(floatingRatePeriod.toData(floatingRateDTO));
+                }
+            }
+            if (addPeriodData) {
+                applicableRates.add(floatingRatePeriod.toData(floatingRateDTO));
+            }
+            previousPeriod = floatingRatePeriod;
+        }
+    }
+    if (applicableRates.isEmpty() && previousPeriod != null) {
+        applicableRates.add(previousPeriod.toData(floatingRateDTO));
+    }
+    return applicableRates;
+}
+```
+
+Reading this carefully:
+
+- Periods are iterated in `(fromDate, id)` ascending order (enforced by `@OrderBy`).
+- The first period whose `fromDate` is **after** the loan's start date causes the **previous** period to
+  be selected as the starting rate (because that previous period is the one that was active *on* the
+  start date).
+- If the loan is a **floating** loan (`floatingRateDTO.isFloatingInterestRate()`), every subsequent
+  period is also added — the schedule needs to know about every rate change.
+- Otherwise (interest-rate-recalculation-only) only the rate at the start date is returned.
+
+Each period is materialized through `toData(...)` which folds the loan's per-product differential and
+the base-lending rate (if applicable) into a single effective rate:
+
+```java title="fineract-rates/.../domain/FloatingRatePeriod.toData"
+public FloatingRatePeriodData toData(final FloatingRateDTO floatingRateDTO) {
+
+    BigDecimal interest = getInterestRate().add(floatingRateDTO.getInterestRateDiff());
+    if (isDifferentialToBaseLendingRate()) {
+        interest = interest.add(floatingRateDTO.fetchBaseRate(fetchFromDate()));
+    }
+
+    final LocalDate fromDate = getFromDate();
+    return new FloatingRatePeriodData(getId(), fromDate, interest, isDifferentialToBaseLendingRate(), isActive());
+}
+```
+
+`FloatingRateDTO.fetchBaseRate(date)` walks the base-lending rate's period list to find the rate that
+applied on the period's `fromDate`:
+
+```java title="fineract-rates/.../data/FloatingRateDTO.fetchBaseRate"
+public BigDecimal fetchBaseRate(LocalDate date) {
+    BigDecimal rate = null;
+    for (FloatingRatePeriodData periodData : this.baseLendingRatePeriods) {
+        final LocalDate periodFromDate = periodData.getFromDate();
+        if (!DateUtils.isAfter(periodFromDate, date)) {
+            rate = periodData.getInterestRate();
+            break;
+        }
+    }
+    return rate;
+}
+```
+
+So a period marked `isDifferentialToBaseLendingRate = true` and `interestRate = 1.5` becomes
+`(baseLendingRate at period.fromDate) + 1.5 + loanProduct.interestRateDifferential`. The loan never sees
+the unresolved spread — the floating rate flattens it before the loan schedule starts iterating.
+
+### Loan-product hand-off
+
+```java title="fineract-loan/.../loanproduct/domain/LoanProduct.fetchInterestRates"
+public Collection<FloatingRatePeriodData> fetchInterestRates(final FloatingRateDTO floatingRateDTO) {
+    applicableRates = getFloatingRates().fetchInterestRates(floatingRateDTO);
+    …
+}
+```
+
+…and the consumer:
+
+```java title="fineract-loan/.../loanaccount/mapper/LoanTermVariationsMapper.constructFloatingInterestRates (excerpt)"
+floatingRateDTO.resetInterestRateDiff();
+Collection<FloatingRatePeriodData> applicableRates = loan.getLoanProduct().fetchInterestRates(floatingRateDTO);
+
+for (FloatingRatePeriodData periodData : applicableRates) {
+    // → produce one LoanTermVariation per rate change
+}
+```
+
+`LoanTermVariation` rows are the persistent representation of "rate / EMI / repayment-date changes" on a
+loan. Once the floating rate has emitted them, the rest of the loan engine — interest recalculation,
+progressive schedules, rescheduling — treats them like any other variation. See
+[Loan products](/loans/loan-products) for the broader product schema and
+[Interest recalculation](/loans/interest-recalculation) for how variations feed back into installment
+balances.
+
+## End-to-end interaction
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as REST client
+  participant API as FloatingRatesApiResource
+  participant CS as PortfolioCommandSourceWritePlatformService
+  participant H as CreateFloatingRateCommandHandler
+  participant W as FloatingRateWritePlatformService
+  participant V as FloatingRateDataValidator
+  participant DB as m_floating_rates
+
+  C->>API: POST /v1/floatingrates  { name, ratePeriods[] }
+  API->>CS: logCommandSource(FLOATINGRATE.CREATE)
+  CS->>H: dispatch by @CommandType
+  H->>W: createFloatingRate(JsonCommand)
+  W->>V: validateForCreate(json)
+  V->>DB: retrieveBaseLendingRate()  // uniqueness check
+  V-->>W: ok / PlatformApiDataValidationException
+  W->>W: FloatingRate.createNew(command)
+  W->>DB: saveAndFlush
+  DB-->>W: id
+  W-->>H: CommandProcessingResult(id)
+  H-->>C: 200 OK
+```
+
+…and at schedule time:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant LWS as Loan write service
+  participant U as LoanUtilService
+  participant DTO as FloatingRateDTO
+  participant LP as LoanProduct
+  participant FR as FloatingRate
+  participant LTV as LoanTermVariationsMapper
+
+  LWS->>U: buildFloatingRateDTO(loan)
+  U->>DTO: new (startDate, interestRateDiff, baseLendingRatePeriods)
+  LWS->>LP: fetchInterestRates(DTO)
+  LP->>FR: fetchInterestRates(DTO)
+  loop per active period
+    FR->>FR: previousPeriod / first-after-start logic
+    FR->>FR: period.toData(DTO)  // fold base rate + diff
+  end
+  FR-->>LP: Collection<FloatingRatePeriodData>
+  LP-->>LWS: same
+  LWS->>LTV: constructLoanTermVariations(DTO, rate, variations, loan)
+  LTV-->>LWS: effective rate + LoanTermVariation rows
+```
+
+## Practical notes
+
+<Note>
+  **There is no DELETE endpoint** on `/v1/floatingrates`. To remove a rate from circulation, PUT it back
+  with `isActive: false`. Existing loans keep their snapshot of `FloatingRatePeriodData`; new products
+  cannot reference the inactive rate via the lookup.
+</Note>
+
+<Tip>
+  At most one floating rate may carry `isBaseLendingRate: true`. The validator enforces this on
+  **create**, and on **update** the entity itself preserves the invariant when the flag is toggled.
+  Switch the base-lending rate by first updating the old one to `false`, then setting the new one to
+  `true` in a second call.
+</Tip>
+
+<Warning>
+  Past `FloatingRatePeriod` rows are immutable: an update request can only **add** future-dated periods
+  and **deactivate** existing future-dated ones. Sending a payload that mutates a period whose
+  `fromDate` is in the past will be rejected by the period-level `validateDateAfter(today+1)` rule.
+</Warning>
+
+## Cross-links
+
+<CardGroup cols={2}>
+  <Card title="Rates overview" icon="layer-group" href="/rates/overview">
+    The two unrelated 'rate' concepts in Fineract — the flat `Rate` add-on and `FloatingRate`.
+  </Card>
+  <Card title="Floating Rates API" icon="code" href="/api/floating-rates">
+    Auto-generated REST reference for `/v1/floatingrates`.
+  </Card>
+  <Card title="Loan products" icon="cubes" href="/loans/loan-products">
+    Where `LoanProductFloatingRates` lives and how products opt into floating rates.
+  </Card>
+  <Card title="Interest recalculation" icon="rotate" href="/loans/interest-recalculation">
+    The downstream consumer that picks up `LoanTermVariation` rows produced from floating-rate changes.
+  </Card>
+</CardGroup>

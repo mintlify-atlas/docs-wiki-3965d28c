@@ -1,0 +1,182 @@
+---
+title: "Guarantors — Loan guarantor CRUD and bulk import"
+sidebarTitle: "Guarantors"
+description: "Apache Fineract /v1/loans/{loanId}/guarantors — register internal-customer or external-person guarantors, optionally with a held savings amount, plus XLSX template upload."
+---
+
+Loan guarantors are the **third parties responsible for repaying the loan** if the
+borrower defaults. Fineract supports two kinds of guarantor:
+
+- **Internal** — an existing Fineract client backs the loan; optionally a hold can be
+  placed on a `savingsId` until the loan is closed.
+- **External** — a non-customer person backs the loan; their identity and contact
+  details are captured inline.
+
+The same endpoint accepts both, distinguished by `guarantorTypeId`.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Officer
+    participant API as GuarantorsApiResource
+    participant CmdSvc as PortfolioCommandSourceWritePlatformService
+    participant Engine as GuarantorWritePlatformService
+    Officer->>API: POST /v1/loans/1/guarantors { clientRelationshipTypeId, guarantorTypeId, entityId, savingsId, amount }
+    API->>CmdSvc: createGuarantor(loanId)
+    CmdSvc->>Engine: addInternalGuarantor + holdFunds(savingsId, amount)
+    Engine-->>Officer: CommandProcessingResult { resourceId: guarantorId }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/loanaccount/guarantor/api/GuarantorsApiResource.java` | fineract-provider |
+| `fineract-provider/.../portfolio/loanaccount/guarantor/data/GuarantorsRequest.java` | fineract-provider |
+| `fineract-provider/.../portfolio/loanaccount/guarantor/data/GuarantorData.java` | fineract-provider |
+
+Class: `org.apache.fineract.portfolio.loanaccount.guarantor.api.GuarantorsApiResource`,
+`@Path("/v1/loans/{loanId}/guarantors")`, `@Tag(name = "Guarantors")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/loans/{loanId}/guarantors` | `retrieveGuarantorDetails` (list) | `READ_GUARANTOR` | |
+| GET | `/v1/loans/{loanId}/guarantors/{guarantorId}` | `retrieveGuarantorDetails` (single) | `READ_GUARANTOR` | |
+| GET | `/v1/loans/{loanId}/guarantors/template` | `newGuarantorTemplate` | `READ_GUARANTOR` | Drop-down: relationship types, guarantor types |
+| GET | `/v1/loans/{loanId}/guarantors/accounts/template` | `accountsTemplate` | `READ_GUARANTOR` | `?clientId=` — eligible savings for hold |
+| POST | `/v1/loans/{loanId}/guarantors` | `createGuarantor` | `CREATE_GUARANTOR` | |
+| PUT | `/v1/loans/{loanId}/guarantors/{guarantorId}` | `updateGuarantor` | `UPDATE_GUARANTOR` | |
+| DELETE | `/v1/loans/{loanId}/guarantors/{guarantorId}` | `deleteGuarantor` | `DELETE_GUARANTOR` | `?guarantorFundingId=` deletes a single funding row |
+| GET | `/v1/loans/{loanId}/guarantors/downloadtemplate` | XLSX template | `READ_GUARANTOR` | |
+| POST | `/v1/loans/{loanId}/guarantors/uploadtemplate` | Bulk import | `CREATE_GUARANTOR` | Multipart |
+
+## Create a guarantor
+
+```
+POST /v1/loans/{loanId}/guarantors
+```
+
+Internal guarantor (existing client with savings hold):
+
+```json
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "clientRelationshipTypeId": 1,
+  "guarantorTypeId": 1,
+  "entityId": 42,
+  "savingsId": 17,
+  "amount": 500.00
+}
+```
+
+External guarantor:
+
+```json
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "clientRelationshipTypeId": 2,
+  "guarantorTypeId": 3,
+  "firstname": "John",
+  "lastname": "Doe",
+  "dob": "01 January 1970",
+  "addressLine1": "Park Street",
+  "city": "Bristol",
+  "country": "United Kingdom",
+  "mobileNumber": "+447700900123",
+  "comment": "Long-standing customer reference"
+}
+```
+
+`GuarantorsRequest` fields (from the DTO):
+
+| Field | Purpose |
+| --- | --- |
+| `clientRelationshipTypeId` | Code value — relationship to borrower |
+| `guarantorTypeId` | 1 = customer, 2 = staff, 3 = external |
+| `entityId` | Client id when guarantor is internal (`guarantorTypeId` 1) |
+| `firstname`, `lastname`, `addressLine1/2`, `city`, `state`, `zip`, `country`, `mobileNumber`, `housePhoneNumber`, `comment`, `dob` | External guarantor identity |
+| `savingsId`, `amount` | Hold this `amount` on the savings account until loan closure |
+
+Response is `CommandProcessingResult` with `resourceId` set to the new guarantor id.
+
+## Update / delete
+
+```
+PUT /v1/loans/{loanId}/guarantors/{guarantorId}
+```
+
+Body uses the same `GuarantorsRequest` shape — typically updating contact details or
+changing `amount` on the savings hold.
+
+```
+DELETE /v1/loans/{loanId}/guarantors/{guarantorId}
+DELETE /v1/loans/{loanId}/guarantors/{guarantorId}?guarantorFundingId=4
+```
+
+Plain delete removes the guarantor (and releases any savings hold). With
+`?guarantorFundingId=…` only the named funding row is removed — useful when a single
+guarantor backs the loan through multiple savings accounts.
+
+## Read
+
+```
+GET /v1/loans/{loanId}/guarantors
+```
+
+Returns a list of `GuarantorData`:
+
+```json
+[
+  {
+    "id": 5,
+    "loanId": 1,
+    "clientRelationshipType": { "id": 1, "name": "Parent" },
+    "guarantorType": { "id": 1, "value": "Customer" },
+    "firstname": "Mary",
+    "lastname": "Doe",
+    "entityId": 42,
+    "guarantorFundingDetails": [
+      {
+        "id": 4,
+        "status": { "id": 200, "value": "Active" },
+        "amount": 500.00,
+        "amountReleased": 0.00,
+        "amountRemaining": 500.00,
+        "savingsAccountAssociations": { "id": 17, "accountNo": "S00017" }
+      }
+    ]
+  }
+]
+```
+
+`GET .../template` returns drop-down data — relationship types, guarantor types, and
+(when called with `?clientId=`) the eligible savings accounts that can back the loan.
+
+`GET .../accounts/template?clientId=` returns just the savings-account picker for the
+named client.
+
+## Bulk import
+
+`GET /v1/loans/{loanId}/guarantors/downloadtemplate` produces an XLSX template;
+`POST .../uploadtemplate` accepts the filled file as `multipart/form-data` with the
+form fields `file`, `locale`, `dateFormat`. The upload is queued with the bulk-import
+job framework and returns an `importDocumentId`.
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 400 | `validation.msg.guarantor.…` | Field validation |
+| 403 | `error.msg.permission.denied` | Missing `*_GUARANTOR` |
+| 404 | `error.msg.loan.id.invalid` / `guarantor.id.invalid` | Unknown id |
+| 409 | `error.msg.guarantor.cannot.hold.amount.from.savings.account.linked.to.loan` | Tried to hold funds on the loan's own linked savings |
+
+## See also
+
+- Collateral and guarantors subsystem: [/loans/collateral-and-guarantors](/loans/collateral-and-guarantors)
+- Recover guarantee command: [/api/loans](/api/loans) (`?command=recoverGuarantees`)
+- Data model: [/models/guarantor-entities](/models/guarantor-entities)

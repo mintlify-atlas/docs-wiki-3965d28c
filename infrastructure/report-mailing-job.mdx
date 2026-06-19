@@ -1,0 +1,357 @@
+---
+title: "Report mailing job — entity, configuration, and API"
+sidebarTitle: "Report mailing job"
+description: "ReportMailingJob entity, ReportMailingJobConfiguration, run history rows, and the /v1/reportmailingjobs REST surface — the persistent half of scheduled report email."
+---
+
+A *report mailing job* is a scheduled run of a stretchy report whose result is emailed to a recipient list. This page documents the **infrastructure** subpackage `infrastructure/reportmailingjob/`: the JPA entities (`ReportMailingJob`, `ReportMailingJobConfiguration`, `ReportMailingJobRunHistory`), the REST resources (`ReportMailingJobApiResource`, `ReportMailingJobRunHistoryApiResource`), validators, command handlers, and the SMTP wrapper service `ReportMailingJobEmailServiceImpl`.
+
+The **runtime** that actually fires the job (`EXECUTE_REPORT_MAILING_JOBS` — a Spring Batch tasklet in `infrastructure/campaigns/jobs/executereportmailingjobs/`) is documented separately in [Report mailing job runtime](/reports/report-mailing-job). The two halves are intentionally split because the tasklet leans on the campaigns module for the JavaMail glue.
+
+## File inventory
+
+```
+infrastructure/reportmailingjob/
+├── ReportMailingJobConstants.java                       resource / entity / parameter name constants
+├── api/
+│   ├── ReportMailingJobApiResource.java                 /v1/reportmailingjobs
+│   ├── ReportMailingJobApiResourceSwagger.java
+│   ├── ReportMailingJobRunHistoryApiResource.java       /v1/reportmailingjobrunhistory
+│   └── ReportMailingJobRunHistoryApiResourceSwagger.java
+├── data/
+│   ├── ReportMailingJobData.java                        response DTO
+│   ├── ReportMailingJobConfigurationData.java
+│   ├── ReportMailingJobRunHistoryData.java
+│   ├── ReportMailingJobEmailData.java                   (mailer DTO)
+│   ├── ReportMailingJobEmailAttachmentFileFormat.java   enum: INVALID, XLS, PDF, CSV
+│   ├── ReportMailingJobPreviousRunStatus.java
+│   ├── ReportMailingJobStretchyReportParamDateOption.java
+│   └── ReportMailingJobTimelineData.java
+├── domain/
+│   ├── ReportMailingJob.java                            m_report_mailing_job
+│   ├── ReportMailingJobRepository.java
+│   ├── ReportMailingJobRepositoryWrapper.java           (throws ReportMailingJobNotFoundException)
+│   ├── ReportMailingJobConfiguration.java               m_report_mailing_job_configuration
+│   ├── ReportMailingJobConfigurationRepository.java
+│   ├── ReportMailingJobRunHistory.java                  m_report_mailing_job_run_history
+│   ├── ReportMailingJobRunHistoryRepository.java
+│   └── ReportMailingJobEmailAttachmentFileFormat.java   (string code enum on the entity)
+├── exception/{ReportMailingJobConfigurationNotFoundException,
+│              ReportMailingJobNotFoundException,
+│              ReportMailingJobRunHistoryNotFoundException}
+├── handler/{Create,Update,Delete}ReportMailingJobCommandHandler.java
+├── helper/IPv4Helper.java                                used by the SMTP startup check
+├── service/
+│   ├── ReportMailingJobReadPlatformService(Impl)
+│   ├── ReportMailingJobConfigurationReadPlatformService(Impl)
+│   ├── ReportMailingJobRunHistoryReadPlatformService(Impl)
+│   ├── ReportMailingJobWritePlatformService(Impl)
+│   └── ReportMailingJobEmailService(Impl)               JavaMail send wrapper
+├── util/ReportMailingJobDateUtil.java
+└── validation/ReportMailingJobValidator.java
+```
+
+## `ReportMailingJobConstants`
+
+```java
+// reportmailingjob/ReportMailingJobConstants.java
+public static final String REPORT_MAILING_JOB_ENTITY_NAME = "REPORTMAILINGJOB";
+public static final String REPORT_MAILING_JOB_RESOURCE_NAME = "reportmailingjobs";
+public static final String REPORT_MAILING_JOB_RUN_HISTORY_RESOURCE_NAME = "reportmailingjobrunhistory";
+
+public static final String NAME_PARAM_NAME = "name";
+public static final String DESCRIPTION_PARAM_NAME = "description";
+public static final String START_DATE_TIME_PARAM_NAME = "startDateTime";
+public static final String RECURRENCE_PARAM_NAME = "recurrence";
+public static final String EMAIL_RECIPIENTS_PARAM_NAME = "emailRecipients";
+public static final String EMAIL_SUBJECT_PARAM_NAME = "emailSubject";
+public static final String EMAIL_MESSAGE_PARAM_NAME = "emailMessage";
+public static final String EMAIL_ATTACHMENT_FILE_FORMAT_ID_PARAM_NAME = "emailAttachmentFileFormatId";
+public static final String STRETCHY_REPORT_ID_PARAM_NAME = "stretchyReportId";
+public static final String STRETCHY_REPORT_PARAM_MAP_PARAM_NAME = "stretchyReportParamMap";
+public static final String IS_ACTIVE_PARAM_NAME = "isActive";
+```
+
+`REPORT_MAILING_JOB_ENTITY_NAME` is what is recorded in `m_portfolio_command_source.command_as_json` when a job is created (see [Command bus](/command/handlers-and-annotations)). `REPORT_MAILING_JOB_RESOURCE_NAME` is the permissions resource name (`READ_reportmailingjobs`, `CREATE_reportmailingjobs`, …).
+
+## Domain — `ReportMailingJob`
+
+```java
+// reportmailingjob/domain/ReportMailingJob.java
+@Entity
+@Table(name = "m_report_mailing_job", uniqueConstraints = {
+        @UniqueConstraint(columnNames = { "name" }, name = "unique_name") })
+public class ReportMailingJob extends AbstractAuditableCustom {
+
+    @Column(name = "name", nullable = false)
+    private String name;
+
+    @Column(name = "description")
+    private String description;
+
+    @Column(name = "start_datetime", nullable = false)
+    private LocalDateTime startDateTime;
+
+    @Column(name = "recurrence")
+    private String recurrence;                       // RFC 5545 RRULE-like string
+
+    @Column(name = "email_recipients", nullable = false)
+    private String emailRecipients;                  // comma-separated list
+
+    @Column(name = "email_subject", nullable = false)
+    private String emailSubject;
+
+    @Column(name = "email_message", nullable = false)
+    private String emailMessage;
+
+    @Column(name = "email_attachment_file_format", nullable = false)
+    private String emailAttachmentFileFormat;        // "XLS" | "PDF" | "CSV"
+
+    @ManyToOne
+    @JoinColumn(name = "stretchy_report_id", nullable = false)
+    private Report stretchyReport;
+
+    @Column(name = "stretchy_report_param_map")
+    private String stretchyReportParamMap;           // JSON-encoded parameter map
+
+    @Column(name = "previous_run_datetime")
+    private LocalDateTime previousRunDateTime;
+
+    @Column(name = "next_run_datetime")
+    private LocalDateTime nextRunDateTime;
+
+    @Column(name = "previous_run_status")
+    private String previousRunStatus;                // "success" | "error"
+
+    @Column(name = "previous_run_error_log")
+    private String previousRunErrorLog;
+
+    @Column(name = "previous_run_error_message")
+    private String previousRunErrorMessage;
+
+    @Column(name = "number_of_runs", nullable = false)
+    private Integer numberOfRuns;
+
+    @Column(name = "is_active", nullable = false)
+    private boolean isActive;
+
+    @Column(name = "is_deleted", nullable = false)
+    private boolean isDeleted;                       // soft delete
+
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "run_as_userid", nullable = false)
+    private AppUser runAsUser;
+    // ...
+}
+```
+
+Key fields:
+
+- **`recurrence`** — an RRULE-style string parsed by `CalendarUtils` from the `portfolio/calendar/` module. `null` means "one-shot".
+- **`stretchyReport`** — FK to `infrastructure/dataqueries/domain/Report.java`. The report is run by `ReadReportingService` and its result is the attachment body.
+- **`stretchyReportParamMap`** — JSON string of `{paramName: paramValue}`. May contain magic date placeholders (`TODAY`, `YESTERDAY`, `START_OF_MONTH`, etc.) handled by `ReportMailingJobStretchyReportParamDateOption`.
+- **`runAsUser`** — the report executes under this user's permissions, important because stretchy reports honour data scoping (see [Reports overview](/reports/overview)).
+- **`emailAttachmentFileFormat`** — string column; mapped to/from the `ReportMailingJobEmailAttachmentFileFormat` enum (`XLS`, `PDF`, `CSV`, `INVALID`).
+- **`previousRunStatus`**, **`previousRunErrorLog`**, **`previousRunErrorMessage`**, **`numberOfRuns`** — bookkeeping written by the tasklet after each fire.
+- **`isDeleted`** — soft-delete flag; the `DeleteReportMailingJobCommandHandler` sets this rather than `DELETE`-ing the row, so run history can still be inspected.
+
+### Attachment file format enum
+
+```java
+// reportmailingjob/data/ReportMailingJobEmailAttachmentFileFormat.java
+public enum ReportMailingJobEmailAttachmentFileFormat {
+    INVALID(0, "ReportMailingJobEmailAttachmentFileFormat.INVALID", "Invalid"),
+    XLS(1,     "ReportMailingJobEmailAttachmentFileFormat.XLS",     "XLS"),
+    PDF(2,     "ReportMailingJobEmailAttachmentFileFormat.PDF",     "PDF"),
+    CSV(3,     "ReportMailingJobEmailAttachmentFileFormat.CSV",     "CSV");
+    // ...
+}
+```
+
+The `id` is what the API consumes via `emailAttachmentFileFormatId`. PDF rendering goes through the Pentaho stretchy-report engine.
+
+### `ReportMailingJobConfiguration`
+
+```java
+// reportmailingjob/domain/ReportMailingJobConfiguration.java
+@Entity
+@Table(name = "m_report_mailing_job_configuration",
+       uniqueConstraints = { @UniqueConstraint(columnNames = { "name" }, name = "unique_name") })
+public class ReportMailingJobConfiguration extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "name", nullable = false)
+    private String name;
+
+    @Column(name = "value", nullable = false)
+    private String value;
+
+    public static ReportMailingJobConfiguration newInstance(final String name, final String value) {
+        return new ReportMailingJobConfiguration().setName(name).setValue(value);
+    }
+}
+```
+
+A key/value store for **SMTP credentials and global settings** specific to report mailing. Typical rows (seeded by the bootstrap Liquibase changelog):
+
+| name | value |
+|---|---|
+| `GMAIL_SMTP_SERVER` | `smtp.gmail.com` |
+| `GMAIL_SMTP_PORT` | `587` |
+| `GMAIL_SMTP_USERNAME` | `noreply@example.org` |
+| `GMAIL_SMTP_PASSWORD` | `***` |
+
+These rows are only read by `ReportMailingJobEmailServiceImpl` for legacy reasons; modern installs route email through the `c_external_service` / `c_external_service_properties` row for `SMTP_Email_Account` instead (covered in [Global configuration](/infrastructure/global-configuration)).
+
+### `ReportMailingJobRunHistory`
+
+```java
+// reportmailingjob/domain/ReportMailingJobRunHistory.java
+@Entity
+@Table(name = "m_report_mailing_job_run_history")
+public class ReportMailingJobRunHistory extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne
+    @JoinColumn(name = "job_id", nullable = false)
+    private ReportMailingJob reportMailingJob;
+
+    @Column(name = "start_datetime", nullable = false)
+    private LocalDateTime startDateTime;
+
+    @Column(name = "end_datetime", nullable = false)
+    private LocalDateTime endDateTime;
+
+    @Column(name = "status", nullable = false)
+    private String status;
+
+    @Column(name = "error_message", nullable = false)
+    private String errorMessage;
+
+    @Column(name = "error_log", nullable = false)
+    private String errorLog;
+}
+```
+
+The tasklet inserts one row per execution (success or failure). The `error_message`/`error_log` columns are declared `nullable = false` but the writer service passes the empty string on success.
+
+## REST API — `ReportMailingJobApiResource`
+
+```java
+// reportmailingjob/api/ReportMailingJobApiResource.java
+@Path("/v1/" + ReportMailingJobConstants.REPORT_MAILING_JOB_RESOURCE_NAME)
+@Tag(name = "Report Mailing Jobs", description = "This resource allows you to create a scheduled job that runs a report and sents it by email to specified email addresses.")
+public class ReportMailingJobApiResource {
+
+    private final PlatformSecurityContext platformSecurityContext;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    private final ApiRequestParameterHelper apiRequestParameterHelper;
+    private final DefaultToApiJsonSerializer<ReportMailingJobData> reportMailingToApiJsonSerializer;
+    private final ReportMailingJobReadPlatformService reportMailingJobReadPlatformService;
+    private final SqlValidator sqlValidator;
+    // ...
+}
+```
+
+Endpoints:
+
+| Verb | Path | Handler chain | Permission |
+|---|---|---|---|
+| `POST` | `/v1/reportmailingjobs` | `CreateReportMailingJobCommandHandler` | `CREATE_reportmailingjobs` |
+| `GET` | `/v1/reportmailingjobs` | `ReportMailingJobReadPlatformService.retrieveAllReportMailingJobs(SearchParameters)` | `READ_reportmailingjobs` |
+| `GET` | `/v1/reportmailingjobs/{entityId}` | `ReportMailingJobReadPlatformService.retrieveReportMailingJob(id)` | `READ_reportmailingjobs` |
+| `PUT` | `/v1/reportmailingjobs/{entityId}` | `UpdateReportMailingJobCommandHandler` | `UPDATE_reportmailingjobs` |
+| `DELETE` | `/v1/reportmailingjobs/{entityId}` | `DeleteReportMailingJobCommandHandler` (soft delete) | `DELETE_reportmailingjobs` |
+
+The `GET` collection accepts `offset`, `limit`, `orderBy`, `sortOrder` via `SearchParameters`; `orderBy` is validated by `SqlValidator` to avoid injection.
+
+### Create request
+
+```json
+{
+  "name": "monthly-arrears",
+  "description": "Arrears report sent to ops every month",
+  "startDateTime": "2024-01-01 09:00:00",
+  "dateFormat": "yyyy-MM-dd HH:mm:ss",
+  "locale": "en",
+  "recurrence": "FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=1",
+  "emailRecipients": "ops@example.org,risk@example.org",
+  "emailSubject": "Monthly arrears report",
+  "emailMessage": "Attached.",
+  "emailAttachmentFileFormatId": 1,
+  "stretchyReportId": 23,
+  "stretchyReportParamMap": "{\"branchId\":\"1\",\"startDate\":\"START_OF_MONTH\"}",
+  "isActive": true
+}
+```
+
+`ReportMailingJobValidator` enforces:
+
+- The recipient string is a comma-separated list of RFC-822 email addresses.
+- `emailAttachmentFileFormatId` ∈ {1, 2, 3} (XLS, PDF, CSV).
+- `stretchyReportId` references an existing `Report`.
+- `recurrence` is parseable (CalendarUtils).
+
+## REST API — `ReportMailingJobRunHistoryApiResource`
+
+```java
+@Path("/v1/" + ReportMailingJobConstants.REPORT_MAILING_JOB_RUN_HISTORY_RESOURCE_NAME)
+@Tag(name = "Report Mailing Job Run History")
+```
+
+| Verb | Path | Action |
+|---|---|---|
+| `GET` | `/v1/reportmailingjobrunhistory?reportMailingJobId={id}` | List run history rows for one job |
+
+Useful for debugging "the report didn't arrive" tickets — find the latest row, inspect `status`/`error_message`.
+
+## Service flow on a fire
+
+```mermaid
+sequenceDiagram
+    participant Quartz as Quartz trigger
+    participant Tasklet as ExecuteReportMailingJobsTasklet
+    participant Write as ReportMailingJobWritePlatformServiceImpl
+    participant Repo as ReadReportingService
+    participant Mail as ReportMailingJobEmailServiceImpl
+    participant SMTP as SMTP server
+
+    Quartz->>Tasklet: tick (EXECUTE_REPORT_MAILING_JOBS)
+    Tasklet->>Write: executeReportMailingJobs()
+    Write->>Write: find active, due jobs (next_run_datetime <= now)
+    loop per job
+        Write->>Repo: run stretchyReport with stretchyReportParamMap
+        Repo-->>Write: byte[] attachment (XLS/PDF/CSV)
+        Write->>Mail: sendEmailWithAttachment(...)
+        Mail->>SMTP: MIME message (multipart/mixed)
+        SMTP-->>Mail: ok | error
+        Mail-->>Write: result
+        Write->>Write: persist ReportMailingJobRunHistory
+        Write->>Write: update job: previousRun*, numberOfRuns++, nextRunDateTime
+    end
+    Tasklet-->>Quartz: COMPLETED
+```
+
+The tasklet lives in `infrastructure/campaigns/jobs/executereportmailingjobs/ExecuteReportMailingJobsConfig.java` and `ExecuteReportMailingJobsTasklet.java`. Because it shares the Spring Batch wiring style of every other Fineract job, see [Report mailing job runtime](/reports/report-mailing-job) for the tasklet itself and [Jobs & scheduler](/infrastructure/jobs-and-scheduler) for how Quartz invokes it.
+
+## `ReportMailingJobEmailServiceImpl`
+
+This is a thin wrapper around JavaMail's `Session.getInstance(...)` that:
+
+1. Reads SMTP credentials from `m_report_mailing_job_configuration` (or the `c_external_service` `SMTP_Email_Account` rows for modern installs).
+2. Builds a `MimeMessage` with a `multipart/mixed` body containing the email text and the report byte array as a `MimeBodyPart` with the correct `Content-Type` (`application/vnd.ms-excel`, `application/pdf`, or `text/csv`).
+3. Sends through `Transport.send(...)`.
+4. Returns a result string consumed by the writer to populate `previousRunErrorMessage`.
+
+`IPv4Helper` is invoked at startup to log whether the JVM is IPv4-only — JavaMail historically misbehaves on dual-stack hosts.
+
+## Soft delete
+
+`DeleteReportMailingJobCommandHandler` does not call `repository.delete(...)`; it sets `isDeleted = true` and `isActive = false`. The read services filter on `is_deleted = false`, but run-history queries don't — so historical errors stay visible even after deletion.
+
+## Cross-link
+
+- [Report mailing job runtime](/reports/report-mailing-job) — the `EXECUTE_REPORT_MAILING_JOBS` Spring Batch tasklet, recurrence calculation, parameter substitution, and SMTP transport.
+- [Reports overview](/reports/overview) — what a stretchy `Report` is and how data scoping works.
+- [Jobs & scheduler](/infrastructure/jobs-and-scheduler) — `EXECUTE_REPORT_MAILING_JOBS` lives in the `JobName` enum here.
+- [Global configuration](/infrastructure/global-configuration) — preferred `c_external_service` SMTP credentials.
+- [Campaigns (SMS + email)](/infrastructure/campaigns-sms-and-email) — separate but related: ad-hoc email blasts vs. scheduled report runs.
+- [Command bus](/command/handlers-and-annotations) — every create/update/delete passes through `PortfolioCommandSourceWritePlatformService`.

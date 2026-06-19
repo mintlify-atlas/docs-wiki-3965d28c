@@ -1,0 +1,107 @@
+---
+title: "Savings account charges API"
+sidebarTitle: "Savings charges"
+description: "Attach, update, pay, waive and inactivate charges on Apache Fineract savings accounts via /v1/savingsaccounts/{id}/charges."
+---
+
+Savings account charges sit between the [savings charges catalogue](/charges/savings-charges) and the running savings account: each row is a copy of a catalogue charge (`m_charge`) pinned to a specific account, with its own amount, due date, recurrence and outstanding/paid/waived running totals. Operators add, update, pay, waive, inactivate and delete them through the sub‑resource at `/v1/savingsaccounts/{savingsAccountId}/charges`, served by `SavingsAccountChargesApiResource`.
+
+For the charge lifecycle and accounting impact see [Charges & fees](/charges/charges-and-fees) and [Savings transactions](/savings/savings-transactions).
+
+## Pay a charge sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as SavingsAccountChargesApiResource
+    participant Sec as PlatformSecurityContext
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant H as PaySavingsAccountChargeCommandHandler
+    Client->>API: POST /v1/savingsaccounts/1/charges/5?command=paycharge
+    API->>Sec: validateHasUpdatePermission("SAVINGSACCOUNTCHARGE")
+    API->>Cmd: paySavingsAccountCharge(1, 5)
+    Cmd->>H: dispatch
+    H-->>Client: { resourceId, savingsId, changes }
+```
+
+## Source
+
+| File | Notes |
+| :--- | :--- |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/SavingsAccountChargesApiResource.java` | JAX‑RS resource. |
+| `SavingsAccountChargesApiResourceSwagger.java` | DTOs. |
+| `SavingsApiConstants.SAVINGS_ACCOUNT_CHARGE_RESOURCE_NAME` | Permission resource name `SAVINGSACCOUNTCHARGE`. |
+| Constants: `COMMAND_PAY_CHARGE` (`paycharge`), `COMMAND_WAIVE_CHARGE` (`waive`), `COMMAND_INACTIVATE_CHARGE` (`inactivate`). |
+
+Tag: `Savings Charges`.
+
+## Endpoints
+
+| Method | Path | Operation summary | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/savingsaccounts/{savingsAccountId}/charges` | List Savings Charges | `READ_SAVINGSACCOUNTCHARGE` | Query `chargeStatus = all | active | inactive`. |
+| GET | `/v1/savingsaccounts/{savingsAccountId}/charges/template` | Retrieve Savings Charges Template | `READ_SAVINGSACCOUNTCHARGE` | Allowed‑value list (catalogue charges valid for this product). |
+| GET | `/v1/savingsaccounts/{savingsAccountId}/charges/{savingsAccountChargeId}` | Retrieve a Savings account Charge | `READ_SAVINGSACCOUNTCHARGE` | Single. |
+| POST | `/v1/savingsaccounts/{savingsAccountId}/charges` | Create a Savings account Charge | `CREATE_SAVINGSACCOUNTCHARGE` | Attach a charge to the account. |
+| PUT | `/v1/savingsaccounts/{savingsAccountId}/charges/{savingsAccountChargeId}` | Update a Savings account Charge | `UPDATE_SAVINGSACCOUNTCHARGE` | Only while the account is not yet approved. |
+| POST | `/v1/savingsaccounts/{savingsAccountId}/charges/{savingsAccountChargeId}?command=…` | Pay / Waive / Inactivate a Savings account Charge | `UPDATE_SAVINGSACCOUNTCHARGE` | Command verb table below. |
+| DELETE | `/v1/savingsaccounts/{savingsAccountId}/charges/{savingsAccountChargeId}` | Delete a Savings account Charge | `DELETE_SAVINGSACCOUNTCHARGE` | Only while the account is not yet approved. |
+
+## Command verb table (POST on a charge)
+
+| `command` value | Constant | CommandWrapperBuilder | Effect |
+| :--- | :--- | :--- | :--- |
+| `paycharge` | `COMMAND_PAY_CHARGE` | `paySavingsAccountCharge(accountId, chargeId)` | Pay an active charge; the account must be active and have sufficient balance. |
+| `waive` | `COMMAND_WAIVE_CHARGE` | `waiveSavingsAccountCharge(accountId, chargeId)` | Waive the outstanding amount. |
+| `inactivate` | `COMMAND_INACTIVATE_CHARGE` | `inactivateSavingsAccountCharge(accountId, chargeId)` | Inactivate when no dues exist; overpaid charge payments are reversed. |
+
+Unknown commands raise `UnrecognizedQueryParamException` with the three accepted values.
+
+## POST body (attach)
+
+```json
+{
+  "chargeId": 11,
+  "amount": 25,
+  "dueDate": "01 January 2025",
+  "feeOnMonthDay": "01 January",
+  "feeInterval": 1,
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+`feeOnMonthDay` + `feeInterval` are used by recurring monthly fees; `dueDate` is used by one‑off / specified‑due‑date charges.
+
+## POST body (pay)
+
+```json
+{
+  "amount": 10,
+  "dueDate": "05 January 2025",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+## GET response
+
+`GetSavingsAccountsSavingsAccountIdChargesResponse` per‑row fields: `id`, `chargeId`, `name`, `chargeTimeType`, `chargeCalculationType`, `percentage`, `amountPercentageAppliedTo`, `currency`, `amount`, `amountPaid`, `amountWaived`, `amountWrittenOff`, `amountOutstanding`, `dueDate`, `feeOnMonthDay`, `feeInterval`, `inactivationDate`, `paid`, `waived`, `chargePaymentMode`.
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | Invalid command, validation errors, charge not eligible (e.g. inactivate with outstanding dues). |
+| 401 | Not authenticated. |
+| 403 | Permission missing — `SAVINGSACCOUNTCHARGE`. |
+| 404 | `SavingsAccountChargeNotFoundException`. |
+
+## Related
+
+- [Savings accounts](/api/savings-accounts)
+- [Savings transactions](/api/savings-account-transactions)
+- [Charges & fees](/charges/charges-and-fees)
+- [Savings transactions narrative](/savings/savings-transactions)
+- [Entity model](/models/savings-account-entities)

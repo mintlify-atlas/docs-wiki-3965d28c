@@ -1,0 +1,319 @@
+---
+title: "Recurring deposit accounts"
+description: "RecurringDepositAccount as a SavingsAccount subclass: mandatory installments, schedule generation, overdue tracking, and the RD products and jobs that drive it."
+---
+
+A recurring deposit (RD) is a `SavingsAccount` that accepts a series of equal **mandatory** deposits
+on a fixed cadence (weekly, fortnightly, monthly) over a defined term and pays the resulting balance
+plus interest at maturity. In Fineract, the entity is `RecurringDepositAccount` — a single-table
+subclass of `SavingsAccount` keyed by the JPA discriminator `300`.
+
+## Class declaration
+
+```java
+// fineract-provider/.../portfolio/savings/domain/RecurringDepositAccount.java
+@Entity
+@DiscriminatorValue("300")
+public class RecurringDepositAccount extends SavingsAccount {
+
+    @OneToOne(mappedBy = "account", cascade = CascadeType.ALL)
+    private DepositAccountTermAndPreClosure accountTermAndPreClosure;
+
+    @OneToOne(mappedBy = "account", cascade = CascadeType.ALL)
+    private DepositAccountRecurringDetail recurringDetail;
+
+    @OneToOne(fetch = FetchType.LAZY, cascade = CascadeType.ALL, mappedBy = "account")
+    private DepositAccountInterestRateChart chart;
+
+    @OrderBy(value = "installmentNumber, id")
+    @OneToMany(cascade = CascadeType.ALL, mappedBy = "account",
+               orphanRemoval = true, fetch = FetchType.LAZY)
+    private List<RecurringDepositScheduleInstallment> depositScheduleInstallments = new ArrayList<>();
+}
+```
+
+```mermaid
+classDiagram
+    SavingsAccount <|-- RecurringDepositAccount
+    RecurringDepositAccount "1" --> "1" DepositAccountTermAndPreClosure
+    RecurringDepositAccount "1" --> "1" DepositAccountRecurringDetail
+    RecurringDepositAccount "1" --> "0..1" DepositAccountInterestRateChart
+    RecurringDepositAccount "1" --> "*" RecurringDepositScheduleInstallment
+    DepositAccountRecurringDetail : +DepositRecurringDetail recurringDetail (embedded)
+    DepositAccountRecurringDetail : +BigDecimal mandatoryRecommendedDepositAmount
+    DepositAccountRecurringDetail : +BigDecimal totalOverdueAmount
+    DepositAccountRecurringDetail : +Integer noOfOverdueInstallments
+    DepositAccountRecurringDetail : +boolean isCalendarInherited
+    RecurringDepositScheduleInstallment : +Integer installmentNumber
+    RecurringDepositScheduleInstallment : +LocalDate fromDate
+    RecurringDepositScheduleInstallment : +LocalDate dueDate
+    RecurringDepositScheduleInstallment : +BigDecimal depositAmount
+    RecurringDepositScheduleInstallment : +BigDecimal depositAmountCompleted
+    RecurringDepositScheduleInstallment : +BigDecimal totalPaidInAdvance
+    RecurringDepositScheduleInstallment : +BigDecimal totalPaidLate
+    RecurringDepositScheduleInstallment : +boolean obligationsMet
+    RecurringDepositScheduleInstallment : +LocalDate obligationsMetOnDate
+```
+
+`DepositAccountTermAndPreClosure` and `DepositAccountInterestRateChart` are the same shared entities
+used by [fixed deposits](/savings/fixed-deposit) — RDs reuse the term / penalty / chart machinery and
+add the recurring-detail and installment collection on top.
+
+## `DepositAccountRecurringDetail`
+
+```java
+@Column(name = "mandatory_recommended_deposit_amount") private BigDecimal mandatoryRecommendedDepositAmount;
+@Column(name = "total_overdue_amount")                 private BigDecimal totalOverdueAmount;
+@Column(name = "is_calendar_inherited", nullable = false) private boolean isCalendarInherited;
+@Column(name = "no_of_overdue_installments")           private Integer    noOfOverdueInstallments;
+
+@Embedded private DepositRecurringDetail recurringDetail;
+
+@OneToOne @JoinColumn(name = "savings_account_id", nullable = false) private SavingsAccount account;
+```
+
+The embedded `DepositRecurringDetail` carries three flags:
+
+- `isMandatoryDeposit` — every installment must be paid; missed installments accrue to
+  `totalOverdueAmount`.
+- `allowWithdrawal` — usually `false` for RD (you cannot withdraw before maturity).
+- `adjustAdvanceTowardsFuturePayments` — when a member pays more than the recommended amount,
+  the excess can be carried forward as advance.
+
+`isCalendarInherited` controls whether the installment dates use the account's own start date or
+follow the parent **group calendar** (so a centre/JLG can hold a single weekly RD collection
+meeting).
+
+## `RecurringDepositScheduleInstallment`
+
+```java
+// fineract-provider/.../portfolio/savings/domain/RecurringDepositScheduleInstallment.java
+@Entity
+@Table(name = "m_mandatory_savings_schedule")
+public class RecurringDepositScheduleInstallment extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @ManyToOne(optional = false) @JoinColumn(name = "savings_account_id") private RecurringDepositAccount account;
+
+    @Column(name = "installment",   nullable = false) private Integer    installmentNumber;
+    @Column(name = "fromdate")                        private LocalDate  fromDate;
+    @Column(name = "duedate",       nullable = false) private LocalDate  dueDate;
+    @Column(name = "deposit_amount")                  private BigDecimal depositAmount;
+    @Column(name = "deposit_amount_completed_derived") private BigDecimal depositAmountCompleted;
+    @Column(name = "total_paid_in_advance_derived")   private BigDecimal totalPaidInAdvance;
+    @Column(name = "total_paid_late_derived")         private BigDecimal totalPaidLate;
+    @Column(name = "completed_derived", nullable = false) private boolean obligationsMet;
+    @Column(name = "obligations_met_on_date")         private LocalDate  obligationsMetOnDate;
+}
+```
+
+There are two construction shapes — `from(...)` (full state, used when rebuilding from data) and
+`installment(...)` (used by schedule generation, which only knows the due date and amount):
+
+```java
+public static RecurringDepositScheduleInstallment installment(final RecurringDepositAccount account,
+        final Integer installmentNumber, final LocalDate dueDate, final BigDecimal depositAmount) {
+    return new RecurringDepositScheduleInstallment(account, installmentNumber, /*fromDate*/ null,
+            dueDate, depositAmount, /*depositAmountCompleted*/ null, /*totalPaidInAdvance*/ null,
+            /*totalPaidLate*/ null, /*obligationsMet*/ false, /*obligationsMetOnDate*/ null);
+}
+```
+
+A handful of helpers track payment state:
+
+- `isObligationsMet()` / `isNotFullyPaidOff()`
+- `isPrincipalCompleted(currency)` / `isPrincipalNotCompleted(currency)`
+- `getDepositAmountOutstanding(currency)`
+
+When the running deposits cover the installment's `depositAmount`, the installment marks itself
+`obligationsMet = true` and stamps `obligationsMetOnDate`.
+
+## Schedule generation
+
+The schedule is generated once on application (or activation) by
+`RecurringDepositAccount.generateSchedule(...)`:
+
+```java
+public void generateSchedule(final PeriodFrequencyType frequency, final Integer recurringEvery,
+        final Calendar calendar) {
+    this.depositScheduleInstallments.clear();
+    LocalDate installmentDate = null;
+    if (this.isCalendarInherited()) {
+        installmentDate = CalendarUtils.getNextScheduleDate(calendar, accountSubmittedOrActivationDate());
+    } else {
+        installmentDate = depositStartDate();
+    }
+
+    int installmentNumber = 1;
+    final LocalDate maturityDate = calcualteScheduleTillDate(frequency, recurringEvery);
+    final BigDecimal depositAmount = this.recurringDetail.mandatoryRecommendedDepositAmount();
+    while (DateUtils.isBefore(installmentDate, maturityDate)) {
+        final RecurringDepositScheduleInstallment installment = RecurringDepositScheduleInstallment
+                .installment(this, installmentNumber, installmentDate, depositAmount);
+        addDepositScheduleInstallment(installment);
+        installmentDate = DepositAccountUtils.calculateNextDepositDate(installmentDate, frequency, recurringEvery);
+        installmentNumber += 1;
+    }
+    updateDepositAmount();
+}
+```
+
+Two date sources:
+
+- **Inherited calendar** — `CalendarUtils.getNextScheduleDate(calendar, activationDate)` picks the
+  next meeting date on the centre/JLG calendar.
+- **Account-private start** — the user-supplied `expectedFirstDepositOnDate`.
+
+The cadence (`PeriodFrequencyType` × `recurringEvery`) drives `DepositAccountUtils.calculateNextDepositDate`,
+which is the single point that knows how to add "n weeks", "n months", etc. The loop stops when the
+next installment date is on/after the calculated maturity date.
+
+If no maturity date is yet known (i.e. the schedule is being generated ad-hoc for a freshly
+submitted application), `calcualteScheduleTillDate` generates at least
+`DepositAccountUtils.GENERATE_MINIMUM_NUMBER_OF_FUTURE_INSTALMENTS + 1` periods forward of today so
+the schedule has installments to show.
+
+### `GENERATE_RD_SCEHDULE` job
+
+The `GENERATE_RD_SCEHDULE` Spring Batch job
+(`fineract-provider/.../jobs/generaterdschedule/GenerateRdScheduleTasklet.java`) walks all active
+RDs whose schedule's tail is closer than the configured horizon and **extends** the schedule by
+pre-creating future installments. It uses the same `generateSchedule(...)` logic but only appends
+beyond the current last installment.
+
+## Overdue tracking
+
+`updateOverduePayments(todayDate)` re-derives `noOfOverdueInstallments` and `totalOverdueAmount` on
+`recurringDetail`:
+
+```java
+public void updateOverduePayments(final LocalDate todayDate) {
+    LocalDate overdueUptoDate = this.maturityDate();
+    if (overdueUptoDate == null || DateUtils.isAfter(overdueUptoDate, todayDate)) {
+        overdueUptoDate = todayDate;
+    }
+
+    final List<RecurringDepositScheduleInstallment> installments = depositScheduleInstallments();
+    int noOfOverdueInstallments = 0;
+    Money totalOverdueAmount = Money.zero(getCurrency());
+    for (RecurringDepositScheduleInstallment installment : installments) {
+        if (installment.isNotFullyPaidOff() && DateUtils.isAfter(overdueUptoDate, installment.dueDate())) {
+            noOfOverdueInstallments++;
+            totalOverdueAmount = totalOverdueAmount.plus(installment.getDepositAmountOutstanding(getCurrency()));
+        }
+    }
+    this.recurringDetail.updateOverdueDetails(noOfOverdueInstallments, totalOverdueAmount);
+}
+```
+
+This rollup is what UIs render in the "missed installments" badge and what an overdue-penalty charge
+can reference.
+
+## Withdrawal control
+
+A recurring deposit by default rejects withdrawals — `allowWithdrawal()` is overridden:
+
+```java
+@Override
+public boolean allowWithdrawal() {
+    return this.recurringDetail.allowWithdrawal();
+}
+```
+
+The `recurringDetail.allowWithdrawal()` flag is itself a product-level setting copied at account
+creation. When `false` (the common case), `SavingsAccountDomainServiceJpa.handleWithdrawal(...)`
+throws `DepositAccountTransactionNotAllowedException`.
+
+## Maturity and on-closure handling
+
+RD shares the maturity machinery with FD:
+
+- `calculateMaturityDate()` adds the configured `depositPeriod` to the start date.
+- `updateMaturityDateAndAmount(...)` runs the interest engine over the projected installment
+  schedule.
+- `accountTermAndPreClosure.onAccountClosureType()` (a `DepositAccountOnClosureType`) decides what
+  happens when the deposit closes: cash withdrawal, transfer to a linked savings, or re-invest.
+
+The `UPDATE_DEPOSITS_ACCOUNT_MATURITY_DETAILS` job
+(`fineract-provider/.../jobs/updatedepositsaccountmaturitydetails/`) walks both FD and RD with the
+same handler — RDs that have hit their maturity date are transitioned to `MATURED`, the closing
+interest period is posted, and the on-closure action is invoked.
+
+## Construction
+
+`RecurringDepositAccount.createNewApplicationForSubmittal(...)` is the canonical factory used by
+`DepositAccountAssembler`:
+
+```java
+public static RecurringDepositAccount createNewApplicationForSubmittal(final Client client,
+        final Group group, final SavingsProduct product, final Staff fieldOfficer,
+        final String accountNo, final ExternalId externalId, final AccountType accountType,
+        final LocalDate submittedOnDate, final AppUser submittedBy, final BigDecimal interestRate,
+        final SavingsCompoundingInterestPeriodType interestCompoundingPeriodType,
+        final SavingsPostingInterestPeriodType interestPostingPeriodType,
+        final SavingsInterestCalculationType interestCalculationType,
+        final SavingsInterestCalculationDaysInYearType interestCalculationDaysInYearType,
+        final BigDecimal minRequiredOpeningBalance,
+        final Integer lockinPeriodFrequency, final SavingsPeriodFrequencyType lockinPeriodFrequencyType,
+        final boolean withdrawalFeeApplicableForTransfer,
+        final Set<SavingsAccountCharge> savingsAccountCharges,
+        final DepositAccountTermAndPreClosure accountTermAndPreClosure,
+        final DepositAccountRecurringDetail recurringDetail,
+        final DepositAccountInterestRateChart chart, final boolean withHoldTax) { ... }
+```
+
+A second factory `createNewActivatedAccount(...)` lets bulk-import / interest-transfer flows create
+an already-active account in one go (status stamped `ACTIVE` instead of
+`SUBMITTED_AND_PENDING_APPROVAL`).
+
+The dedicated repository is `RecurringDepositAccountRepository`.
+
+## RecurringDepositProduct
+
+The product side adds the recurring details template:
+
+```java
+// fineract-savings/.../portfolio/savings/domain/RecurringDepositProduct.java
+@Entity
+@DiscriminatorValue("300")
+public class RecurringDepositProduct extends SavingsProduct {
+    @OneToOne(mappedBy = "savingsProduct", cascade = CascadeType.ALL)
+    protected DepositProductRecurringDetail recurringDetail;
+    // ...also DepositProductTermAndPreClosure productTermAndPreClosure and the chart set.
+}
+```
+
+`RecurringDepositProductRepository` is in `fineract-savings` (the other product repositories live
+there too), wired up via Spring Data.
+
+## Cross-cutting jobs
+
+| Job (`JobName`)                          | Effect on RD accounts                                                                   |
+| ---------------------------------------- | --------------------------------------------------------------------------------------- |
+| `GENERATE_RD_SCEHDULE`                   | Extends schedules into the future so apps always have installments to show.             |
+| `UPDATE_DEPOSITS_ACCOUNT_MATURITY_DETAILS` | Marks RDs that reached their maturity as `MATURED` and runs on-closure action.        |
+| `POST_INTEREST_FOR_SAVINGS`              | Posts the periodic interest (shared with savings / FD).                                 |
+| `APPLY_ANNUAL_FEE_FOR_SAVINGS`           | Applies annual charges configured on the product (shared).                              |
+| `PAY_DUE_SAVINGS_CHARGES`                | Materialises due `SavingsAccountCharge` rows (shared).                                  |
+
+See [Savings CoB & jobs](/savings/savings-cob-and-jobs) for the full job catalogue and their
+configurations.
+
+## REST surface
+
+| Resource                                          | Path                                          | Notes                                |
+| ------------------------------------------------- | --------------------------------------------- | ------------------------------------ |
+| `RecurringDepositProductsApiResource`             | `/v1/recurringdepositproducts`                | Product CRUD + template              |
+| `RecurringDepositAccountsApiResource`             | `/v1/recurringdepositaccounts`                | Account CRUD + commands              |
+| `RecurringDepositAccountTransactionsApiResource`  | `/v1/recurringdepositaccounts/{id}/transactions` | Type-aware transaction endpoints  |
+
+See [Savings REST API](/savings/savings-api) for the per-method matrix.
+
+## See also
+
+- [Savings account domain](/savings/savings-account-domain) — the parent aggregate.
+- [Fixed deposit](/savings/fixed-deposit) — the sibling deposit type that shares the term-and-pre-closure
+  entity.
+- [Interest rate charts](/savings/interest-rate-charts) — slabs and incentives that drive the
+  effective rate at maturity.
+- [Savings products](/savings/savings-products) — the parent product.
+- [Savings CoB & jobs](/savings/savings-cob-and-jobs) — the schedule and maturity jobs.

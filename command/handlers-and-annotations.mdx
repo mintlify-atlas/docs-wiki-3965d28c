@@ -1,0 +1,517 @@
+---
+title: "Handlers and `@CommandType` Annotations Reference"
+sidebarTitle: "Handlers and annotations"
+description: "How NewCommandSourceHandler beans register themselves via @CommandType(entity, action), how CommandHandlerProvider builds the routing map at boot, and a tour of sample handlers from client, loan, and savings modules."
+---
+
+The legacy command bus is **annotation-driven**. Every state-changing operation in Fineract has a corresponding `NewCommandSourceHandler` bean tagged with a `@CommandType(entity, action)` pair. At startup, `CommandHandlerProvider` scans for every bean carrying the annotation and builds a `entity|action → bean name` lookup map. At request time, the dispatcher takes a `CommandWrapper`, calls `getHandler(wrapper.getEntityName(), wrapper.getActionName())`, and the right bean executes the request.
+
+This page documents the SPI, the conventions, the boot-time wiring, and walks through real handlers from `client`, `loan`, and `savings`.
+
+## The SPI
+
+```java title="fineract-core/.../commands/handler/NewCommandSourceHandler.java"
+public interface NewCommandSourceHandler {
+    CommandProcessingResult processCommand(JsonCommand command);
+}
+```
+
+One method, one type in, one type out. Everything else — entity, action, idempotency, audit row, retry — is handled by the dispatcher and the wrapper. Handlers stay tiny.
+
+```java title="fineract-core/.../commands/annotation/CommandType.java"
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE)
+@Documented
+public @interface CommandType {
+
+    /** Returns the name of the entity for this {@link CommandType}. */
+    String entity();
+
+    /** Return the name of the action for this {@link CommandType}. */
+    String action();
+}
+```
+
+`@Documented` so Javadoc keeps the annotation. `@Retention(RUNTIME)` because Spring needs to read it at bean post-processing time. `@Target(TYPE)` means it goes on the class, not on the method.
+
+The annotation is **idiomatic plus minimal**:
+
+- `entity` is a noun in `UPPER_SNAKE` (no spaces): `CLIENT`, `LOAN`, `SAVINGSACCOUNT`, `LOANCHARGE`, `GLIMLOAN`, `FIXEDDEPOSITACCOUNT`, `DELINQUENCY_BUCKET`.
+- `action` is a verb in `UPPER_SNAKE`: `CREATE`, `UPDATE`, `DELETE`, `APPROVE`, `DISBURSE`, `REPAYMENT`, `WAIVE`, `WRITEOFF`, `CHARGEOFF`, `ACTIVATE`.
+
+There is no enum constraining either value — the strings travel by convention. The canonical list of action strings is in `CommandWrapperConstants` (see [Command overview](/command/overview)), and the entity strings are scattered across module-local `*ApiConstants` classes (`ClientApiConstants.CLIENT_RESOURCE_NAME`, etc.) or hard-coded as literals in the handler.
+
+## The handler provider
+
+```java title="fineract-core/.../commands/provider/CommandHandlerProvider.java"
+@Component
+@NoArgsConstructor
+@Slf4j
+public class CommandHandlerProvider implements ApplicationContextAware, InitializingBean {
+
+    private final HashMap<String, String> registeredHandlers = new HashMap<>();
+    private ApplicationContext applicationContext;
+
+    @Override
+    public void afterPropertiesSet() throws Exception {
+        initializeHandlerRegistry();
+    }
+
+    private void initializeHandlerRegistry() {
+        final String[] commandHandlerBeans =
+            applicationContext.getBeanNamesForAnnotation(CommandType.class);
+
+        if (ArrayUtils.isNotEmpty(commandHandlerBeans)) {
+            for (final String commandHandlerName : commandHandlerBeans) {
+                log.debug("Register command handler '{}' ...", commandHandlerName);
+                final CommandType commandType = applicationContext
+                    .findAnnotationOnBean(commandHandlerName, CommandType.class);
+                try {
+                    if (commandType != null) {
+                        registeredHandlers.put(
+                            commandType.entity() + "|" + commandType.action(),
+                            commandHandlerName);
+                    } else {
+                        log.error("Unable to register command handler '{}'!", commandHandlerName);
+                    }
+                } catch (final Throwable th) {
+                    log.error("Unable to register command handler '{}'!", commandHandlerName, th);
+                }
+            }
+        }
+    }
+
+    public NewCommandSourceHandler getHandler(final String entity, final String action) {
+        Preconditions.checkArgument(StringUtils.isNoneEmpty(entity), "An entity must be given!");
+        Preconditions.checkArgument(StringUtils.isNoneEmpty(action), "An action must be given!");
+
+        final String key = entity + "|" + action;
+        if (!registeredHandlers.containsKey(key)) {
+            throw new UnsupportedCommandException(key);
+        }
+        return (NewCommandSourceHandler) applicationContext.getBean(registeredHandlers.get(key));
+    }
+}
+```
+
+Three observations:
+
+<CardGroup cols={2}>
+<Card title="Bean-name registry, not bean-instance" icon="map">
+The map stores **bean names**, not bean instances. Lookup is one `ApplicationContext.getBean(name)` call. That keeps scope-aware proxies (e.g. transactional CGLib proxies) working — the registered bean is resolved fresh from the context each time.
+</Card>
+<Card title="`InitializingBean` boot" icon="rocket">
+The scan runs once in `afterPropertiesSet()`, after all beans are instantiated. There is no lazy registration; if you add a `@CommandType` bean after startup (e.g. via a refresh) you need to recreate the provider too.
+</Card>
+<Card title="Failure is silent at boot, loud at runtime" icon="bell">
+A bean with a malformed or missing annotation is logged and skipped — boot does not fail. Calling an unmapped `(entity, action)` raises `UnsupportedCommandException(key)` at request time, which the Jersey exception mapper turns into HTTP 400 with the offending key in the message.
+</Card>
+<Card title="One key per pair" icon="key">
+`HashMap.put` silently overrides duplicates. Two beans both annotated `@CommandType(entity="LOAN", action="DISBURSE")` will produce undefined behaviour — whichever Spring scanned last wins. The legacy stack has no duplicate-detection guard; the new pluggable stack flags this with a TODO in `DefaultCommandHandlerManager.lookup(...)`.
+</Card>
+</CardGroup>
+
+## Dispatcher integration
+
+```java title="fineract-core/.../commands/service/SynchronousCommandProcessingService.java (excerpt)"
+private NewCommandSourceHandler findCommandHandler(final CommandWrapper wrapper) {
+    return commandHandlerProvider.getHandler(
+        wrapper.getEntityName(), wrapper.getActionName());
+}
+
+// later in executeCommand(...)
+result = commandSourceService.processCommand(
+    findCommandHandler(wrapper), command, commandSource, user, isApprovedByChecker);
+```
+
+The dispatcher passes the `JsonCommand` (which carries the parsed request JSON plus all the ids extracted from the wrapper) to `handler.processCommand(command)`. The handler typically delegates to a domain `*WritePlatformService`.
+
+## The handler shape — recurring pattern
+
+```java title="fineract-provider/.../portfolio/client/handler/CreateClientCommandHandler.java"
+@Service
+@CommandType(entity = "CLIENT", action = "CREATE")
+public class CreateClientCommandHandler implements NewCommandSourceHandler {
+
+    private final ClientWritePlatformService clientWritePlatformService;
+
+    @Autowired
+    public CreateClientCommandHandler(final ClientWritePlatformService s) {
+        this.clientWritePlatformService = s;
+    }
+
+    @Transactional
+    @Override
+    public CommandProcessingResult processCommand(final JsonCommand command) {
+        return this.clientWritePlatformService.createClient(command);
+    }
+}
+```
+
+Every legacy handler follows this pattern:
+
+<Steps>
+<Step title="@Service + @CommandType + implements NewCommandSourceHandler">
+The trio that makes the class a Spring-managed, registered handler.
+</Step>
+<Step title="A single domain service dependency">
+Injected via constructor (or `@Autowired` field — both styles appear in the codebase). The handler does not own business logic — it routes to the `*WritePlatformService`.
+</Step>
+<Step title="@Transactional processCommand">
+Spring opens a transaction. The handler calls one method on the write-platform service and returns its `CommandProcessingResult`.
+</Step>
+<Step title="Optional data-integrity catch">
+Newer handlers (e.g. `DisburseLoanCommandHandler`) catch `JpaSystemException` / `DataIntegrityViolationException` and delegate to `DataIntegrityErrorHandler` to translate raw SQL errors into user-friendly messages. Older handlers let the exception propagate.
+</Step>
+</Steps>
+
+### Variant: handlers with data-integrity translation
+
+```java title="fineract-loan/.../portfolio/loanaccount/handler/DisburseLoanCommandHandler.java"
+@Service
+@RequiredArgsConstructor
+@CommandType(entity = "LOAN", action = "DISBURSE")
+public class DisburseLoanCommandHandler implements NewCommandSourceHandler {
+
+    private final LoanWritePlatformService writePlatformService;
+    private final DataIntegrityErrorHandler dataIntegrityErrorHandler;
+
+    @Transactional
+    @Override
+    public CommandProcessingResult processCommand(final JsonCommand command) {
+        try {
+            return this.writePlatformService.disburseLoan(
+                command.entityId(), command, false);
+        } catch (final JpaSystemException | DataIntegrityViolationException dve) {
+            dataIntegrityErrorHandler.handleDataIntegrityIssues(
+                command, dve.getMostSpecificCause(), dve,
+                "loan.disbursement", "Disbursement");
+            return CommandProcessingResult.empty();
+        }
+    }
+}
+```
+
+The `DataIntegrityErrorHandler` maps `Duplicate entry`, `null constraint`, etc. into `PlatformDataIntegrityException` with a localised message like `error.msg.loan.disbursement.unknown.data.integrity.issue`.
+
+## Where the wrapper comes from
+
+The Jersey resource builds the wrapper. The pattern:
+
+```java title="fineract-provider/.../portfolio/client/api/ClientsApiResource.java (excerpt)"
+@POST
+public String create(final String apiRequestBodyAsJson) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder()
+        .createClient()                          // entity=CLIENT, action=CREATE
+        .withJson(apiRequestBodyAsJson)
+        .build();
+
+    final CommandProcessingResult result =
+        commandsSourceWritePlatformService.logCommandSource(commandRequest);
+    return toApiJsonSerializer.serialize(result);
+}
+```
+
+```java title="fineract-core/.../commands/service/CommandWrapperBuilder.java (excerpt)"
+public CommandWrapperBuilder createClient() {
+    this.actionName = "CREATE";
+    this.entityName = "CLIENT";
+    this.href = "/clients/template";
+    return this;
+}
+
+public CommandWrapperBuilder approveLoanApplication(final Long loanId) {
+    this.actionName = "APPROVE";
+    this.entityName = "LOAN";
+    this.loanId = loanId;
+    this.entityId = loanId;
+    this.href = "/loans/" + loanId;
+    return this;
+}
+```
+
+So the `entity` and `action` strings in the `@CommandType` annotation must match exactly what `CommandWrapperBuilder` sets — `"CLIENT"`, `"CREATE"`, `"LOAN"`, `"APPROVE"`, etc. The builder is the canonical reference for what the dispatcher will look up.
+
+## Convention map — action and entity
+
+The action names come from `CommandWrapperConstants`:
+
+```java title="fineract-core/.../commands/domain/CommandWrapperConstants.java (selected)"
+public static final String ACTION_CREATE                = "CREATE";
+public static final String ACTION_UPDATE                = "UPDATE";
+public static final String ACTION_DELETE                = "DELETE";
+public static final String ACTION_APPROVE               = "APPROVE";
+public static final String ACTION_REJECT                = "REJECT";
+public static final String ACTION_APPROVALUNDO          = "APPROVALUNDO";
+public static final String ACTION_DISBURSE              = "DISBURSE";
+public static final String ACTION_DISBURSALUNDO         = "DISBURSALUNDO";
+public static final String ACTION_DISBURSETOSAVINGS     = "DISBURSETOSAVINGS";
+public static final String ACTION_ACTIVATE              = "ACTIVATE";
+public static final String ACTION_CLOSE                 = "CLOSE";
+public static final String ACTION_WITHDRAW              = "WITHDRAW";
+public static final String ACTION_REPAYMENT             = "REPAYMENT";
+public static final String ACTION_WAIVE                 = "WAIVE";
+public static final String ACTION_WRITEOFF              = "WRITEOFF";
+public static final String ACTION_UNDOWRITEOFF          = "UNDOWRITEOFF";
+public static final String ACTION_CHARGEOFF             = "CHARGEOFF";
+public static final String ACTION_CHARGEBACK            = "CHARGEBACK";
+public static final String ACTION_FORECLOSURE           = "FORECLOSURE";
+public static final String ACTION_DEPOSIT               = "DEPOSIT";
+public static final String ACTION_WITHDRAWAL            = "WITHDRAWAL";
+public static final String ACTION_BLOCK                 = "BLOCK";
+public static final String ACTION_HOLDAMOUNT            = "HOLDAMOUNT";
+public static final String ACTION_POSTINTEREST          = "POSTINTEREST";
+public static final String ACTION_CALCULATEINTEREST     = "CALCULATEINTEREST";
+public static final String ACTION_PREMATURECLOSE        = "PREMATURECLOSE";
+// ... ~140 in total
+```
+
+Some entity names come from `CommandWrapperConstants` (e.g. `ENTITY_USER`, `ENTITY_PERMISSION`, `ENTITY_CURRENCY`, `ENTITY_CACHE`), most come from module-local `*ApiConstants` classes (e.g. `ClientApiConstants.CLIENT_RESOURCE_NAME = "CLIENT"`, `LoanApiConstants.LOAN_RESOURCE_NAME = "LOAN"`).
+
+Across the source tree there are **433** `@CommandType` annotated beans (`grep -hr "@CommandType" --include="*.java" | wc -l`).
+
+## Tour: client handlers
+
+`fineract-provider/.../portfolio/client/handler/` contains 26 handlers covering every state-changing client operation.
+
+| Handler | `@CommandType` | Permission code |
+| --- | --- | --- |
+| `CreateClientCommandHandler` | `(CLIENT, CREATE)` | `CREATE_CLIENT` |
+| `UpdateClientCommandHandler` | `(CLIENT, UPDATE)` | `UPDATE_CLIENT` |
+| `DeleteClientCommandHandler` | `(CLIENT, DELETE)` | `DELETE_CLIENT` |
+| `ActivateClientCommandHandler` | `(CLIENT, ACTIVATE)` | `ACTIVATE_CLIENT` |
+| `CloseClientCommandHandler` | `(CLIENT, CLOSE)` | `CLOSE_CLIENT` |
+| `RejectClientCommandHandler` | `(CLIENT, REJECT)` | `REJECT_CLIENT` |
+| `UndoRejectClientCommandHandler` | `(CLIENT, UNDOREJECT)` | `UNDOREJECT_CLIENT` |
+| `WithdrawClientCommandHandler` | `(CLIENT, WITHDRAW)` | `WITHDRAW_CLIENT` |
+| `UndoWithdrawalCommandHandler` | `(CLIENT, UNDOWITHDRAWAL)` | `UNDOWITHDRAWAL_CLIENT` |
+| `ReActivateClientCommandHandler` | `(CLIENT, REACTIVATE)` | `REACTIVATE_CLIENT` |
+| `AssignClientStaffCommandHandler` | `(CLIENT, ASSIGNSTAFF)` | `ASSIGNSTAFF_CLIENT` |
+| `UnassignClientStaffCommandHandler` | `(CLIENT, UNASSIGNSTAFF)` | `UNASSIGNSTAFF_CLIENT` |
+| `UpdateClientSavingsAccountCommandHandler` | `(CLIENT, UPDATESAVINGSACCOUNT)` | `UPDATESAVINGSACCOUNT_CLIENT` |
+| `UndoClientTransactionCommandHandler` | `(CLIENT, UNDOTRANSACTION)` | `UNDOTRANSACTION_CLIENT` |
+| `CreateClientChargeCommandHandler` | `(CLIENT_CHARGES_RESOURCE_NAME, CLIENT_CHARGE_ACTION_CREATE)` | `CREATE_CLIENTCHARGE` |
+| `DeleteClientChargeCommandHandler` | `(CLIENT_CHARGES_RESOURCE_NAME, CLIENT_CHARGE_ACTION_DELETE)` | `DELETE_CLIENTCHARGE` |
+| `PayClientChargeCommandHandler` | `(CLIENT_CHARGES_RESOURCE_NAME, CLIENT_CHARGE_ACTION_PAY)` | `PAY_CLIENTCHARGE` |
+| `WaiveClientChargeCommandHandler` | `(CLIENT_CHARGES_RESOURCE_NAME, CLIENT_CHARGE_ACTION_WAIVE)` | `WAIVE_CLIENTCHARGE` |
+| `AddClientFamilyMemberCommandHandler` | `(FAMILYMEMBERS, CREATE)` | `CREATE_FAMILYMEMBERS` |
+| `UpdateClientFamilyMemberCommandHandler` | `(FAMILYMEMBERS, UPDATE)` | `UPDATE_FAMILYMEMBERS` |
+| `DeleteClientFamilyMemberCommandHandler` | `(FAMILYMEMBERS, DELETE)` | `DELETE_FAMILYMEMBERS` |
+| `CreateClientIdentifierCommandHandler` | `(CLIENTIDENTIFIER, CREATE)` | `CREATE_CLIENTIDENTIFIER` |
+| `UpdateClientIdentifierCommandHandler` | `(CLIENTIDENTIFIER, UPDATE)` | `UPDATE_CLIENTIDENTIFIER` |
+| `DeleteClientIdentifierCommandHandler` | `(CLIENTIDENTIFIER, DELETE)` | `DELETE_CLIENTIDENTIFIER` |
+| `AddClientAddressCommandHandler` | `(ADDRESS, CREATE)` | `CREATE_ADDRESS` |
+| `UpdateClientAddressCommandHandler` | `(ADDRESS, UPDATE)` | `UPDATE_ADDRESS` |
+
+Same pattern across the board: thin handler → `ClientWritePlatformService` / `ClientChargeWritePlatformService` / etc. See [Clients overview](/clients-groups/clients-overview) for the underlying domain logic.
+
+## Tour: loan handlers
+
+`fineract-loan/.../portfolio/loanaccount/handler/` carries the bulk of the loan write API. Selected pairs:
+
+| Handler | `@CommandType` | Permission code |
+| --- | --- | --- |
+| `LoanApplicationApprovalCommandHandler` | `(LOAN, APPROVE)` | `APPROVE_LOAN` |
+| `LoanApplicationApprovalUndoCommandHandler` | `(LOAN, APPROVALUNDO)` | `APPROVALUNDO_LOAN` |
+| `LoanApplicationDeletionCommandHandler` | `(LOAN, DELETE)` | `DELETE_LOAN` |
+| `LoanApplicationModificationCommandHandler` | `(LOAN, UPDATE)` | `UPDATE_LOAN` |
+| `LoanApplicationRejectedCommandHandler` | `(LOAN, REJECT)` | `REJECT_LOAN` |
+| `DisburseLoanCommandHandler` | `(LOAN, DISBURSE)` | `DISBURSE_LOAN` |
+| `DisburseLoanToSavingsCommandHandler` | `(LOAN, DISBURSETOSAVINGS)` | `DISBURSETOSAVINGS_LOAN` |
+| `DisburseLoanWithoutAutoPaymentHandler` | `(LOAN, DISBURSEWITHOUTAUTODOWNPAYMENT)` | `DISBURSEWITHOUTAUTODOWNPAYMENT_LOAN` |
+| `CloseLoanCommandHandler` | `(LOAN, CLOSE)` | `CLOSE_LOAN` |
+| `CloseLoanAsRescheduledCommandHandler` | `(LOAN, CLOSEASRESCHEDULED)` | `CLOSEASRESCHEDULED_LOAN` |
+| `ChargeOffLoanCommandHandler` | `(LOAN, CHARGEOFF)` | `CHARGEOFF_LOAN` |
+| `ForeClosureCommandHandler` | `(LOAN, FORECLOSURE)` | `FORECLOSURE_LOAN` |
+| `CreditBalanceRefundCommandHandler` | `(LOAN, CREDITBALANCEREFUND)` | `CREDITBALANCEREFUND_LOAN` |
+| `BulkUpdateLoanOfficerCommandHandler` | `(LOAN, BULKREASSIGN)` | `BULKREASSIGN_LOAN` |
+| `AddLoanChargeCommandHandler` | `(LOANCHARGE, CREATE)` | `CREATE_LOANCHARGE` |
+| `DeleteLoanChargeCommandHandler` | `(LOANCHARGE, DELETE)` | `DELETE_LOANCHARGE` |
+| `LoanInterestPaymentWaiverCommandHandler` | `(LOAN, INTERESTPAYMENTWAIVER)` | `INTERESTPAYMENTWAIVER_LOAN` |
+| `AddAndDeleteLoanDisburseDetailsCommandHandler` | `(LOAN, UPDATEDISBURSEDETAIL)` | `UPDATEDISBURSEDETAIL_LOAN` |
+
+GLIM (Group Loan Individual Monitoring) handlers use the `GLIMLOAN` entity:
+
+| Handler | `@CommandType` | Permission code |
+| --- | --- | --- |
+| `GLIMLoanApplicationApprovalCommandHandler` | `(GLIMLOAN, APPROVE)` | `APPROVE_GLIMLOAN` |
+| `GLIMApplicationRejectionCommandHandler` | `(GLIMLOAN, REJECT)` | `REJECT_GLIMLOAN` |
+| `GLIMBulkRepaymentCommandHandler` | `(GLIMLOAN, REPAYMENT)` | `REPAYMENT_GLIMLOAN` |
+| `GlimLoanApplicationDisburseCommandHandler` | `(GLIMLOAN, DISBURSE)` | `DISBURSE_GLIMLOAN` |
+
+Delinquency handlers live in `fineract-loan/.../portfolio/delinquency/handler/`:
+
+| Handler | `@CommandType` |
+| --- | --- |
+| `CreateDelinquencyBucketCommandHandler` | `(DELINQUENCY_BUCKET, CREATE)` |
+| `UpdateDelinquencyBucketCommandHandler` | `(DELINQUENCY_BUCKET, UPDATE)` |
+| `DeleteDelinquencyBucketCommandHandler` | `(DELINQUENCY_BUCKET, DELETE)` |
+| `CreateDelinquencyRangeCommandHandler` | `(DELINQUENCY_RANGE, CREATE)` |
+| `UpdateDelinquencyRangeCommandHandler` | `(DELINQUENCY_RANGE, UPDATE)` |
+| `DeleteDelinquencyRangeCommandHandler` | `(DELINQUENCY_RANGE, DELETE)` |
+| `CreateDelinquencyActionCommandHandler` | `(DELINQUENCY_ACTION, CREATE)` |
+| `UpdateLoanDelinquencyBucketCommandHandler` | `(LOAN, UPDATEDELINQUENCY)` |
+
+Interest-pause handlers: `(INTEREST_PAUSE, CREATE | UPDATE | DELETE)`.
+
+Guarantor handlers under `loanaccount/guarantor/handler/`: `(GUARANTOR, CREATE | UPDATE | DELETE)`.
+
+The combined loan area has **86** annotated handlers across loan accounts, charges, delinquency, guarantors, GLIM, interest pause, products, transactions, and rescheduling. See [Loans overview](/loans/overview) for the larger picture.
+
+## Tour: savings handlers
+
+`fineract-provider/.../portfolio/savings/handler/` covers savings accounts, fixed deposits, recurring deposits, and GSIM (Group Savings Individual Monitoring).
+
+Sample pairs (savings account):
+
+| Handler | `@CommandType` |
+| --- | --- |
+| `CreateSavingsProductCommandHandler` | `(SAVINGSPRODUCT, CREATE)` |
+| `DeleteSavingsProductCommandHandler` | `(SAVINGSPRODUCT, DELETE)` |
+| `ActivateSavingsAccountCommandHandler` | `(SAVINGSACCOUNT, ACTIVATE)` |
+| `CloseSavingsAccountCommandHandler` | `(SAVINGSACCOUNT, CLOSE)` |
+| `DepositSavingsAccountCommandHandler` | `(SAVINGSACCOUNT, DEPOSIT)` |
+| `ForceWithdrawalSavingsAccountCommandHandler` | `(SAVINGSACCOUNT, FORCE_WITHDRAWAL)` |
+| `HoldAmountSavingsAccountCommandHandler` | `(SAVINGSACCOUNT, HOLDAMOUNT)` |
+| `BlockSavingsAccountCommandHandler` | `(SAVINGSACCOUNT, BLOCK)` |
+| `BlockCreditsToSavingsAccountCommandHandler` | `(SAVINGSACCOUNT, BLOCKCREDIT)` |
+| `BlockDebitsFromSavingsAccountCommandHandler` | `(SAVINGSACCOUNT, BLOCKDEBIT)` |
+| `PostInterestSavingsAccountCommandHandler` | `(SAVINGSACCOUNT, POSTINTEREST)` |
+| `CalculateInterestSavingsAccountCommandHandler` | `(SAVINGSACCOUNT, CALCULATEINTEREST)` |
+| `ApplyAnnualFeeSavingsAccountCommandHandler` | `(SAVINGSACCOUNT, APPLYANNUALFEE)` |
+| `AddSavingsAccountChargeCommandHandler` | `(SAVINGSACCOUNTCHARGE, CREATE)` |
+| `DeleteSavingsAccountChargeCommandHandler` | `(SAVINGSACCOUNTCHARGE, DELETE)` |
+| `InactivateSavingsAccountChargeCommandHandler` | `(SAVINGSACCOUNTCHARGE, INACTIVATE)` |
+| `PaySavingsAccountChargeCommandHandler` | `(SAVINGSACCOUNTCHARGE, PAY)` |
+| `WaiveSavingsAccountChargeCommandHandler` | `(SAVINGSACCOUNTCHARGE, WAIVE)` |
+| `UpdateSavingsAccountChargeCommandHandler` | `(SAVINGSACCOUNTCHARGE, UPDATE)` |
+
+Fixed deposits use a separate entity `FIXEDDEPOSITACCOUNT`:
+
+| Handler | `@CommandType` |
+| --- | --- |
+| `ActivateFixedDepositAccountCommandHandler` | `(FIXEDDEPOSITACCOUNT, ACTIVATE)` |
+| `CloseFixedDepositAccountCommandHandler` | `(FIXEDDEPOSITACCOUNT, CLOSE)` |
+| `FixedDepositAccountApplicationApprovalCommandHandler` | `(FIXEDDEPOSITACCOUNT, APPROVE)` |
+| `FixedDepositAccountApplicationRejectedCommandHandler` | `(FIXEDDEPOSITACCOUNT, REJECT)` |
+| `FixedDepositAccountApplicationSubmittalCommandHandler` | `(FIXEDDEPOSITACCOUNT, CREATE)` |
+| `FixedDepositAccountDepositCommandHandler` | `(FIXEDDEPOSITACCOUNT, DEPOSIT)` |
+| `FixedDepositTransactionAdjustmentCommandHandler` | `(FIXEDDEPOSITACCOUNT, ADJUSTTRANSACTION)` |
+| `PostInterestFixedDepositAccountCommandHandler` | `(FIXEDDEPOSITACCOUNT, POSTINTEREST)` |
+| `PrematureCloseFixedDepositAccountCommandHandler` | `(FIXEDDEPOSITACCOUNT, PREMATURECLOSE)` |
+
+Recurring deposits use `RECURRINGDEPOSITACCOUNT` with the same action vocabulary.
+
+GSIM handlers use `GSIM`:
+
+- `GSIMAccountActivationCommandHandler`, `GSIMApplicationApprovalCommandHandler`, `GSIMApplicationModificationCommandHandler`, `GSIMApplicationRejectionHandler`, `GSIMApplicationSubmittalCommandHandler`, `GSIMDepositCommandHandler`, `GSIMUndoApprovalCommandHandler`, `CloseGSIMCommandHandler`.
+
+See [Savings overview](/savings/overview) for the underlying domain.
+
+## The end-to-end at a glance
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant API as ClientsApiResource
+    participant CB as CommandWrapperBuilder
+    participant W as PortfolioCommandSourceWritePlatformService
+    participant S as SynchronousCommandProcessingService
+    participant CHP as CommandHandlerProvider
+    participant CH as CreateClientCommandHandler
+    participant CW as ClientWritePlatformService
+
+    API->>CB: new CommandWrapperBuilder().createClient().withJson(body).build()
+    CB-->>API: CommandWrapper(entity="CLIENT", action="CREATE", ...)
+    API->>W: logCommandSource(wrapper)
+    W->>S: executeCommand(wrapper, jsonCommand, isApprovedByChecker=false)
+    S->>CHP: getHandler("CLIENT","CREATE")
+    CHP-->>S: CreateClientCommandHandler
+    S->>CH: processCommand(jsonCommand)
+    CH->>CW: createClient(jsonCommand)
+    CW-->>CH: CommandProcessingResult
+    CH-->>S: CommandProcessingResult
+    S-->>API: CommandProcessingResult
+```
+
+Three key roles separated:
+
+1. **API resource** = decides the entity/action pair (via builder method names) and the JSON body.
+2. **Handler** = thin glue layer with `@CommandType` registration and one domain-service call.
+3. **Write-platform service** = the real business logic.
+
+## Anti-patterns and gotchas
+
+<Warning>
+**Do not put business logic in a `@CommandType` handler.** Handlers are routing glue. The pattern across the codebase is `processCommand → writePlatformService.x(command)`. When you see a handler doing more than two lines, it’s a smell — the work belongs in the write-platform service so it can be reused from batch jobs, COB steps, or imports.
+</Warning>
+
+<Warning>
+**Don’t register two handlers for the same (entity, action).** There is no boot-time duplicate detection. The second `HashMap.put` wins silently. If you intend to override a handler, give the override bean a different `@Service("name")` and disable the original via Spring profiles or `@ConditionalOnMissingBean`.
+</Warning>
+
+<Warning>
+**The annotation `@CommandType` does not extend `@Component`.** You must add an explicit `@Service` (or `@Component`) for the bean to be scanned and registered. `CommandHandlerProvider.getBeanNamesForAnnotation(CommandType.class)` only sees beans that the context already knows about.
+</Warning>
+
+## Adding a new handler — checklist
+
+<Steps>
+<Step title="Pick or add an action constant">
+If your action is new, add it to `CommandWrapperConstants`. Stick to `UPPER_SNAKE` and a verb. Reuse existing constants where possible to keep the permission catalogue tidy.
+</Step>
+<Step title="Pick or add an entity constant">
+For new entities define a constant in your module’s `*ApiConstants`. Stick to a noun, `UPPER_SNAKE`, no spaces.
+</Step>
+<Step title="Add a CommandWrapperBuilder method">
+The builder method’s name is the API’s linguistic affordance — e.g. `createClient()`, `disburseLoan(loanId)`, `repaymentLoan(loanId, transactionId)`. Set `actionName`, `entityName`, ids, and `href`.
+</Step>
+<Step title="Implement NewCommandSourceHandler">
+One file under the module’s `handler/` package. Annotate `@Service` + `@CommandType(entity, action)`. Inject the write-platform service. Override `processCommand(JsonCommand)`. Add `@Transactional`. Optionally catch `DataIntegrityViolationException` and delegate to `DataIntegrityErrorHandler`.
+</Step>
+<Step title="Add the permission row(s)">
+Liquibase: insert `<ACTION>_<ENTITY>` into `m_permission` with appropriate `grouping`. If maker-checker is desired, also add `can_maker_checker = true` and grant `CHECKER_<ACTION>_<ENTITY>` to a checker role. See [Users, roles, permissions](/security/users-roles-permissions).
+</Step>
+<Step title="Call from a Jersey resource">
+`new CommandWrapperBuilder().yourBuilderMethod(...).withJson(body).build()` → `logCommandSource(wrapper)` → serialise the result. Optional: add Swagger annotations for documentation.
+</Step>
+</Steps>
+
+## The new pluggable analogue
+
+The new `fineract-command` stack uses **payload type** as the routing key instead of entity+action strings. `CommandHandler<REQ,RES>.matches(Command<REQ>)` returns `true` when the payload’s class is assignable to REQ. So a handler for `DummyRequest` matches any `Command<DummyRequest>` — no annotation needed. See [Command core](/command/command-core).
+
+The two registration models coexist:
+
+| Aspect | Legacy `@CommandType` | New `CommandHandler<REQ,RES>` |
+| --- | --- | --- |
+| Routing key | `entity \| action` strings | Payload Java type |
+| Registration | `CommandHandlerProvider` scan at boot | `DefaultCommandHandlerManager` linear `matches()` scan |
+| Annotation | `@CommandType(entity, action)` | none — generics carry the type |
+| Provider lookup | `getHandler(entity, action)` | `handlerManager.handle(command)` |
+| Duplicates | Silent override | TODO — currently silent first-match |
+
+A migration strategy would gradually replace `@CommandType`-annotated beans with typed `CommandHandler` beans, keep the existing entity+action vocabulary for the REST surface and the audit/maker-checker plumbing, and have the new dispatcher resolve via payload type.
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Command overview" href="/command/overview" icon="route">
+End-to-end flow of an API call through the bus.
+</Card>
+<Card title="Command core" href="/command/command-core" icon="cube">
+The new pluggable substrate with payload-typed handlers.
+</Card>
+<Card title="Maker-checker" href="/command/maker-checker" icon="user-check">
+How `CHECKER_<ACTION>_<ENTITY>` permissions gate approval.
+</Card>
+<Card title="Loans overview" href="/loans/overview" icon="hand-holding-dollar">
+Where the loan handlers’ write-platform services live.
+</Card>
+<Card title="Users, roles, permissions" href="/security/users-roles-permissions" icon="shield-halved">
+How `<ACTION>_<ENTITY>` permissions are seeded and checked.
+</Card>
+<Card title="Flows: command execution" href="/flows/command-execution" icon="diagram-project">
+The sequence-level walk-through of one end-to-end command.
+</Card>
+</CardGroup>

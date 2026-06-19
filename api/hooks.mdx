@@ -1,0 +1,210 @@
+---
+title: "Hooks API"
+sidebarTitle: "Hooks"
+description: "HookApiResource — register outbound webhooks (Web, Elasticsearch, MessageGateway, Twilio) that fire on platform events such as CLIENT_CREATE or LOAN_DISBURSE, at /v1/hooks."
+---
+
+`HookApiResource` (`fineract-provider/.../infrastructure/hooks/api/HookApiResource.java`) is the **outbound event** surface. A hook is `(templateId, events[], config[])`. When any of the registered events fires the engine looks up the right processor (Web / Elasticsearch / MessageGateway / Twilio) and POSTs the event payload.
+
+```java
+@Path("/v1/hooks")
+@Component
+@Tag(name = "Hooks", description = "Hooks are a mechanism to trigger custom code when certain events happen within the application.")
+@RequiredArgsConstructor
+public class HookApiResource {
+
+    private final HookReadPlatformService readPlatformService;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+```
+
+Built-in templates (`f_hook_templates`):
+
+| Template | Processor | Required config |
+| --- | --- | --- |
+| `Web` | `WebHookProcessor` | `Payload URL`, optional `Content Type` (`json`/`form`). |
+| `Elastic Search` | `ElasticSearchHookProcessor` | `URL`. |
+| `Twilio` | `TwilioHookProcessor` | `Phone Number`, `SMS Account Id`, `SMS Account Token`, `SMS From`. |
+| `MessageGateway` | `MessageGatewayHookProcessor` | None — the URL is taken from the global service config. |
+
+```mermaid
+sequenceDiagram
+    participant Loan as Loan disbursal
+    participant Bus as Hooks event bus
+    participant Hook as Hook row
+    participant Proc as WebHookProcessor
+    participant Ext as Customer endpoint
+
+    Loan->>Bus: publish LOAN_DISBURSE { loanId, ... }
+    Bus->>Hook: lookup hooks subscribed to LOAN_DISBURSE
+    Hook->>Proc: process(payload, config)
+    Proc->>Ext: POST {Payload URL}
+    Ext-->>Proc: 200 OK
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../hooks/api/HookApiResource.java` | JAX-RS resource. |
+| `.../hooks/data/HookData.java` | Read DTO. |
+| `.../hooks/data/HookTemplateData.java` | Template descriptor. |
+| `.../hooks/data/Event.java` | `{ entityName, actionName }`. |
+| `.../hooks/data/Field.java` | `{ name, value }` config row. |
+| `.../hooks/domain/Hook.java` | JPA entity. |
+| `.../hooks/processor/WebHookProcessor.java` | Generic HTTP. |
+| `.../hooks/processor/ElasticSearchHookProcessor.java` | ES sink. |
+| `.../hooks/processor/MessageGatewayHookProcessor.java` | Fineract Message Gateway. |
+| `.../hooks/processor/TwilioHookProcessor.java` | Twilio SMS. |
+
+## Endpoint summary
+
+| Method | Path | Operation |
+| --- | --- | --- |
+| `GET` | `/v1/hooks` | `retrieveHooks` |
+| `GET` | `/v1/hooks/{hookId}` | `retrieveHook` |
+| `GET` | `/v1/hooks/template` | `template` |
+| `POST` | `/v1/hooks` | `createHook` |
+| `PUT` | `/v1/hooks/{hookId}` | `updateHook` |
+| `DELETE` | `/v1/hooks/{hookId}` | `deleteHook` |
+
+## `GET /v1/hooks/template`
+
+```json
+{
+  "templates": [
+    {
+      "id": 1, "name": "Web",
+      "schema": [
+        { "fieldName": "Payload URL",  "fieldType": "string" },
+        { "fieldName": "Content Type", "fieldType": "string", "optional": true }
+      ]
+    },
+    {
+      "id": 2, "name": "Elastic Search",
+      "schema": [ { "fieldName": "URL", "fieldType": "string" } ]
+    },
+    {
+      "id": 3, "name": "Twilio",
+      "schema": [
+        { "fieldName": "Phone Number",     "fieldType": "string" },
+        { "fieldName": "SMS Account Id",   "fieldType": "string" },
+        { "fieldName": "SMS Account Token","fieldType": "string" },
+        { "fieldName": "SMS From",         "fieldType": "string" }
+      ]
+    }
+  ],
+  "groupings": [
+    {
+      "id": 1, "name": "Loan",
+      "entities": [
+        { "entityName": "LOAN", "actionName": ["CREATE","APPROVE","DISBURSE","WRITEOFF","REPAYMENT"] }
+      ]
+    },
+    {
+      "id": 2, "name": "Client",
+      "entities": [
+        { "entityName": "CLIENT", "actionName": ["CREATE","UPDATE","ACTIVATE","CLOSE"] }
+      ]
+    }
+  ]
+}
+```
+
+`groupings` lists every `(entityName, actionName)` pair that may be subscribed.
+
+## `POST /v1/hooks`
+
+```json
+{
+  "name":      "Web",
+  "displayName": "Disbursal webhook",
+  "isActive":  true,
+  "events": [
+    { "entityName": "LOAN", "actionName": "DISBURSE" },
+    { "entityName": "LOAN", "actionName": "REPAYMENT" }
+  ],
+  "config": [
+    { "fieldName": "Payload URL",  "fieldValue": "https://ops.example.com/fineract/loans" },
+    { "fieldName": "Content Type", "fieldValue": "json" }
+  ]
+}
+```
+
+### Response
+
+```json
+{ "officeId": null, "resourceId": 7 }
+```
+
+## `GET /v1/hooks/{hookId}`
+
+```json
+{
+  "id": 7,
+  "name": "Web",
+  "displayName": "Disbursal webhook",
+  "isActive": true,
+  "templateId": 1,
+  "templateName": "Web",
+  "createdAt": "2024-01-15",
+  "updatedAt": "2024-01-15",
+  "events": [
+    { "entityName": "LOAN", "actionName": "DISBURSE" },
+    { "entityName": "LOAN", "actionName": "REPAYMENT" }
+  ],
+  "config": [
+    { "fieldName": "Payload URL",  "fieldValue": "https://ops.example.com/fineract/loans" },
+    { "fieldName": "Content Type", "fieldValue": "json" }
+  ]
+}
+```
+
+## `PUT /v1/hooks/{hookId}`
+
+Same shape as POST. Only fields you send are updated.
+
+```json
+{ "isActive": false }
+```
+
+```json
+{ "resourceId": 7, "changes": { "isActive": false } }
+```
+
+## What the hook receives
+
+For a `Web` hook the processor POSTs the **command source JSON** of the originating command — same shape you'd see in `/v1/audits`. Typical headers:
+
+```
+X-Fineract-Tenant-Id: default
+X-Fineract-Entity: LOAN
+X-Fineract-Action: DISBURSE
+Content-Type: application/json
+```
+
+```json
+{
+  "actionName": "DISBURSE",
+  "entityName": "LOAN",
+  "resourceId": 17,
+  "clientId":   42,
+  "officeId":   1,
+  "commandId":  100123,
+  "changes": { "transactionAmount": "1500.00", "actualDisbursementDate": "01 January 2024" }
+}
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.hook.events.cannot.be.empty` | Empty `events`. |
+| 400 | `error.msg.hook.template.config.missing` | Required config field missing. |
+| 404 | `error.msg.hook.not.found` | Unknown id. |
+
+## See also
+
+- [Audits API](/api/audits) — same event stream, but persisted, queryable.
+- [MakerCheckers API](/api/makercheckers) — sibling for the four-eyes inbox.
+- [Templates API](/api/templates) — for rendering payloads with mustache.
+- [Maker-Checker](/command/maker-checker).

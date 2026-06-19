@@ -1,0 +1,165 @@
+---
+title: "Credit bureau integration"
+sidebarTitle: "Credit bureau"
+description: "Provider-agnostic credit-bureau plumbing — CreditBureau, OrganisationCreditBureau, CreditReport, the Thitsaworks reference implementation, and the two REST resources for configuration and report retrieval."
+---
+
+`infrastructure/creditbureau/` is the optional credit-bureau-integration layer. It models *which* bureau is reachable (`CreditBureau`), per-tenant subscription / credential properties (`CreditBureauConfiguration`), the loan-product → bureau mapping (`CreditBureauLoanProductMapping`), and the cached credit-report blob (`CreditReport`). One reference implementation is shipped for **Thitsaworks** (Myanmar bureau); other implementations are pluggable behind the `implementation_key` column on `m_creditbureau`.
+
+## File inventory
+
+```
+creditbureau/
+├── api/
+│   ├── CreditBureauConfigurationApiResource.java  (/v1/CreditBureauConfiguration)
+│   └── CreditBureauIntegrationApiResource.java    (/v1/creditBureauIntegration)
+├── data/
+│   ├── CreditBureauConfigurationData.java
+│   ├── CreditBureauConfigurations.java           (enum of property keys)
+│   ├── CreditBureauData.java
+│   ├── CreditBureauLoanProductMappingData.java
+│   ├── CreditBureauMasterData.java
+│   ├── CreditBureauProduct.java
+│   ├── CreditBureauReportData.java
+│   ├── CreditReportData.java
+│   ├── CreditReportReadPlatformServiceImpl.java
+│   └── OrganisationCreditBureauData.java
+├── domain/
+│   ├── CreditBureau.java                          (m_creditbureau)
+│   ├── CreditBureauConfiguration.java             (m_creditbureau_configuration)
+│   ├── CreditBureauConfigurationRepository(Wrapper).java
+│   ├── CreditBureauLoanProductMapping.java        (m_creditbureau_loanproduct_mapping)
+│   ├── CreditBureauLoanProductMappingRepository.java
+│   ├── CreditBureauRepository.java
+│   ├── CreditBureauToken.java
+│   ├── CreditReport.java                          (m_credit_report)
+│   ├── CreditReportRepository.java
+│   ├── OrganisationCreditBureau.java              (m_organisation_creditbureau)
+│   ├── OrganisationCreditBureauRepository.java
+│   └── TokenRepository(Wrapper).java
+├── exception/CreditReportNotFoundException
+├── handler/                                       (one per command)
+│   ├── Add{CreditBureauConfigurationData|OrganisationCreditBureau}CommandHandler
+│   ├── {Create|Update}CreditBureauLoanProductMappingCommandHandler
+│   ├── {Get|Save|Delete}CreditReportCommandHandler
+│   └── Update{CreditBureau|CreditBureauConfigurationData}CommandHandler
+├── serialization/                                 (Gson deserializers)
+└── service/
+    ├── CreditBureauReadConfigurationServiceImpl
+    ├── CreditBureauReadPlatformServiceImpl
+    ├── CreditBureauWritePlatformServiceImpl
+    ├── OrganisationCreditBureauReadPlatformServiceImpl
+    ├── OrganisationCreditBureauWritePlatformServiceImpl
+    ├── ThitsaWorksCreditBureauIntegrationWritePlatformServiceImpl
+    └── ThitsaWorksCreditBureauIntegrationConfig.java
+```
+
+## Domain model
+
+### `CreditBureau` (`m_creditbureau`)
+
+```java
+@Entity @Table(name = "m_creditbureau")
+public class CreditBureau extends AbstractPersistableCustom<Long> {
+    private String name;
+    private String product;
+    private String country;
+    @Column(name = "implementation_key") private String implementationKey;
+}
+```
+
+`implementation_key` is the discriminator that `ThitsaWorksCreditBureauIntegrationWritePlatformServiceImpl` matches on to decide whether to handle a request.
+
+### `OrganisationCreditBureau` (`m_organisation_creditbureau`)
+
+Per-tenant join of `CreditBureau` to the organisation, with an `alias`, `country`, and `is_active` flag — i.e. "this tenant subscribes to this bureau".
+
+### `CreditBureauConfiguration` (`m_creditbureau_configuration`)
+
+Key-value table holding the per-bureau credentials. Keys are restricted by:
+
+```java
+public enum CreditBureauConfigurations {
+    THITSAWORKS,        // implementation tag
+    SUBSCRIPTIONID,
+    SUBSCRIPTIONKEY,
+    USERNAME,
+    PASSWORD,
+    TOKENURL,
+    SEARCHURL,
+    CREDITREPORTURL;
+}
+```
+
+### `CreditReport` (`m_credit_report`)
+
+The cached, last-fetched report — `creditBureauId`, `nationalId`, `report` (jsonb), `createdOn`. Saved when the user calls "save report" on the integration resource.
+
+### `CreditBureauToken`
+
+OAuth-style bearer token cached for the bureau client; refreshed by the integration service when it expires.
+
+### `CreditBureauLoanProductMapping`
+
+Maps a `LoanProduct` to a specific `OrganisationCreditBureau` plus `is_credit_check_mandatory` and `skip_credit_check_in_failure` flags.
+
+## REST endpoints
+
+### `CreditBureauConfigurationApiResource` — `/v1/CreditBureauConfiguration`
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `GET` | `/v1/CreditBureauConfiguration` | List master data (every bureau). |
+| `GET` | `/v1/CreditBureauConfiguration/mappings` | All product mappings. |
+| `GET` | `/v1/CreditBureauConfiguration/organisationCreditBureau` | Tenant-active bureaus. |
+| `GET` | `/v1/CreditBureauConfiguration/config/{organisationCreditBureauId}` | Read config key/values. |
+| `GET` | `/v1/CreditBureauConfiguration/loanProduct` | All loan-product → bureau mappings. |
+| `GET` | `/v1/CreditBureauConfiguration/loanProduct/{loanProductId}` | One product's mapping. |
+| `PUT` | `/v1/CreditBureauConfiguration/organisationCreditBureau` | Toggle is-active. |
+| `PUT` | `/v1/CreditBureauConfiguration/mappings` | Update mapping. |
+| `POST` | `/v1/CreditBureauConfiguration/organisationCreditBureau/{organisationCreditBureauId}` | Add. |
+| `POST` | `/v1/CreditBureauConfiguration/mappings/{organisationCreditBureauId}` | Create mapping. |
+| `POST` | `/v1/CreditBureauConfiguration/configuration/{creditBureauId}` | Create config keys. |
+| `PUT` | `/v1/CreditBureauConfiguration/configuration/{configurationId}` | Update a config row. |
+
+### `CreditBureauIntegrationApiResource` — `/v1/creditBureauIntegration`
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `POST` | `/v1/creditBureauIntegration/creditReport` | Pull a fresh report (uploads NRC + national id). |
+| `POST` | `/v1/creditBureauIntegration/addCreditReport` | Add metadata to a freshly pulled report. |
+| `POST` | `/v1/creditBureauIntegration/saveCreditReport` | Persist the JSON blob into `m_credit_report`. |
+| `GET` | `/v1/creditBureauIntegration/creditReport/{creditBureauId}` | Read the cached report. |
+| `DELETE` | `/v1/creditBureauIntegration/deleteCreditReport/{creditBureauId}` | Delete a saved row. |
+
+## Request lifecycle (Thitsaworks)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant LO as Loan officer
+  participant API as CreditBureauIntegrationApiResource
+  participant SVC as ThitsaWorksCreditBureauIntegrationWritePlatformServiceImpl
+  participant TR as TokenRepository
+  participant BU as Bureau HTTPS API
+  participant DB as m_credit_report
+
+  LO->>API: POST /v1/creditBureauIntegration/creditReport
+  API->>SVC: getCreditReportFromBureau(...)
+  SVC->>TR: existing token?
+  TR-->>SVC: maybe expired
+  SVC->>BU: POST {TOKENURL} (USERNAME+PASSWORD)
+  BU-->>SVC: { access_token, expires_in }
+  SVC->>TR: save CreditBureauToken
+  SVC->>BU: POST {SEARCHURL} (NRC)
+  SVC->>BU: POST {CREDITREPORTURL} (matchedClientId)
+  BU-->>SVC: JSON report
+  SVC-->>API: CreditBureauReportData
+  LO->>API: POST /v1/creditBureauIntegration/saveCreditReport
+  API->>DB: persist CreditReport
+```
+
+## Cross-references
+
+- [Loans](/loans/overview) — `LoanApplicationValidator` consults `CreditBureauLoanProductMapping` when a loan product mandates a credit check.
+- [Codes & code values](/infrastructure/codes-and-code-values) — country code values back the bureau's `country` field.

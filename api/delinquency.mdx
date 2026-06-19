@@ -1,0 +1,159 @@
+---
+title: "Delinquency — Ranges and buckets configuration"
+sidebarTitle: "Delinquency"
+description: "Apache Fineract /v1/delinquency — CRUD for delinquency ranges (days-overdue bands) and delinquency buckets (range groupings) used to label loans by arrears severity."
+---
+
+Delinquency in Fineract is configured through two layers:
+
+- **Ranges** — a named days-overdue band such as *30-60 days* with a colour and
+  classification (Performing, Subprime, …).
+- **Buckets** — an ordered list of ranges attached to a loan product. As a loan ages,
+  the COB job moves it through the bucket's ranges and writes the matching delinquency
+  tag.
+
+This resource is the admin surface for those configuration objects. Per-loan delinquency
+tag history and pause actions live on the parent loan endpoint —
+[`/v1/loans/{loanId}/delinquencytags` and `/delinquency-actions`](/api/loans).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Admin
+    participant API as DelinquencyApiResource
+    participant CmdSvc as PortfolioCommandSourceWritePlatformService
+    Admin->>API: POST /v1/delinquency/ranges { classification, minimumAgeDays, maximumAgeDays }
+    API->>CmdSvc: createDelinquencyRange
+    CmdSvc-->>Admin: 200 OK { resourceId }
+    Admin->>API: POST /v1/delinquency/buckets { name, ranges[] }
+    API->>CmdSvc: createDelinquencyBucket
+    CmdSvc-->>Admin: 200 OK { resourceId }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-loan/.../portfolio/delinquency/api/DelinquencyApiResource.java` | fineract-loan |
+| `fineract-loan/.../portfolio/delinquency/api/DelinquencyApiResourceSwagger.java` | fineract-loan |
+
+Class: `org.apache.fineract.portfolio.delinquency.api.DelinquencyApiResource`,
+`@Path("/v1/delinquency")`, `@Tag(name = "Delinquency Range and Buckets Management")`.
+Permission resource: `DELINQUENCY_BUCKET`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/delinquency/ranges` | `getRanges` | `READ_DELINQUENCY_BUCKET` | |
+| GET | `/v1/delinquency/ranges/{delinquencyRangeId}` | `getRange` | `READ_DELINQUENCY_BUCKET` | |
+| POST | `/v1/delinquency/ranges` | `createRange` | `CREATE_DELINQUENCY_BUCKET` | Body = `DelinquencyRangeRequest` |
+| PUT | `/v1/delinquency/ranges/{delinquencyRangeId}` | `updateRange` | `UPDATE_DELINQUENCY_BUCKET` | |
+| DELETE | `/v1/delinquency/ranges/{delinquencyRangeId}` | `deleteRange` | `DELETE_DELINQUENCY_BUCKET` | |
+| GET | `/v1/delinquency/buckets/template` | `getBucketTemplate` | `READ_DELINQUENCY_BUCKET` | Drop-down: ranges, bucket types |
+| GET | `/v1/delinquency/buckets` | `getBuckets` | `READ_DELINQUENCY_BUCKET` | |
+| GET | `/v1/delinquency/buckets/{delinquencyBucketId}` | `getBucket` | `READ_DELINQUENCY_BUCKET` | |
+| POST | `/v1/delinquency/buckets` | `createBucket` | `CREATE_DELINQUENCY_BUCKET` | Body = `DelinquencyBucketRequest` |
+| PUT | `/v1/delinquency/buckets/{delinquencyBucketId}` | `updateBucket` | `UPDATE_DELINQUENCY_BUCKET` | |
+| DELETE | `/v1/delinquency/buckets/{delinquencyBucketId}` | `deleteBucket` | `DELETE_DELINQUENCY_BUCKET` | |
+
+## Ranges
+
+A range names a single days-overdue band.
+
+```
+POST /v1/delinquency/ranges
+{
+  "locale": "en",
+  "classification": "30-60 days",
+  "minimumAgeDays": 30,
+  "maximumAgeDays": 60
+}
+```
+
+Response:
+
+```json
+{ "resourceId": 4 }
+```
+
+`GET /v1/delinquency/ranges` returns all ranges with their `id`, `classification`,
+`minimumAgeDays`, `maximumAgeDays`. `PUT` and `DELETE` operate on a single range by id.
+
+## Buckets
+
+A bucket groups ranges in an ordered list that applies to a loan product.
+
+```
+POST /v1/delinquency/buckets
+{
+  "locale": "en",
+  "name": "Standard Bucket",
+  "ranges": [
+    { "id": 1 },
+    { "id": 4 },
+    { "id": 7 }
+  ]
+}
+```
+
+Response:
+
+```json
+{ "resourceId": 1 }
+```
+
+`GET /v1/delinquency/buckets/{id}` returns the bucket with its expanded ranges:
+
+```json
+{
+  "id": 1,
+  "name": "Standard Bucket",
+  "ranges": [
+    {
+      "id": 1,
+      "classification": "1-30 days",
+      "minimumAgeDays": 1,
+      "maximumAgeDays": 30
+    },
+    {
+      "id": 4,
+      "classification": "30-60 days",
+      "minimumAgeDays": 30,
+      "maximumAgeDays": 60
+    }
+  ]
+}
+```
+
+`GET /v1/delinquency/buckets/template` returns dropdown data — the available ranges,
+delinquency bucket types, frequency types, and minimum-payment types — built locally by
+the `handleTemplate()` helper in the resource.
+
+## Wiring buckets into products
+
+Once a bucket exists, attach it to a loan product through the
+[`delinquencyBucketId` field on `PostLoanProductsRequest`](/api/loan-products). Newly
+disbursed loans on that product will track their delinquency tag through the bucket;
+the COB job rewrites the tag every business day.
+
+Per-loan tag history and pause actions are on the main loan resource:
+- `GET /v1/loans/{loanId}/delinquencytags` — history of tags applied
+- `GET /v1/loans/{loanId}/delinquency-actions` — pause/resume events
+- `POST /v1/loans/{loanId}/delinquency-actions` — record a new pause/resume
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 400 | `validation.msg.delinquency.range.…` | Field validation (`minimumAgeDays >= 0`, `maximumAgeDays > minimumAgeDays`) |
+| 403 | `error.msg.permission.denied` | Missing `*_DELINQUENCY_BUCKET` |
+| 404 | `error.msg.delinquency.range.not.found` | Unknown range / bucket id |
+| 409 | `error.msg.delinquency.range.has.loans.in.use` | Delete attempted while bucket / range is wired to a product with active loans |
+
+## See also
+
+- Subsystem reference: [/loans/delinquency-and-arrears](/loans/delinquency-and-arrears)
+- COB job (rewrites tags): [/loans/loan-jobs-and-cob](/loans/loan-jobs-and-cob)
+- Per-loan delinquency endpoints: [/api/loans](/api/loans) (`/delinquencytags`, `/delinquency-actions`)
+- Data model: [/models/loan-entities](/models/loan-entities)

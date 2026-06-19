@@ -1,0 +1,191 @@
+---
+title: "Calendar, CalendarInstance, Meeting entities"
+sidebarTitle: "Calendars & Meetings"
+description: "Persistent model for calendars, their entity bindings, calendar history snapshots, meetings and per-client attendance records."
+---
+
+Calendars in Fineract attach a recurrence rule to any portfolio entity that meets periodically — a
+group's collection meeting, a center's training session, a loan's interest-recalculation rest schedule,
+or a savings account's compounding cadence. The cluster is composed of `Calendar` (the recurrence
+template), `CalendarInstance` (the polymorphic link to an owning entity), `CalendarHistory` (point-in-time
+snapshots before edits) and the `Meeting` / `MeetingAttendance` pair that records actual occurrences.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_calendar ||--o{ m_calendar_instance : "calendar_id"
+    m_calendar ||--o{ m_calendar_history : "calendar_id"
+    m_calendar_instance ||--o{ m_meeting : "calendar_instance_id"
+    m_meeting ||--o{ m_client_attendance : "meeting_id"
+    m_client ||--o{ m_client_attendance : "client_id"
+```
+
+`CalendarInstance.entity_id` is a polymorphic foreign key — it points at `m_group`, `m_loan`,
+`m_savings_account`, `m_client` or `m_center` depending on `entity_type_enum`. There is no real RDBMS
+constraint; integrity is enforced in application code.
+
+## `Calendar` — `m_calendar`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/calendar/domain/Calendar.java`
+- Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `title` | `title` | `VARCHAR(50)` | NO | Display title (e.g. "Weekly meeting") |
+| `description` | `description` | `VARCHAR(100)` | YES | |
+| `location` | `location` | `VARCHAR(100)` | YES | |
+| `start_date` | `startDate` | `DATE` | NO | First occurrence |
+| `end_date` | `endDate` | `DATE` | YES | Open-ended if null |
+| `duration` | `duration` | `INT` | YES | Length of each meeting in minutes |
+| `calendar_type_enum` | `typeId` | `INT` | NO | `CalendarType.value` |
+| `repeating` | `repeating` | `BOOLEAN` | NO | Default `false` |
+| `recurrence` | `recurrence` | `VARCHAR(100)` | YES | iCal-style RRULE, e.g. `FREQ=WEEKLY;INTERVAL=1;BYDAY=MO` |
+| `remind_by_enum` | `remindById` | `INT` | YES | `CalendarRemindBy.value` |
+| `first_reminder` | `firstReminder` | `INT` | YES | Days before |
+| `second_reminder` | `secondReminder` | `INT` | YES | Days before |
+| `meeting_time` | `meetingtime` | `TIME` | YES | Time of day for the meeting |
+
+### Collections
+
+| Mapping | Target | Cascade | Fetch |
+| --- | --- | --- | --- |
+| `@OneToMany(mappedBy="calendar", orphanRemoval=true)` | `Set<CalendarHistory>` | ALL | EAGER |
+
+The recurrence string is composed by `Calendar.constructRecurrence` from the
+`CalendarFrequencyType` + interval + `repeatsOnDay` parameters and parsed back through the
+`org.mifos.module.sms.utils.CalendarUtils` helper.
+
+## `CalendarInstance` — `m_calendar_instance`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/calendar/domain/CalendarInstance.java`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `calendar_id` | `calendar` → `Calendar` | `BIGINT` | NO | `@ManyToOne(cascade=PERSIST)` |
+| `entity_id` | `entityId` | `BIGINT` | NO | Polymorphic — see below |
+| `entity_type_enum` | `entityTypeId` | `INT` | NO | `CalendarEntityType.value` |
+
+Because the same `Calendar` row can be reused for many entities (e.g. all loans created against a group
+share the group's collection calendar), there can be multiple `CalendarInstance` rows pointing at the
+same `calendar_id`.
+
+## `CalendarHistory` — `m_calendar_history`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/calendar/domain/CalendarHistory.java`
+
+`CalendarHistory` is created every time a `Calendar`'s recurrence or meeting time changes — so the loan
+schedule generator can replay past schedules using the recurrence rule that was active at the time.
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `calendar_id` | `calendar` → `Calendar` | `BIGINT` | NO | |
+| `title` | `title` | `VARCHAR(50)` | NO | |
+| `description` | `description` | `VARCHAR(100)` | YES | |
+| `location` | `location` | `VARCHAR(100)` | YES | |
+| `start_date` | `startDate` | `DATE` | NO | When this snapshot started being effective |
+| `end_date` | `endDate` | `DATE` | YES | When the snapshot was superseded |
+| `duration` | `duration` | `INT` | YES | |
+| `calendar_type_enum` | `typeId` | `INT` | NO | |
+| `repeating` | `repeating` | `BOOLEAN` | NO | |
+| `recurrence` | `recurrence` | `VARCHAR(100)` | YES | Frozen RRULE |
+| `remind_by_enum` | `remindById` | `INT` | YES | |
+| `first_reminder` | `firstReminder` | `INT` | YES | |
+| `second_reminder` | `secondReminder` | `INT` | YES | |
+
+## `Meeting` — `m_meeting`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/meeting/domain/Meeting.java`
+- Unique constraint: `(calendar_instance_id, meeting_date)` → `unique_calendar_instance_id_meeting_date`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `calendar_instance_id` | `calendarInstance` → `CalendarInstance` | `BIGINT` | NO | |
+| `meeting_date` | `meetingDate` | `DATE` | NO | Actual date the meeting was held |
+
+### Collections
+
+| Mapping | Target | Cascade | Fetch |
+| --- | --- | --- | --- |
+| `@OneToMany(mappedBy="meeting", orphanRemoval=true)` | `Set<MeetingAttendance>` | ALL | EAGER |
+
+A `Meeting` row is created when attendance is captured for an actual session; it does *not* represent
+a future scheduled occurrence (those are derived from the RRULE on `Calendar`).
+
+## `MeetingAttendance` — `m_client_attendance`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/meeting/domain/MeetingAttendance.java`
+- Unique constraint: `(client_id, meeting_id)` → `unique_client_meeting_attendance`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `client_id` | `client` → `Client` | `BIGINT` | NO | |
+| `meeting_id` | `meeting` → `Meeting` | `BIGINT` | NO | |
+| `attendance_type_enum` | `attendanceTypeId` | `INT` | NO | `MeetingAttendanceType.value` |
+
+## Enums
+
+### `CalendarType`
+
+| Code | dbValue | Description |
+| --- | --- | --- |
+| `COLLECTION` | 1 | Group collection meeting |
+| `TRAINING` | 2 | Training session |
+| `AUDIT` | 3 | Audit visit |
+| `GENERAL` | 4 | Generic calendar |
+
+### `CalendarEntityType`
+
+| Code | dbValue | Code key |
+| --- | --- | --- |
+| `INVALID` | 0 | `calendarEntityType.invalid` |
+| `CLIENTS` | 1 | `calendarEntityType.clients` |
+| `GROUPS` | 2 | `calendarEntityType.groups` |
+| `LOANS` | 3 | `calendarEntityType.loans` |
+| `CENTERS` | 4 | `calendarEntityType.centers` |
+| `SAVINGS` | 5 | `calendarEntityType.savings` |
+| `LOAN_RECALCULATION_REST_DETAIL` | 6 | `calendarEntityType.loan.recalculation.rest.detail` |
+| `LOAN_RECALCULATION_COMPOUNDING_DETAIL` | 7 | `calendarEntityType.loan.recalculation.compounding.detail` |
+
+### `CalendarFrequencyType`
+
+| Code | dbValue | Description |
+| --- | --- | --- |
+| `INVALID` | 0 | Sentinel |
+| `DAILY` | 1 | `FREQ=DAILY` |
+| `WEEKLY` | 2 | `FREQ=WEEKLY` |
+| `MONTHLY` | 3 | `FREQ=MONTHLY` |
+| `YEARLY` | 4 | `FREQ=YEARLY` |
+
+### `CalendarRemindBy`
+
+| Code | dbValue |
+| --- | --- |
+| `SMS` | 1 |
+| `EMAIL` | 2 |
+| `SYSTEMALERT` | 3 |
+
+### `MeetingAttendanceType`
+
+| Code | dbValue | Description |
+| --- | --- | --- |
+| `INVALID` | 0 | Sentinel |
+| `PRESENT` | 1 | Attended |
+| `ABSENT` | 2 | Did not attend |
+| `APPROVED` | 3 | Excused absence |
+| `LEAVE` | 4 | On leave |
+| `LATE` | 5 | Attended late |
+
+## Indexes and constraints
+
+| Table | Constraint | Columns |
+| --- | --- | --- |
+| `m_meeting` | `unique_calendar_instance_id_meeting_date` | `(calendar_instance_id, meeting_date)` |
+| `m_client_attendance` | `unique_client_meeting_attendance` | `(client_id, meeting_id)` |
+
+## Cross-references
+
+- Group meetings: [Group entities](/models/group-and-center-entities)
+- Loan interest recalculation rest/compounding calendars: [Loan schedule entities](/models/loan-schedule-entities)
+- REST API: [Meetings and Calendars](/api/meetings-and-calendars)
+- Domain narrative: [Calendar & meetings](/portfolio/calendar-and-meetings)

@@ -1,0 +1,263 @@
+---
+title: "Notification API"
+description: "REST resource for in-app notifications: list all/unread with pagination and sort, and mark all as read."
+---
+
+`NotificationApiResource` (mounted at `/v1/notifications`) is the minimal read/update surface that the Fineract UI uses to render the notification badge and the unread list. It is **not** a CRUD endpoint — there's no POST, no DELETE, no per-id `mark as read`. Writes happen exclusively via the [event listener](/notifications/event-and-listener) on the back of business events.
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/notification/api/NotificationApiResource.java
+@Path("/v1/notifications")
+@Component
+@Tag(name = "Notification", description = "")
+@RequiredArgsConstructor
+public class NotificationApiResource {
+
+    private final PlatformSecurityContext context;
+    private final NotificationReadPlatformService notificationReadPlatformService;
+    private final ApiRequestParameterHelper apiRequestParameterHelper;
+    private final ToApiJsonSerializer<NotificationData> toApiJsonSerializer;
+    private final SqlValidator sqlValidator;
+    ...
+}
+```
+
+Two endpoints, both authenticated; no specific permission is checked beyond `authenticatedUser()`.
+
+## `GET /v1/notifications` — list
+
+```java
+@GET
+@Produces({ MediaType.APPLICATION_JSON })
+public String getAllNotifications(@Context final UriInfo uriInfo,
+        @QueryParam("orderBy")   final String  orderBy,
+        @QueryParam("limit")     final Integer limit,
+        @QueryParam("offset")    final Integer offset,
+        @QueryParam("sortOrder") final String  sortOrder,
+        @QueryParam("isRead")    final boolean isRead) {
+
+    this.context.authenticatedUser();
+    final Page<NotificationData> notificationData;
+    sqlValidator.validate(orderBy);
+    sqlValidator.validate(sortOrder);
+    final SearchParameters searchParameters = SearchParameters.builder().limit(limit).offset(offset).orderBy(orderBy)
+            .sortOrder(sortOrder).build();
+    if (!isRead) {
+        notificationData = this.notificationReadPlatformService.getAllUnreadNotifications(searchParameters);
+    } else {
+        notificationData = this.notificationReadPlatformService.getAllNotifications(searchParameters);
+    }
+    final ApiRequestJsonSerializationSettings settings = this.apiRequestParameterHelper.process(uriInfo.getQueryParameters());
+    return this.toApiJsonSerializer.serialize(settings, notificationData);
+}
+```
+
+### Query parameters
+
+| Param | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `isRead` | `boolean` | `false` | `false` → only unread; `true` → all (read **and** unread). Despite the name it is a "include read" flag, not a "show only read" filter. |
+| `limit` | `Integer` | (none) | Page size. Passed to `SearchParameters` and ultimately into the SQL `LIMIT`. |
+| `offset` | `Integer` | (none) | Page offset. |
+| `orderBy` | `String` | (none) | Column to order by. **Validated by `SqlValidator.validate(...)` to block injection** — it must match the safelist of allowed columns. |
+| `sortOrder` | `String` | (none) | `ASC` or `DESC`. Also validated by `SqlValidator`. |
+
+<Warning>
+The `orderBy` and `sortOrder` values are inserted into the generated SQL after validation. Anything that doesn't pass `SqlValidator.validate` throws `SQLInjectionException` and the request is rejected with a 400. Stick to documented column names like `created_at`.
+</Warning>
+
+### Response shape
+
+The resource returns a serialized `Page<NotificationData>`. The Swagger schema (`NotificationApiResourceSwagger.GetNotificationsResponse`) describes each page item:
+
+```java
+static final class GetNotification {
+    public Long id;
+    public String objectType;       // "loan", "client", ...
+    public Long objectId;           // e.g. loan id
+    public String action;           // "created", "approved", "depositMade", ...
+    public Long actorId;            // user who triggered
+    public String content;          // human-readable
+    public boolean isRead;
+    public boolean isSystemGenerated;
+    public String tenantIdentifier;
+    public String createdAt;
+    public Long officeId;
+    public List<Long> userIds;      // recipient set (usually irrelevant for read API)
+}
+
+public int totalFilteredRecords;
+public List<GetNotification> pageItems;
+```
+
+### Example — fetch unread, latest first
+
+```bash
+curl -u mifos:password \
+  -H "Fineract-Platform-TenantId: default" \
+  "https://fineract.example.org/fineract-provider/api/v1/notifications?\
+isRead=false&limit=20&offset=0&orderBy=created_at&sortOrder=DESC"
+```
+
+```json
+{
+  "totalFilteredRecords": 3,
+  "pageItems": [
+    {
+      "id": 8714,
+      "objectType": "loan",
+      "objectId": 4711,
+      "action": "approved",
+      "actorId": 12,
+      "content": "New loan approved",
+      "isRead": false,
+      "isSystemGenerated": false,
+      "createdAt": "2024-10-14T08:21:13",
+      "officeId": 2
+    }
+  ]
+}
+```
+
+<Tip>
+The list is implicitly scoped to *the authenticated user*. Internally the read service joins `notification_mapper` on the current user id; you cannot fetch another user's notifications from this endpoint.
+</Tip>
+
+## `PUT /v1/notifications` — mark all as read
+
+```java
+@PUT
+@Consumes({ MediaType.APPLICATION_JSON })
+@Produces({ MediaType.APPLICATION_JSON })
+public void update() {
+    this.context.authenticatedUser();
+    this.notificationReadPlatformService.updateNotificationReadStatus();
+}
+```
+
+- No request body, no path id, no query parameters.
+- Returns `204 No Content` on success.
+- Implementation issues `UPDATE notification_mapper SET is_read = true WHERE user_id = ?` for the authenticated user.
+
+There is no endpoint to mark a single notification as read. Reading the list does **not** mark items read — clients must explicitly call this PUT.
+
+```bash
+curl -u mifos:password \
+  -X PUT \
+  -H "Fineract-Platform-TenantId: default" \
+  "https://fineract.example.org/fineract-provider/api/v1/notifications"
+```
+
+## Typical UI poll pattern
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant UI as Web UI
+  participant API as NotificationApiResource
+
+  loop every 30s
+    UI->>API: GET /v1/notifications?isRead=false&limit=10
+    API-->>UI: { totalFilteredRecords, pageItems }
+    UI->>UI: render badge = totalFilteredRecords
+  end
+  Note over UI: user clicks the badge
+  UI->>API: GET /v1/notifications?isRead=true&limit=50&orderBy=created_at&sortOrder=DESC
+  API-->>UI: page of all
+  UI->>API: PUT /v1/notifications
+  API-->>UI: 204 No Content
+  UI->>API: GET /v1/notifications?isRead=false
+  API-->>UI: { totalFilteredRecords: 0 }
+```
+
+## What's not here
+
+A few intentionally absent features are worth calling out, because they tend to be the first thing someone asks for:
+
+<AccordionGroup>
+  <Accordion title="No per-id mark-as-read">
+    There is no `PUT /v1/notifications/{id}`. The update method affects *all* unread rows for the user. If you need finer granularity you must implement it yourself by extending `NotificationReadPlatformServiceImpl`.
+  </Accordion>
+  <Accordion title="No delete / archive">
+    `notification_mapper` rows are never deleted by this API. Hard deletion would require a custom job or DB-level retention policy.
+  </Accordion>
+  <Accordion title="No subscription / opt-out">
+    Recipient selection is permission-driven. A user holding `APPROVE_LOAN` will always receive "loan created" notifications for their office; there is no per-user mute or category filter.
+  </Accordion>
+  <Accordion title="No push / WebSocket">
+    The API is poll-only. WebSocket / SSE delivery is not implemented. The `CacheNotificationResponseHeader` in `notification/cache/` is a placeholder used by `UserDetails` to expose an "unread present?" hint without paying for the full count query — see [UserDetails API](/api/users) and the `cache/` package.
+  </Accordion>
+</AccordionGroup>
+
+## Permissions
+
+Both endpoints call `this.context.authenticatedUser()` and stop there. There is no explicit `READ_NOTIFICATION` or similar permission check, so any authenticated user can list and clear their own notifications.
+
+## Related read service
+
+`NotificationReadPlatformService` exposes the SQL behind these endpoints and is also called from other places:
+
+| Method | Used by |
+| --- | --- |
+| `getAllUnreadNotifications(SearchParameters)` | `GET /v1/notifications?isRead=false` |
+| `getAllNotifications(SearchParameters)` | `GET /v1/notifications?isRead=true` |
+| `updateNotificationReadStatus()` | `PUT /v1/notifications` |
+| `hasUnreadNotifications(Long appUserId)` | `UserDetailsApiResource` / `UserNotificationService.hasUnreadUserNotifications` |
+
+The last one is the cheap "is there anything new?" check the UI calls on every login to decide whether to show the bell with a dot.
+
+### Under-the-hood SQL
+
+`NotificationReadPlatformServiceImpl` issues a join of the form (Postgres flavour):
+
+```sql
+SELECT n.id, n.object_type, n.object_identifier AS objectId, n.action,
+       n.actor AS actorId, n.notification_content AS content,
+       nm.is_read AS isRead, n.is_system_generated AS isSystemGenerated,
+       n.created_at AS createdAt
+  FROM notification_generator n
+  JOIN notification_mapper nm ON nm.notification_id = n.id
+ WHERE nm.user_id = ?
+   AND nm.is_read = ?
+ ORDER BY n.created_at DESC
+ LIMIT ? OFFSET ?
+```
+
+`is_read = false` is the unread filter; for `isRead=true` the predicate is dropped so both read and unread rows return. The current authenticated user id is bound automatically by `PlatformSecurityContext.authenticatedUser().getId()`.
+
+A separate `COUNT(*)` query backs `totalFilteredRecords`, executed in the same call.
+
+### Caveats around the cache header
+
+The class `org.apache.fineract.notification.cache.CacheNotificationResponseHeader` is a lightweight DTO used elsewhere to attach a `hasNotifications` flag and a `lastFetch` timestamp to the user-details response. It is *not* returned by the notification endpoints described here; instead, `UserDetailsApiResource` carries it so the UI knows whether to flash the bell icon without issuing a separate `?isRead=false` call. The header has no expiry — it's regenerated each time `UserDetailsApiResource` is hit.
+
+### Sorting columns at a glance
+
+`SqlValidator` allows the orderable columns derived from the `Notification` entity. Common safe values for `orderBy`:
+
+| `orderBy` | Backing column |
+| --- | --- |
+| `id` | `notification_generator.id` |
+| `created_at` | `notification_generator.created_at` |
+| `action` | `notification_generator.action` |
+| `object_type` | `notification_generator.object_type` |
+| `is_read` | `notification_mapper.is_read` |
+
+`sortOrder` is restricted to the strings `ASC` and `DESC`. Anything else (including lowercase) triggers a 400 from the validator.
+
+## Error responses
+
+| HTTP | Cause | Body |
+| --- | --- | --- |
+| 401 | Missing / invalid Basic Auth or OAuth token | Standard Fineract auth error |
+| 400 | `orderBy` or `sortOrder` rejected by `SqlValidator` | `SQLInjectionException` mapped to `error.msg.sql.injection` |
+| 500 | Underlying database error | Generic platform exception |
+
+Because there's no path id, there is no 404 case.
+
+## See also
+
+- [Notifications overview](/notifications/overview) — how rows get there in the first place
+- [Events & listeners](/notifications/event-and-listener) — the publish/listen plumbing
+- [Users API](/api/users) — `UserDetailsApiResource` exposes `hasNotifications` alongside profile fields
+- [Security overview](/security/overview) — `PlatformSecurityContext.authenticatedUser()`

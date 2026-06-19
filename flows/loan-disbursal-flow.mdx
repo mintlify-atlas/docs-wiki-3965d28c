@@ -1,0 +1,380 @@
+---
+title: "Loan Disbursal Flow"
+description: "End-to-end trace of POST /loans/{id}?command=disburse, from JAX-RS resource through schedule regeneration and journal entries."
+---
+
+The disbursal flow is the single best example of Fineract's command-bus + domain-service style. Once you understand it you can read every other portfolio write — `repayment`, `waiveinterest`, `writeoff`, etc. — without surprise.
+
+This page traces a real call:
+
+```
+POST /fineract-provider/api/v1/loans/{loanId}?command=disburse
+Headers:
+  Fineract-Platform-TenantId: default
+  Authorization: Basic ...
+  Idempotency-Key: 91f6...
+Body: { "actualDisbursementDate": "2024-09-01", "transactionAmount": "10000", ... }
+```
+
+## Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant F as Filter chain
+    participant J as Jersey
+    participant LR as LoansApiResource.stateTransitions
+    participant B as CommandWrapperBuilder
+    participant P as PortfolioCommandSourceWritePlatformServiceImpl
+    participant S as SynchronousCommandProcessingService
+    participant H as DisburseLoanCommandHandler
+    participant W as LoanWritePlatformServiceJpaRepositoryImpl
+    participant V as LoanTransactionValidator
+    participant LA as LoanAssembler
+    participant CD as ConfigurationDomainService
+    participant DS as LoanDisbursementService
+    participant SG as ScheduleGenerator (loanUtilService)
+    participant LT as LoanTransactionRepository
+    participant JE as LoanJournalEntryPoster
+    participant E as BusinessEventNotifierService
+    participant DB as Tenant DB
+
+    C->>F: POST /loans/{id}?command=disburse
+    F->>J: authenticated, tenant resolved
+    J->>LR: stateTransitions(loanId, "disburse", json)
+    LR->>B: builder.disburseLoanApplication(loanId).withJson(json).build()
+    LR->>P: logCommandSource(wrapper)
+    P->>S: executeCommand(wrapper, jsonCommand, false)
+    S->>S: resolve Idempotency-Key, save CommandSource (UNDER_PROCESSING)
+    S->>H: handler.processCommand(command)
+    H->>W: disburseLoan(loanId, command, isAccountTransfer=false)
+    W->>V: validateDisbursement(command, isAccountTransfer, loanId)
+    W->>LA: assembleFrom(loanId) -> Loan aggregate
+    W->>SG: buildScheduleGeneratorDTO(loan, null)
+    W->>E: notifyPreBusinessEvent(LoanDisbursalBusinessEvent)
+    W->>CD: isPaymentTypeApplicableForDisbursementCharge()
+    W->>DS: adjustDisburseAmount(loan, command, actualDisbursementDate)
+    W->>LT: saveAndFlush(LoanTransaction.disbursement(...))
+    W->>JE: postJournalEntriesForLoanTransaction(disbursementTransaction, false, false)
+    W->>SG: regenerateScheduleOnDisbursement(...) (when needed)
+    W->>W: disburseLoan(command, ...) - charges, fees, downpayment
+    W->>E: notifyPostBusinessEvent(LoanBalanceChangedBusinessEvent, LoanDisbursalBusinessEvent)
+    W-->>H: CommandProcessingResult.withLoanId/EntityId/Changes
+    H-->>S: result
+    S->>DB: UPDATE m_portfolio_command_source SET status=PROCESSED
+    S-->>P: result
+    P-->>LR: serialized JSON
+    LR-->>C: 200 OK
+```
+
+## Stage 1 — Resource
+
+`fineract-provider/src/main/java/org/apache/fineract/portfolio/loanaccount/api/LoansApiResource.java`:
+
+```java
+@POST
+@Path("{loanId}")
+@Consumes({ MediaType.APPLICATION_JSON })
+@Produces({ MediaType.APPLICATION_JSON })
+public String stateTransitions(@PathParam("loanId") final Long loanId,
+                               @QueryParam("command") final String commandParam,
+                               final String apiRequestBodyAsJson) {
+    return stateTransitions(loanId, null, commandParam, apiRequestBodyAsJson);
+}
+```
+
+The implementation pattern (extracted from the dispatch helper) follows the family seen in `LoanTransactionsApiResource.executeLoanTransaction`:
+
+```java
+final CommandWrapperBuilder builder = new CommandWrapperBuilder().withJson(apiRequestBodyAsJson);
+CommandWrapper commandRequest = null;
+
+if (CommandParameterUtil.is(commandParam, "disburse")) {
+    commandRequest = builder.disburseLoanApplication(loanId).build();
+} else if (CommandParameterUtil.is(commandParam, "disburseToSavings")) {
+    commandRequest = builder.disburseLoanToSavingsApplication(loanId).build();
+} else if (CommandParameterUtil.is(commandParam, "undodisbursal")) {
+    commandRequest = builder.undoLoanApplicationDisbursal(loanId).build();
+}
+// ...
+
+CommandProcessingResult result = commandsSourceWritePlatformService.logCommandSource(commandRequest);
+return toApiJsonSerializer.serialize(result);
+```
+
+`CommandWrapperBuilder.disburseLoanApplication` stamps the wrapper with `actionName=DISBURSE`, `entityName=LOAN`, `entityId=loanId`. The permission `DISBURSE_LOAN` is implied.
+
+## Stage 2 — Permission + command bus
+
+`PortfolioCommandSourceWritePlatformServiceImpl.logCommandSource(wrapper)`:
+
+1. `this.context.authenticatedUser(wrapper).validateHasPermissionTo("DISBURSE_LOAN")`.
+2. `validateIsUpdateAllowed()` — denies if any scheduled job is currently holding the global update lock.
+3. Builds a `JsonCommand` from the wrapper's JSON.
+4. Calls `SynchronousCommandProcessingService.executeCommand(wrapper, command, isApprovedByChecker)`.
+
+The processing service idempotency-stores the initial row, looks up the handler, and runs it under `resilience4j` retry `executeCommand`. The full mechanics are documented in [Command execution](/flows/command-execution).
+
+## Stage 3 — Handler
+
+`DisburseLoanCommandHandler` is the smallest interesting class in the loan module:
+
+```java
+@Service
+@CommandType(entity = "LOAN", action = "DISBURSE")
+@RequiredArgsConstructor
+public class DisburseLoanCommandHandler implements NewCommandSourceHandler {
+    private final LoanWritePlatformService writePlatformService;
+
+    @Override @Transactional
+    public CommandProcessingResult processCommand(JsonCommand command) {
+        return writePlatformService.disburseLoan(command.entityId(), command, false);
+    }
+}
+```
+
+`@Transactional` opens a JPA transaction on the **tenant** datasource (selected by `RoutingDataSource`, see [`flows/multi-tenant-routing`](/flows/multi-tenant-routing)).
+
+## Stage 4 — `LoanWritePlatformServiceJpaRepositoryImpl.disburseLoan`
+
+`fineract-provider/src/main/java/org/apache/fineract/portfolio/loanaccount/service/LoanWritePlatformServiceJpaRepositoryImpl.java`:
+
+```java
+@Transactional
+@Override
+public CommandProcessingResult disburseLoan(final Long loanId, final JsonCommand command, Boolean isAccountTransfer,
+        Boolean isWithoutAutoPayment) {
+    loanTransactionValidator.validateDisbursement(command, isAccountTransfer, loanId);
+
+    Loan loan = loanAssembler.assembleFrom(loanId);
+
+    if (loan.loanProduct().isDisallowExpectedDisbursements()) {
+        // synthesise a tranche if multi-disbursal product but none defined
+    }
+
+    final LocalDate nextPossibleRepaymentDate = loan.getNextPossibleRepaymentDateForRescheduling();
+    final LocalDate rescheduledRepaymentDate = command.localDateValueOfParameterNamed("adjustRepaymentDate");
+    final LocalDate actualDisbursementDate = command.localDateValueOfParameterNamed("actualDisbursementDate");
+
+    ScheduleGeneratorDTO scheduleGeneratorDTO = this.loanUtilService.buildScheduleGeneratorDTO(loan, null);
+
+    businessEventNotifierService.notifyPreBusinessEvent(new LoanDisbursalBusinessEvent(loan));
+
+    final PaymentDetail paymentDetail = this.paymentDetailWritePlatformService.createAndPersistPaymentDetail(command, changes);
+    if (paymentDetail != null && paymentDetail.getPaymentType() != null && paymentDetail.getPaymentType().getIsCashPayment()) {
+        this.cashierTransactionDataValidator.validateOnLoanDisbursal(currentUser, loan.getCurrencyCode(), transactionAmount);
+    }
+    final boolean isPaymentTypeApplicableForDisbursementCharge = configurationDomainService
+            .isPaymentTypeApplicableForDisbursementCharge();
+
+    updateLoanCounters(loan, actualDisbursementDate);
+    // ...
+}
+```
+
+The interesting work happens inside `if (canDisburse(loan)) { … }`:
+
+```java
+Money disburseAmount = loanDisbursementService.adjustDisburseAmount(loan, command, actualDisbursementDate);
+Money amountToDisburse = disburseAmount.copy();
+boolean recalculateSchedule = amountBeforeAdjust.isNotEqualTo(loan.getPrincipal());
+final ExternalId txnExternalId = externalIdFactory.createFromCommand(command, LoanApiConstants.externalIdParameterName);
+
+if (loan.isTopup() && loan.getClientId() != null) {
+    final BigDecimal loanOutstanding = loanApplicationValidator.validateTopupLoan(loan, actualDisbursementDate);
+    amountToDisburse = disburseAmount.minus(loanOutstanding);
+    disburseLoanToLoan(loan, command, loanOutstanding);
+}
+
+LoanTransaction disbursementTransaction = null;
+if (isAccountTransfer) {
+    disburseLoanToSavings(loan, command, amountToDisburse, paymentDetail);
+} else {
+    disbursementTransaction = LoanTransaction.disbursement(loan, amountToDisburse, paymentDetail, actualDisbursementDate,
+            txnExternalId, loan.getTotalOverpaidAsMoney());
+    disbursementTransaction.updateLoan(loan);
+    loan.addLoanTransaction(disbursementTransaction);
+    loanTransactionRepository.saveAndFlush(disbursementTransaction);
+    journalEntryPoster.postJournalEntriesForLoanTransaction(disbursementTransaction, false, false);
+}
+
+regenerateScheduleOnDisbursement(command, loan, recalculateSchedule, scheduleGeneratorDTO,
+        nextPossibleRepaymentDate, rescheduledRepaymentDate);
+
+boolean downPaymentEnabled = loan.getLoanProductRelatedDetail().isEnableDownPayment();
+if (loan.isInterestBearingAndInterestRecalculationEnabled() || downPaymentEnabled) {
+    createAndSaveLoanScheduleArchive(loan, scheduleGeneratorDTO);
+}
+disburseLoan(command, isPaymentTypeApplicableForDisbursementCharge, paymentDetail, loan, currentUser, changes,
+        scheduleGeneratorDTO);
+loan.adjustNetDisbursalAmount(amountToDisburse.getAmount());
+
+loanAccrualsProcessingService.reprocessExistingAccruals(loan, true);
+```
+
+## What gets persisted
+
+In one transaction:
+
+1. **`m_loan_transaction`** — one row for the disbursement (`type=1` DISBURSE), plus optional rows for down-payment, top-up, and any disbursement charges.
+2. **`m_loan`** — updated `principal_disbursed`, `expected_maturity_date`, `actual_disbursement_date`, schedule columns.
+3. **`m_loan_repayment_schedule`** — regenerated installments when `recalculateSchedule` is true (called via `regenerateScheduleOnDisbursement`).
+4. **`m_loan_disbursement_detail`** — `actual_disbursement_date` updated on the corresponding tranche.
+5. **`m_loan_arrears_aging`** — recomputed.
+6. **`m_loan_schedule_archive`** — written when interest recalculation or down-payment is enabled.
+7. **`acc_gl_journal_entry`** — debit / credit entries posted by `LoanJournalEntryPoster.postJournalEntriesForLoanTransaction(disbursementTransaction, false, false)`. See [Journal entries](/accounting/journal-entries).
+8. **`m_loan_account_lock`** — if a CoB lock existed, it is released after the COB finishes.
+9. **`m_portfolio_command_source`** — finally updated to `PROCESSED` by the command-bus epilogue.
+
+The journal entries depend on the product's accounting type:
+
+| Accounting type | Debit | Credit |
+| --- | --- | --- |
+| None | (nothing) | (nothing) |
+| Cash-based | Loan Portfolio (asset) | Fund Source (asset, e.g. Cash) |
+| Periodic accrual | Loan Portfolio (asset) | Fund Source (asset) |
+| Upfront accrual | Loan Portfolio (asset) | Fund Source (asset) |
+
+Disbursement charges (entry/origination fees) and over-payment reversals add their own journal lines, all driven by `JournalEntryPoster` reading `acc_product_mapping` for the loan's product.
+
+## Business events emitted
+
+```java
+businessEventNotifierService.notifyPreBusinessEvent(new LoanDisbursalBusinessEvent(loan));
+// ... write loan/transaction/JE rows ...
+businessEventNotifierService.notifyPostBusinessEvent(new LoanBalanceChangedBusinessEvent(loan));
+businessEventNotifierService.notifyPostBusinessEvent(new LoanDisbursalBusinessEvent(loan));
+```
+
+Additional `LoanTransactionDownPaymentPostBusinessEvent` fires when down-payment is auto-applied. See [`flows/external-event-publishing`](/flows/external-event-publishing) for how the post events become Avro Kafka messages.
+
+## Down-payment auto-apply
+
+If `loan.getLoanProductRelatedDetail().isEnableDownPayment() && loan.isAutoRepaymentForDownPaymentEnabled() && !isWithoutAutoPayment`, the service auto-posts a repayment for the configured `disbursedAmountPercentageForDownPayment`. The path inside `disburseLoan(...)`:
+
+```java
+if (loan.isAutoRepaymentForDownPaymentEnabled() && !isWithoutAutoPayment) {
+    if (isAccountTransfer && loan.shouldCreateStandingInstructionAtDisbursement()) {
+        // standing instruction path - linked savings is debited later
+    } else {
+        BigDecimal disbursedAmountPercentageForDownPayment = loan.getLoanRepaymentScheduleDetail()
+                .getDisbursedAmountPercentageForDownPayment();
+        // creates an automatic downPayment LoanTransaction and posts JEs
+    }
+}
+```
+
+The auto-repayment goes through the same `LoanAccountDomainServiceJpa.makeRepayment(...)` used by manual repayments (see [`flows/loan-repayment-flow`](/flows/loan-repayment-flow)).
+
+## Multi-disbursement (tranches)
+
+For multi-disbursal products (`m_product_loan.allow_multiple_disbursals=true`):
+
+- Each `m_loan_disbursement_detail` row represents a tranche.
+- The current call disburses the next tranche whose `actual_disbursement_date IS NULL` (selected in the validation step above).
+- `disallowExpectedDisbursements` products synthesise a tranche on the fly:
+
+  ```java
+  if (loan.loanProduct().isDisallowExpectedDisbursements()) {
+      List<LoanDisbursementDetails> filteredList = loan.getDisbursementDetails().stream()
+              .filter(disbursementDetails -> disbursementDetails.actualDisbursementDate() == null).toList();
+      if (filteredList.isEmpty()) {
+          LoanDisbursementDetails disbursementDetail = new LoanDisbursementDetails(
+                  loan.getExpectedDisbursedOnLocalDate(), null, loan.getDisbursedAmount(), null, false);
+          disbursementDetail.updateLoan(loan);
+          loan.getAllDisbursementDetails().add(disbursementDetail);
+      }
+  }
+  ```
+
+## Top-up
+
+`loan.isTopup() && loan.getClientId() != null` indicates a top-up loan: outstanding balance of the source loan is moved to the new loan via `disburseLoanToLoan(...)`. The amount actually paid out to the borrower is `disburseAmount − loanOutstanding`. The source loan is closed in the same transaction.
+
+## Disburse-to-savings
+
+When the request has `?command=disburseToSavings` (or `isAccountTransfer=true`), the flow forks at:
+
+```java
+if (isAccountTransfer) {
+    disburseLoanToSavings(loan, command, amountToDisburse, paymentDetail);
+}
+```
+
+`disburseLoanToSavings(...)` opens an `AccountTransferDetails` row, creates the disbursement `LoanTransaction`, **and** the matching `SavingsAccountTransaction` deposit. The savings side runs through `SavingsAccountDomainServiceJpa.handleDeposit(...)` (see [`flows/savings-deposit-flow`](/flows/savings-deposit-flow)). Both sides post journal entries in `acc_gl_journal_entry`.
+
+## Schedule regeneration
+
+`regenerateScheduleOnDisbursement(...)` rebuilds `m_loan_repayment_schedule` when any of these is true:
+
+- `command.localDateValueOfParameterNamed("adjustRepaymentDate") != null`
+- `amountBeforeAdjust != loan.getPrincipal()` (principal adjusted on disbursal)
+- Multi-disbursal products with a new tranche
+- `loan.isInterestBearingAndInterestRecalculationEnabled()`
+
+The DTO comes from `LoanUtilService.buildScheduleGeneratorDTO(loan, null)` and feeds the strategy beans behind the [loan transaction processors](/loans/transaction-processors). The configured processor for the product (`m_product_loan.loan_transaction_strategy_code`) determines allocation rules — most installations use `creocore`, `advanced-payment-strategy`, or `interest-principal-penalties-fees`.
+
+## Charge handling
+
+`disburseLoan(command, isPaymentTypeApplicableForDisbursementCharge, paymentDetail, loan, currentUser, changes, scheduleGeneratorDTO)` (the private overload) applies any disbursement charges:
+
+- Iterates `m_loan_charge` rows where `charge_time_enum=DISBURSEMENT (1)`.
+- Marks them paid/applied with `LoanCharge.applyAtDisbursement`.
+- Posts the appropriate journal entries.
+
+If `isPaymentTypeApplicableForDisbursementCharge` (driven by the `c_configuration` flag `paymenttype-applicable-for-disbursement-charges`) is on, only the matching payment type can pay the charge.
+
+## CommandProcessingResult shape
+
+```java
+return new CommandProcessingResultBuilder()
+    .withCommandId(command.commandId())
+    .withLoanId(loan.getId())
+    .withEntityId(disbursementTransaction.getId())   // when not isAccountTransfer
+    .withEntityExternalId(disbursementTransaction.getExternalId())
+    .withOfficeId(loan.getOfficeId())
+    .withClientId(loan.getClientId())
+    .withGroupId(loan.getGroupId())
+    .with(changes)
+    .build();
+```
+
+The HTTP body:
+
+```json
+{
+  "officeId": 1,
+  "clientId": 42,
+  "loanId": 123,
+  "resourceId": 8901,            // disbursement LoanTransaction id
+  "changes": { "actualDisbursementDate": "...", "transactionAmount": 10000, ... }
+}
+```
+
+## Idempotency
+
+If the client retries the same `Idempotency-Key`, `SynchronousCommandProcessingService` sees the existing row and throws `IdempotentCommandProcessSucceedException` / `IdempotentCommandProcessUnderProcessingException`. `IdempotencyStoreFilter` translates those into the cached response (or HTTP 409 if still processing).
+
+This makes payment-rail integrations safe: a duplicated disburse request never disburses twice, never posts the journal entries twice, never emits the business event twice.
+
+## Failure scenarios
+
+| Symptom | Likely cause | Where |
+| --- | --- | --- |
+| `LoanNotFoundException` (HTTP 404) | Wrong `loanId` or wrong tenant | `LoanAssembler.assembleFrom` |
+| `InvalidLoanStateTransitionException` | Loan is in a status that cannot be disbursed (e.g. closed, written off) | `LoanTransactionValidator.validateDisbursement` |
+| `LoanDisbursalException` | `actualDisbursementDate` before approved date / after business date | same validator |
+| `InsufficientAccountBalanceException` | `disburseToSavings` and the linked savings has a negative net balance | `disburseLoanToSavings` |
+| Optimistic-lock retry loop | Two writers updating the same Loan row | retried via `executeCommand` retry config |
+| CoB lock conflict | Loan currently being processed by a CoB worker | `LoanCOBApiFilter` returns 423-style payload |
+
+## Related pages
+
+- [Loans overview](/loans/overview)
+- [Loan repayment flow](/flows/loan-repayment-flow)
+- [Loan COB pipeline](/cob/loan-cob-pipeline)
+- [Journal entries](/accounting/journal-entries)
+- [Command execution](/flows/command-execution)
+- [External event publishing](/flows/external-event-publishing)
+- [Transaction processors](/loans/transaction-processors)

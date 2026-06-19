@@ -1,0 +1,165 @@
+---
+title: "Data queries, datatables and reports"
+sidebarTitle: "Data queries & datatables"
+description: "Registered datatables (x_registered_table), stretchy reports (stretchy_report), the DatatablesApiResource / RunreportsApiResource / ReportsApiResource trio, and EntityDatatableChecks for per-entity validation gates."
+---
+
+`infrastructure/dataqueries/` carries the runtime data-warehouse layer of Fineract. It does three different jobs that share storage:
+
+1. **Datatables** — tenant-defined "side-car" tables (`x_*` schema) joined 1-to-1 or 1-to-many to a core entity (client, loan, group, …). Edited through the platform CRUD endpoints, with column constraints in `m_datatable_column_metadata`.
+2. **Stretchy reports** — named SQL queries stored in `stretchy_report` whose results are reachable through `/v1/runreports/{name}` in JSON / CSV / PDF / XLS.
+3. **Entity datatable checks** — runtime gates that *force* a datatable to be filled before a workflow step (e.g. "loan can't be APPROVED unless `loan_KYC_dt` has a row").
+
+## File inventory
+
+```
+dataqueries/
+├── api/
+│   ├── DatatablesApiResource.java            (/v1/datatables)
+│   ├── DatatablesApiResourceSwagger.java
+│   ├── EntityDatatableChecksApiResource.java (/v1/entityDatatableChecks)
+│   ├── EntityDatatableChecksApiResourceSwagger.java
+│   ├── ReportsApiResource.java               (/v1/reports — CRUD on stretchy reports)
+│   ├── ReportsApiResourceSwagger.java
+│   ├── RunreportsApiResource.java            (/v1/runreports/{name})
+│   └── RunreportsApiResourceSwagger.java
+├── data/
+│   ├── EntityDataTableChecksTemplateData.java
+│   └── ReportParameters.java
+├── domain/
+│   ├── EntityDatatableChecks(Repository).java
+│   ├── RegisteredDatatable(Repository).java     (x_registered_table)
+│   ├── Report(.java|Repository|RepositoryWrapper)
+│   ├── ReportParameter(.java|Repository|Usage|UsageRepository)
+├── exception/                                   (NotFound, NotAllow, NotSupported, AlreadyExists)
+├── handler/                                     (create/update/delete for tables, entries, checks, reports)
+├── service/
+│   ├── DatatableReadServiceImpl
+│   ├── DatatableWriteServiceImpl
+│   ├── DatatableUtil / GenericDataServiceImpl
+│   ├── DatatableReportingProcessService
+│   ├── DatatableRejectionCleanupService
+│   ├── EntityDatatableChecksDataValidator
+│   ├── EntityDatatableChecksReadPlatformServiceImpl
+│   ├── EntityDatatableChecksWritePlatformServiceImpl
+│   ├── ReadReportingService(Impl)
+│   ├── ReportWritePlatformService(Impl)
+│   ├── export/{Csv|Json|Pdf|S3}DatatableReportExportServiceImpl
+│   └── export/Header.java, DatatableExportUtil.java
+└── starter/ ScalarHandler.java                  (Pentaho integration)
+```
+
+## Domain model
+
+### `RegisteredDatatable` (`x_registered_table`)
+
+```java
+@Entity @Table(name = "x_registered_table")
+public class RegisteredDatatable extends AbstractPersistableCustom<Long> {
+    @Column(name = "registered_table_name", nullable = false) private String datatableName;
+    @Column(name = "application_table_name", nullable = false) private String entity;     // e.g. "m_client"
+    @Column(name = "entity_subtype")                           private String subtype;
+    @Column(name = "category", nullable = false)               private int    category;
+}
+```
+
+`category` is an integer enum: `100` for one-to-one client/loan etc., `200` for *PPI* surveys (consumed by [Surveys](/infrastructure/survey-and-spm)). The physical table itself is created when the datatable is `POST /v1/datatables` — at runtime the engine reads `INFORMATION_SCHEMA` to discover its columns.
+
+### `EntityDatatableChecks` (`m_entity_datatable_check`)
+
+```java
+@Entity @Table(name = "m_entity_datatable_check")
+public class EntityDatatableChecks extends AbstractPersistableCustom<Long> {
+    @Column(name = "application_table_name") private String  entity;        // "m_loan"
+    @Column(name = "x_registered_table_name") private String datatableName;
+    @Column(name = "status_enum")            private Integer status;        // STATUS_ENUM_CREATE/APPROVE/...
+    @Column(name = "system_defined")         private boolean systemDefined;
+    @Column(name = "product_id")             private Long    productId;     // optional scoping
+}
+```
+
+Supported `status_enum` values (from `StatusEnum`/`LoanStatus`/`SavingsAccountStatusType`): `100 CREATE`, `200 APPROVE`, `300 ACTIVATE`, `400 WITHDRAW`, `500 REJECT`, `600 CLOSE`, `700 DISBURSE`. Before each step the validator queries this table and refuses the action if a required datatable row is missing — `EntityDatatableCheckNotAllowException`.
+
+### `Report` (`stretchy_report`) and `ReportParameter`
+
+A `Report` row holds:
+
+- `name`, `reportType` (`Table`, `Chart`, `Pentaho`, `SMS`),
+- `reportSubType` and `reportSql`,
+- `description`, `coreReport`, `useReport` flags,
+- A `Set<ReportParameterUsage>` joining to `ReportParameter` (master list of `m_report_parameter` rows).
+
+The `reportSql` is parameterised with `${param_name}` placeholders that match `ReportParameter.parameterName` and are resolved at run-time by `ReadReportingServiceImpl`.
+
+## REST endpoints
+
+### `DatatablesApiResource` — `/v1/datatables`
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `GET` | `/v1/datatables` | List datatables. |
+| `POST` | `/v1/datatables` | Create a datatable (DDL). |
+| `PUT` | `/v1/datatables/{datatableName}` | Add / drop / modify columns. |
+| `DELETE` | `/v1/datatables/{datatableName}` | Drop table. |
+| `POST` | `/v1/datatables/register/{datatable}/{apptable}` | Register an existing physical table. |
+| `POST` | `/v1/datatables/deregister/{datatable}` | Reverse of register. |
+| `GET` | `/v1/datatables/{datatable}` | Metadata. |
+| `GET` | `/v1/datatables/{datatable}/query?…` | Lightweight WHERE-based filter. |
+| `POST` | `/v1/datatables/{datatable}/query` | Advanced query (multiple filters + sort). |
+| `GET` | `/v1/datatables/{datatable}/{apptableId}` | Read all rows for an entity (one-to-one returns at most one). |
+| `GET` | `/v1/datatables/{datatable}/{apptableId}/{datatableId}` | One row of a one-to-many table. |
+| `POST` | `/v1/datatables/{datatable}/{apptableId}` | Insert. |
+| `PUT` | `/v1/datatables/{datatable}/{apptableId}` | Update one-to-one. |
+| `PUT` | `/v1/datatables/{datatable}/{apptableId}/{datatableId}` | Update one-to-many. |
+| `DELETE` | `/v1/datatables/{datatable}/{apptableId}` | Delete all rows for entity. |
+| `DELETE` | `/v1/datatables/{datatable}/{apptableId}/{datatableId}` | Delete one. |
+
+### `EntityDatatableChecksApiResource` — `/v1/entityDatatableChecks`
+
+| Method | Path | Op |
+| --- | --- | --- |
+| `GET` | `/v1/entityDatatableChecks` | List. |
+| `GET` | `/v1/entityDatatableChecks/template` | Drop-down sources (entity types, statuses, datatable names). |
+| `POST` | `/v1/entityDatatableChecks` | Create a check. |
+| `DELETE` | `/v1/entityDatatableChecks/{entityDatatableCheckId}` | Remove. |
+
+### `ReportsApiResource` — `/v1/reports`
+
+CRUD on stretchy report definitions and their parameter list.
+
+### `RunreportsApiResource` — `/v1/runreports/{reportName}`
+
+Executes a stretchy report. Output format is selected via query parameters: `exportCSV=true`, `exportPDF=true`, `genericResultSet=true` (the default).
+
+## Export pipeline
+
+```mermaid
+flowchart LR
+  R[/v1/runreports/{name}/] --> SVC[ReadReportingServiceImpl]
+  SVC --> Q[Resolve stretchy_report row]
+  Q --> P[Substitute params]
+  P --> J[(JDBC ResultSet)]
+  J --> H{Output format}
+  H -->|JSON| JS[GenericDataService]
+  H -->|CSV| CSV[CsvDatatableReportExportServiceImpl]
+  H -->|PDF| PDF[PdfDatatableReportExportServiceImpl]
+  H -->|XLS via Pentaho| PEN[Pentaho ReportingProcessService]
+  H -->|S3 dump| S3[S3DatatableReportExportServiceImpl]
+```
+
+The S3 exporter is gated by the global flag `amazon-s3` and writes under the prefix from `report-export-s3-folder-name`.
+
+## Validation & registration
+
+The `RegisterDatatableCommandHandler` chain validates:
+
+- `RegisteredDatatable.entity` is one of the supported application tables (`m_client`, `m_loan`, `m_savings_account`, `m_group`, `m_office`, `m_product_loan`, …).
+- The physical `x_*` table actually exists in `INFORMATION_SCHEMA`.
+- The `constraint-approach-for-datatables` global flag decides whether to enforce SQL CHECK constraints when adding string-length or in-list columns.
+
+## Cross-references
+
+- [Survey & SPM](/infrastructure/survey-and-spm) — surveys are datatables with `category = 200`.
+- [S3 content](/infrastructure/s3-content) — backs the S3 report exporter.
+- [Entity access & checks](/infrastructure/entity-access-and-checks) — covers `EntityDatatableChecks` from the workflow side.
+- [Reporting](/reporting/overview) — high-level reporting reference.

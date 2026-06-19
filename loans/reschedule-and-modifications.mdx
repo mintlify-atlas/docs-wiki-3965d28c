@@ -1,0 +1,213 @@
+---
+title: "Reschedule & term modifications"
+description: "LoanRescheduleRequest workflow, term variations, and how rescheduled schedules are produced."
+---
+
+A **reschedule** is a structured request that, once approved, mutates a loan's repayment schedule by
+applying one or more `LoanTermVariations` records. The lifecycle is similar to loan application —
+submit → approve / reject — but operates on an existing active loan.
+
+## `LoanRescheduleRequest`
+
+`fineract-loan/.../loanaccount/rescheduleloan/domain/LoanRescheduleRequest.java`, table
+`m_loan_reschedule_request`.
+
+```java
+@Entity
+@Table(name = "m_loan_reschedule_request")
+public class LoanRescheduleRequest extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @ManyToOne
+    @JoinColumn(name = "loan_id", nullable = false)
+    private Loan loan;
+
+    @Column(name = "status_enum", nullable = false)
+    private Integer statusEnum;
+
+    @Column(name = "reschedule_from_installment")
+    private Integer rescheduleFromInstallment;
+
+    @Column(name = "reschedule_from_date")
+    private LocalDate rescheduleFromDate;
+
+    @Column(name = "recalculate_interest")
+    private Boolean recalculateInterest;
+
+    @ManyToOne
+    @JoinColumn(name = "reschedule_reason_cv_id")
+    private CodeValue rescheduleReasonCodeValue;
+
+    @Column(name = "reschedule_reason_comment")
+    private String rescheduleReasonComment;
+
+    @Column(name = "submitted_on_date")
+    private LocalDate submittedOnDate;
+
+    @ManyToOne
+    @JoinColumn(name = "submitted_by_user_id")
+    private AppUser submittedByUser;
+
+    @Column(name = "approved_on_date")
+    private LocalDate approvedOnDate;
+
+    @ManyToOne
+    @JoinColumn(name = "approved_by_user_id")
+    private AppUser approvedByUser;
+
+    @Column(name = "rejected_on_date")
+    private LocalDate rejectedOnDate;
+
+    @ManyToOne
+    @JoinColumn(name = "rejected_by_user_id")
+    private AppUser rejectedByUser;
+
+    @OneToMany(cascade = ALL, orphanRemoval = true, fetch = EAGER,
+               mappedBy = "loanRescheduleRequest")
+    private Set<LoanRescheduleRequestToTermVariationMapping> loanRescheduleRequestToTermVariationMappings;
+}
+```
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `loan_id` | `loan` | Reschedule applies to a single loan |
+| `status_enum` | `statusEnum` | `LoanStatus` value: 100 submitted, 200 approved, 500 rejected |
+| `reschedule_from_installment` | `rescheduleFromInstallment` | First installment affected |
+| `reschedule_from_date` | `rescheduleFromDate` | Effective date |
+| `recalculate_interest` | `recalculateInterest` | When true, future interest is recomputed |
+| `reschedule_reason_cv_id` | `rescheduleReasonCodeValue` | CodeValue from `RescheduleReason` code |
+| `reschedule_reason_comment` | `rescheduleReasonComment` | Free text |
+| `submitted_on_date` / `submitted_by_user_id` | audit |
+| `approved_on_date` / `approved_by_user_id` | audit |
+| `rejected_on_date` / `rejected_by_user_id` | audit |
+
+Repositories: `LoanRescheduleRequestRepository` (CRUD) and `LoanRescheduleRequestRepositoryWrapper`
+(with not-found detection).
+
+## `LoanRescheduleRequestToTermVariationMapping`
+
+```java
+@Entity
+@Table(name = "m_loan_reschedule_request_term_variations_mapping")
+public class LoanRescheduleRequestToTermVariationMapping extends AbstractPersistableCustom<Long> {
+    @ManyToOne(optional = false, cascade = CascadeType.ALL)
+    @JoinColumn(name = "loan_reschedule_request_id", nullable = false)
+    private LoanRescheduleRequest loanRescheduleRequest;
+
+    @ManyToOne(optional = false, cascade = CascadeType.PERSIST)
+    @JoinColumn(name = "loan_term_variations_id", nullable = false)
+    private LoanTermVariations loanTermVariations;
+
+    public static LoanRescheduleRequestToTermVariationMapping createNew(LoanRescheduleRequest req,
+                                                                       LoanTermVariations termVariation) {
+        return new LoanRescheduleRequestToTermVariationMapping(req, termVariation);
+    }
+}
+```
+
+Each reschedule request can carry multiple term variations — for example, "extend the term by 3 months and
+drop the interest rate from installment 5 onwards".
+
+## `LoanTermVariations`
+
+Table `m_loan_term_variations`. The variation entity records: `loan_id`, `term_type` (`LoanTermVariationType`),
+`applicable_date`, `decimal_value` and `date_value`. It is also created independently of a reschedule by
+some flows (e.g. early disbursement date edits, interest-rate updates).
+
+### `LoanTermVariationType`
+
+```java
+public enum LoanTermVariationType {
+    INVALID(0,                       "loanTermType.invalid"),
+    EMI_AMOUNT(1,                    "loanTermType.emiAmount"),
+    INTEREST_RATE(2,                 "loanTermType.interestRate"),
+    PRINCIPAL_AMOUNT(3,              "loanTermType.principalAmount"),
+    DUE_DATE(4,                      "loanTermType.dueDate"),
+    INSERT_INSTALLMENT(5,            "loanTermType.insertInstallment"),
+    DELETE_INSTALLMENT(6,            "loanTermType.deleteInstallment"),
+    GRACE_ON_INTEREST(7,             "loanTermType.graceOnInterest"),
+    GRACE_ON_PRINCIPAL(8,            "loanTermType.graceOnPrincipal"),
+    EXTEND_REPAYMENT_PERIOD(9,       "loanTermType.extendRepaymentPeriod"),
+    INTEREST_RATE_FROM_INSTALLMENT(10, "loanTermType.interestRateFromInstallment"),
+    INTEREST_PAUSE(11,               "loanTermType.interestPause");
+}
+```
+
+| Code | Variation | Effect |
+| --- | --- | --- |
+| 1 | `EMI_AMOUNT` | Sets a new fixed EMI on the installments after the effective date. |
+| 2 | `INTEREST_RATE` | New nominal interest rate, applied for the whole remaining term. |
+| 3 | `PRINCIPAL_AMOUNT` | Changes the principal of a specific installment. |
+| 4 | `DUE_DATE` | Moves an installment's due date. |
+| 5 | `INSERT_INSTALLMENT` | Adds an installment row before/after a specific date. |
+| 6 | `DELETE_INSTALLMENT` | Removes an installment row. |
+| 7 | `GRACE_ON_INTEREST` | Grace period (number of installments) for interest payments. |
+| 8 | `GRACE_ON_PRINCIPAL` | Grace period for principal payments. |
+| 9 | `EXTEND_REPAYMENT_PERIOD` | Extends the schedule by N installments. |
+| 10 | `INTEREST_RATE_FROM_INSTALLMENT` | New interest rate starting from a specific installment (not a date). |
+| 11 | `INTEREST_PAUSE` | Pause interest accrual between two dates. |
+
+`LoanTermVariationsComparator` is used to sort variations by `applicableDate` and type so the schedule
+generator applies them in deterministic order.
+
+## REST API — `RescheduleLoansApiResource`
+
+```
+@Path("/v1/rescheduleloans")
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/template` | Drop-downs (reason codes, available installments) |
+| GET | `/{scheduleId}` | Retrieve one reschedule request |
+| POST | `/` | Create — body contains `rescheduleFromDate`, `termVariations[]`, etc. |
+| POST | `/{scheduleId}?command=approve` | Approve request and apply variations |
+| POST | `/{scheduleId}?command=reject` | Reject |
+| GET | `/` | Paged list (search by `loanId`, `loanAccountNumber`, `clientId`, status) |
+
+## Flow
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant API as RescheduleLoansApiResource
+    participant LWS as LoanRescheduleRequestWritePlatformService
+    participant TVF as LoanTermVariationsFactory
+    participant SVC as LoanScheduleService
+    participant SM  as LoanLifecycleStateMachine
+
+    User->>API: POST /rescheduleloans (body)
+    API->>LWS: create(command)
+    LWS->>TVF: build LoanTermVariations rows
+    LWS->>LWS: persist LoanRescheduleRequest + mappings
+    LWS-->>User: requestId (status=submitted)
+
+    User->>API: POST /rescheduleloans/{id}?command=approve
+    API->>LWS: approve(command)
+    LWS->>SVC: rescheduleAndApply(loan, termVariations)
+    SVC->>SVC: regenerate schedule with variations
+    LWS->>SM: transition(LOAN_RESCHEDULE, loan)   // when full-close style
+    LWS-->>User: changes map
+```
+
+Two reschedule styles exist depending on `rescheduleStrategyMethod`:
+
+- **Variation-style** — the request modifies the same loan (most common). The state stays `ACTIVE`.
+- **Close-and-create-style** — closes the existing loan with state `CLOSED_RESCHEDULE_OUTSTANDING_AMOUNT`
+  (`LOAN_RESCHEDULE` event) and creates a new loan with the rescheduled terms. The original loan's
+  outstanding becomes `marked_for_rescheduling` (`LoanTransactionType.MARKED_FOR_RESCHEDULING`).
+
+## Other modification flows that also use term variations
+
+| Operation | Variation type | Trigger |
+| --- | --- | --- |
+| Modify expected disbursement | `DUE_DATE` | `LoanWritePlatformService.editLoanScheduleDate` |
+| Change EMI amount mid-loan | `EMI_AMOUNT` | Reschedule API |
+| Pause interest accrual | `INTEREST_PAUSE` | Reschedule API, with `applicableDate` ranges |
+| Apply floating-rate change retroactively | `INTEREST_RATE` | `LoanWritePlatformService.recalculateInterest` |
+
+## Cross references
+
+- [Loan lifecycle](/loans/loan-lifecycle-and-state-machine) — `LOAN_RESCHEDULE` event.
+- [Repayment schedule](/loans/repayment-schedule) — variations are inputs to the generator.
+- [Interest recalculation](/loans/interest-recalculation) — `recalculateInterest = true` reuses the recalc engine.
+- [Loan API](/loans/loan-api) — full inventory of routes.

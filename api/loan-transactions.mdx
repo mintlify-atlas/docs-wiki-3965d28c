@@ -1,0 +1,258 @@
+---
+title: "Loan transactions — Repayments, refunds, charge-off, and adjustments"
+sidebarTitle: "Loan transactions"
+description: "Apache Fineract /v1/loans/{loanId}/transactions — every transaction command (repayment, waive, write-off, foreclosure, charge-off, chargeback, refunds, reAge, reAmortize, capitalized income, buy-down fee)."
+---
+
+`LoanTransactionsApiResource` exposes the full transaction layer of a loan: list,
+inspect, post new transactions, adjust or reverse existing ones, and preview the
+schedule impact of re-age / re-amortize. Every "verb" the loan engine knows about —
+repayment, recovery payment, waive interest, write-off, fore-closure, charge-off,
+credit-balance refund, refund-by-cash / -transfer, chargeback, down-payment,
+interest payment waiver, capitalized-income & buy-down-fee transactions — is dispatched
+from this single resource by the `?command=` query parameter.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Officer
+    participant API as LoanTransactionsApiResource
+    participant CmdSvc as PortfolioCommandSourceWritePlatformService
+    participant Engine as LoanTransactionWritePlatformService
+    Officer->>API: POST /v1/loans/1/transactions?command=repayment
+    API->>CmdSvc: repaymentLoanApplication
+    CmdSvc->>Engine: makeLoanRepayment(date, amount, paymentDetail)
+    Engine-->>Officer: 200 OK { resourceId: <txId>, changes }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/loanaccount/api/LoanTransactionsApiResource.java` | fineract-provider |
+| `fineract-loan/.../portfolio/loanaccount/api/LoanTransactionsApiResourceSwagger.java` | fineract-loan |
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.LoanTransactionsApiResource`,
+`@Path("/v1/loans")`, `@Tag(name = "Loan Transactions")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/loans/{loanId}/transactions/template` | `retrieveTransactionTemplate` | `READ_LOAN` | `?command=…` returns the pre-filled body for a given verb |
+| GET | `/v1/loans/{loanId}/transactions/{transactionId}` | `retrieveTransaction` | `READ_LOAN` | |
+| GET | `/v1/loans/{loanId}/transactions/external-id/{externalTransactionId}` | by ext id | `READ_LOAN` | |
+| GET | `/v1/loans/{loanId}/transactions` | `retrieveAllTransactions` | `READ_LOAN` | Paged; `?limit=&offset=&fromDate=&toDate=` |
+| GET | `/v1/loans/{loanId}/transactions/reage-preview` | `previewReAgeSchedule` | `READ_LOAN` | Body-less preview |
+| GET | `/v1/loans/{loanId}/transactions/reamortization-preview` | `previewReAmortizeSchedule` | `READ_LOAN` | |
+| POST | `/v1/loans/{loanId}/transactions` | `executeLoanTransaction` | per command | The big switch — see [command verbs](#command-verbs-transactions) |
+| POST | `/v1/loans/{loanId}/transactions/{transactionId}` | `adjustLoanTransaction` | per command | Adjust / chargeback / refund / re-age existing tx |
+| POST | `/v1/loans/{loanId}/transactions/external-id/{externalTransactionId}` | adjust by ext id | per command | |
+| PUT | `/v1/loans/{loanId}/transactions/{transactionId}` | `undoWaiveCharge` | `UPDATE_LOANCHARGE` | Reverses a waive transaction |
+| PUT | `/v1/loans/{loanId}/transactions/external-id/{transactionExternalId}` | by ext id | as above | |
+
+Every variant above mirrors under
+`/v1/loans/external-id/{loanExternalId}/transactions/…` for external-id-keyed loans.
+
+## Post a transaction
+
+```
+POST /v1/loans/{loanId}/transactions?command=<verb>
+```
+
+Body is `PostLoansLoanIdTransactionsRequest` — a superset that carries the fields for
+every verb. The engine ignores unused fields.
+
+Repayment example:
+
+```json
+{
+  "locale": "en_GB",
+  "dateFormat": "dd MMMM yyyy",
+  "transactionDate": "28 June 2022",
+  "transactionAmount": 50000.00,
+  "paymentTypeId": 3,
+  "accountNumber": "acc123",
+  "checkNumber": "che123",
+  "routingCode": "rou123",
+  "receiptNumber": "rec123",
+  "bankNumber": "ban123",
+  "externalId": "3e7791ce-aa10-11ec-b909-0242ac120002",
+  "note": "Monthly repayment"
+}
+```
+
+Write-off:
+
+```json
+{
+  "locale": "en_GB",
+  "dateFormat": "dd MMMM yyyy",
+  "transactionDate": "28 June 2022",
+  "writeoffReasonId": 1,
+  "note": "Bad debt"
+}
+```
+
+Charge-off:
+
+```json
+{
+  "locale": "en_GB",
+  "dateFormat": "dd MMMM yyyy",
+  "transactionDate": "28 June 2022",
+  "chargeOffReasonId": 1,
+  "externalId": "3f7791cf-bb10-11ec-b909-0242ac120012",
+  "note": "Charge off"
+}
+```
+
+Foreclosure:
+
+```json
+{
+  "locale": "en_GB",
+  "dateFormat": "dd MMMM yyyy",
+  "transactionDate": "28 June 2022",
+  "note": "Customer requested foreclosure"
+}
+```
+
+reAge:
+
+```json
+{
+  "locale": "en_GB",
+  "dateFormat": "dd MMMM yyyy",
+  "frequencyType": "MONTHS",
+  "frequencyNumber": 1,
+  "startDate": "01 August 2024",
+  "numberOfInstallments": 6,
+  "reAgeInterestHandling": "DEFAULT",
+  "reasonCodeValueId": 1
+}
+```
+
+Response (`PostLoansLoanIdTransactionsResponse`):
+
+```json
+{
+  "officeId": 1,
+  "clientId": 1,
+  "loanId": 1,
+  "resourceId": 22,
+  "resourceExternalId": "95174ff9-1a75-4d72-a413-6f9b1cb988b7",
+  "subResourceId": 22,
+  "subResourceExternalId": "95174ff9-1a75-4d72-a413-6f9b1cb988b7",
+  "changes": {
+    "locale": "en_GB",
+    "dateFormat": "dd MMMM yyyy",
+    "transactionDate": "28 June 2022",
+    "transactionAmount": "50,000.00",
+    "note": "Monthly repayment",
+    "paymentTypeId": 3,
+    "externalId": "3e7791ce-aa10-11ec-b909-0242ac120002"
+  }
+}
+```
+
+### Command verbs (transactions)
+
+The verbs accepted by `POST /v1/loans/{loanId}/transactions?command=…` (from the
+`executeLoanTransaction` switch in `LoanTransactionsApiResource`):
+
+| `command` | What it does |
+| --- | --- |
+| `repayment` | Standard repayment |
+| `merchantIssuedRefund` | Refund initiated by merchant; reverses repayments |
+| `payoutRefund` | Refund from the payout side |
+| `goodwillCredit` | Goodwill credit credit-balance transaction |
+| `interestPaymentWaiver` | Waive only the interest portion of an installment |
+| `chargeRefund` | Refund a previously paid charge |
+| `waiveinterest` | Waive interest on overdue installments |
+| `writeoff` | Write off the loan; requires `writeoffReasonId` |
+| `close-rescheduled` | Close loan because a rescheduled replacement was created |
+| `close` | Close fully-paid loan |
+| `undowriteoff` | Reverse a prior `writeoff` |
+| `recoverypayment` | Post-write-off recovery payment |
+| `refundByCash` | Cash refund from an overpaid loan |
+| `foreclosure` | Settle remaining balance and close |
+| `creditBalanceRefund` | Refund overpayment back to customer |
+| `charge-off` (`CHARGE_OFF_COMMAND_VALUE`) | Move loan to charged-off status |
+| `undoCharge-off` | Reverse charge-off |
+| `downPayment` | Down-payment leg of multi-disburse loans |
+| `reAge` | Re-age the schedule (`frequencyType`, `frequencyNumber`, `startDate`, `numberOfInstallments`) |
+| `undoReAge` | Reverse a re-age |
+| `reAmortize` | Re-amortise remaining principal |
+| `undoReAmortize` | Reverse a re-amortise |
+| `capitalizedIncome` | Post a capitalised-income transaction (progressive-loan) |
+| `buyDownFee` | Post a buy-down-fee transaction (progressive-loan) |
+
+## Adjust an existing transaction
+
+```
+POST /v1/loans/{loanId}/transactions/{transactionId}
+```
+
+Body is `PostLoansLoanIdTransactionsTransactionIdRequest`:
+
+```json
+{
+  "locale": "en_GB",
+  "dateFormat": "dd MMMM yyyy",
+  "transactionDate": "28 June 2022",
+  "transactionAmount": 50000.00,
+  "note": "An optional note about why your adjusting or changing the transaction.",
+  "reversalExternalId": "95174ff9-1a75-4d72-a413-6f9b1cb988b7",
+  "paymentTypeId": 1,
+  "externalId": "4ff9b1cb988b7"
+}
+```
+
+The default behaviour is a *replace*: the original transaction is reversed and a fresh
+transaction with the new values is posted. With a `?command=` query the second POST is
+treated as a specialised follow-up against the existing transaction:
+
+| `command` | What it does |
+| --- | --- |
+| `chargeback` | Reverse a settled merchant transaction |
+| `capitalizedIncomeAdjustment` | Adjust a capitalised-income posting |
+| `buyDownFeeAdjustment` | Adjust a buy-down-fee posting |
+| `interestRefund` | Refund interest associated with the original transaction |
+| `reAge` / `reAmortize` | Apply re-age / re-amortise relative to this transaction's date |
+
+## Undo waive
+
+```
+PUT /v1/loans/{loanId}/transactions/{transactionId}
+```
+
+Reverses a *waive charge* transaction. There is no request body — the loan and
+transaction id together fully identify the action. Response is
+`PutChargeTransactionChangesResponse` with the diff.
+
+## ReAge / reAmortize preview
+
+`GET /v1/loans/{loanId}/transactions/reage-preview` and
+`/v1/loans/{loanId}/transactions/reamortization-preview` accept the same query
+parameters that the underlying transaction would take (`frequencyType`,
+`frequencyNumber`, `startDate`, `numberOfInstallments`, `transactionDate`) and return
+a `LoanScheduleData` showing the schedule *as it would look* after the command — useful
+for UIs that want to confirm with the user before posting.
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 400 | `validation.msg.loan.transaction.…` | Missing date/amount/payment-type |
+| 403 | `error.msg.permission.denied` | Caller lacks `MAKE_LOANREPAYMENT`, `WAIVEINTEREST_LOAN`, `WRITEOFF_LOAN`, etc. |
+| 404 | `error.msg.loan.transaction.id.invalid` | Unknown transactionId |
+| 409 | `error.msg.loan.transaction.cannot.be.a.future.date` | Date validation |
+| 409 | `error.msg.loan.…` | Loan not in the right status for the command |
+
+## See also
+
+- Processors / payment allocation: [/loans/transactions-and-processors](/loans/transactions-and-processors)
+- Repayment flow: [/flows/loan-repayment-flow](/flows/loan-repayment-flow)
+- Charges sub-resource: [/api/loan-charges](/api/loan-charges)
+- Data model: [/models/loan-transaction-entities](/models/loan-transaction-entities)

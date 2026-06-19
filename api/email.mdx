@@ -1,0 +1,162 @@
+---
+title: "Email API"
+sidebarTitle: "Email"
+description: "EmailApiResource — CRUD over outbound email messages with pending / sent / failed filters, at /v1/email."
+---
+
+`EmailApiResource` (`fineract-provider/.../infrastructure/campaigns/email/api/EmailApiResource.java`) is the **single-message** interface to outbound email. It stores messages in `scheduled_email_messages_outbound` and hands them to the SMTP provider configured through [Email Configuration API](/api/email-configuration).
+
+```java
+@Path("/v1/email")
+@Component
+@Tag(name = "Email", description = "")
+@RequiredArgsConstructor
+public class EmailApiResource {
+
+    private final EmailReadPlatformService emailReadPlatformService;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+```
+
+Each message targets one of `client`, `group` or `staff` and can optionally attach a **stretchy report** rendered to a file (PDF / XLS / CSV) — handy for sending statements.
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant API as EmailApiResource
+    participant CMD as PortfolioCommandSourceWritePlatformService
+    participant Q as scheduled_email_messages_outbound
+    participant Job as "Send Email" scheduler job
+    participant SMTP
+
+    App->>API: POST /v1/email { clientId, emailSubject, emailMessage }
+    API->>CMD: logCommandSource(CREATE_EMAIL)
+    CMD->>Q: INSERT status=PENDING
+    Job->>Q: SELECT WHERE status=PENDING
+    Job->>SMTP: send
+    SMTP-->>Job: 250 OK / 5xx
+    Job->>Q: UPDATE status=SENT|FAILED, error_message=…
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../campaigns/email/api/EmailApiResource.java` | JAX-RS resource. |
+| `.../campaigns/email/data/EmailData.java` | Read DTO. |
+| `.../campaigns/email/domain/EmailMessageStatusType.java` | `PENDING=100`, `SENT=200`, `DELIVERED=300`, `FAILED=400`. |
+| `.../campaigns/email/domain/EmailMessage.java` | JPA entity. |
+| `.../campaigns/email/service/EmailReadPlatformService.java` | JDBC reader. |
+| `.../campaigns/email/service/EmailMessageJobEmailService.java` | SMTP sender used by the scheduler tasklet. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/v1/email` | `retrieveAllEmails` | All rows. |
+| `GET` | `/v1/email/pendingEmail` | `retrievePendingEmail` | Paged `status=100`. |
+| `GET` | `/v1/email/sentEmail` | `retrieveSentEmail` | Paged `status=200`. |
+| `GET` | `/v1/email/failedEmail` | `retrieveFailedEmail` | Paged `status=400`. |
+| `GET` | `/v1/email/messageByStatus` | `retrieveAllEmailByStatus` | Paged + arbitrary status. |
+| `POST` | `/v1/email` | `createEmail` | Enqueue one. |
+| `GET` | `/v1/email/{resourceId}` | `retrieveOneEmail` | Single message. |
+| `PUT` | `/v1/email/{resourceId}` | `updateEmail` | Pending only. |
+| `DELETE` | `/v1/email/{resourceId}` | `deleteEmail` | Pending only. |
+
+## Status enumeration
+
+| Id | Code |
+| --- | --- |
+| 100 | `emailMessageStatusType.pending` |
+| 200 | `emailMessageStatusType.sent` |
+| 300 | `emailMessageStatusType.delivered` |
+| 400 | `emailMessageStatusType.failed` |
+
+## `POST /v1/email`
+
+```json
+{
+  "clientId":     42,
+  "emailAddress": "jane@example.com",
+  "emailSubject": "Your loan statement",
+  "emailMessage": "Dear Jane,\n\nAttached is your March statement.\n\nRegards"
+}
+```
+
+With an attached stretchy report:
+
+```json
+{
+  "clientId": 42,
+  "emailAddress": "jane@example.com",
+  "emailSubject": "Your loan statement",
+  "emailMessage": "Dear Jane, please find your statement attached.",
+  "emailAttachmentFileFormat": 0,
+  "stretchyReportId": 12,
+  "stretchyReportParamMap": "{\"clientId\":42}"
+}
+```
+
+`emailAttachmentFileFormat` values: `0=PDF`, `1=XLS`, `2=XLSX`, `3=CSV`.
+
+### Response
+
+```json
+{ "resourceId": 17 }
+```
+
+## `GET /v1/email/pendingEmail` (and `sentEmail`, `failedEmail`, `messageByStatus`)
+
+Query params `offset`, `limit`, `sqlSearch`, `orderBy`, `sortOrder`.
+
+```json
+{
+  "totalFilteredRecords": 1,
+  "pageItems": [
+    {
+      "id": 17,
+      "clientId": 42,
+      "status": { "id": 100, "code": "emailMessageStatusType.pending", "value": "Pending" },
+      "emailAddress": "jane@example.com",
+      "emailSubject": "Your loan statement",
+      "emailMessage": "Dear Jane, …",
+      "campaignName": null
+    }
+  ]
+}
+```
+
+## `GET /v1/email/{resourceId}`
+
+```json
+{
+  "id": 17,
+  "clientId": 42,
+  "groupId":  null,
+  "staffId":  null,
+  "status":   { "id": 200, "code": "emailMessageStatusType.sent", "value": "Sent" },
+  "emailAddress": "jane@example.com",
+  "emailSubject": "Your loan statement",
+  "emailMessage": "Dear Jane, …",
+  "emailAttachmentFileFormat": { "id": 0, "code": "fileFormat.pdf", "value": "PDF" },
+  "stretchyReport": { "id": 12, "reportName": "Client Loan Statement" },
+  "stretchyReportParamMap": "{\"clientId\":42}",
+  "sentDate": "2024-03-31",
+  "errorMessage": null,
+  "campaignName": null
+}
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.email.emailAddress.cannot.be.blank` | Missing address. |
+| 400 | `error.msg.email.not.pending` | Update/delete on non-pending. |
+| 404 | `error.msg.email.id.invalid` | Unknown id. |
+
+## See also
+
+- [Email Configuration API](/api/email-configuration) — SMTP settings.
+- [Email Campaign API](/api/email-campaign) — schedules and templates.
+- [SMS API](/api/sms) — sibling.
+- [Scheduler Jobs API](/api/scheduler-jobs) — "Send Email" job drains the queue.

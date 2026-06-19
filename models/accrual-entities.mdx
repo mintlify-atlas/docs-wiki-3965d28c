@@ -1,0 +1,230 @@
+---
+title: "Accrual columns on Loan / LoanTransaction / Schedule"
+sidebarTitle: "Accrual"
+description: "There is no dedicated AccrualAccount entity — accrual state lives as derived columns on Loan, LoanRepaymentScheduleInstallment and LoanTransaction, processed by the accrual accounting processors."
+---
+
+<Note>
+Unlike the other clusters on this section, **accrual accounting has no first-class
+`@Entity`**. The state needed to drive periodic / upfront accrual postings is captured as
+derived columns on existing loan entities, plus dedicated `LoanTransactionType` values
+(`ACCRUAL`, `ACCRUAL_ACTIVITY`, `ACCRUAL_ADJUSTMENT`, `INCOME_POSTING`). The accrual
+"processor" is a stateless service that reads those columns and emits balanced
+[`JournalEntry`](/models/journal-entry-entities) rows.
+</Note>
+
+This page maps out where accrual state actually lives so that integrators querying the database
+directly can reconstruct receivable balances per loan, per installment and per period without
+needing access to the read-side `AccrualTransactionData` DTO.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_loan ||--o{ m_loan_repayment_schedule : "loan_id"
+    m_loan ||--o{ m_loan_transaction : "loan_id"
+    m_loan_transaction ||--o{ acc_gl_journal_entry : "loan_transaction_id"
+    m_product_loan ||--o{ m_loan : "product_id (accounting_type drives rules)"
+    acc_product_mapping ||--|| acc_gl_account : "RECEIVABLE_* slots resolve to GLAccount"
+```
+
+## `Loan` — accrual marker columns
+
+Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/Loan.java`
+
+Only one accrual-specific column lives on the parent loan; the rest is delegated to the schedule
+and transaction tables.
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `accrued_till` | `accruedTill` | `DATE` | The latest date through which **periodic accrual** has been posted for this loan. Updated by the periodic accrual job each run; left `null` for `NONE`, `CASH_BASED` and `ACCRUAL_UPFRONT` loans. |
+
+The `accrued_till` watermark is what prevents the accrual job from double-posting: each tick the
+job processes installments where `installment.dueDate <= today AND installment.dueDate > loan.accruedTill`,
+posts the journals, then advances `accruedTill` to the latest processed due date.
+
+## `LoanRepaymentScheduleInstallment` — accrued portions
+
+Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanRepaymentScheduleInstallment.java`
+
+Three accrual-derived columns track how much of each installment has already been **recognised
+as income** via accrual postings (independent of what has actually been paid):
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `accrual_interest_derived` | `interestAccrued` | `DECIMAL(19,6)` | Interest amount that has been accrued (posted to the receivable / income GLs) for this installment so far. |
+| `accrual_fee_charges_derived` | `feeAccrued` | `DECIMAL(19,6)` | Fee-charge portion accrued for the installment. |
+| `accrual_penalty_charges_derived` | `penaltyAccrued` | `DECIMAL(19,6)` | Penalty-charge portion accrued for the installment. |
+
+The setters use `setScaleAndDefaultToNullIfZero(...)` — a `0.00` accrual is persisted as `NULL`,
+so a `NULL` reading must be treated as "nothing accrued yet" by the processor. When a loan is
+re-amortised or reversed the installment's `reset()` path nulls these columns:
+
+```java
+this.interestAccrued = null;
+this.feeAccrued = null;
+this.penaltyAccrued = null;
+```
+
+## `LoanTransaction` — accrual-flavoured transactions
+
+Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanTransaction.java`
+
+The accrual processor emits `LoanTransaction` rows of specific types; these rows in turn drive the
+journal-entry processor through the standard `loan_transaction_id` → `acc_gl_journal_entry` link.
+
+### Accrual-related `LoanTransactionType` values
+
+Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanTransactionType.java`
+
+| Value | Name | Emitted by | Purpose |
+| --- | --- | --- | --- |
+| `10` | `ACCRUAL` | Periodic accrual job (legacy / upfront) | Recognises interest, fees, penalties as receivables when they become due. |
+| `19` | `INCOME_POSTING` | Periodic income-recognition job | Recognises capitalised income (deferred income → income) on a schedule. |
+| `27` | `CHARGE_OFF` | Charge-off command | Closes receivables to charge-off expense / income GLs. |
+| `32` | `ACCRUAL_ACTIVITY` | New per-installment accrual processor | Posts an accrual transaction tied to a specific installment activity. |
+| `34` | `ACCRUAL_ADJUSTMENT` | Reversal / correction flow | Reverses or adjusts a previously posted accrual. |
+| `35` | `CAPITALIZED_INCOME` | Capitalisation flow | Capitalises additional income onto principal. |
+| `36` | `CAPITALIZED_INCOME_AMORTIZATION` | Amortisation job | Amortises capitalised income across remaining schedule. |
+| `37` | `CAPITALIZED_INCOME_ADJUSTMENT` | Correction flow | Adjusts a previously capitalised amount. |
+| `39` | `CAPITALIZED_INCOME_AMORTIZATION_ADJUSTMENT` | Correction flow | Adjusts an amortisation entry. |
+| `40-43` | `BUY_DOWN_FEE*` | Buy-down lifecycle | Posts and amortises buy-down fee expense vs. income. |
+
+The standard portion columns on `m_loan_transaction` (`principal_portion_derived`,
+`interest_portion_derived`, `fee_charges_portion_derived`, `penalty_charges_portion_derived`)
+carry **how much of each component** the accrual transaction posts. The processor reads these
+to split the journal across the matching receivable + income GLs.
+
+The convenience helpers on the entity make filtering cheap:
+
+```java
+public boolean isAccrual() { return getTypeOf().isAccrual(); }
+public boolean isAccrualAdjustment() { return getTypeOf().isAccrualAdjustment(); }
+public boolean isAccrualActivity() { return getTypeOf().isAccrualActivity(); }
+public boolean isAccrualRelated() {
+    return isAccrual() || isAccrualAdjustment() || isAccrualActivity();
+}
+```
+
+`LoanTransaction.accrualAdjustment(loan, office, dateOf, amount, ...)` is the factory used when
+the reversal flow needs to undo a previous accrual.
+
+## Where the GL accounts come from
+
+The accrual processor itself does not embed account ids. It resolves them through
+[`ProductToGLAccountMapping`](/models/product-mapping-entities) keyed by the loan's product and
+the relevant slot from `AccrualAccountsForLoan`:
+
+| `financial_account_type` | `AccrualAccountsForLoan` slot | Role in the accrual journal |
+| --- | --- | --- |
+| `2` | `LOAN_PORTFOLIO` | Receivable parent (the asset against which fees / penalties / interest collect) |
+| `3` | `INTEREST_ON_LOANS` | Interest income (credit side of the accrual journal) |
+| `4` | `INCOME_FROM_FEES` | Fee income |
+| `5` | `INCOME_FROM_PENALTIES` | Penalty income |
+| `7` | `INTEREST_RECEIVABLE` | Interest receivable (debit side of the accrual) |
+| `8` | `FEES_RECEIVABLE` | Fee receivable |
+| `9` | `PENALTIES_RECEIVABLE` | Penalty receivable |
+| `14` | `INCOME_FROM_CHARGE_OFF_INTEREST` | Charge-off interest income |
+| `15` | `INCOME_FROM_CHARGE_OFF_FEES` | Charge-off fee income |
+| `16` | `CHARGE_OFF_EXPENSE` | Charge-off expense |
+| `17` | `CHARGE_OFF_FRAUD_EXPENSE` | Charge-off fraud expense |
+| `18` | `INCOME_FROM_CHARGE_OFF_PENALTY` | Charge-off penalty income |
+| `22` | `INCOME_FROM_CAPITALIZATION` | Income source for capitalised amounts |
+| `23` | `DEFERRED_INCOME_LIABILITY` | Liability holding deferred income before amortisation |
+| `24` | `BUY_DOWN_EXPENSE` | Buy-down fee expense |
+| `25` | `INCOME_FROM_BUY_DOWN` | Buy-down fee income recognition |
+
+For the full list of slots see the
+[product mapping entities](/models/product-mapping-entities) page; the `AccrualAccountsForLoan`
+enum in `AccountingConstants` is the source of truth for the integer values.
+
+## `AccountingRuleType` — which processor runs
+
+Source: `fineract-core/src/main/java/org/apache/fineract/accounting/common/AccountingRuleType.java`
+
+The value lives on `LoanProduct.accountingRule` (column `m_product_loan.accounting_type`) and on
+`SavingsProduct.accountingRule`. It decides whether an accrual processor runs at all.
+
+| Value | Name | Code | Description | Processor invoked for a loan |
+| --- | --- | --- | --- | --- |
+| `1` | `NONE` | `accountingRuleType.none` | No accounting | No journals are posted; only `LoanTransaction` rows are written. |
+| `2` | `CASH_BASED` | `accountingRuleType.cash` | Cash based accounting | `CashBasedAccountingProcessorForLoan` — books at the moment cash moves; no accrual rows. |
+| `3` | `ACCRUAL_PERIODIC` | `accountingRuleType.accrual.periodic` | Periodic accrual accounting | The periodic accrual job runs daily; emits `ACCRUAL` / `ACCRUAL_ACTIVITY` transactions and advances `accrued_till`. |
+| `4` | `ACCRUAL_UPFRONT` | `accountingRuleType.accrual.upfront` | Upfront accrual accounting | `UpfrontAccrualBasedAccountingProcessorForLoan` — accrues the entire schedule at disbursement. |
+
+`LoanProduct.isPeriodicAccrualAccountingEnabled()`, `isUpfrontAccrualAccountingEnabled()`,
+`isCashBasedAccountingEnabled()` and `isAccountingDisabled()` are the convenience guards used by
+the orchestrating services.
+
+## End-to-end flow for periodic accrual
+
+<Steps>
+<Step title="Job tick">
+  The Spring-batch periodic-accrual job runs (daily by default). It queries every loan with
+  `accountingRule = ACCRUAL_PERIODIC` whose `accrued_till < today`.
+</Step>
+<Step title="Compute deltas per installment">
+  For each installment whose `due_date` falls in `(loan.accruedTill, today]` the processor
+  computes the unaccrued portions:
+  - `Δinterest = interest_amount - interest_accrued`
+  - `Δfee = fee_charges_amount - fee_accrued`
+  - `Δpenalty = penalty_charges_amount - penalty_accrued`
+</Step>
+<Step title="Write LoanTransaction(s)">
+  A new `LoanTransaction` of type `ACCRUAL` (or `ACCRUAL_ACTIVITY` per installment) is persisted
+  with the Δ values in `interest_portion_derived`, `fee_charges_portion_derived`,
+  `penalty_charges_portion_derived`.
+</Step>
+<Step title="Update accrued markers">
+  Each installment has its `accrual_*_derived` columns advanced by the posted Δ. The loan's
+  `accrued_till` is updated to the latest processed installment due date.
+</Step>
+<Step title="Emit journal entries">
+  The accounting processor reads the new `LoanTransaction`, resolves
+  `INTEREST_RECEIVABLE`, `FEES_RECEIVABLE`, `PENALTIES_RECEIVABLE`, `INTEREST_ON_LOANS`,
+  `INCOME_FROM_FEES`, `INCOME_FROM_PENALTIES` from the product mapping, and writes balanced
+  `JournalEntry` rows: debit receivables, credit incomes — all sharing one `transaction_id`.
+</Step>
+<Step title="Closure check">
+  Before persisting, the journal create path consults [`GLClosure`](/models/closure-entities).
+  If the transaction date falls in a closed period the whole step aborts; the operator must
+  re-open the period before re-running.
+</Step>
+</Steps>
+
+## Reversal & adjustment
+
+When a repayment is reversed, or when a loan is written off / charged off after accrual has
+already taken place, the matching `LoanTransaction` rows are written as `ACCRUAL_ADJUSTMENT`
+(`34`) with the negated portions. The journal processor mirrors the debits and credits to back
+out the previously recognised receivable / income — using the same product mapping resolution.
+
+`LoanTransaction.accrualAdjustment(loan, office, dateOf, amount, interestPortion, feePortion,
+penaltyPortion, externalId)` is the factory.
+
+## Savings accrual
+
+Savings products that opt into `ACCRUAL_PERIODIC` accrue interest payable / receivable through
+`AccrualBasedAccountingProcessorForSavings`. The relevant slots come from `AccrualAccountsForSavings`:
+
+| `financial_account_type` | Slot |
+| --- | --- |
+| `15` | `FEES_RECEIVABLE` |
+| `16` | `PENALTIES_RECEIVABLE` |
+| `17` | `INTEREST_PAYABLE` |
+| `18` | `INTEREST_RECEIVABLE` |
+
+Savings has no `accrued_till` analogue at account level — periodic interest posting on savings
+is driven by the savings interest-posting job which already records its watermark on the
+account, and the accrual processor piggybacks on its outputs.
+
+## Cross-references
+
+- [Loan entities](/models/loan-entities) — the parent loan row with `accrued_till`.
+- [Loan schedule entities](/models/loan-schedule-entities) — installments with `accrual_*_derived`.
+- [Loan transaction entities](/models/loan-transaction-entities) — the `ACCRUAL*` / `INCOME_POSTING` types.
+- [Journal entry entities](/models/journal-entry-entities) — where the receivable ↔ income postings land.
+- [Product mapping entities](/models/product-mapping-entities) — resolves which GL accounts are used per slot.
+- [Closure entities](/models/closure-entities) — the period lock the accrual job must respect.
+- [Accounting › Accrual Accounting](/accounting/accrual-accounting) — concept guide.
+- [Accrual Accounting API](/api/accrual-accounting) — REST reference for the on-demand accrual endpoints.

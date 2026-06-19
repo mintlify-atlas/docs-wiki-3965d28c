@@ -1,0 +1,161 @@
+---
+title: "Interest recalculation"
+description: "LoanInterestRecalculationDetails, additional details, daily recalculation strategies and the CoB step that drives them."
+---
+
+For products with interest recalculation enabled, the schedule's future interest is re-derived whenever a
+repayment, prepayment, or scheduled CoB tick changes the outstanding balance or its composition. This is
+the engine that powers declining-balance loans where the borrower's behaviour actually changes the interest
+charged.
+
+## `LoanInterestRecalculationDetails`
+
+`fineract-loan/.../loanaccount/domain/LoanInterestRecalculationDetails.java`, table
+`m_loan_recalculation_details`. One row per loan (1:1) when the product enables recalculation.
+
+### Compounding / rescheduling strategy
+
+| Column | Field | Type |
+| --- | --- | --- |
+| `loan_id` | `loan` | `@OneToOne` |
+| `compound_type_enum` | `interestRecalculationCompoundingMethod` | `InterestRecalculationCompoundingMethod` (`NONE`, `INTEREST`, `FEE`, `INTEREST_AND_FEE`) |
+| `reschedule_strategy_enum` | `rescheduleStrategyMethod` | `LoanRescheduleStrategyMethod` (`REDUCE_NUMBER_OF_INSTALLMENTS`, `REDUCE_EMI_AMOUNT`, `RESCHEDULE_NEXT_REPAYMENTS`, `ADJUST_LAST_UNPAID_PERIOD`) |
+| `pre_close_interest_calculation_strategy` | `preCloseInterestCalculationStrategy` | `LoanPreCloseInterestCalculationStrategy` (`TILL_PRE_CLOSURE_DATE`, `TILL_REST_FREQUENCY_DATE`) |
+
+### REST (recalculation) frequency
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `rest_frequency_type_enum` | `restFrequencyType` | `RecalculationFrequencyType` (`SAME_AS_REPAYMENT_PERIOD`, `DAILY`, `WEEKLY`, `MONTHLY`) |
+| `rest_frequency_interval` | `restInterval` |  |
+| `rest_frequency_nth_day_enum` | `restFrequencyNthDay` | For monthly nth-day-of-month rules |
+| `rest_frequency_weekday_enum` | `restFrequencyWeekday` | For weekly |
+| `rest_frequency_on_day` | `restFrequencyOnDay` | Day-of-month / day-of-week |
+
+### Compounding frequency
+
+Mirror set: `compounding_frequency_type_enum`, `compounding_frequency_interval`,
+`compounding_frequency_nth_day_enum`, `compounding_frequency_weekday_enum`, `compounding_frequency_on_day`.
+
+### Flags
+
+| Column | Field |
+| --- | --- |
+| `is_compounding_to_be_posted_as_transaction` | `isCompoundingToBePostedAsTransaction` |
+| `allow_compounding_on_eod` | `allowCompoundingOnEod` |
+| `disallow_interest_calculation_on_past_due` | `disallowInterestCalculationOnPastDue` |
+
+## `LoanInterestRecalcualtionAdditionalDetails`
+
+`fineract-loan/.../loanaccount/domain/LoanInterestRecalcualtionAdditionalDetails.java` (the typo is in the
+source — preserved here), table `m_loan_interest_recalculation_additional_details`.
+
+```java
+@Entity
+@Table(name = "m_loan_interest_recalculation_additional_details")
+public class LoanInterestRecalcualtionAdditionalDetails extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "loan_repayment_schedule_id", nullable = false)
+    private LoanRepaymentScheduleInstallment loanRepaymentScheduleInstallment;
+
+    @Column(name = "effective_date") private LocalDate effectiveDate;
+    @Column(name = "amount", scale = 6, precision = 19, nullable = false) private BigDecimal amount;
+}
+```
+
+Each row records a compounding event on an installment (e.g. interest compounded into principal at the
+end-of-period). It is the audit trail behind compounded interest.
+
+## Calendar instances for recalculation
+
+When a loan with recalculation is created, `LoanApplicationWritePlatformServiceJpaRepositoryImpl`
+creates one or two `CalendarInstance` rows:
+
+- One for the **REST** frequency (`CalendarEntityType.LOAN_RECALCULATION_REST_DETAIL`).
+- One for the **compounding** frequency (`CalendarEntityType.LOAN_RECALCULATION_COMPOUNDING_DETAIL`),
+  but only if compounding is enabled (`InterestRecalculationCompoundingMethod` ≠ `NONE`).
+
+These calendars expose the recurring dates the scheduler uses to know "when to recalculate".
+
+## CoB driver — `LoanInterestRecalculationCOBBusinessStep`
+
+```java
+@Component
+public class LoanInterestRecalculationCOBBusinessStep implements LoanCOBBusinessStep {
+    private final LoanWritePlatformService loanWritePlatformService;
+
+    @Override public Loan execute(Loan loan) {
+        try {
+            ThreadLocalContextUtil.setActionContext(ActionContext.DEFAULT);
+            if (!loan.getStatus().isActive() || loan.isNpa() || loan.isChargedOff()
+                    || !loan.isInterestBearingAndInterestRecalculationEnabled()
+                    || loan.getLoanInterestRecalculationDetails().disallowInterestCalculationOnPastDue()
+                    || !hasOverdueInstallment(loan)) {
+                return loan;
+            }
+            loan = loanWritePlatformService.recalculateInterest(loan);
+            return loan;
+        } finally {
+            ThreadLocalContextUtil.setActionContext(ActionContext.COB);
+        }
+    }
+
+    private boolean hasOverdueInstallment(Loan loan) {
+        return loan.getRepaymentScheduleInstallments().stream()
+                .anyMatch(i -> DateUtils.isBeforeBusinessDate(i.getDueDate()) && !i.isObligationsMet());
+    }
+
+    @Override public String getEnumStyledName()    { return "LOAN_INTEREST_RECALCULATION"; }
+    @Override public String getHumanReadableName() { return "Loan Interest Recalculation"; }
+}
+```
+
+The step runs once per loan, per CoB cycle, and is skipped when:
+- The loan is not active.
+- The loan is in NPA or charged-off state.
+- The product does not enable interest recalculation, or `disallowInterestCalculationOnPastDue` is set.
+- There are no overdue installments yet (no benefit to recalculating future interest).
+
+When it runs, `LoanWritePlatformService.recalculateInterest(loan)` walks the schedule using the
+configured generator, overrides the post-recalculation-date interest amounts, sets each affected
+installment's `recalculated_interest_component = true`, and persists.
+
+## Manual trigger — `RecalculateInterestPoster`
+
+`fineract-loan/.../service/RecalculateInterestPoster.java` is used by the loan write service to schedule
+an out-of-band recalculation (for example, after an adjustment that doesn't trigger a CoB cycle). It
+publishes a `LoanRecalculatedAfterAdjustmentBusinessEvent` once the recalculation has been applied.
+
+## How recalculation interacts with the schedule generator
+
+`LoanScheduleGeneratorService` accepts a `ScheduleGeneratorDTO` populated by `LoanUtilService` that
+contains:
+
+- All `RecalculationDetail` entries (repayments after the last recalculation date).
+- The next REST date and the next compounding date from the calendar instances.
+- The `LoanPreCloseInterestCalculationStrategy` — important when a pre-closure transaction is taken
+  into account (do we accrue interest only to the closure date or up to the next REST?).
+
+The generator then walks each installment after the last paid one, computing fresh interest based on the
+actual outstanding principal (and any compounded interest) instead of the originally projected interest.
+
+## Rescheduling strategies
+
+When recalculation produces more interest than expected (e.g. due to a missed installment), the
+`LoanRescheduleStrategyMethod` controls how the schedule absorbs it:
+
+| Strategy | Behaviour |
+| --- | --- |
+| `REDUCE_NUMBER_OF_INSTALLMENTS` | Keeps EMI constant, shortens the schedule. |
+| `REDUCE_EMI_AMOUNT` | Keeps number of installments constant, drops the per-installment amount. |
+| `RESCHEDULE_NEXT_REPAYMENTS` | Pushes the remaining schedule out, preserving EMI shape. |
+| `ADJUST_LAST_UNPAID_PERIOD` | Adjusts only the last unpaid installment. |
+
+## Cross references
+
+- [Loan products](/loans/loan-products) — `LoanProductInterestRecalculationDetails`.
+- [Repayment schedule](/loans/repayment-schedule) — the generator inputs that change with recalculation.
+- [CoB pipeline](/cob/loan-cob-pipeline) — orchestrates this step.
+- [Loan domain model](/loans/loan-domain-model) — `loanInterestRecalculationDetails` 1:1 collection.
+- [Delinquency](/loans/delinquency-and-arrears) — overdue logic that triggers recalculation.

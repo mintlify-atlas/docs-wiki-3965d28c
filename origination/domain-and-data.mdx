@@ -1,0 +1,453 @@
+---
+title: "Domain & data"
+description: "Entities, repositories, status enum and data-transfer objects that make up the fineract-loan-origination module."
+---
+
+The origination domain is intentionally small: two JPA entities, one enum, two Spring Data
+repositories and a handful of DTOs. This page walks each one in turn and shows the relational
+shape they map to.
+
+## Aggregate map
+
+```mermaid
+classDiagram
+    class LoanOriginator {
+        +Long id
+        +ExternalId externalId
+        +String name
+        +LoanOriginatorStatus status
+        +CodeValue originatorType
+        +CodeValue channelType
+        +create(...)$
+        +update(...)
+    }
+    class LoanOriginatorMapping {
+        +Long id
+        +Long loanId
+        +LoanOriginator originator
+        +create(loanId, originator)$
+    }
+    class LoanOriginatorStatus {
+        <<enumeration>>
+        ACTIVE
+        PENDING
+        INACTIVE
+    }
+    class CodeValue {
+        <<infrastructure>>
+        +Long id
+        +String label
+    }
+    class Loan {
+        <<fineract-loan>>
+        +Long id
+    }
+
+    LoanOriginator "1" --> "0..1" CodeValue : originatorType
+    LoanOriginator "1" --> "0..1" CodeValue : channelType
+    LoanOriginator --> LoanOriginatorStatus
+    LoanOriginatorMapping "*" --> "1" LoanOriginator : originator
+    LoanOriginatorMapping "*" ..> "1" Loan : loanId (no FK assoc.)
+```
+
+Two things worth noticing:
+
+- `LoanOriginatorMapping.loanId` is **a plain `Long` column**, not a `@ManyToOne` to `Loan`. This
+  keeps `fineract-loan-origination` independent of the loan aggregate's class graph — the module
+  knows there's a loan with that id, but doesn't traverse into it.
+- The `Loan` entity does **not** have a back-reference to mappings. Reads about
+  "originators for this loan" go through `LoanOriginatorMappingRepository#findByLoanId` and
+  friends.
+
+## Entities
+
+### `LoanOriginator`
+
+```java
+@Getter @Setter @Entity @NoArgsConstructor
+@Table(name = "m_loan_originator")
+public class LoanOriginator extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @Column(name = "external_id", nullable = false, length = 100, unique = true)
+    private ExternalId externalId;
+
+    @Column(name = "name", length = 255)
+    private String name;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "status", nullable = false, length = 20)
+    private LoanOriginatorStatus status;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "originator_type_cv_id")
+    private CodeValue originatorType;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "channel_type_cv_id")
+    private CodeValue channelType;
+    // ...
+}
+```
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `id` | `BIGINT` (PK) | from `AbstractAuditableWithUTCDateTimeCustom<Long>` |
+| `external_id` | `VARCHAR(100)` `UNIQUE NOT NULL` | the "Revenue Share ID" the lender uses to reconcile externally |
+| `name` | `VARCHAR(255)` | human-readable display name; optional |
+| `status` | `VARCHAR(20)` `NOT NULL` | string form of `LoanOriginatorStatus` |
+| `originator_type_cv_id` | FK → `m_code_value` | `CodeValue` from code `LoanOriginatorType` |
+| `channel_type_cv_id` | FK → `m_code_value` | `CodeValue` from code `LoanOriginationChannelType` |
+| audit columns | from `AbstractAuditableWithUTCDateTimeCustom` | `created_by`, `created_on_utc`, `last_modified_by`, `last_modified_on_utc` |
+
+The two static factory methods enforce the construction contract:
+
+```java
+public static LoanOriginator create(ExternalId externalId, String name,
+        LoanOriginatorStatus status, CodeValue originatorType, CodeValue channelType) { ... }
+
+public void update(String name, LoanOriginatorStatus status,
+        CodeValue originatorType, CodeValue channelType) { ... }
+```
+
+<Note>
+  `ExternalId` is Fineract's wrapper type — see Fineract Core. The column is declared `UNIQUE`
+  at both the JPA level and the database level so duplicate inserts surface as a
+  `DataIntegrityViolationException` (which `LoanOriginatorLinkingServiceImpl` catches and
+  re-tries — see [Handlers & services](/origination/handlers-and-services)).
+</Note>
+
+### `LoanOriginatorMapping`
+
+```java
+@Getter @Setter @Entity @NoArgsConstructor
+@Table(name = "m_loan_originator_mapping")
+public class LoanOriginatorMapping extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @Column(name = "loan_id", nullable = false)
+    private Long loanId;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "originator_id", nullable = false)
+    private LoanOriginator originator;
+
+    public static LoanOriginatorMapping create(Long loanId, LoanOriginator originator) { ... }
+}
+```
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `id` | `BIGINT` (PK) | |
+| `loan_id` | `BIGINT NOT NULL` | logical reference to `m_loan.id`; no FK association in entity graph |
+| `originator_id` | `BIGINT NOT NULL`, FK → `m_loan_originator` | |
+
+The audit columns track *which user attached the originator and when* — important for revenue-share
+disputes.
+
+A loan can have **many** originator mappings; an originator can have **many** mappings. Duplicates
+on `(loan_id, originator_id)` are prevented by `existsByLoanIdAndOriginatorId` checks in the write
+service rather than a database UNIQUE constraint, so that the application-layer error
+(`LoanOriginatorMappingAlreadyExistsException`) is what the caller sees.
+
+## Status enum
+
+```java
+public enum LoanOriginatorStatus {
+    ACTIVE("ACTIVE"), PENDING("PENDING"), INACTIVE("INACTIVE");
+
+    private final String value;
+
+    public static LoanOriginatorStatus fromString(String text) {
+        for (LoanOriginatorStatus status : LoanOriginatorStatus.values()) {
+            if (status.value.equalsIgnoreCase(text)) return status;
+        }
+        throw new IllegalArgumentException("Unknown LoanOriginatorStatus: " + text);
+    }
+}
+```
+
+Three states, no transitions enforced in the enum itself — `LoanOriginatorWritePlatformServiceImpl`
+just calls `setStatus(...)`. The semantic rules live at the use site:
+
+- **Attach** rejects anything other than `ACTIVE` →
+  `LoanOriginatorNotActiveException`.
+- **Create on the fly** (during loan application) always creates `ACTIVE`.
+- Manual `POST /v1/loan-originators` defaults to `ACTIVE` if `status` is omitted.
+
+## Repositories
+
+### `LoanOriginatorRepository`
+
+```java
+public interface LoanOriginatorRepository extends JpaRepository<LoanOriginator, Long>,
+        JpaSpecificationExecutor<LoanOriginator> {
+
+    Optional<LoanOriginator> findByExternalId(ExternalId externalId);
+    boolean existsByExternalId(ExternalId externalId);
+    List<LoanOriginator> findByStatus(LoanOriginatorStatus status);
+
+    @Query("SELECT lo FROM LoanOriginator lo "
+         + "LEFT JOIN FETCH lo.originatorType LEFT JOIN FETCH lo.channelType")
+    List<LoanOriginator> findAllWithCodeValues();
+
+    @Query("SELECT lo FROM LoanOriginator lo "
+         + "LEFT JOIN FETCH lo.originatorType LEFT JOIN FETCH lo.channelType "
+         + "WHERE lo.id = :id")
+    Optional<LoanOriginator> findByIdWithCodeValues(@Param("id") Long id);
+
+    @Query("SELECT lo FROM LoanOriginator lo "
+         + "LEFT JOIN FETCH lo.originatorType LEFT JOIN FETCH lo.channelType "
+         + "WHERE lo.externalId = :externalId")
+    Optional<LoanOriginator> findByExternalIdWithCodeValues(@Param("externalId") ExternalId externalId);
+}
+```
+
+The `*WithCodeValues` variants are used by the read service to avoid an N+1 over
+`originatorType`/`channelType` when projecting many originators to DTOs.
+
+### `LoanOriginatorMappingRepository`
+
+```java
+public interface LoanOriginatorMappingRepository extends JpaRepository<LoanOriginatorMapping, Long>,
+        JpaSpecificationExecutor<LoanOriginatorMapping> {
+
+    List<LoanOriginatorMapping> findByLoanId(Long loanId);
+
+    @Query("""
+            SELECT m FROM LoanOriginatorMapping m
+            JOIN FETCH m.originator o
+            LEFT JOIN FETCH o.originatorType
+            LEFT JOIN FETCH o.channelType
+            WHERE m.loanId = :loanId
+            """)
+    List<LoanOriginatorMapping> findByLoanIdWithOriginatorDetails(@Param("loanId") Long loanId);
+
+    boolean existsByLoanId(Long loanId);
+    boolean existsByOriginatorId(Long originatorId);
+    List<LoanOriginatorMapping> findByOriginatorId(Long originatorId);
+
+    Optional<LoanOriginatorMapping> findByLoanIdAndOriginatorId(Long loanId, Long originatorId);
+    boolean existsByLoanIdAndOriginatorId(Long loanId, Long originatorId);
+    void deleteByLoanIdAndOriginatorId(Long loanId, Long originatorId);
+
+    @Query("""
+            SELECT m FROM LoanOriginatorMapping m
+            JOIN FETCH m.originator o
+            LEFT JOIN FETCH o.originatorType
+            LEFT JOIN FETCH o.channelType
+            WHERE m.loanId = :loanId
+            """)
+    List<LoanOriginatorMapping> findByLoanIdWithOriginator(@Param("loanId") Long loanId);
+}
+```
+
+The two fetch-joined queries (`findByLoanIdWithOriginatorDetails`,
+`findByLoanIdWithOriginator`) are semantically identical — one is used by the enricher chain
+(`LoanOriginatorDetailsResolver`), the other by the read service. Both eager-load the same
+originator + code-value chain in a single SQL.
+
+`existsByOriginatorId` is used to refuse deletes for originators that are still referenced
+(`LoanOriginatorCannotBeDeletedException`).
+
+## DTOs
+
+### `LoanOriginatorData` (response)
+
+Lives in `fineract-core` (not `fineract-loan-origination`) because it's referenced by the
+generated Swagger and the read service signature:
+
+```java
+@Data @Builder @NoArgsConstructor @AllArgsConstructor
+public class LoanOriginatorData implements Serializable {
+    private Long id;
+    private String externalId;
+    private String name;
+    private String status;
+    private CodeValueData originatorType;
+    private CodeValueData channelType;
+}
+```
+
+Produced by the MapStruct `LoanOriginatorMapper` (next section). The `status` field is the **string
+value** of the enum (e.g. `"ACTIVE"`), not the enum itself.
+
+### `LoanOriginatorRequestData`
+
+```java
+@Schema(description = "Loan Originator request payload")
+public class LoanOriginatorRequestData implements Serializable {
+    @Schema(description = "Unique external identifier (Revenue Share ID)",
+            example = "REV-SHARE-001", required = true)
+    private String externalId;
+
+    @Schema(description = "Originator name", example = "Acme Merchant")
+    private String name;
+
+    @Schema(description = "Originator status", example = "ACTIVE",
+            allowableValues = { "ACTIVE", "PENDING", "INACTIVE" })
+    private String status;
+
+    @Schema(description = "Code value ID for originator type (from LoanOriginatorType code)",
+            example = "1")
+    private Long originatorTypeId;
+
+    @Schema(description = "Code value ID for channel type (from LoanOriginationChannelType code)",
+            example = "2")
+    private Long channelTypeId;
+}
+```
+
+The parameter names line up with `LoanOriginatorApiConstants`:
+
+```java
+public static final Set<String> CREATE_REQUEST_PARAMS = Set.of(
+        EXTERNAL_ID_PARAM, NAME_PARAM, STATUS_PARAM,
+        ORIGINATOR_TYPE_ID_PARAM, CHANNEL_TYPE_ID_PARAM);
+
+public static final Set<String> UPDATE_REQUEST_PARAMS = Set.of(
+        NAME_PARAM, STATUS_PARAM, ORIGINATOR_TYPE_ID_PARAM, CHANNEL_TYPE_ID_PARAM);
+```
+
+Update intentionally excludes `externalId` — once set, the external identifier is immutable.
+
+### `LoanOriginatorTemplateData`
+
+```java
+@Data @RequiredArgsConstructor
+public class LoanOriginatorTemplateData {
+    private final String externalId;
+    private final Set<String> statusOptions;
+    private final List<CodeValueData> originatorTypeOptions;
+    private final List<CodeValueData> channelTypeOptions;
+}
+```
+
+Returned by `GET /v1/loan-originators/template`. The `externalId` field is **a freshly generated
+candidate UUID** — `ExternalId.generate().getValue()` — so a UI can pre-fill it. `statusOptions`
+comes from `LoanOriginatorStatus.getAllValues()`; the two code-value lists come from the
+`CodeValueRepository`.
+
+### `LoanApplicationOriginatorData`
+
+Used only by the find-or-create path triggered from loan application:
+
+```java
+@Data @NoArgsConstructor @AllArgsConstructor
+public class LoanApplicationOriginatorData {
+    private Long id;
+    private String externalId;
+    private String name;
+    private Long typeId;
+    private Long channelTypeId;
+}
+```
+
+`id` is preferred; if absent, `externalId` is required. The validator
+(`LoanApplicationOriginatorDataValidator`) raises a parameter error
+`or.externalId.required` if both are missing.
+
+### `LoanOriginatorMappingResponse`
+
+```java
+@Data @Builder @NoArgsConstructor @AllArgsConstructor
+public class LoanOriginatorMappingResponse implements Serializable {
+    private Long loanId;
+    private String loanExternalId;
+    private Long originatorId;
+    private String originatorExternalId;
+
+    public static LoanOriginatorMappingResponse of(Long loanId, String loanExternalId,
+            Long originatorId, String originatorExternalId) { ... }
+}
+```
+
+Returned by every attach/detach endpoint on `LoanOriginatorsApiResource`, populated from the
+`CommandProcessingResult` returned by the handler (entity/sub-entity ids and external ids).
+
+### `LoanOriginatorsResponse`
+
+A simple wrapper around `List<LoanOriginatorData>`, used by the
+`GET /v1/loans/{loanId}/originators` endpoint so the response shape is `{ "originators": [...] }`
+rather than a raw JSON array:
+
+```java
+@Data @NoArgsConstructor @AllArgsConstructor
+public class LoanOriginatorsResponse implements Serializable {
+    private List<LoanOriginatorData> originators;
+    public static LoanOriginatorsResponse of(List<LoanOriginatorData> originators) { ... }
+}
+```
+
+## MapStruct mapping
+
+```java
+@Mapper(config = MapstructMapperConfig.class, uses = { CodeValueMapper.class })
+@ConditionalOnProperty(value = "fineract.module.loan-origination.enabled", havingValue = "true")
+public interface LoanOriginatorMapper {
+
+    @Mapping(target = "originatorType", source = "originatorType")
+    @Mapping(target = "channelType", source = "channelType")
+    @Mapping(target = "externalId", source = "externalId")
+    @Mapping(target = "status", expression = "java(entity.getStatus().getValue())")
+    LoanOriginatorData toData(LoanOriginator entity);
+
+    List<LoanOriginatorData> toDataList(List<LoanOriginator> entities);
+}
+```
+
+Three points:
+
+- The `status` mapping uses an inline expression because the source is the enum and the target
+  is its string `value`.
+- `uses = { CodeValueMapper.class }` delegates the `CodeValue → CodeValueData` conversion for
+  `originatorType` and `channelType`.
+- The mapper itself is conditional on the module flag — so flipping `enabled=false` removes the
+  generated MapStruct implementation bean cleanly.
+
+## Avro projection
+
+For external events the module ships a separate hand-written mapper to the Avro generated type
+`OriginatorDetailsV1`:
+
+```java
+public OriginatorDetailsV1 toAvro(final LoanOriginator originator) {
+    if (originator == null) return null;
+    OriginatorDetailsV1.Builder builder = OriginatorDetailsV1.newBuilder();
+    builder.setId(originator.getId());
+    builder.setExternalId(originator.getExternalId() != null
+            ? originator.getExternalId().getValue() : null);
+    builder.setName(originator.getName());
+    builder.setStatus(originator.getStatus() != null ? originator.getStatus().getValue() : null);
+    builder.setOriginatorType(mapCodeValue(originator.getOriginatorType()));
+    builder.setChannelType(mapCodeValue(originator.getChannelType()));
+    return builder.build();
+}
+```
+
+`mapCodeValue` populates the generated `CodeValueDataV1` builder with id/name/position/description
+plus the `active` and `mandatory` flags pulled from the underlying `CodeValue`. See
+[Handlers & services](/origination/handlers-and-services) for how the enrichers consume this.
+
+## Where the rows come from
+
+```mermaid
+flowchart LR
+    A1[POST /v1/loan-originators] --> WS[LoanOriginatorWritePlatformServiceImpl]
+    A2[Loan application JSON with originators array] --> LS[LoanOriginatorLinkingServiceImpl]
+    LS --> H[LoanOriginatorHelper.findOrCreateOriginatorId]
+    H --> R1[m_loan_originator INSERT]
+    WS --> R1
+    A3[POST /v1/loans/loanId/originators/originatorId] --> WS
+    WS --> R2[m_loan_originator_mapping INSERT]
+    LS --> R2
+```
+
+That's the complete write surface for the two tables. Any other path (e.g. raw SQL migrations) is
+out of scope of the module's invariants.
+
+## Cross-references
+
+- [Handlers & services](/origination/handlers-and-services) — write-side flow & enrichers.
+- [API](/origination/api) — the two API resources and their endpoint catalogue.
+- [Loan application & approval](/loans/loan-application-and-approval) — where the bulk
+  attach happens.
+- [REST reference](/api/loan-originators) — generated Swagger view of the same endpoints.

@@ -1,0 +1,454 @@
+---
+title: "Embeddable Schedule Generator"
+description: "Use the progressive loan schedule generator as a standalone shadow jar — outside of Fineract."
+---
+
+The `fineract-progressive-loan-embeddable-schedule-generator` Gradle module
+is a thin wrapper that bundles the
+[progressive schedule generator](/progressive-loan/schedule-generator) and
+its dependencies into a **single shaded jar** so it can be embedded in any
+JVM project — no Fineract runtime, no database, no Spring.
+
+```text
+fineract-progressive-loan-embeddable-schedule-generator/
+├── README.md
+├── build.gradle
+├── dependencies.gradle
+├── misc/
+│   └── Main.java                                # sample app
+└── src/
+    ├── main/java/org/apache/fineract/portfolio/loanaccount/loanschedule/domain/
+    │   └── EmbeddableProgressiveLoanScheduleGenerator.java
+    └── test/java/…/EmbeddableProgressiveLoanScheduleGeneratorTest.java
+```
+
+The whole module is one Java file plus a shadow-jar config. Everything
+else comes for free from `fineract-core`, `fineract-loan`, and
+`fineract-progressive-loan`.
+
+## What you get
+
+A single facade class —
+`EmbeddableProgressiveLoanScheduleGenerator` — with one method:
+
+```java
+public LoanSchedulePlan generate(final MathContext mc, final LoanRepaymentScheduleModelData modelData);
+```
+
+It returns the same `LoanSchedulePlan` DTO described in
+[the schedule generator deep-dive](/progressive-loan/schedule-generator#loanscheduleplan-the-dto-returned-to-non-fineract-consumers).
+Internally, the class instantiates the *real*
+`ProgressiveLoanScheduleGenerator` from the main module, wired with:
+
+- a `DefaultScheduledDateGenerator` for period boundary math, and
+- a `NoopInterestScheduleModelRepositoryWrapper` that returns
+  `Optional.empty()` for every "saved model" lookup — which is what lets
+  the generator run without a database.
+
+```java
+public class EmbeddableProgressiveLoanScheduleGenerator {
+
+    private final ProgressiveLoanScheduleGenerator scheduleGenerator;
+
+    public EmbeddableProgressiveLoanScheduleGenerator() {
+        final ScheduledDateGenerator scheduledDateGenerator = new DefaultScheduledDateGenerator();
+        final EMICalculator emiCalculator = new ProgressiveEMICalculator(scheduledDateGenerator);
+        this.scheduleGenerator = new ProgressiveLoanScheduleGenerator(scheduledDateGenerator, emiCalculator,
+                new NoopInterestScheduleModelRepositoryWrapper());
+    }
+
+    public LoanSchedulePlan generate(final MathContext mc, final LoanRepaymentScheduleModelData modelData) {
+        return scheduleGenerator.generate(mc, modelData);
+    }
+
+    private static final class NoopInterestScheduleModelRepositoryWrapper
+            implements InterestScheduleModelRepositoryWrapper {
+
+        @Override public Optional<ProgressiveLoanModel> findOneByLoanId(Long loanId)               { return Optional.empty(); }
+        @Override public Optional<ProgressiveLoanModel> findOneByLoan(Loan loan)                   { return Optional.empty(); }
+        @Override public Optional<ProgressiveLoanInterestScheduleModel> extractModel(
+                Optional<ProgressiveLoanModel> progressiveLoanModel)                                { return Optional.empty(); }
+        @Override public ProgressiveLoanInterestScheduleModel writeInterestScheduleModel(
+                Loan loan, ProgressiveLoanInterestScheduleModel model)                              { return null; }
+        @Override public Optional<ProgressiveLoanInterestScheduleModel> readProgressiveLoanInterestScheduleModel(
+                Long loanId, ILoanConfigurationDetails detail, Integer installmentAmountInMultipliesOf) {
+            return Optional.empty();
+        }
+        @Override public boolean hasValidModelForDate(Long loanId, LocalDate targetDate)            { return false; }
+        @Override public Optional<ProgressiveLoanInterestScheduleModel> getSavedModel(
+                Loan loan, LocalDate businessDate)                                                  { return Optional.empty(); }
+        @Override public Long removeByLoanId(Long loanId)                                           { return 0L; }
+    }
+}
+```
+
+Because `ProgressiveLoanScheduleGenerator` doesn't *write* to the saved
+model during schedule generation (only during reprocessing — see the
+[transaction processor deep-dive](/progressive-loan/transaction-processor#the-replay-loop-reprocessprogressiveloantransactions)),
+the noop wrapper is enough.
+
+<Info>
+The schedule generator also has an `@Autowired(required = false)` setter
+for `LoanTransactionProcessingService`. The embeddable jar doesn't call
+the methods that need it (`getPeriodInterestTillDate`,
+`calculatePrepaymentAmount`) so it leaves that dependency unset.
+</Info>
+
+## Build & dependencies
+
+The `build.gradle` is short and tightly scoped:
+
+```groovy
+description = 'Fineract Progressive Loan Embeddable Schedule Generator'
+
+apply plugin: 'com.gradleup.shadow'
+apply plugin: 'java'
+apply from: 'dependencies.gradle'
+
+import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
+
+var requiredModuleNames = [
+        'fineract-core',
+        'fineract-loan',
+        'fineract-progressive-loan',
+]
+
+tasks.named('shadowJar', ShadowJar) {
+    dependencies {
+        exclude((dep) -> !requiredModuleNames.any( (reqModName) -> dep.moduleName.contains(reqModName)))
+    }
+    minimize() {
+        exclude("*.xml")
+    }
+}
+```
+
+Two things to notice:
+
+- **`shadow` plugin** (Gradle `com.gradleup.shadow`) — produces a single
+  über-jar with all classes (and transitive deps) merged. The
+  `dependencies { exclude(...) }` callback keeps **only** classes coming
+  from `fineract-core`, `fineract-loan`, and `fineract-progressive-loan`;
+  everything else (Spring, Hibernate, JPA, etc.) is discarded.
+- **`minimize()`** — drops unused classes after exclusion, while keeping
+  XML resources intact (Hibernate-style `.xml` mappings inside
+  `fineract-core` would otherwise be culled).
+
+`dependencies.gradle` declares the project deps:
+
+```groovy
+dependencies {
+    implementation(project(path: ':fineract-progressive-loan'))
+    implementation(project(path: ':fineract-loan'))
+    testImplementation(project(path: ':fineract-core'))
+
+    annotationProcessor 'org.projectlombok:lombok'
+    annotationProcessor 'org.mapstruct:mapstruct-processor'
+}
+```
+
+Note: **no runtime external dependency** is required by the produced
+jar — that's the point of the shadow build.
+
+### Build command
+
+```shell
+./gradlew :fineract-progressive-loan-embeddable-schedule-generator:shadowJar
+```
+
+The artifact lands at:
+
+```text
+fineract-progressive-loan-embeddable-schedule-generator/build/libs/
+  fineract-progressive-loan-embeddable-schedule-generator-<version>-SNAPSHOT-all.jar
+```
+
+(The `-all` classifier is the convention shadow uses for the merged
+output.)
+
+## Walkthrough — the `Main.java` sample app
+
+The `misc/Main.java` file in the module is **not** packaged into the jar —
+it is the example consumer copied into the README. The README's wording is
+worth reading in context:
+
+> Copy a `Main.java` file from the `misc` directory into the working
+> directory. The project directory structure:
+>
+> - `Main.java`
+> - `fineract-embeddable-calculator-1.11.0-SNAPSHOT-all.jar`
+>
+> Check Java minimum version
+>
+> ```shell
+> java -version # openjdk version "17.0.3" 2022-04-19 LTS
+> ```
+>
+> Compile the source
+>
+> ```shell
+> javac -cp fineract-progressive-loan-embeddable-schedule-generator-1.11.0-SNAPSHOT-all.jar Main.java
+> ```
+>
+> Run with dependencies
+>
+> ```shell
+> java -cp fineract-progressive-loan-embeddable-schedule-generator-1.11.0-SNAPSHOT-all.jar:. Main
+> ```
+
+Java 17 is the minimum required runtime version.
+
+### What `Main` actually does
+
+```java
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        MathContext mc = new MathContext(12, RoundingMode.HALF_UP);
+        EmbeddableProgressiveLoanScheduleGenerator calculator = new EmbeddableProgressiveLoanScheduleGenerator();
+
+        final CurrencyData currency = new CurrencyData("usd", "US Dollar", 2, null, "usd", "$");
+        final LocalDate startDate          = LocalDate.of(2024, 1, 1);
+        final LocalDate disbursementDate   = LocalDate.of(2024, 1, 1);
+        final BigDecimal disbursedAmount   = BigDecimal.valueOf(100);
+
+        final int noRepayments             = 6;
+        final int repaymentFrequency       = 1;
+        final String repaymentFrequencyType = "MONTHS";
+        final BigDecimal downPaymentPercentage = args.length > 0 ? new BigDecimal(args[0]) : BigDecimal.ZERO;
+        final boolean isDownPaymentEnabled = BigDecimal.ZERO.compareTo(downPaymentPercentage) != 0;
+        final BigDecimal annualNominalInterestRate = BigDecimal.valueOf(7.0);
+        final DaysInMonthType daysInMonthType = DaysInMonthType.DAYS_30;
+        final DaysInYearType  daysInYearType  = DaysInYearType.DAYS_360;
+        final Integer installmentAmountInMultiplesOf = null;
+        final Integer fixedLength = null;
+        final Boolean interestRecognitionOnDisbursementDate = false;
+        final DaysInYearCustomStrategyType dasInYearCustomStrategy = null;
+        final InterestMethod interestMethod = InterestMethod.DECLINING_BALANCE;
+        final boolean allowPartialPeriodInterestCalculation = true;
+
+        var config = new LoanRepaymentScheduleModelData(startDate, currency, disbursedAmount, disbursementDate,
+            noRepayments, repaymentFrequency, repaymentFrequencyType, annualNominalInterestRate, isDownPaymentEnabled,
+            daysInMonthType, daysInYearType, downPaymentPercentage, installmentAmountInMultiplesOf, fixedLength,
+            interestRecognitionOnDisbursementDate, dasInYearCustomStrategy, interestMethod,
+            allowPartialPeriodInterestCalculation, false);
+
+        final LoanSchedulePlan plan = calculator.generate(mc, config);
+        printPlan(plan);
+    }
+    …
+}
+```
+
+It constructs:
+
+- A 12-digit `HALF_UP` `MathContext`.
+- A `LoanRepaymentScheduleModelData` record carrying:
+  - `disbursementDate = 2024-01-01`,
+  - `disbursementAmount = 100`,
+  - 6 monthly repayments,
+  - 7% annual nominal interest, declining-balance,
+  - `DAYS_30` / `DAYS_360` (the "European 30/360" convention),
+  - optional `downPaymentPercentage` from `args[0]`,
+  - `allowPartialPeriodInterestCalculation = true`,
+  - `allowFullTermForTranche = false`.
+- Calls `calculator.generate(mc, config)` and prints the result.
+
+The `printPlan` helper pattern-matches the three `LoanSchedulePlanPeriod`
+subtypes:
+
+```java
+for (LoanSchedulePlanPeriod period : plan.getPeriods()) {
+    if (period instanceof LoanSchedulePlanDisbursementPeriod dp) {
+        System.out.printf("  Disbursement - Date: %s, Amount: %s%n", dp.periodDueDate(), dp.getPrincipalAmount());
+    } if (period instanceof LoanSchedulePlanDownPaymentPeriod rp) {
+        System.out.printf("  Down payment Period: #%d, Due Date: %s, Balance: %s, Principal: %s, Total: %s, Total Outstanding Balance: %s%n",
+            rp.periodNumber(), rp.periodDueDate(), rp.getOutstandingLoanBalance(), rp.getPrincipalAmount(),
+            rp.getTotalDueAmount(), rp.getTotalOutstandingLoanBalance());
+    } if (period instanceof LoanSchedulePlanRepaymentPeriod rp) {
+        System.out.printf("  Repayment Period: #%d, Due Date: %s, Balance: %s, Principal: %s, Interest: %s, Total: %s, Total Outstanding Balance: %s%n",
+            rp.periodNumber(), rp.periodDueDate(), rp.getOutstandingLoanBalance(), rp.getPrincipalAmount(),
+            rp.getInterestAmount(), rp.getTotalDueAmount(), rp.getTotalOutstandingLoanBalance());
+    }
+}
+```
+
+### Expected output
+
+The README documents the exact expected output, which a CI job pins
+to detect regressions:
+
+```text
+#------ Loan Schedule -----------------#
+  Number of Periods: 6
+  Loan Term in Days: 182
+  Total Disbursed Amount: 100.00
+  Total Interest Amount: 2.05
+  Total Repayment Amount: 102.05
+#------ Repayment Schedule ------------#
+  Disbursement - Date: 2024-01-01, Amount: 100.00
+  Repayment Period: #1, Due Date: 2024-02-01, Balance: 83.57, Principal: 16.43, Interest: 0.58, Total: 17.01
+  Repayment Period: #2, Due Date: 2024-03-01, Balance: 67.05, Principal: 16.52, Interest: 0.49, Total: 17.01
+  Repayment Period: #3, Due Date: 2024-04-01, Balance: 50.43, Principal: 16.62, Interest: 0.39, Total: 17.01
+  Repayment Period: #4, Due Date: 2024-05-01, Balance: 33.71, Principal: 16.72, Interest: 0.29, Total: 17.01
+  Repayment Period: #5, Due Date: 2024-06-01, Balance: 16.90, Principal: 16.81, Interest: 0.20, Total: 17.01
+  Repayment Period: #6, Due Date: 2024-07-01, Balance: 0.00, Principal: 16.90, Interest: 0.10, Total: 17.00
+```
+
+The matching unit test (`EmbeddableProgressiveLoanScheduleGeneratorTest`)
+codifies exactly the same numbers (`182` days, `2.05` interest, the
+six per-period principals `16.43`, `16.52`, `16.62`, `16.72`, `16.81`,
+`16.90`, etc.) so the README and the test cannot drift apart.
+
+## Quickstart — use it from your project
+
+<Steps>
+  <Step title="Build the jar">
+    ```shell
+    ./gradlew :fineract-progressive-loan-embeddable-schedule-generator:shadowJar
+    ```
+  </Step>
+  <Step title="Add it to your classpath">
+    Copy
+    `build/libs/fineract-progressive-loan-embeddable-schedule-generator-<version>-SNAPSHOT-all.jar`
+    next to your `Main.java` (or attach it to your Maven / Gradle classpath
+    however you prefer). No transitive deps to manage.
+  </Step>
+  <Step title="Construct LoanRepaymentScheduleModelData">
+    Provide all the loan terms — disbursement date, amount, repayment
+    frequency, interest method, day-count conventions, optional down
+    payment, `installmentAmountInMultiplesOf` rounding, and so on. See
+    the full record definition in
+    [/progressive-loan/schedule-generator](/progressive-loan/schedule-generator#inputs-at-a-glance).
+  </Step>
+  <Step title="Call generate(mc, modelData)">
+    ```java
+    EmbeddableProgressiveLoanScheduleGenerator gen = new EmbeddableProgressiveLoanScheduleGenerator();
+    LoanSchedulePlan plan = gen.generate(new MathContext(12, RoundingMode.HALF_UP), modelData);
+    ```
+  </Step>
+  <Step title="Consume LoanSchedulePlan">
+    Walk `plan.getPeriods()` and `instanceof`-dispatch on the period
+    subtype (`LoanSchedulePlanDisbursementPeriod`,
+    `LoanSchedulePlanDownPaymentPeriod`,
+    `LoanSchedulePlanRepaymentPeriod`).
+  </Step>
+</Steps>
+
+## What the embeddable jar is **not**
+
+<AccordionGroup>
+  <Accordion title="Not a transaction processor" icon="ban">
+    The shadow jar wires only the *schedule generator* side. There is no
+    Spring container, no `AdvancedPaymentScheduleTransactionProcessor`
+    instance, no `LoanTransactionProcessingService`. If you need to
+    replay repayments, write the saved interest model, or compute
+    prepayment amounts, you need the full Fineract runtime — see
+    [the transaction processor deep-dive](/progressive-loan/transaction-processor).
+  </Accordion>
+  <Accordion title="Not interest-recalculation aware" icon="rotate-right">
+    The `NoopInterestScheduleModelRepositoryWrapper` is a stub.
+    `ProgressiveLoanScheduleGenerator.calculatePrepaymentAmount(...)`
+    and `getPeriodInterestTillDate(...)` would explode because they
+    call `interestScheduleModelRepositoryWrapper.getSavedModel(loan, ...)`
+    and then `.orElseThrow()`. The embeddable facade does not expose
+    those methods — only `generate(MathContext, LoanRepaymentScheduleModelData)`.
+  </Accordion>
+  <Accordion title="Not multi-disburse / multi-tranche aware" icon="layer-group">
+    The single-method facade always passes `null` for charges and
+    `HolidayDetailDTO` — the in-app overload that takes
+    `LoanApplicationTerms` is what supports multi-disburse,
+    `LoanTermVariations`, and holiday/working-day rules. To get those
+    features in an embedded context, instantiate
+    `ProgressiveLoanScheduleGenerator` directly with your own
+    `LoanApplicationTerms`.
+  </Accordion>
+  <Accordion title="Not a stable public API" icon="triangle-exclamation">
+    The shadow jar's coordinates are still inside the Fineract codebase,
+    versioned together with the rest of the project (`-1.11.0-SNAPSHOT-all.jar`
+    in the README example). Treat the surface as **internal** — Fineract
+    upgrades may rename / add fields in `LoanRepaymentScheduleModelData`
+    or `LoanSchedulePlan*` periods. The unit test that pins the example
+    output exists precisely to catch drift between releases.
+  </Accordion>
+</AccordionGroup>
+
+## CI guarantee
+
+A note left in `Main.java`:
+
+```text
+/*
+ * NOTE: This file used by a CI job to test Progressive Loan Embedded Jar
+ * compiled successfully and runs smoothly.
+ */
+```
+
+So the build pipeline:
+
+1. Builds the shadow jar.
+2. Compiles `Main.java` against it.
+3. Runs `java -cp <jar>:. Main` and asserts the output matches the
+   README block above.
+
+That trio prevents the jar from silently growing accidental external
+dependencies — if anything that *isn't* in `fineract-core` /
+`fineract-loan` / `fineract-progressive-loan` slips into the call chain,
+the run will fail with `NoClassDefFoundError`.
+
+## How it relates to the in-app stack
+
+```mermaid
+flowchart LR
+  subgraph IN["In-app Fineract (fineract-provider)"]
+    APIIN[LoansApiResource]
+    SVCIN[LoanScheduleService]
+    GENIN[ProgressiveLoanScheduleGenerator]
+    REPOIN[InterestScheduleModelRepositoryWrapperImpl<br/>(JPA-backed)]
+    DB[(m_loan_interest_schedule_model)]
+    APIIN --> SVCIN --> GENIN
+    GENIN --> REPOIN
+    REPOIN --> DB
+  end
+
+  subgraph OUT["Embeddable jar"]
+    APP[Your Main.java]
+    FACADE[EmbeddableProgressiveLoanScheduleGenerator]
+    GENOUT[ProgressiveLoanScheduleGenerator]
+    NOOP[NoopInterestScheduleModelRepositoryWrapper]
+    APP --> FACADE
+    FACADE --> GENOUT
+    GENOUT --> NOOP
+  end
+
+  GENIN -. same class .- GENOUT
+  classDef shared fill:#e8f8ec,stroke:#2c8a4c;
+  class GENIN,GENOUT shared
+```
+
+The same class — `ProgressiveLoanScheduleGenerator` — runs on both
+sides. The only difference is which `InterestScheduleModelRepositoryWrapper`
+implementation is injected. That is the entire trick.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Overview" href="/progressive-loan/overview" icon="circle-info">
+    How the embeddable jar fits into the full progressive-loan module.
+  </Card>
+  <Card title="Schedule generator" href="/progressive-loan/schedule-generator" icon="calendar">
+    The generator class the jar wraps — full method list and inputs.
+  </Card>
+  <Card title="Transaction processor" href="/progressive-loan/transaction-processor" icon="arrows-spin">
+    The other half of progressive loans, **not** included in the jar.
+  </Card>
+  <Card title="Loans overview" href="/loans/overview" icon="building-columns">
+    The Loans module map — where progressive loans are activated.
+  </Card>
+  <Card title="Repayment schedule" href="/loans/repayment-schedule" icon="book">
+    Legacy repayment-schedule semantics for comparison.
+  </Card>
+  <Card title="Internal API" href="/api/internal-progressive-loan" icon="flask">
+    Test-only HTTP surface that exposes the saved interest model — the
+    in-app analog of what the embeddable jar generates in-process.
+  </Card>
+</CardGroup>

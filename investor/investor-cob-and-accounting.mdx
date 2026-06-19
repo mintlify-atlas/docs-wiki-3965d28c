@@ -1,0 +1,568 @@
+---
+title: "COB Business Step & Investor Accounting"
+description: "The `LoanAccountOwnerTransferBusinessStep` that promotes, declines and cancels transfers at settlement, and the `AccountingServiceImpl` + `InvestorAccountingHelper` pair that posts a balanced set of journal entries through the `ASSET_TRANSFER` financial-activity account."
+---
+
+The COB step is where every "pending sale" or "pending buyback" turns into a hard fact — the loan changes ownership, the active mapping row is updated, journal entries are posted to the GL, and a business event is fired. This page walks through both halves of that machinery.
+
+## Where the step runs
+
+The investor module registers itself as a [loan COB business step](/cob/loan-cob-pipeline) by implementing `LoanCOBBusinessStep`:
+
+```java
+// fineract-investor/.../cob/loan/LoanAccountOwnerTransferBusinessStep.java
+@Component
+@RequiredArgsConstructor
+@Slf4j
+@Conditional(InvestorModuleIsEnabledCondition.class)
+public class LoanAccountOwnerTransferBusinessStep implements LoanCOBBusinessStep {
+
+    public static final LocalDate FUTURE_DATE_9999_12_31 = LocalDate.of(9999, 12, 31);
+
+    public static final List<ExternalTransferStatus> PENDING_STATUSES =
+        List.of(ExternalTransferStatus.PENDING_INTERMEDIATE, ExternalTransferStatus.PENDING);
+    public static final List<ExternalTransferStatus> BUYBACK_STATUSES =
+        List.of(ExternalTransferStatus.BUYBACK_INTERMEDIATE, ExternalTransferStatus.BUYBACK);
+
+    // …collaborators…
+
+    @Override public String getEnumStyledName()  { return "EXTERNAL_ASSET_OWNER_TRANSFER"; }
+    @Override public String getHumanReadableName(){ return "Execute external asset owner transfer"; }
+}
+```
+
+`@Conditional(InvestorModuleIsEnabledCondition.class)` keeps the step out of the COB pipeline when the module is disabled. When it is enabled, the step is mounted as a regular component — the loan COB job iterates over every loan due for COB on the business date and calls `execute(loan)`.
+
+## Decision tree on `execute`
+
+```java
+// fineract-investor/.../cob/loan/LoanAccountOwnerTransferBusinessStep.java
+@Override
+public Loan execute(Loan loan) {
+    Long loanId = loan.getId();
+    LocalDate settlementDate = DateUtils.getBusinessLocalDate();
+
+    List<ExternalAssetOwnerTransfer> transferDataList = externalAssetOwnerTransferRepository.findAll(
+        (root, query, cb) -> cb.and(
+            cb.equal(root.get("loanId"), loanId),
+            cb.equal(root.get("settlementDate"), settlementDate),
+            root.get("status").in(Stream.concat(PENDING_STATUSES.stream(), BUYBACK_STATUSES.stream()).toList()),
+            cb.greaterThanOrEqualTo(root.get("effectiveDateTo"), FUTURE_DATE_9999_12_31)),
+        Sort.by(Sort.Direction.ASC, "id"));
+    int size = transferDataList.size();
+
+    if (size == 2) {
+        // …same-day sale + buyback…
+    } else if (size == 1) {
+        ExternalAssetOwnerTransfer transfer = transferDataList.get(0);
+        if (PENDING_STATUSES.contains(transfer.getStatus())) {
+            handleSale(loan, settlementDate, transfer);
+        } else if (BUYBACK_STATUSES.contains(transfer.getStatus())) {
+            handleBuyback(loan, settlementDate, transfer);
+        }
+    }
+    return loan;
+}
+```
+
+The query is precise: "pending or buyback rows for this loan that should settle today and have not yet been expired." Three branches can fire:
+
+```mermaid
+flowchart TB
+    Query["Effective PENDING/BUYBACK rows<br/>settling today for this loan"]
+    Query --> S0{count}
+    S0 -->|0| Noop[no-op]
+    S0 -->|1 PENDING / PENDING_INTERMEDIATE| HandleSale[handleSale]
+    S0 -->|1 BUYBACK / BUYBACK_INTERMEDIATE| HandleBuyback[handleBuyback]
+    S0 -->|2| SameDay[handleSameDaySaleAndBuyback]
+
+    HandleSale --> Tr{loanTransferabilityService.isTransferable?}
+    Tr -->|no| Decline[declinePendingEntry<br/>BALANCE_ZERO/NEGATIVE]
+    Tr -->|yes| Sell[sellAsset + createActiveMapping + details + postJE]
+
+    HandleBuyback --> ActiveQ{matching ACTIVE/<br/>ACTIVE_INTERMEDIATE exists?}
+    ActiveQ -->|no| CancelUnsold[create CANCELLED row,<br/>sub_status=UNSOLD]
+    ActiveQ -->|yes| BuyOk[buybackAsset:<br/>expire active + mapping delete + postJE]
+
+    SameDay --> CancelBoth[cancel both rows,<br/>sub_status=SAMEDAY_TRANSFERS]
+```
+
+### `handleSale` — promotion path
+
+For a single pending row:
+
+```java
+private void handleSale(final Loan loan, final LocalDate settlementDate,
+        final ExternalAssetOwnerTransfer externalAssetOwnerTransfer) {
+    ExternalAssetOwnerTransfer newExternalAssetOwnerTransfer =
+        sellAssetOrDecline(loan, settlementDate, externalAssetOwnerTransfer);
+
+    businessEventNotifierService.notifyPostBusinessEvent(
+        new LoanOwnershipTransferBusinessEvent(newExternalAssetOwnerTransfer, loan));
+    if (!ExternalTransferStatus.DECLINED.equals(newExternalAssetOwnerTransfer.getStatus())) {
+        businessEventNotifierService.notifyPostBusinessEvent(new LoanAccountSnapshotBusinessEvent(loan));
+    }
+}
+```
+
+A `LoanAccountSnapshotBusinessEvent` is fired only for non-declined outcomes — declines do not actually change loan state.
+
+`sellAssetOrDecline` consults `LoanTransferabilityService`:
+
+```java
+private ExternalAssetOwnerTransfer sellAssetOrDecline(final Loan loan, final LocalDate settlementDate,
+        final ExternalAssetOwnerTransfer externalAssetOwnerTransfer) {
+    if (!loanTransferabilityService.isTransferable(loan, externalAssetOwnerTransfer)) {
+        ExternalTransferSubStatus declinedSubStatus = loanTransferabilityService.getDeclinedSubStatus(loan);
+        return declinePendingEntry(loan, settlementDate, externalAssetOwnerTransfer, declinedSubStatus);
+    }
+
+    ExternalAssetOwnerTransfer newExternalAssetOwnerTransfer = sellAsset(loan, settlementDate, externalAssetOwnerTransfer);
+    createActiveMapping(loan.getId(), newExternalAssetOwnerTransfer);
+    newExternalAssetOwnerTransfer
+        .setExternalAssetOwnerTransferDetails(createAssetOwnerTransferDetails(loan, newExternalAssetOwnerTransfer));
+
+    return newExternalAssetOwnerTransfer;
+}
+```
+
+`LoanTransferabilityServiceImpl.isTransferable` returns `false` only when the loan has zero or negative outstanding **and** the current hop requires validation. The declined sub-status is derived from the loan's overpayment:
+
+```java
+// fineract-investor/.../service/LoanTransferabilityServiceImpl.java
+@Override
+public ExternalTransferSubStatus getDeclinedSubStatus(final Loan loan) {
+    if (MathUtil.nullToDefault(loan.getTotalOverpaid(), BigDecimal.ZERO).compareTo(BigDecimal.ZERO) > 0) {
+        return ExternalTransferSubStatus.BALANCE_NEGATIVE;
+    }
+    return ExternalTransferSubStatus.BALANCE_ZERO;
+}
+```
+
+When the loan is transferable, `sellAsset` figures out the previous owner, decides whether the new state is `ACTIVE` or `ACTIVE_INTERMEDIATE`, expires the pending row, inserts the active row and posts journal entries:
+
+```java
+private ExternalAssetOwnerTransfer sellAsset(final Loan loan, final LocalDate settlementDate,
+        final ExternalAssetOwnerTransfer externalAssetOwnerTransfer) {
+    ExternalAssetOwner previousOwner =
+        determinePreviousOwnerAndCleanupIfNeeded(loan, settlementDate, externalAssetOwnerTransfer);
+    ExternalTransferStatus activeStatus = determineActiveStatus(externalAssetOwnerTransfer);
+
+    ExternalAssetOwnerTransfer newTransfer =
+        activatePendingEntry(settlementDate, externalAssetOwnerTransfer, activeStatus, previousOwner);
+
+    loanJournalEntryPoster.postJournalEntriesForExternalOwnerTransfer(loan, newTransfer, previousOwner);
+    return newTransfer;
+}
+```
+
+`determinePreviousOwnerAndCleanupIfNeeded` is where the [delayed-settlement flag](/investor/loan-attributes-and-enricher) materially changes the flow:
+
+```java
+private ExternalAssetOwner determinePreviousOwnerAndCleanupIfNeeded(final Loan loan,
+        final LocalDate settlementDate, final ExternalAssetOwnerTransfer externalAssetOwnerTransfer) {
+    if (!delayedSettlementAttributeService.isEnabled(loan.getLoanProduct().getId())
+            || ExternalTransferStatus.PENDING_INTERMEDIATE == externalAssetOwnerTransfer.getStatus()) {
+        // Use loan mapping as truth: if a mapping exists, expire it and treat its owner as previous.
+        return expireCurrentOwnerIfPresent(loan, settlementDate);
+    }
+    // Delayed-settlement, second hop: previous owner is the ACTIVE_INTERMEDIATE.
+    ExternalAssetOwnerTransfer activeIntermediateTransfer = getActiveIntermediateOrThrow(loan);
+    expireTransfer(settlementDate, activeIntermediateTransfer);
+    externalAssetOwnerTransferLoanMappingRepository.deleteByLoanIdAndOwnerTransfer(loan.getId(), activeIntermediateTransfer);
+    return activeIntermediateTransfer.getOwner();
+}
+```
+
+The status promotion is a small lookup:
+
+```java
+private ExternalTransferStatus determineActiveStatus(final ExternalAssetOwnerTransfer externalAssetOwnerTransfer) {
+    if (ExternalTransferStatus.PENDING_INTERMEDIATE == externalAssetOwnerTransfer.getStatus()) {
+        return ExternalTransferStatus.ACTIVE_INTERMEDIATE;
+    }
+    return ExternalTransferStatus.ACTIVE;
+}
+```
+
+### `handleBuyback` — settlement of a buyback
+
+Buyback only works against an existing active transfer for the same owner. The expected starting status depends on whether the pending row is `BUYBACK` or `BUYBACK_INTERMEDIATE`:
+
+```java
+private void handleBuyback(final Loan loan, final LocalDate settlementDate,
+        final ExternalAssetOwnerTransfer buybackExternalAssetOwnerTransfer) {
+    final ExternalTransferStatus expectedActiveStatus =
+        determineExpectedActiveStatus(buybackExternalAssetOwnerTransfer);
+
+    Optional<ExternalAssetOwnerTransfer> optActive = externalAssetOwnerTransferRepository.findOne(
+        (root, query, cb) -> cb.and(
+            cb.equal(root.get("loanId"), loan.getId()),
+            cb.equal(root.get("owner"), buybackExternalAssetOwnerTransfer.getOwner()),
+            cb.equal(root.get("status"), expectedActiveStatus),
+            cb.equal(root.get("effectiveDateTo"), FUTURE_DATE_9999_12_31)));
+
+    ExternalAssetOwnerTransfer newExternalAssetOwnerTransfer;
+    if (!optActive.isPresent()) {
+        newExternalAssetOwnerTransfer = createNewEntryAndExpireOldEntry(settlementDate,
+            buybackExternalAssetOwnerTransfer, ExternalTransferStatus.CANCELLED,
+            ExternalTransferSubStatus.UNSOLD, settlementDate, settlementDate);
+    } else {
+        newExternalAssetOwnerTransfer = buybackAsset(loan, settlementDate,
+            buybackExternalAssetOwnerTransfer, optActive.get());
+    }
+    businessEventNotifierService.notifyPostBusinessEvent(
+        new LoanOwnershipTransferBusinessEvent(newExternalAssetOwnerTransfer, loan));
+    businessEventNotifierService.notifyPostBusinessEvent(new LoanAccountSnapshotBusinessEvent(loan));
+}
+```
+
+The successful buyback path expires both the active row and the buyback row, attaches a fresh details snapshot, deletes the mapping (the loan returns to "internal") and posts journal entries:
+
+```java
+private ExternalAssetOwnerTransfer buybackAsset(final Loan loan, final LocalDate settlementDate,
+        ExternalAssetOwnerTransfer buybackExternalAssetOwnerTransfer,
+        ExternalAssetOwnerTransfer activeExternalAssetOwnerTransfer) {
+    activeExternalAssetOwnerTransfer.setEffectiveDateTo(settlementDate);
+    buybackExternalAssetOwnerTransfer.setEffectiveDateTo(settlementDate);
+    buybackExternalAssetOwnerTransfer.setExternalAssetOwnerTransferDetails(
+        createAssetOwnerTransferDetails(loan, buybackExternalAssetOwnerTransfer));
+    externalAssetOwnerTransferRepository.save(activeExternalAssetOwnerTransfer);
+    buybackExternalAssetOwnerTransfer = externalAssetOwnerTransferRepository.save(buybackExternalAssetOwnerTransfer);
+    externalAssetOwnerTransferLoanMappingRepository.deleteByLoanIdAndOwnerTransfer(
+        loan.getId(), activeExternalAssetOwnerTransfer);
+    loanJournalEntryPoster.postJournalEntriesForExternalOwnerTransfer(loan, buybackExternalAssetOwnerTransfer, null);
+    return buybackExternalAssetOwnerTransfer;
+}
+```
+
+Two notes:
+
+- The active row's `effective_date_to` becomes the settlement date, not `settlementDate + 1`. There is no "successor" row for the buyback — the active row is simply expired.
+- `postJournalEntriesForExternalOwnerTransfer` is called with `previousOwner = null`: the buyback flow does not need a "from" owner because every journal entry is mapped back to the existing owner directly inside `AccountingServiceImpl.createJournalEntriesForBuybackAssetTransfer`.
+
+### Same-day sale + buyback
+
+```java
+if (size == 2) {
+    ExternalTransferStatus firstTransferStatus = transferDataList.get(0).getStatus();
+    ExternalTransferStatus secondTransferStatus = transferDataList.get(1).getStatus();
+
+    if (delayedSettlementAttributeService.isEnabled(loan.getLoanProduct().getId())) {
+        throw new IllegalStateException(String.format(
+            "Delayed Settlement enabled, but found 2 transfers of statuses: %s and %s",
+            firstTransferStatus, secondTransferStatus));
+    }
+    if (!ExternalTransferStatus.PENDING.equals(firstTransferStatus)
+            || !ExternalTransferStatus.BUYBACK.equals(secondTransferStatus)) {
+        throw new IllegalStateException(String.format(
+            "Illegal transfer found. Expected %s and %s, found: %s and %s",
+            ExternalTransferStatus.PENDING, ExternalTransferStatus.BUYBACK,
+            firstTransferStatus, secondTransferStatus));
+    }
+    handleSameDaySaleAndBuyback(settlementDate, transferDataList, loan);
+}
+```
+
+A sale and a buyback settling the same day for the same loan would oscillate ownership instantaneously, so both are cancelled with sub-status `SAMEDAY_TRANSFERS`. Two `LoanOwnershipTransferBusinessEvent`s are emitted — one per cancelled row — but no journal entries are posted.
+
+## Journal entry posting
+
+Once the step has decided "yes, this transfer settles today," it hands control to `LoanJournalEntryPoster` (in `fineract-loan`), which calls into the investor module's `AccountingServiceImpl`. The class lives outside the investor package but its work is entirely investor-specific.
+
+### The financial-activity account
+
+Every sale and every buyback moves money through a single GL account, registered as `FinancialActivity.ASSET_TRANSFER`:
+
+```java
+// fineract-investor/.../service/AccountingServiceImpl.java
+private final FinancialActivityAccountRepositoryWrapper financialActivityAccountRepository;
+
+@Override
+public void createJournalEntriesForSaleAssetTransfer(final Loan loan, final ExternalAssetOwnerTransfer transfer,
+        final ExternalAssetOwner previousOwner) {
+    final ExternalAssetOwner newOwner = transfer.getOwner();
+    List<JournalEntry> journalEntryList = createJournalEntries(loan, transfer, /*isReversalOrder*/ true);
+    createMappingToTransfer(transfer, journalEntryList);
+
+    FinancialActivityAccount financialActivityAccount = this.financialActivityAccountRepository
+        .findByFinancialActivityTypeWithNotFoundDetection(
+            AccountingConstants.FinancialActivity.ASSET_TRANSFER.getValue());
+
+    journalEntryList.forEach(journalEntry -> {
+        if (isOwnedByFinancialActivityAccount(journalEntry, financialActivityAccount)) {
+            createMappingToOwner(null, journalEntry);
+            return;
+        }
+        ExternalAssetOwner owner = determineOwnerForSale(journalEntry, loan, previousOwner, newOwner);
+        createMappingToOwner(owner, journalEntry);
+    });
+}
+```
+
+This means the tenant **must** map `ASSET_TRANSFER` to a real GL account in [financial-activity accounts](/accounting/financial-activity-accounts) before they enable the module. Otherwise `findByFinancialActivityTypeWithNotFoundDetection` will raise an error on the first sale.
+
+### Building the balanced set
+
+`createJournalEntries(loan, transfer, isReversalOrder)` builds **two** balanced JE blocks:
+
+```java
+final List<JournalEntry> journalEntryList = createJournalEntries(loan, transactionId, transactionDate,
+    principalAmount, interestAmount, feesAmount, penaltiesAmount, overPaymentAmount, !isReversalOrder);
+journalEntryList.addAll(createJournalEntries(loan, transactionId, transactionDate,
+    principalAmount, interestAmount, feesAmount, penaltiesAmount, overPaymentAmount, isReversalOrder));
+```
+
+- **Block 1 (`!isReversalOrder`)** — debit each receivable (principal portfolio, interest receivable, fees receivable, penalties receivable, overpayment) and credit the asset-transfer account by their total.
+- **Block 2 (`isReversalOrder`)** — credit each receivable and debit the asset-transfer account by their total.
+
+For a **sale**, `isReversalOrder = true` is passed in at the top; the first block credits the receivables out and the second block debits them back in. The net effect across the two blocks is: principal/interest/fees/penalties on the *previous* owner's books are nudged through the `ASSET_TRANSFER` clearing account and end up associated with the *new* owner via the per-entry mapping.
+
+For a **buyback**, `isReversalOrder = false`, so the directions are flipped: the new owner ("internal" in the simple case, the recipient owner in an owner-to-owner buyback) absorbs the receivable while the previous owner is relieved.
+
+### Per-account choice
+
+For each non-trivial outstanding component, the helper picks the right GL:
+
+```java
+// fineract-investor/.../service/AccountingServiceImpl.java
+if (MathUtil.isGreaterThanZero(principalAmount)) {
+    totalDebitAmount = totalDebitAmount.add(principalAmount);
+    GLAccount account;
+    if (loan.isChargedOff()) {
+        final Long chargeOffReasonId = loan.fetchChargeOffReasonId();
+        final ProductToGLAccountMapping mapping = chargeOffReasonId != null
+            ? helper.getChargeOffMappingByCodeValue(loanProductId, PortfolioProductType.LOAN, chargeOffReasonId)
+            : null;
+        if (mapping != null) {
+            account = mapping.getGlAccount();
+        } else {
+            final AccountingConstants.AccrualAccountsForLoan accrualAccount = loan.isFraud()
+                ? AccountingConstants.AccrualAccountsForLoan.CHARGE_OFF_FRAUD_EXPENSE
+                : AccountingConstants.AccrualAccountsForLoan.CHARGE_OFF_EXPENSE;
+            account = helper.getLinkedGLAccountForLoanProduct(loanProductId, accrualAccount.getValue());
+        }
+    } else {
+        account = helper.getLinkedGLAccountForLoanProduct(loanProductId,
+            AccountingConstants.AccrualAccountsForLoan.LOAN_PORTFOLIO.getValue());
+    }
+    accountMap.put(account, principalAmount);
+}
+```
+
+The same shape repeats for interest (`INTEREST_RECEIVABLE` or `INCOME_FROM_CHARGE_OFF_INTEREST` when charged off), fees, penalties and overpayment (`OVERPAYMENT`). Charged-off loans, charged-off-with-reason-code loans and fraud loans each fork to a different mapping family.
+
+For each entry in the `accountMap`, the helper produces a `CREDIT` (or its reversal):
+
+```java
+for (Map.Entry<GLAccount, BigDecimal> entry : accountMap.entrySet()) {
+    journalEntryList.add(this.helper.createCreditJournalEntryOrReversalForInvestor(office, currencyCode,
+        loanId, transactionId, transactionDate, entry.getValue(), isReversalOrder, entry.getKey()));
+}
+if (MathUtil.isGreaterThanZero(totalDebitAmount)) {
+    journalEntryList.add(this.helper.createDebitJournalEntryOrReversalForInvestor(office, currencyCode,
+        AccountingConstants.FinancialActivity.ASSET_TRANSFER.getValue(), loanProductId, loanId, transactionId,
+        transactionDate, totalDebitAmount, isReversalOrder));
+}
+```
+
+The set is balanced because the asset-transfer debit equals the sum of all credits.
+
+### `InvestorAccountingHelper` — the JE factory
+
+The helper centralises the JE creation logic with two convenience methods that switch direction on demand:
+
+```java
+// fineract-investor/.../accounting/journalentry/service/InvestorAccountingHelper.java
+public static final String INVESTOR_TRANSFER_IDENTIFIER = "I";
+
+public JournalEntry createDebitJournalEntryOrReversalForInvestor(final Office office, final String currencyCode,
+        final int accountMappingTypeId, final Long loanProductId, final Long loanId, final Long transactionId,
+        final LocalDate transactionDate, final BigDecimal amount, final Boolean isReversalOrder) {
+    final GLAccount account = getLinkedGLAccountForLoanProduct(loanProductId, accountMappingTypeId);
+    if (isReversalOrder) {
+        return createCreditJournalEntryForInvestor(office, currencyCode, account, loanId, transactionId,
+            transactionDate, amount);
+    } else {
+        return createDebitJournalEntryForInvestor(office, currencyCode, account, loanId, transactionId,
+            transactionDate, amount);
+    }
+}
+```
+
+Two things to call out:
+
+- Every `transaction_id` is prefixed with `"I"` (`INVESTOR_TRANSFER_IDENTIFIER`). This is how downstream reporting distinguishes an investor leg from a borrower-side loan-transaction posting:
+
+  ```java
+  private JournalEntry createCreditJournalEntryForInvestor(final Office office, final String currencyCode,
+          final GLAccount account, final Long loanId, final Long transactionId,
+          final LocalDate transactionDate, final BigDecimal amount) {
+      final boolean manualEntry = false;
+      final String modifiedTransactionId = INVESTOR_TRANSFER_IDENTIFIER + transactionId;
+      final JournalEntry journalEntry = JournalEntry.createNew(office, null, account, currencyCode,
+          modifiedTransactionId, manualEntry, transactionDate, JournalEntryType.CREDIT, amount, null,
+          PortfolioProductType.LOAN.getValue(), loanId, null, null, null, null, null);
+      return this.glJournalEntryRepository.saveAndFlush(journalEntry);
+  }
+  ```
+
+- A branch closure check is run before any entry is written:
+
+  ```java
+  public void checkForBranchClosures(Long officeId, final LocalDate transactionDate) {
+      GLClosure gLClosure = getLatestClosureByBranch(officeId);
+      if (gLClosure != null && !DateUtils.isAfter(transactionDate, gLClosure.getClosingDate())) {
+          throw new JournalEntryInvalidException(GlJournalEntryInvalidReason.ACCOUNTING_CLOSED,
+              gLClosure.getClosingDate(), null, null);
+      }
+  }
+  ```
+
+  So you cannot settle a sale or buyback on a date that has already been closed for the loan's office.
+
+### Owner attribution per journal entry
+
+For each entry posted, the service decides whether it belongs to the **previous** or **new** owner. The rule depends on whether the loan is currently overpaid:
+
+```java
+private ExternalAssetOwner determineOwnerForSale(final JournalEntry journalEntry, final Loan loan,
+        final ExternalAssetOwner previousOwner, final ExternalAssetOwner newOwner) {
+    final boolean isOverpaid = LoanStatus.OVERPAID.equals(loan.getStatus());
+
+    if (isOverpaid) {
+        if (journalEntry.isCreditEntry()) return newOwner;
+        if (journalEntry.isDebitEntry())  return previousOwner;
+    } else {
+        if (journalEntry.isCreditEntry()) return previousOwner;
+        if (journalEntry.isDebitEntry())  return newOwner;
+    }
+    throw new IllegalArgumentException("Given journalEntry has invalid type: " + journalEntry.getType());
+}
+```
+
+Each non-asset-transfer entry is then linked to its owner via `m_external_asset_owner_journal_entry_mapping`:
+
+```java
+@Override
+public void createMappingToOwner(final ExternalAssetOwner owner, final JournalEntry journalEntry) {
+    if (owner == null) return;
+    ExternalAssetOwnerJournalEntryMapping mapping = new ExternalAssetOwnerJournalEntryMapping();
+    mapping.setJournalEntry(journalEntry);
+    mapping.setOwner(owner);
+    externalAssetOwnerJournalEntryMappingRepository.saveAndFlush(mapping);
+}
+```
+
+Entries posted to the `ASSET_TRANSFER` account itself are mapped with `owner = null` (i.e. the row is skipped) because that account is shared infrastructure, not owned by any investor:
+
+```java
+if (isOwnedByFinancialActivityAccount(journalEntry, financialActivityAccount)) {
+    createMappingToOwner(null, journalEntry);
+    return;
+}
+```
+
+Every JE is **also** linked to the parent transfer via `m_external_asset_owner_transfer_journal_entry_mapping` (`createMappingToTransfer`). The two mapping tables together support the read APIs:
+
+- `GET /v1/external-asset-owners/transfers/{transferId}/journal-entries`
+- `GET /v1/external-asset-owners/owners/external-id/{ownerExternalId}/journal-entries`
+
+### Day-to-day journal entry mirror
+
+While a loan is externally owned, every regular loan posting (repayment, accrual, charge…) also needs to be attributed to the owner. The investor module registers a listener for `LoanJournalEntryCreatedBusinessEvent` and copies the owner onto every per-loan JE that arrives at the bus:
+
+```java
+// fineract-investor/.../service/ExternalAssetOwnerJournalEntryServiceImpl.java
+@PostConstruct
+public void addListeners() {
+    businessEventNotifierService.addPostBusinessEventListener(LoanJournalEntryCreatedBusinessEvent.class, event -> {
+        JournalEntry journalEntry = event.get();
+        Long loanId = loanTransactionRepository.findLoanIdById(journalEntry.getLoanTransactionId()).orElseThrow();
+
+        externalAssetOwnerTransferLoanMappingRepository.findByLoanId(loanId).ifPresent(transferLoanMapping -> {
+            ExternalAssetOwnerJournalEntryMapping mapping = new ExternalAssetOwnerJournalEntryMapping();
+            mapping.setJournalEntry(journalEntry);
+            mapping.setOwner(transferLoanMapping.getOwnerTransfer().getOwner());
+            externalAssetOwnerJournalEntryMappingRepository.saveAndFlush(mapping);
+        });
+    });
+}
+```
+
+This means once `LoanAccountOwnerTransferBusinessStep` has inserted a mapping row, **every subsequent JE** posted by the loan engine is tagged with the active owner — so the investor view stays accurate without any further work from the loan module.
+
+## End-to-end sequence (default settlement, sale)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Day1 as Day T-1 (operator)
+    participant Day2 as Day T (COB)
+    participant Step as LoanAccountOwnerTransferBusinessStep
+    participant Trans as LoanTransferabilityService
+    participant Poster as LoanJournalEntryPoster
+    participant Acct as AccountingServiceImpl
+    participant Help as InvestorAccountingHelper
+    participant Bus as BusinessEventNotifierService
+
+    Day1->>Day1: POST /transfers/loans/{loanId}?command=sale<br/>PENDING row created with settlementDate=T
+
+    Day2->>Step: execute(loan)
+    Step->>Step: query pending+buyback rows settling today
+    Step->>Trans: isTransferable(loan, transfer)
+    Trans-->>Step: true (outstanding > 0)
+    Step->>Step: expireCurrentOwnerIfPresent → previousOwner=null
+    Step->>Step: activatePendingEntry → ACTIVE, effFrom=T+1, effTo=∞
+    Step->>Step: createActiveMapping(loanId, newTransfer)
+    Step->>Step: build details snapshot
+    Step->>Poster: postJournalEntriesForExternalOwnerTransfer(loan, newTransfer, null)
+    Poster->>Acct: createJournalEntriesForSaleAssetTransfer(loan, transfer, previousOwner)
+    Acct->>Help: checkForBranchClosures
+    Help-->>Acct: ok
+    Acct->>Help: createCreditJournalEntryOrReversalForInvestor × N (receivables)
+    Acct->>Help: createDebitJournalEntryOrReversalForInvestor (ASSET_TRANSFER)
+    Acct->>Help: createCreditJournalEntryOrReversalForInvestor (ASSET_TRANSFER)
+    Acct->>Help: createDebitJournalEntryOrReversalForInvestor × N (receivables)
+    Acct->>Acct: createMappingToTransfer (every JE)
+    Acct->>Acct: createMappingToOwner (skip if ASSET_TRANSFER)
+    Step->>Bus: LoanOwnershipTransferBusinessEvent
+    Step->>Bus: LoanAccountSnapshotBusinessEvent
+```
+
+## Configuration: `LoanAccountOwnerTransferConfiguration`
+
+The transferability strategy is registered with `@ConditionalOnMissingBean`, so tenants can plug a custom bean if they need bespoke transferability rules:
+
+```java
+// fineract-investor/.../config/LoanAccountOwnerTransferConfiguration.java
+@Configuration
+public class LoanAccountOwnerTransferConfiguration {
+
+    @Bean
+    @ConditionalOnMissingBean(LoanTransferabilityService.class)
+    public LoanTransferabilityService loanTransferabilityService(
+            DelayedSettlementAttributeService delayedSettlementAttributeService) {
+        return new LoanTransferabilityServiceImpl(delayedSettlementAttributeService);
+    }
+}
+```
+
+The default implementation rejects sales of loans with zero outstanding (when validation is required) and picks the declined sub-status from the overpayment.
+
+## Cross-references
+
+<CardGroup cols={2}>
+<Card title="Investor overview" icon="map" href="/investor/overview">
+    The full state machine and module map.
+</Card>
+<Card title="External asset owners" icon="user-tie" href="/investor/external-asset-owners">
+    Where the PENDING / BUYBACK rows come from in the first place.
+</Card>
+<Card title="Journal entries" icon="book" href="/accounting/journal-entries">
+    The atomic ledger model that the investor module reuses for every posting.
+</Card>
+<Card title="Financial activity accounts" icon="building-columns" href="/accounting/financial-activity-accounts">
+    Where the `ASSET_TRANSFER` mapping lives — required before the module is enabled.
+</Card>
+</CardGroup>

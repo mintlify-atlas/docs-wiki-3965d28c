@@ -1,0 +1,590 @@
+---
+title: "Handlers, services & enrichers"
+description: "Command handlers, write/read services, the find-or-create helper used during loan application, the data validators and the Avro enricher chain."
+---
+
+This page walks the write and read sides of `fineract-loan-origination` end-to-end, then covers
+the loan-application linking path and the external-event enricher chain.
+
+## Command dispatch
+
+The module declares five command handlers — one per action it supports — and each one is just a
+thin adapter to `LoanOriginatorWritePlatformService`:
+
+```mermaid
+flowchart LR
+    subgraph commands[Fineract command bus]
+      direction TB
+      CW[CommandWrapper] --> PCH[PortfolioCommandSourceWritePlatformService]
+      PCH --> CSR[CommandSourceWritePlatformServiceImpl]
+    end
+    CSR -->|"CommandType entity=LOAN_ORIGINATOR action=CREATE"| H1[CreateLoanOriginatorCommandHandler]
+    CSR -->|UPDATE| H2[UpdateLoanOriginatorCommandHandler]
+    CSR -->|DELETE| H3[DeleteLoanOriginatorCommandHandler]
+    CSR -->|ATTACH| H4[AttachLoanOriginatorCommandHandler]
+    CSR -->|DETACH| H5[DetachLoanOriginatorCommandHandler]
+    H1 & H2 & H3 & H4 & H5 --> WS[LoanOriginatorWritePlatformServiceImpl]
+```
+
+All five carry the same Spring-boot guards and routing annotation:
+
+```java
+@Service
+@CommandType(entity = "LOAN_ORIGINATOR", action = "CREATE")
+@RequiredArgsConstructor
+@ConditionalOnProperty(value = "fineract.module.loan-origination.enabled", havingValue = "true")
+public class CreateLoanOriginatorCommandHandler implements NewCommandSourceHandler {
+
+    private final LoanOriginatorWritePlatformService writePlatformService;
+
+    @Override
+    public CommandProcessingResult processCommand(final JsonCommand command) {
+        return this.writePlatformService.create(command);
+    }
+}
+```
+
+`Attach` / `Detach` pull the loan id and originator id off `JsonCommand` rather than parsing the
+JSON body:
+
+```java
+// AttachLoanOriginatorCommandHandler
+return this.writePlatformService.attachOriginatorToLoan(command.getLoanId(), command.subentityId());
+```
+
+The `CommandWrapperBuilder` upstream sets `loanId` and `subentityId` for these actions:
+
+```java
+// CommandWrapperBuilder (fineract-core)
+public CommandWrapperBuilder attachLoanOriginator(final Long loanId, final Long originatorId) {
+    this.actionName  = ACTION_ATTACH;
+    this.entityName  = ENTITY_LOAN_ORIGINATOR;
+    this.entityId    = loanId;
+    this.loanId      = loanId;
+    this.subentityId = originatorId;
+    this.href        = "/loans/" + loanId + "/originators/" + originatorId;
+    return this;
+}
+```
+
+`UpdateLoanOriginatorCommandHandler` is also annotated `@Transactional` (the only one that is —
+the others let Spring's transactional `@Service` default on the write impl wrap the call), so the
+update flush-and-load happens in a single, explicit boundary.
+
+## Write service
+
+`LoanOriginatorWritePlatformServiceImpl` is the single class that mutates rows in the two
+origination tables:
+
+```java
+@Service
+@RequiredArgsConstructor
+@Transactional
+@ConditionalOnProperty(value = "fineract.module.loan-origination.enabled", havingValue = "true")
+public class LoanOriginatorWritePlatformServiceImpl implements LoanOriginatorWritePlatformService {
+
+    private final LoanOriginatorRepository loanOriginatorRepository;
+    private final LoanOriginatorMappingRepository loanOriginatorMappingRepository;
+    private final LoanOriginatorDataValidator loanOriginatorDataValidator;
+    private final CodeValueRepositoryWrapper codeValueRepositoryWrapper;
+    private final LoanRepositoryWrapper loanRepositoryWrapper;
+    // ...
+}
+```
+
+### Create
+
+```java
+@Override
+public CommandProcessingResult create(final JsonCommand command) {
+    this.loanOriginatorDataValidator.validateForCreate(command.json());
+
+    final String externalIdValue = command.stringValueOfParameterNamed(EXTERNAL_ID_PARAM);
+    final ExternalId externalId = new ExternalId(externalIdValue);
+
+    if (this.loanOriginatorRepository.existsByExternalId(externalId)) {
+        throw new LoanOriginatorDuplicateExternalIdException(externalIdValue);
+    }
+
+    final String name = command.stringValueOfParameterNamed(NAME_PARAM);
+
+    final String statusValue = command.stringValueOfParameterNamed(STATUS_PARAM);
+    final LoanOriginatorStatus status = (statusValue != null && !statusValue.isEmpty())
+            ? LoanOriginatorStatus.fromString(statusValue)
+            : LoanOriginatorStatus.ACTIVE;
+
+    final CodeValue originatorType = resolveCodeValue(command, ORIGINATOR_TYPE_ID_PARAM, ORIGINATOR_TYPE_CODE_NAME);
+    final CodeValue channelType    = resolveCodeValue(command, CHANNEL_TYPE_ID_PARAM, CHANNEL_TYPE_CODE_NAME);
+
+    final LoanOriginator originator = LoanOriginator.create(externalId, name, status, originatorType, channelType);
+    this.loanOriginatorRepository.saveAndFlush(originator);
+
+    return new CommandProcessingResultBuilder()
+            .withCommandId(command.commandId())
+            .withEntityId(originator.getId())
+            .withEntityExternalId(externalId)
+            .build();
+}
+```
+
+Steps:
+
+1. Schema-validate via `LoanOriginatorDataValidator#validateForCreate` (notBlank externalId, length
+   checks, enum lookup).
+2. Reject duplicate externalIds (`LoanOriginatorDuplicateExternalIdException`).
+3. Default `status` to `ACTIVE` when not supplied.
+4. Resolve the two `CodeValue`s via `CodeValueRepositoryWrapper` against the codes
+   `LoanOriginatorType` and `LoanOriginationChannelType`.
+5. `saveAndFlush` so the response's `entityId` is set.
+
+### Update
+
+`update` is **diff-based** — only the fields the caller actually changed get written. For each
+field it uses `JsonCommand#isChangeInXxxParameterNamed` to decide whether to record the change
+in the returned `changes` map:
+
+```java
+if (command.isChangeInStringParameterNamed(NAME_PARAM, originator.getName())) {
+    final String newName = command.stringValueOfParameterNamed(NAME_PARAM);
+    originator.setName(newName);
+    changes.put(NAME_PARAM, newName);
+}
+
+if (command.isChangeInStringParameterNamed(STATUS_PARAM, originator.getStatus().getValue())) {
+    final String newStatusValue = command.stringValueOfParameterNamed(STATUS_PARAM);
+    final LoanOriginatorStatus newStatus = LoanOriginatorStatus.fromString(newStatusValue);
+    originator.setStatus(newStatus);
+    changes.put(STATUS_PARAM, newStatusValue);
+}
+```
+
+Code-value comparison uses the current id:
+
+```java
+final Long currentOriginatorTypeId = originator.getOriginatorType() != null
+        ? originator.getOriginatorType().getId() : null;
+if (command.isChangeInLongParameterNamed(ORIGINATOR_TYPE_ID_PARAM, currentOriginatorTypeId)) {
+    final CodeValue newOriginatorType = resolveCodeValue(command, ORIGINATOR_TYPE_ID_PARAM, ORIGINATOR_TYPE_CODE_NAME);
+    originator.setOriginatorType(newOriginatorType);
+    changes.put(ORIGINATOR_TYPE_ID_PARAM,
+            newOriginatorType != null ? newOriginatorType.getId() : null);
+}
+```
+
+`saveAndFlush` only runs if `!changes.isEmpty()`. The `changes` map is returned to the caller
+via `CommandProcessingResultBuilder.with(changes)` — the standard Fineract pattern that lets
+clients diff before/after.
+
+The `externalId` field is **not** in the update path — there is no code that mutates
+`m_loan_originator.external_id`. Re-keying an originator requires delete + recreate (and the
+delete is refused if any mappings exist).
+
+### Delete
+
+```java
+@Override
+public CommandProcessingResult delete(final Long id) {
+    final LoanOriginator originator = this.loanOriginatorRepository.findById(id)
+            .orElseThrow(() -> new LoanOriginatorNotFoundException(id));
+
+    if (this.loanOriginatorMappingRepository.existsByOriginatorId(id)) {
+        throw new LoanOriginatorCannotBeDeletedException(id);
+    }
+
+    final ExternalId externalId = originator.getExternalId();
+    this.loanOriginatorRepository.delete(originator);
+
+    return new CommandProcessingResultBuilder()
+            .withEntityId(id)
+            .withEntityExternalId(externalId)
+            .build();
+}
+```
+
+Originators are referentially-protected. Once mapped to *any* loan they are immortal — even if
+that loan is later closed. This is intentional for revenue-share auditability.
+
+### Attach / detach
+
+These mutate `m_loan_originator_mapping` only — the loan row is read but never written:
+
+```java
+@Override
+public CommandProcessingResult attachOriginatorToLoan(final Long loanId, final Long originatorId) {
+    final Loan loan = this.loanRepositoryWrapper.findOneWithNotFoundDetection(loanId);
+
+    if (!loan.isSubmittedAndPendingApproval()) {
+        throw new LoanNotInSubmittedStatusException(loanId, loan.getStatus().getCode());
+    }
+
+    final LoanOriginator originator = this.loanOriginatorRepository.findById(originatorId)
+            .orElseThrow(() -> new LoanOriginatorNotFoundException(originatorId));
+
+    if (originator.getStatus() != LoanOriginatorStatus.ACTIVE) {
+        throw new LoanOriginatorNotActiveException(originatorId, originator.getStatus().getValue());
+    }
+
+    if (this.loanOriginatorMappingRepository.existsByLoanIdAndOriginatorId(loanId, originatorId)) {
+        throw new LoanOriginatorMappingAlreadyExistsException(loanId, originatorId);
+    }
+
+    final LoanOriginatorMapping mapping = LoanOriginatorMapping.create(loanId, originator);
+    this.loanOriginatorMappingRepository.saveAndFlush(mapping);
+
+    return new CommandProcessingResultBuilder()
+            .withEntityId(loanId).withEntityExternalId(loan.getExternalId())
+            .withSubEntityId(originatorId).withSubEntityExternalId(originator.getExternalId())
+            .build();
+}
+```
+
+Detach is the mirror: same status check, finds the mapping with `findByLoanIdAndOriginatorId` and
+deletes it. If the mapping doesn't exist → `LoanOriginatorMappingNotFoundException`.
+
+<Warning>
+  **Status window**: attach and detach work *only* while the loan is in **Submitted and Pending
+  Approval**. After approval the originator set is sealed and any attempt — via API or
+  direct command — fails with `LoanNotInSubmittedStatusException`. Plan your origination
+  capture before approving.
+</Warning>
+
+Decision diagram for attach:
+
+```mermaid
+flowchart TB
+    A[attach loanId originatorId] --> B{loan exists?}
+    B -- no --> X1[LoanNotFoundException]
+    B -- yes --> C{Submitted and Pending Approval?}
+    C -- no --> X2[LoanNotInSubmittedStatusException]
+    C -- yes --> D{originator exists?}
+    D -- no --> X3[LoanOriginatorNotFoundException]
+    D -- yes --> E{status == ACTIVE?}
+    E -- no --> X4[LoanOriginatorNotActiveException]
+    E -- yes --> F{mapping already exists?}
+    F -- yes --> X5[LoanOriginatorMappingAlreadyExistsException]
+    F -- no --> G[insert m_loan_originator_mapping]
+    G --> H[return CommandProcessingResult]
+```
+
+## Read service
+
+`LoanOriginatorReadPlatformServiceImpl` is `@Transactional(readOnly = true)`. Six methods:
+
+```java
+@Override public List<LoanOriginatorData> retrieveAll() {
+    final List<LoanOriginator> originators = this.loanOriginatorRepository.findAllWithCodeValues();
+    return this.loanOriginatorMapper.toDataList(originators);
+}
+
+@Override public LoanOriginatorData retrieveById(final Long id) {
+    final LoanOriginator originator = this.loanOriginatorRepository.findByIdWithCodeValues(id)
+            .orElseThrow(() -> new LoanOriginatorNotFoundException(id));
+    return this.loanOriginatorMapper.toData(originator);
+}
+
+@Override public Long resolveIdByExternalId(final String externalId) {
+    final LoanOriginator originator = this.loanOriginatorRepository.findByExternalId(new ExternalId(externalId))
+            .orElseThrow(() -> new LoanOriginatorNotFoundException(externalId));
+    return originator.getId();
+}
+
+@Override public List<LoanOriginatorData> retrieveByLoanId(final Long loanId) {
+    final List<LoanOriginatorMapping> mappings = this.loanOriginatorMappingRepository.findByLoanIdWithOriginator(loanId);
+    if (mappings.isEmpty()) return Collections.emptyList();
+    return mappings.stream().map(LoanOriginatorMapping::getOriginator).map(this.loanOriginatorMapper::toData).toList();
+}
+
+@Override public LoanOriginatorTemplateData retrieveTemplate() {
+    final List<CodeValueData> originationTypeOptions = codeValueMapper
+            .map(codeValueRepository.findByCodeName(LoanOriginatorApiConstants.ORIGINATOR_TYPE_CODE_NAME));
+    final List<CodeValueData> channelTypeOptions = codeValueMapper
+            .map(codeValueRepository.findByCodeName(LoanOriginatorApiConstants.CHANNEL_TYPE_CODE_NAME));
+    return new LoanOriginatorTemplateData(
+            ExternalId.generate().getValue(),
+            LoanOriginatorStatus.getAllValues(),
+            originationTypeOptions, channelTypeOptions);
+}
+```
+
+`resolveIdByExternalId` is used by both API resources to fan-in "by external id" endpoints to
+"by id" command paths — keeping the command bus identifier-agnostic.
+
+## Validators
+
+Two validator classes split the two ingress paths:
+
+### `LoanOriginatorDataValidator`
+
+Used by the write service for `POST` / `PUT /v1/loan-originators`. Enforces:
+
+- Body is non-blank JSON.
+- Body contains only the whitelisted parameters
+  (`checkForUnsupportedParameters(typeOfMap, json, CREATE_REQUEST_PARAMS)`).
+- `externalId` not blank, ≤ 100 chars (create only).
+- `name` ≤ 255 chars (optional).
+- `status`, when present, parses to a `LoanOriginatorStatus` —
+  `LoanOriginator.fromString(...)` throws `LoanOriginatorInvalidStatusException` on bad values.
+
+### `LoanApplicationOriginatorDataValidator`
+
+Used by `LoanOriginatorLinkingServiceImpl` to validate each element of the `originators` array
+inside a loan-application payload:
+
+```java
+final Long id        = extractLong(jsonObject, ID_PARAM);
+final String externalId = extractString(jsonObject, EXTERNAL_ID_PARAM);
+
+if (id == null && (externalId == null || externalId.isBlank())) {
+    baseDataValidator.reset().parameter(ID_PARAM).failWithCode("or.externalId.required",
+            "Either 'id' or 'externalId' must be provided for originator");
+}
+
+final String name = extractString(jsonObject, NAME_PARAM);
+baseDataValidator.reset().parameter(NAME_PARAM).value(name).ignoreIfNull().notExceedingLengthOf(255);
+
+final Long typeId = extractLong(jsonObject, ORIGINATOR_TYPE_ID_PARAM);
+if (typeId != null) {
+    validateCodeValue(typeId, ORIGINATOR_TYPE_CODE_NAME, ORIGINATOR_TYPE_ID_PARAM, baseDataValidator);
+}
+// same for channelTypeId
+```
+
+It returns a populated `LoanApplicationOriginatorData`, ready for `LoanOriginatorHelper`.
+
+## Loan-application linking
+
+When a loan is submitted with an `originators` JSON array, the linking happens inside the same
+DB transaction as the rest of the loan assemble flow. See
+[Loan application & approval](/loans/loan-application-and-approval) for the overall pipeline; the
+piece below covers the origination half.
+
+```java
+@Transactional
+@Override
+public void processOriginatorsForLoanApplication(final Long loanId, final JsonArray originatorsArray) {
+    if (originatorsArray == null || originatorsArray.isEmpty()) return;
+
+    log.debug("Processing {} originators for loan application {}", originatorsArray.size(), loanId);
+
+    final Set<Long> attachedOriginatorIds = new HashSet<>();
+    for (final JsonElement element : originatorsArray) {
+        if (!element.isJsonObject()) continue;
+
+        final JsonObject jsonObject = element.getAsJsonObject();
+        final LoanApplicationOriginatorData originatorData = validator.validateAndExtract(jsonObject);
+        final Long originatorId = resolveOrCreateOriginatorId(originatorData);
+
+        if (attachedOriginatorIds.contains(originatorId)) continue;
+
+        if (!loanOriginatorMappingRepository.existsByLoanIdAndOriginatorId(loanId, originatorId)) {
+            final LoanOriginator originatorRef = loanOriginatorRepository.getReferenceById(originatorId);
+            final LoanOriginatorMapping mapping = LoanOriginatorMapping.create(loanId, originatorRef);
+            loanOriginatorMappingRepository.save(mapping);
+        }
+        attachedOriginatorIds.add(originatorId);
+    }
+}
+```
+
+`resolveOrCreateOriginatorId` picks the cheapest path:
+
+1. If `id` is present, look it up and require `ACTIVE`.
+2. Otherwise call `LoanOriginatorHelper.findOrCreateOriginatorId` keyed off `externalId`.
+
+### Find-or-create: the race-safe pattern
+
+Multiple loan applications can arrive for the **same** unknown `externalId` in parallel.
+Both threads will see "no row exists" and both will try to insert. One will win, the other will
+hit the `UNIQUE(external_id)` constraint. The module handles this with a two-layer approach:
+
+```java
+private Long findOrCreateOriginatorIdByExternalId(final LoanApplicationOriginatorData originatorData) {
+    try {
+        return loanOriginatorHelper.findOrCreateOriginatorId(originatorData);
+    } catch (final JpaSystemException | DataIntegrityViolationException e) {
+        if (!isConstraintViolation(e)) throw e;
+        // Another thread created the originator concurrently - retry
+        return loanOriginatorHelper.findOrCreateOriginatorId(originatorData);
+    }
+}
+
+private boolean isConstraintViolation(final DataAccessException e) {
+    return e.getMostSpecificCause() instanceof SQLException sqlEx
+            && sqlEx.getSQLState() != null
+            && sqlEx.getSQLState().startsWith(SQL_STATE_INTEGRITY_CONSTRAINT_VIOLATION); // "23"
+}
+```
+
+And inside the helper:
+
+```java
+// REQUIRES_NEW isolates the INSERT into a separate transaction and persistence context,
+// so a constraint violation does not corrupt the caller's session or mark the
+// outer transaction as rollback-only, allowing a safe retry.
+@Transactional(propagation = Propagation.REQUIRES_NEW)
+public Long findOrCreateOriginatorId(final LoanApplicationOriginatorData data) {
+    final ExternalId externalId = new ExternalId(data.getExternalId());
+    return loanOriginatorRepository.findByExternalId(externalId).map(existing -> {
+        validateActive(existing);
+        return existing.getId();
+    }).orElseGet(() -> {
+        if (!isOriginatorCreationDuringLoanApplicationEnabled()) {
+            throw new LoanOriginatorCreationNotAllowedException(data.getExternalId());
+        }
+        return createNewOriginator(data, externalId).getId();
+    });
+}
+```
+
+Why `REQUIRES_NEW`? Because the constraint violation must not poison the outer
+`LoanApplicationWritePlatformService` transaction. If the helper ran in the same transaction,
+a failed INSERT would mark it rollback-only and the *whole loan application* would have to be
+re-submitted. By isolating the INSERT in its own transaction, the retry simply re-reads (finding
+the row that the winning thread committed) and continues.
+
+```mermaid
+sequenceDiagram
+    participant T1 as Thread 1
+    participant T2 as Thread 2
+    participant DB as DB (m_loan_originator)
+
+    Note over T1,T2: Same externalId arrives twice concurrently
+    T1->>DB: SELECT by externalId -> empty
+    T2->>DB: SELECT by externalId -> empty
+    T1->>DB: INSERT (T1 owns its TX)
+    T2->>DB: INSERT (T2 owns its TX)
+    DB-->>T1: OK
+    DB-->>T2: SQLState 23xxx unique violation
+    Note over T2: isConstraintViolation = true
+    T2->>DB: retry helper.findOrCreateOriginatorId
+    DB-->>T2: SELECT returns T1's row
+    T2-->>T2: validateActive -> ok, return id
+```
+
+### Config gate
+
+`LoanOriginatorHelper` consults the global configuration property
+`enable_originator_creation_during_loan_application`:
+
+```java
+private boolean isOriginatorCreationDuringLoanApplicationEnabled() {
+    try {
+        final GlobalConfigurationProperty config = globalConfigurationRepository
+                .findOneByNameWithNotFoundDetection(ENABLE_ORIGINATOR_CREATION_DURING_LOAN_APPLICATION);
+        return config.isEnabled();
+    } catch (final GlobalConfigurationPropertyNotFoundException e) {
+        log.warn("Global configuration '{}' not found, defaulting to disabled", ...);
+        return false;
+    }
+}
+```
+
+Off by default. With it disabled, all originators must be pre-registered via
+`POST /v1/loan-originators` — a safer posture for institutions that need a curated network.
+
+## External-event enrichment
+
+The module subscribes to Fineract's outbound Avro projections of loans, transactions, adjustments
+and charges, and decorates each with the originators attached to the underlying loan.
+
+### Resolver
+
+```java
+@Component
+@ConditionalOnProperty(value = "fineract.module.loan-origination.enabled", havingValue = "true")
+public class LoanOriginatorDetailsResolver {
+
+    public List<OriginatorDetailsV1> resolveOriginatorDetails(final Long loanId) {
+        final List<LoanOriginatorMapping> mappings =
+                loanOriginatorMappingRepository.findByLoanIdWithOriginatorDetails(loanId);
+        if (mappings == null || mappings.isEmpty()) return List.of();
+
+        final List<OriginatorDetailsV1> originators = new ArrayList<>();
+        for (LoanOriginatorMapping mapping : mappings) {
+            final LoanOriginator originator = mapping.getOriginator();
+            if (originator != null) {
+                final OriginatorDetailsV1 originatorDetails = loanOriginatorAvroMapper.toAvro(originator);
+                if (originatorDetails != null) originators.add(originatorDetails);
+            }
+        }
+        return List.copyOf(originators);
+    }
+}
+```
+
+Single fetch-joined SQL, defensive null checks, returns an immutable list.
+
+### Enricher chain
+
+Four `DataEnricher<?>` implementations, all delegating to the resolver:
+
+| Class | Avro type | Loan-id source |
+| --- | --- | --- |
+| `LoanAccountDataV1OriginatorEnricher` | `LoanAccountDataV1` | `data.getId()` (the loan id itself) |
+| `LoanTransactionDataV1OriginatorEnricher` | `LoanTransactionDataV1` | the embedded `loanId` |
+| `LoanTransactionAdjustmentDataV1OriginatorEnricher` | `LoanTransactionAdjustmentDataV1` | the embedded `loanId` |
+| `LoanChargeDataV1OriginatorEnricher` | `LoanChargeDataV1` | the embedded `loanId` |
+
+Canonical structure:
+
+```java
+@Component
+@RequiredArgsConstructor
+@ConditionalOnProperty(value = "fineract.module.loan-origination.enabled", havingValue = "true")
+public class LoanAccountDataV1OriginatorEnricher implements DataEnricher<LoanAccountDataV1> {
+
+    private final LoanOriginatorDetailsResolver loanOriginatorDetailsResolver;
+
+    @Override
+    public boolean isDataTypeSupported(final Class<LoanAccountDataV1> dataType) {
+        return dataType.isAssignableFrom(LoanAccountDataV1.class);
+    }
+
+    @Override
+    public void enrich(final LoanAccountDataV1 data) {
+        if (data == null || data.getId() == null) return;
+        final List<OriginatorDetailsV1> originators =
+                loanOriginatorDetailsResolver.resolveOriginatorDetails(data.getId());
+        if (!originators.isEmpty()) data.setOriginators(originators);
+    }
+}
+```
+
+Two important properties of this design:
+
+- The enrichers are **idempotent and stateless** — they read once, write to the payload, return.
+  Safe to call repeatedly without side-effects.
+- They **never throw** on a missing or null loan id — they simply do nothing. The event publisher
+  is free to chain enrichers in any order; the origination one degrades to a no-op when
+  irrelevant.
+
+### Avro mapping
+
+`LoanOriginatorAvroMapper#toAvro` is the projection point. See
+[Domain & data](/origination/domain-and-data#avro-projection) for the full code.
+
+## Exception taxonomy
+
+| Exception | Kind | Triggered by |
+| --- | --- | --- |
+| `LoanOriginatorNotFoundException` | `AbstractPlatformResourceNotFoundException` | unknown id / external id |
+| `LoanOriginatorMappingNotFoundException` | `AbstractPlatformResourceNotFoundException` | detach with no mapping row |
+| `LoanOriginatorDuplicateExternalIdException` | domain rule | create with an existing external id |
+| `LoanOriginatorInvalidStatusException` | domain rule | `LoanOriginatorStatus.fromString` failure |
+| `LoanOriginatorNotActiveException` | domain rule | attach / find-or-create with non-`ACTIVE` originator |
+| `LoanOriginatorMappingAlreadyExistsException` | domain rule | attach already-mapped pair |
+| `LoanOriginatorCannotBeDeletedException` | domain rule | delete originator with existing mappings |
+| `LoanOriginatorCreationNotAllowedException` | domain rule | bulk attach with unknown external id and config flag off |
+| `LoanNotInSubmittedStatusException` | domain rule | attach/detach when loan moved past Submitted |
+
+Each one carries the canonical Fineract message code (e.g.
+`error.msg.loan.not.in.submitted.status`) plus a default user message.
+
+## See also
+
+- [Overview](/origination/overview) for the module's design intent.
+- [Domain & data](/origination/domain-and-data) for the entity definitions used by these services.
+- [API](/origination/api) for the API resources that drive the command bus.
+- [Loan application & approval](/loans/loan-application-and-approval) for the loan-side
+  pipeline that calls `LoanOriginatorLinkingService`.
+- [REST reference](/api/loan-originators).

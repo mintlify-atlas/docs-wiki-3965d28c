@@ -1,0 +1,77 @@
+---
+title: "Currencies — view and update permitted MFI currencies"
+sidebarTitle: "Currencies"
+description: "Retrieve and update the list of currencies permitted for use within the MFI, selected from the platform's master list of ISO codes."
+---
+
+The `/v1/currencies` resource exposes the **organisational currency configuration** — the subset of ISO-4217 currencies that this Fineract tenant has enabled for products, transactions and balances. Calls return both the selected currencies (those usable on products) and the unselected (available-for-selection) currencies, so a UI can render a two-column picker without a second round-trip. A `PUT` replaces the selected set atomically. Currency metadata (display symbol, decimal places) lives in the platform currency catalogue and is referenced by every product, loan, savings account and journal entry — making this the single switch that controls which monetary symbols the rest of the API will accept.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as /v1/currencies
+    participant Dispatcher as CommandDispatcher
+    participant Read as OrganisationCurrencyReadPlatformService
+    Admin->>API: GET /v1/currencies
+    API->>Read: retrieveCurrencyConfiguration()
+    Read-->>API: { selected, options }
+    Admin->>API: PUT /v1/currencies { currencies:["KES","USD","EUR"] }
+    API->>Dispatcher: dispatch(CurrencyUpdateCommand)
+    Dispatcher-->>API: CurrencyUpdateResponse
+    API-->>Admin: 200 OK
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-core/src/main/java/org/apache/fineract/organisation/monetary/api/CurrenciesApiResource.java` | `fineract-core` |
+| `CurrencyUpdateCommand` / `CurrencyUpdateRequest` / `CurrencyUpdateResponse` | `organisation.monetary.command` / `.data` |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/currencies` | Retrieve Currency Configuration | `CURRENCY_READ` | Returns selected + options. `?fields=selectedCurrencyOptions` trims response. |
+| PUT | `/v1/currencies` | Update Currency Configuration | `UPDATE_CURRENCY` | Replaces the permitted-currency set; dispatched via `CurrencyUpdateCommand`. |
+
+### GET /v1/currencies — Retrieve Currency Configuration
+
+```json
+{
+  "selectedCurrencyOptions": [
+    { "code": "USD", "name": "US Dollar", "decimalPlaces": 2, "displaySymbol": "$", "nameCode": "currency.USD" },
+    { "code": "KES", "name": "Kenyan Shilling", "decimalPlaces": 2, "displaySymbol": "KSh", "nameCode": "currency.KES" }
+  ],
+  "currencyOptions": [
+    { "code": "EUR", "name": "Euro", "decimalPlaces": 2, "displaySymbol": "€", "nameCode": "currency.EUR" }
+  ]
+}
+```
+
+### PUT /v1/currencies — Update Currency Configuration
+
+```json
+{
+  "currencies": ["KES", "USD", "EUR"]
+}
+```
+
+Response:
+
+```json
+{ "currencies": ["KES", "USD", "EUR"] }
+```
+
+## Errors
+
+- **403** — caller lacks `CURRENCY_READ` / `UPDATE_CURRENCY`.
+- **400** — unknown currency code in `currencies[]`.
+
+## Related
+
+- [Office hierarchy & holidays](/organisation/offices) — currencies are referenced per product, which is offered per office.
+- [Global configuration](/api/global-configuration) — toggles such as `reschedule-future-repayments` interact with FX-sensitive flows.
+- [`CurrencyData`](/models/currency) — the JSON shape used everywhere a `currency` field appears.

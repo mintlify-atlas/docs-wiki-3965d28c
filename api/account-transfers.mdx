@@ -1,0 +1,244 @@
+---
+title: "Account Transfers API"
+sidebarTitle: "Account transfers"
+description: "AccountTransfersApiResource — create and list monetary transfers between savings / loan accounts, plus refund-by-transfer at /v1/accounttransfers."
+---
+
+`AccountTransfersApiResource` (`fineract-provider/.../portfolio/account/api/AccountTransfersApiResource.java`) is the REST surface for **inter-account fund movement**. Each row in `m_account_transfer_transaction` joins a `from` savings/loan transaction to a `to` savings/loan transaction so the audit trail survives even after either side is reversed.
+
+```java
+@Path("/v1/accounttransfers")
+@Component
+@Tag(name = "Account Transfers", description = "Ability to be able to transfer monetary funds from one account to another.\n\nNote: At present only savings account to savings account transfers are supported.")
+@RequiredArgsConstructor
+public class AccountTransfersApiResource {
+
+    private final PlatformSecurityContext context;
+    private final DefaultToApiJsonSerializer<AccountTransferData> toApiJsonSerializer;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    private final AccountTransfersReadPlatformService accountTransfersReadPlatformService;
+```
+
+`AccountTransfersApiConstants.ACCOUNT_TRANSFER_RESOURCE_NAME = "accounttransfer"` — the read endpoints validate `READ_ACCOUNTTRANSFER` permission.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as AccountTransfersApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateAccountTransferCommandHandler
+    participant From as Savings/Loan (from)
+    participant To as Savings/Loan (to)
+
+    Client->>API: POST /v1/accounttransfers {fromAccountId, toAccountId, transferAmount, ...}
+    API->>API: authenticatedUser()
+    API->>CB: createAccountTransfer().withJson(...)
+    CB-->>API: CommandWrapper(CREATE_ACCOUNTTRANSFER)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>From: withdraw(transferAmount)
+    H->>To: deposit(transferAmount)
+    H->>H: insert m_account_transfer_transaction link
+    H-->>Bus: CommandProcessingResult(resourceId=1)
+    API-->>Client: 200 OK { "savingsId": 1, "resourceId": 1 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-provider/.../portfolio/account/api/AccountTransfersApiResource.java` | JAX-RS resource. |
+| `fineract-provider/.../portfolio/account/api/AccountTransfersApiConstants.java` | Permission + parameter names. |
+| `fineract-provider/.../portfolio/account/api/AccountTransfersApiResourceSwagger.java` | Schemas. |
+| `fineract-provider/.../portfolio/account/data/request/AccountTransferRequest.java` | DTO bound from JSON. |
+| `fineract-provider/.../portfolio/account/service/AccountTransfersReadPlatformService.java` | JDBC reader. |
+| `fineract-provider/.../portfolio/account/domain/AccountTransferTransaction.java` | JPA entity. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/accounttransfers/template` | `retrieveTemplateAccountTransfer` | `READ_ACCOUNTTRANSFER` | Returns office / client / account dropdowns. |
+| `POST` | `/v1/accounttransfers` | `createAccountTransfer` | `CREATE_ACCOUNTTRANSFER` | Savings ↔ savings (and savings → loan for repayments). |
+| `GET` | `/v1/accounttransfers` | `retrieveAllAccountTransfers` | `READ_ACCOUNTTRANSFER` | Paged. Filters by `externalId` and `accountDetailId`. |
+| `GET` | `/v1/accounttransfers/{transferId}` | `retrieveOneAccountTransfer` | `READ_ACCOUNTTRANSFER` | |
+| `GET` | `/v1/accounttransfers/templateRefundByTransfer` | `retrieveTemplateRefundByTransfer` | `READ_ACCOUNTTRANSFER` | Pre-fills overpayment refund. |
+| `POST` | `/v1/accounttransfers/refundByTransfer` | `refundByTransfer` | `REFUNDBYTRANSFER_ACCOUNTTRANSFER` | Refund an active overpaid loan to a savings account. |
+
+## `GET /v1/accounttransfers/template`
+
+```java
+public AccountTransferData template(@BeanParam AccountTransSearchParam accountTransSearchParam) {
+    context.authenticatedUser().validateHasReadPermission(AccountTransfersApiConstants.ACCOUNT_TRANSFER_RESOURCE_NAME);
+
+    return accountTransfersReadPlatformService.retrieveTemplate(
+        accountTransSearchParam.getFromAccountId(),
+        accountTransSearchParam.getFromClientId(),
+        accountTransSearchParam.getFromAccountId(),
+        accountTransSearchParam.getFromAccountType(),
+        accountTransSearchParam.getToOfficeId(),
+        accountTransSearchParam.getToClientId(),
+        accountTransSearchParam.getToAccountId(),
+        accountTransSearchParam.getToAccountType());
+}
+```
+
+### Query parameters (`AccountTransSearchParam`)
+
+| Name | Type | Notes |
+| --- | --- | --- |
+| `fromOfficeId` | long | Source office. |
+| `fromClientId` | long | Source client. |
+| `fromAccountType` | int | `1`=LOAN, `2`=SAVINGS. |
+| `fromAccountId` | long | Source account. |
+| `toOfficeId` | long | |
+| `toClientId` | long | |
+| `toAccountType` | int | |
+| `toAccountId` | long | |
+
+The handler progressively constrains the dropdown list as more parameters are provided.
+
+### Response (abridged)
+
+```json
+{
+  "fromOffice": { "id": 1, "name": "HO", "nameDecorated": "HO" },
+  "fromAccountType": { "id": 2, "code": "accountType.savings", "value": "Savings Account" },
+  "transferAmount": 0,
+  "transferDate": [2013, 8, 15],
+  "fromOfficeOptions": [ { "id": 1, "name": "HO" } ],
+  "fromClientOptions": [ { "id": 1, "displayName": "Small shop", "officeId": 1, "officeName": "HO" } ],
+  "fromAccountTypeOptions": [ { "id": 2, "code": "accountType.savings", "value": "Savings Account" } ],
+  "toOfficeOptions": [ { "id": 1, "name": "HO" } ],
+  "toAccountTypeOptions": [ { "id": 2, "code": "accountType.savings", "value": "Savings Account" } ]
+}
+```
+
+## `POST /v1/accounttransfers`
+
+```java
+@RequestBody(required = true, content = @Content(schema = @Schema(implementation = AccountTransferRequest.class)))
+public CommandProcessingResult create(@Parameter(hidden = true) AccountTransferRequest accountTransferRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().createAccountTransfer()
+            .withJson(toApiJsonSerializer.serialize(accountTransferRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+### Request body
+
+```json
+{
+  "fromOfficeId": 1,
+  "fromClientId": 1,
+  "fromAccountType": 2,
+  "fromAccountId": 1,
+  "toOfficeId": 1,
+  "toClientId": 1,
+  "toAccountType": 2,
+  "toAccountId": 2,
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en",
+  "transferDate": "01 August 2011",
+  "transferAmount": 112.45,
+  "transferDescription": "A description of the transfer"
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `from*` / `to*` | various | yes | All eight discriminators required. |
+| `fromAccountType` | int | yes | 1=LOAN, 2=SAVINGS. |
+| `transferDate` | string | yes | Parsed with `dateFormat`/`locale`. |
+| `transferAmount` | BigDecimal | yes | |
+| `transferDescription` | string | no | Free-text. |
+
+### Response
+
+```json
+{ "savingsId": 1, "resourceId": 1 }
+```
+
+## `GET /v1/accounttransfers`
+
+### Query parameters
+
+| Name | Type | Notes |
+| --- | --- | --- |
+| `externalId` | string | Optional caller-supplied identifier. |
+| `accountDetailId` | long | Filter by either side of a transfer. |
+| `offset` / `limit` | int | Page. |
+| `orderBy` / `sortOrder` | string | |
+
+### Response
+
+```json
+{
+  "totalFilteredRecords": 4,
+  "pageItems": [
+    {
+      "id": 1,
+      "reversed": false,
+      "currency": { "code": "USD", "name": "US Dollar", "decimalPlaces": 2, "displaySymbol": "$" },
+      "transferAmount": 200,
+      "transferDate": [2013, 4, 1],
+      "transferDescription": "pay off loan from savings.",
+      "fromOffice": { "id": 1, "name": "HO" },
+      "fromAccount": { "id": 1, "accountNo": "000000001" },
+      "toAccountType": { "id": 1, "code": "accountType.loan", "value": "Loan Account" }
+    }
+  ]
+}
+```
+
+## `GET /v1/accounttransfers/{transferId}`
+
+Returns one `AccountTransferData` row.
+
+## Refund by transfer
+
+When a loan is overpaid, the overpayment can be transferred directly to a savings account.
+
+### `GET /v1/accounttransfers/templateRefundByTransfer`
+
+Same query parameters as the regular `/template`, but the handler short-circuits `fromAccountType` to LOAN and pre-fills `transferAmount` with the loan's overpayment balance.
+
+### `POST /v1/accounttransfers/refundByTransfer`
+
+```java
+public CommandProcessingResult templateRefundByTransferPost(@Parameter(hidden = true) AccountTransferRequest accountTransferRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().refundByTransfer()
+            .withJson(toApiJsonSerializer.serialize(accountTransferRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+Request body matches the regular `POST` body but `fromAccountType` must be `1` (LOAN) and `toAccountType` must be `2` (SAVINGS). Response:
+
+```json
+{ "loanId": 4, "resourceId": 1 }
+```
+
+## Cross-module postings
+
+When the from / to accounts live in different modules (savings → loan) accounting depends on the `FINANCIALACTIVITYACCOUNT` mapping for `ASSET_TRANSFER` and `LIABILITY_TRANSFER`. See [Financial activity accounts API](/api/financial-activity-accounts) — without these mappings the create call fails with `error.msg.financial.activity.account.is.not.configured`.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.accounttransfer.transferAmount.cannot.be.blank` | Missing amount. |
+| 400 | `error.msg.savingsaccount.insufficient.account.balance` | Source savings under-funded. |
+| 400 | `error.msg.accounttransfer.same.account` | `from` and `to` resolve to the same account. |
+| 400 | `error.msg.financial.activity.account.is.not.configured` | Missing financial activity mapping for cross-module transfer. |
+| 403 | `error.msg.no.permission` | Missing `*_ACCOUNTTRANSFER`. |
+| 404 | `error.msg.savingsaccount.id.invalid` / `error.msg.loan.id.invalid` | Unknown account. |
+
+## See also
+
+- [Portfolio → Account transfers & standing instructions](/portfolio/account-transfers-and-standing-instructions) for the domain reference.
+- [Standing instruction API](/api/standing-instruction) for scheduled recurring transfers.
+- [Standing instruction history API](/api/standing-instruction-history) for past executions.
+- [Financial activity accounts API](/api/financial-activity-accounts) — required mappings for cross-module transfers.
+- [Savings accounts API](/api/savings-accounts) and [loans API](/api/loans) for the endpoints that post each leg.

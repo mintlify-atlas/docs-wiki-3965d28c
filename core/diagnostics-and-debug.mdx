@@ -1,0 +1,308 @@
+---
+title: "Diagnostics and Debug Tooling in fineract-core"
+sidebarTitle: "Diagnostics"
+description: "MeasuringUtil stopwatch, DiagnosticsEntityManager, StatementLoggingCustomizer, SecurityFilterChainDiagnostics, performance sampling subsystem, and the EchoHeadersApiResource."
+---
+
+`fineract-core` ships a small toolbox for performance investigation that is normally dormant — most of it is gated by the `diagnostics` Spring profile (`FineractProfiles.DIAGNOSTICS`) or by `fineract.jpa.statement-logging-enabled=true`. The pieces live in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/diagnostics/` (utilities) and `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/diagnostics/` plus `fineract-provider/.../infrastructure/core/debug/` (concrete beans).
+
+## Activating diagnostics
+
+Two switches:
+
+1. **Spring profile.** Add `diagnostics` to `spring.profiles.active`. `FineractProfiles.DIAGNOSTICS` (in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/boot/FineractProfiles.java`) is the canonical string. Beans annotated `@Profile(FineractProfiles.DIAGNOSTICS)` come alive.
+2. **`fineract.jpa.statement-logging-enabled=true`.** Turns on EclipseLink SQL logging via `StatementLoggingCustomizer`.
+
+## `MeasuringUtil`: stopwatch in 12 lines
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/diagnostics/performance/MeasuringUtil.java`:
+
+```java
+public final class MeasuringUtil {
+
+    private MeasuringUtil() {}
+
+    public static void measure(Runnable r, Consumer<Duration> c) {
+        measure(() -> { r.run(); return null; }, c);
+    }
+
+    public static <T> T measure(Supplier<T> s, Consumer<Duration> c) {
+        return measure(s, (result, timeTaken) -> c.accept(timeTaken));
+    }
+
+    public static <T> T measure(Supplier<T> s, BiConsumer<T, Duration> c) {
+        StopWatch sw = new StopWatch();
+        sw.start();
+        T result = null;
+        try {
+            result = s.get();
+        } finally {
+            sw.stop();
+            c.accept(result, Duration.ofMillis(sw.getTotalTimeMillis()));
+        }
+        return result;
+    }
+}
+```
+
+Tiny, zero-dependency, used by:
+
+- The sampling subsystem (`AbstractSamplingService` imports `measure` directly).
+- Ad-hoc instrumentation in services where adding a Micrometer metric is overkill.
+
+```java
+LoanData data = MeasuringUtil.measure(
+    () -> loanReadService.retrieveById(loanId),
+    d -> log.info("loanReadService.retrieveById took {} ms", d.toMillis())
+);
+```
+
+## Performance sampling subsystem
+
+A pluggable AOP-based sampling system lives at `fineract-provider/.../infrastructure/core/diagnostics/performance/sampling/`. It has three subpackages:
+
+| Subpackage | Contents | Role |
+| --- | --- | --- |
+| `core/` | `SamplingService`, `AbstractSamplingService`, `InMemorySamplingService`, `NoopSamplingService`, `SamplingConfiguration`, `SamplingData`, `SamplingServiceFactory` | The actual sampling state machine. |
+| `support/` | `SamplingBeanPostProcessor`, `SamplingMethodInterceptor`, `SamplingEnabledCondition` | Spring integration: wraps annotated beans with a method interceptor. |
+| `output/` | `SamplingDataPrinter`, `SamplingScheduler` | Periodic log/print of collected samples. |
+
+How it fits together:
+
+```mermaid
+flowchart LR
+    BPP[SamplingBeanPostProcessor] --bean creation--> Wrap[wrap with SamplingMethodInterceptor]
+    Wrap --> Call[Method call]
+    Call --> SS[SamplingService.sample]
+    SS --> Mea[MeasuringUtil.measure]
+    Mea --> Data[SamplingData accumulators]
+    Sched[SamplingScheduler] -.periodic.-> Printer[SamplingDataPrinter]
+    Data -.snapshot.-> Printer
+```
+
+`SamplingEnabledCondition` typically gates the whole subsystem on a property switch, so production users see no overhead.
+
+`AbstractSamplingService` keeps a `ConcurrentHashMap` of `SamplingData` keyed by sample name and accumulates counts plus latencies via `MeasuringUtil.measure`. `InMemorySamplingService` and `NoopSamplingService` are the two concrete implementations — the factory picks one based on configuration.
+
+## `DiagnosticsEntityManager`
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/diagnostics/jpa/DiagnosticsEntityManager.java` is an IDE-debug aid. It exposes static helpers that resolve the current EclipseLink `EntityManagerImpl` and the pending `UnitOfWorkChangeSet` so you can inspect persistence-context state from a breakpoint:
+
+```java
+@Profile(FineractProfiles.DIAGNOSTICS)
+@Component
+public class DiagnosticsEntityManager implements ApplicationContextAware {
+
+    private static ApplicationContext applicationContext;
+
+    public static EntityManagerImpl getCurrentEntityManager() {
+        EntityManagerFactory emf = applicationContext.getBean(EntityManagerFactory.class);
+        return (EntityManagerImpl) EntityManagerFactoryUtils.getTransactionalEntityManager(emf);
+    }
+
+    public static UnitOfWorkChangeSet getCurrentChanges() {
+        return DiagnosticsEntityManager.getCurrentEntityManager().getUnitOfWork().getCurrentChanges();
+    }
+    // ...
+}
+```
+
+Class-level comment:
+
+> *"This class can be used for IntelliJ debugging purposes to access the current transaction bound EntityManager instance. With Alt + F8 you can run evaluations in IntelliJ and this class makes it easier to access the EntityManager and to see what kind of changes are pending within the Persistence Context. To enable this, run Fineract with the diagnostics profile."*
+
+In IntelliJ's *Evaluate Expression*, type:
+
+```java
+DiagnosticsEntityManager.getCurrentChanges()
+```
+
+…and you see exactly which entities are dirty without restarting the JVM.
+
+## `StatementLoggingCustomizer`
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/diagnostics/jpa/StatementLoggingCustomizer.java` is an `EntityManagerFactoryCustomizer` (the SPI from `JPAConfig`):
+
+```java
+@Component
+@Conditional(StatementLoggingCustomizerCondition.class)
+public class StatementLoggingCustomizer implements EntityManagerFactoryCustomizer {
+
+    @Override
+    public Map<String, Object> additionalVendorProperties() {
+        return Map.of(
+            "eclipselink.logging.level.sql", SessionLog.FINE_LABEL,
+            PersistenceUnitProperties.LOGGING_PARAMETERS, Boolean.TRUE.toString()
+        );
+    }
+}
+```
+
+When enabled, EclipseLink dumps every generated SQL statement at `FINE` level and substitutes bind parameter values into the log. `StatementLoggingCustomizerCondition` looks at `fineract.jpa.statement-logging-enabled`:
+
+```java
+public class StatementLoggingCustomizerCondition extends PropertiesCondition {
+    @Override
+    protected boolean matches(FineractProperties properties) {
+        return properties.getJpa().isStatementLoggingEnabled();
+    }
+}
+```
+
+So you can enable SQL logging via an env var:
+
+```bash
+FINERACT_JPA_STATEMENT_LOGGING_ENABLED=true
+```
+
+…without changing logging configuration files.
+
+## `SecurityFilterChainDiagnostics`
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/diagnostics/security/SecurityFilterChainDiagnostics.java` prints the entire Spring Security filter chain at startup so you can confirm filter order:
+
+```java
+@Component
+@Profile(FineractProfiles.DIAGNOSTICS)
+@Slf4j
+@RequiredArgsConstructor
+public class SecurityFilterChainDiagnostics implements InitializingBean {
+
+    private final List<SecurityFilterChain> filterChains;
+
+    @Override
+    public void afterPropertiesSet() throws Exception {
+        filterChains.forEach(this::printFilterChain);
+    }
+
+    private void printFilterChain(SecurityFilterChain filterChain) {
+        if (filterChain instanceof DefaultSecurityFilterChain) {
+            printDefaultFilterChain((DefaultSecurityFilterChain) filterChain);
+        } else {
+            printUnknownFilterChain(filterChain);
+        }
+    }
+    // ...
+}
+```
+
+Output looks like:
+
+```
+SecurityFilterChain: org.springframework.security.web.DefaultSecurityFilterChain
+RequestMatcher: any request
+Filters:
+  - DisableEncodeUrlFilter
+  - WebAsyncManagerIntegrationFilter
+  - SecurityContextHolderFilter
+  - HeaderWriterFilter
+  - CorsFilter
+  - LogoutFilter
+  - TenantAwareBasicAuthenticationFilter
+  - RequestCacheAwareFilter
+  - SecurityContextHolderAwareRequestFilter
+  - AnonymousAuthenticationFilter
+  - SessionManagementFilter
+  - ExceptionTranslationFilter
+  - AuthorizationFilter
+```
+
+Invaluable when debugging mysterious 401/403 responses — you immediately see whether the tenant filter, CSRF, or CORS is to blame.
+
+## `EchoHeadersApiResource`
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/debug/EchoHeadersApiResource.java` is a diagnostic JAX-RS endpoint that returns the raw HTTP headers:
+
+```java
+@Component
+@Path("/v1/echo")
+public class EchoHeadersApiResource {
+
+    @GET
+    @Consumes({ MediaType.WILDCARD })
+    @Produces({ MediaType.TEXT_PLAIN })
+    public String get(@Context HttpHeaders headers) {
+        StringBuilder sb = new StringBuilder("Request Headers:\n");
+        headers.getRequestHeaders().forEach((k, v) -> sb.append(k).append(" : ").append(v.get(0)).append("\n"));
+        return sb.toString();
+    }
+}
+```
+
+Header from the class JavaDoc:
+
+> *"Returns HTTP Request headers. Useful for debugging (e.g. for FINERACT-914). Could later be replaced with Spring Boot's Actuator HTTP Tracing, but that exposes a lot more than just the current request out of the box, and would need to be properly authenticated for a dedicated new debug role."*
+
+`curl http://localhost:8080/fineract-provider/api/v1/echo` is a quick way to verify what reaches Tomcat through a reverse proxy — useful when `X-Forwarded-For` or `Fineract-Platform-TenantId` aren't being passed.
+
+<Note>
+`EchoHeadersApiResource` is not behind the `diagnostics` profile — it's always on. Anyone authenticated can call it. In hostile environments, gate it with a reverse-proxy rule or remove the bean.
+</Note>
+
+## Common diagnostic recipes
+
+<Steps>
+<Step title="A query is unexpectedly slow">
+Enable `FINERACT_JPA_STATEMENT_LOGGING_ENABLED=true`. Reproduce the API call. Grep logs for `FINE` SQL output. The full statement, parameters, and timings are dumped by EclipseLink.
+</Step>
+<Step title="Listener side effects don't fire">
+Run with `--spring.profiles.active=...,diagnostics`. Set a breakpoint in `BusinessEventNotifierServiceImpl.notifyPostBusinessEvent`. Use `DiagnosticsEntityManager.getCurrentChanges()` in *Evaluate Expression* to verify the event payload is dirty.
+</Step>
+<Step title="Auth filter chain is wrong">
+Run with diagnostics profile. Check the `SecurityFilterChainDiagnostics` startup log. Compare against the expected `TenantAwareBasicAuthenticationFilter` position.
+</Step>
+<Step title="Proxy is stripping headers">
+Hit `/api/v1/echo`. The output tells you which headers the proxy actually forwards.
+</Step>
+<Step title="A specific service method is suspect">
+Wrap the call in `MeasuringUtil.measure(...)` and emit a custom log line.  For longer-lived sampling, register the bean with the sampling interceptor (`SamplingBeanPostProcessor`) and let `SamplingScheduler` print accumulated stats.
+</Step>
+</Steps>
+
+## Layering
+
+```mermaid
+flowchart TB
+    subgraph Always["Always on"]
+        Echo["EchoHeadersApiResource"]
+        MU[MeasuringUtil]
+    end
+    subgraph PropertyGate["Property-gated: fineract.jpa.statement-logging-enabled"]
+        SLC[StatementLoggingCustomizer]
+    end
+    subgraph ProfileGate["Profile-gated: diagnostics"]
+        DEM[DiagnosticsEntityManager]
+        SFCD[SecurityFilterChainDiagnostics]
+    end
+    subgraph Optional["Optional sampling"]
+        Sample["performance/sampling/*"]
+    end
+```
+
+This is the right mental model: defaults are quiet, opt-in tools are loud, and nothing in this page changes business behaviour.
+
+## Production caveats
+
+<Accordion title="Statement logging is verbose">
+At high traffic, every JDBC call adds bytes to the log. Don't leave `FINERACT_JPA_STATEMENT_LOGGING_ENABLED=true` on permanently — the log volume will overwhelm aggregation pipelines.
+</Accordion>
+
+<Accordion title="DiagnosticsEntityManager is debugger-only">
+The static `applicationContext` field is set via `setApplicationContext` and intended for IntelliJ's evaluator, not for use in service code. Don't call it from non-test code paths.
+</Accordion>
+
+<Accordion title="EchoHeaders leaks Authorization header">
+The endpoint emits whatever HTTP headers it receives, including `Authorization`. Never expose the response in logs or external sinks.
+</Accordion>
+
+<Accordion title="Sampling uses BPP — slow startup">
+`SamplingBeanPostProcessor` runs at bean instantiation, so enabling it costs a small amount of startup time. The runtime overhead is the wrapping interceptor and a `ConcurrentHashMap` update per sample.
+</Accordion>
+
+## Cross-references
+
+- [Boot and Spring configuration](/core/boot-and-spring-config) — `FineractProfiles` constants and how the diagnostics profile is opt-in.
+- [JPA and persistence](/core/jpa-and-persistence) — `EntityManagerFactoryCustomizer` SPI that `StatementLoggingCustomizer` uses.
+- [Security overview](/security/overview) — Spring Security filter chain printed by `SecurityFilterChainDiagnostics`.
+- [Cache and metrics](/core/cache-and-metrics) — Micrometer-based metrics are the production-grade alternative to sampling.
+- [Utilities](/core/utilities) — the broader `util/` toolkit.

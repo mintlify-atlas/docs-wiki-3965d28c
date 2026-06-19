@@ -1,0 +1,418 @@
+---
+title: "Document Management"
+description: "The Document and Image entities, DocumentApiResource and ImagesApiResource, multipart upload, attachment download and MIME detection."
+---
+
+The `documentmanagement` package is the **caller-facing** half of `fineract-document`. It owns the two SQL tables (`m_document`, `m_image`), the two REST resources (`/v1/.../documents`, `/v1/.../images`), the command/handler wiring, and the orchestration service that combines a metadata write with a content-store upload.
+
+This page walks through the data model, the two REST resources, the upload/download/delete flow and how MIME detection plugs in.
+
+## Entities
+
+### `Document`
+
+```java
+// org.apache.fineract.infrastructure.documentmanagement.domain.Document
+@Table("m_document")
+@Getter @Setter @NoArgsConstructor @AllArgsConstructor
+@Accessors(chain = true) @FieldNameConstants
+public final class Document implements Serializable {
+
+    @Id @Column("id")                 private Long    id;
+    @Column("parent_entity_type")     private String  parentEntityType;
+    @Column("parent_entity_id")       private Long    parentEntityId;
+    @Column("name")                   private String  name;
+    @Column("file_name")              private String  fileName;
+    @Column("size")                   private Long    size;
+    @Column("type")                   private String  type;
+    @Column("description")            private String  description;
+    @Column("location")               private String  location;
+    @Column("storage_type_enum")      private Integer storageType;
+}
+```
+
+Two unusual aspects:
+
+- **It's a Spring-Data `@Table`, not a JPA `@Entity`.** `m_document` is one of the only tables in Fineract that uses Spring Data Relational (`spring-data-jdbc`) rather than JPA. There is no Hibernate proxy, no cascade graph, no lazy fetching — just a flat row mapped to a record. This was a deliberate move to keep the documents path simple and predictable.
+- **`parent_entity_type` is a free-form string**, not an FK to a code table. Values are the literal entity types Fineract serves (`clients`, `loans`, `savings`, `groups`, `staff`, `client_identifiers`). The choice keeps the documents code agnostic to the actual portfolio modules; the cost is no DB-level enforcement.
+
+### `Image`
+
+```java
+// org.apache.fineract.infrastructure.documentmanagement.domain.Image
+@Table("m_image")
+@Getter @Setter @NoArgsConstructor @AllArgsConstructor
+@Accessors(chain = true) @FieldNameConstants
+public final class Image implements Serializable {
+
+    @Id @Column("id")             private Long    id;
+    @Column("location")           private String  location;
+    @Column("storage_type_enum")  private Integer storageType;
+}
+```
+
+`Image` is intentionally minimal. The *parent entity* (`Client`, `Group`, `Staff`) holds the `image_id` FK, not the other way round, so swapping out the photo is a one-row update on `m_image` (plus an update of `parent.image_id` if needed). No file name or MIME type is persisted — the binary is treated as opaque; format is detected on download via Tika.
+
+The two `storage_type_enum` columns store one of the `ContentStoreType` values:
+
+```java
+public enum ContentStoreType {
+    FILE_SYSTEM(1),
+    S3(2);
+}
+```
+
+## Column meanings on `m_document`
+
+| Column | Meaning |
+| --- | --- |
+| `parent_entity_type` | One of `clients`, `loans`, `savings`, `groups`, `staff`, `client_identifiers`. |
+| `parent_entity_id` | The id within that entity type. |
+| `name` | Human-readable label set by the uploader (defaults to `file_name` if not given). |
+| `file_name` | Original name on the client side. |
+| `size` | Reported `Content-Length` at upload — used as a sanity check. |
+| `type` | Declared MIME type — used by the download response. |
+| `description` | Free text. |
+| `location` | Relative path inside the content store (`documents/clients/42/passport-AbCd…ef.pdf`). |
+| `storage_type_enum` | Which `ContentStoreService` produced the location — `1` filesystem, `2` S3. |
+
+## REST: `DocumentApiResource`
+
+```java
+@Path("/v1/{entityType}/{entityId}/documents")
+@Tag(name = "Documents", description = "Multiple Documents (a combination of a name, description and a file) may be attached to different entities like clients, groups, staff, loans, savings and client identifiers in the system ...")
+public class DocumentApiResource {
+
+    private final DocumentReadPlatformService documentReadPlatformService;
+    private final FileUploadValidator         fileUploadValidator;
+    private final ContentDetectorManager      contentDetectorManager;
+    private final CommandDispatcher           dispatcher;
+}
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET`    | `/v1/{entityType}/{entityId}/documents`                 | List documents for an entity. |
+| `GET`    | `/v1/{entityType}/{entityId}/documents/{documentId}`    | Read metadata for one document. |
+| `GET`    | `/v1/{entityType}/{entityId}/documents/{documentId}/attachment` | Stream the binary content. |
+| `POST`   | `/v1/{entityType}/{entityId}/documents`                 | Upload (`multipart/form-data`). |
+| `PUT`    | `/v1/{entityType}/{entityId}/documents/{documentId}`    | Replace metadata and optionally the file. |
+| `DELETE` | `/v1/{entityType}/{entityId}/documents/{documentId}`    | Remove the metadata and the bytes. |
+
+### Upload — multipart form
+
+```java
+@POST
+@Consumes({ MediaType.MULTIPART_FORM_DATA })
+@Produces({ MediaType.APPLICATION_JSON })
+public DocumentCreateResponse createDocument(
+        @PathParam(DOCUMENT_API_PARAM_ENTITY_TYPE) final String entityType,
+        @PathParam(DOCUMENT_API_PARAM_ENTITY_ID)   final Long   entityId,
+        @HeaderParam(CONTENT_LENGTH)               final Long   fileSize,
+        @FormDataParam(DOCUMENT_API_PARAM_FILE)    final InputStream is,
+        @FormDataParam(DOCUMENT_API_PARAM_FILE)    final FormDataContentDisposition fileDetails,
+        @FormDataParam(DOCUMENT_API_PARAM_FILE)    final FormDataBodyPart filePart,
+        ...) {
+    fileUploadValidator.validate(fileSize, is, fileDetails, filePart);
+    // ...
+    final var command = new DocumentCreateCommand();
+    command.setPayload(DocumentCreateRequest.builder()...);
+    return dispatcher.dispatch(command).get();
+}
+```
+
+Body parts:
+
+| Part | Required | Notes |
+| --- | --- | --- |
+| `file` | **yes** | The actual binary — its `FormDataContentDisposition` provides the filename. |
+| `description` | **yes** | Validated as non-blank. |
+| `name` | no | Defaults to the file's `fileName` if omitted. |
+
+`FileUploadValidator` is a tiny but strict guard:
+
+```java
+@Component
+public class FileUploadValidator {
+    public void validate(Long contentLength, InputStream inputStream,
+                         FormDataContentDisposition fileDetails, FormDataBodyPart bodyPart) {
+        new DataValidatorBuilder().resource("fileUpload").reset()
+            .parameter("Content-Length").value(contentLength).notBlank().integerGreaterThanNumber(0).reset()
+            .parameter("InputStream").value(inputStream).notNull().reset()
+            .parameter("FormDataContentDisposition").value(fileDetails).notNull().reset()
+            .parameter("FormDataBodyPart").value(bodyPart).notNull()
+            .throwValidationErrors();
+    }
+}
+```
+
+### Download — streaming attachment
+
+```java
+@GET
+@Path("{documentId}/attachment")
+@Produces({ MediaType.APPLICATION_OCTET_STREAM })
+public Response downloadFile(...) {
+    final var content = documentReadPlatformService.retrieveDocumentContent(entityType, entityId, documentId);
+
+    return StreamResponseUtil.ok(StreamResponseUtil.StreamResponseData.builder()
+            .type(content.getContentType())
+            .fileName(content.getFileName())
+            .dispositionType(DISPOSITION_TYPE_ATTACHMENT)
+            .stream(content.getStream())
+            .size(content.getSize())
+            .build());
+}
+```
+
+`StreamResponseUtil` builds a `Response` that:
+
+- sets `Content-Type` to the persisted MIME,
+- sets `Content-Disposition: attachment; filename=...`,
+- emits `Content-Length`,
+- and lets Jersey pipe the `InputStream` from the content store straight to the client without buffering. The download policy chain (just `DefaultDownloadContentPolicy` today) runs *inside* the content-store call, so any path that's not allowed throws before bytes start flowing.
+
+## Write path under the hood
+
+```java
+// DocumentWritePlatformServiceImpl
+private static final String STORE_PREFIX = "documents";
+
+@Transactional
+@Override
+public DocumentCreateResponse createDocument(@Valid final DocumentCreateRequest request) {
+    requireNonNull(request);
+    requireNonNull(request.getFileName());
+    requireNonNull(request.getStream());
+
+    var path = getPath(STORE_PREFIX, request.getEntityType(), request.getEntityId(),
+                       request.getFileName(), storeService.getDelimiter());
+
+    path = storeService.upload(path, request.getStream(), request.getType());
+
+    final var doc = new Document()
+            .setParentEntityType(request.getEntityType())
+            .setParentEntityId(request.getEntityId())
+            .setName(Optional.ofNullable(request.getName()).orElse(request.getFileName()))
+            .setFileName(request.getFileName())
+            .setSize(request.getSize())
+            .setType(request.getType())
+            .setDescription(request.getDescription())
+            .setLocation(path)
+            .setStorageType(storeService.getType().getValue());
+
+    documentRepository.save(doc);
+
+    businessEventNotifierService.notifyPostBusinessEvent(new DocumentCreatedBusinessEvent(documentMapper.map(doc)));
+
+    return DocumentCreateResponse.builder()
+            .resourceId(doc.getId())
+            .resourceIdentifier(request.getEntityType())
+            .build();
+}
+
+private String getPath(final String prefix, final String entityType, final Long entityId,
+                       final String fileName, String delimiter) {
+    return String.join(delimiter, prefix, entityType, String.valueOf(entityId), fileName);
+}
+```
+
+The path layout is fixed: `documents/{entityType}/{entityId}/{fileName}` joined with whatever delimiter the chosen store reports (always `/` today). The store implementation may *append* a random suffix to dodge name collisions — `DefaultContentPathRandomizer` produces a 16-character secure alphabetic string — and returns the final stored path. That returned path is what gets written to `m_document.location`.
+
+Delete is the mirror image:
+
+```java
+@Override
+public DocumentDeleteResponse deleteDocument(@Valid final DocumentDeleteRequest request) {
+    final var doc = this.documentRepository.findById(request.getId())
+            .orElseThrow(() -> new DocumentNotFoundException(...));
+
+    storeService.delete(doc.getLocation());   // bytes first
+    documentRepository.deleteById(request.getId());  // row second
+
+    businessEventNotifierService.notifyPostBusinessEvent(new DocumentDeletedBusinessEvent(documentMapper.map(doc)));
+    return DocumentDeleteResponse.builder()...;
+}
+```
+
+If the bytes can't be deleted (network blip, S3 outage), the row stays — the operation is safe to retry without leaving an orphan in the store.
+
+## MIME detection
+
+The injected `ContentDetectorManager` defers to `TikaContentDetector`:
+
+```java
+@Override
+public ContentDetectorContext detect(ContentDetectorContext ctx) {
+    if (ctx.getInputStream() != null && !ctx.isInputStreamEnabled()) {
+        log.warn("Input stream provided, but not explicitly enabled for detection. ...");
+    }
+    try {
+        if (ctx.getInputStream() != null && ctx.isInputStreamEnabled()) {
+            final var stream = TikaInputStream.get(ctx.getInputStream());
+            final var metadata = new Metadata();
+            metadata.set(TikaCoreProperties.RESOURCE_NAME_KEY, ctx.getFileName());
+
+            final var mimeType  = tika.detect(stream, metadata);
+            final var extension = getExtension(mimeType);
+
+            stream.reset();
+            return ctx.clone(mimeType, extension, extension.substring(1));
+        } else if (StringUtils.isNotEmpty(ctx.getFileName())) {
+            final var mimeType  = tika.detect(ctx.getFileName());
+            final var extension = getExtension(mimeType);
+            return ctx.clone(mimeType, extension, extension.substring(1));
+        }
+    } catch (Exception e) {
+        throw new ContentDetectorException(e);
+    }
+    throw new ContentDetectorException(
+            new IllegalArgumentException("Could not run detection, because required arguments were missing."));
+}
+```
+
+Two modes:
+
+- **Filename-only** — fast, used at upload time when the client supplies a `Content-Type` and Fineract just needs to derive a sensible extension.
+- **Stream + filename** — reads the magic bytes via `TikaInputStream` and reports the actual format. This is the mode the post-upload `MimeContentPolicy` uses to detect spoofed MIME types.
+
+The detector requires the caller to *explicitly enable* stream-based detection (`inputStreamEnabled=true`) because reading the stream consumes it. If you call `detect(...)` mid-upload with a stream that's still going to be written, Tika will rewind it — but only if `mark` is supported on the underlying input.
+
+## REST: `ImagesApiResource`
+
+```java
+@Deprecated
+@Path("/v1/{entityType}/{entityId}/images")
+public class ImagesApiResource {
+
+    private final ImageReadPlatformService          imageReadPlatformService;
+    private final CommandDispatcher                 dispatcher;
+    private final ImageResizeContentProcessor       imageResizeContentProcessor;
+    private final Base64EncoderContentProcessor     base64EncoderContentProcessor;
+    private final DataUrlEncoderContentProcessor    dataUrlEncoderContentProcessor;
+    private final Base64DecoderContentProcessor     base64DecoderContentProcessor;
+    private final DataUrlDecoderContentProcessor    dataUrlDecoderContentProcessor;
+    private final FileUploadValidator               fileUploadValidator;
+}
+```
+
+The class is marked `@Deprecated` — newer Fineract clients are expected to migrate to `/documents/.../attachment`. For backwards compatibility the endpoint still exists.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET`    | `/v1/{entityType}/{entityId}/images?maxWidth=&maxHeight=&output=` | Retrieve the client/staff/group photo. Output: octet, inline_octet or base64 data-URL. |
+| `POST`   | `/v1/{entityType}/{entityId}/images` (multipart)                  | Upload a photo. |
+| `POST`   | `/v1/{entityType}/{entityId}/images` (text/json body)             | Upload via base64 data-URL string. |
+| `PUT`    | `/v1/{entityType}/{entityId}/images`                              | Replace the photo (same two modes). |
+| `DELETE` | `/v1/{entityType}/{entityId}/images`                              | Delete the photo and null out the parent's `image_id`. |
+
+### Retrieve — content negotiation
+
+`retrieveImage` is the most elaborate method in the module because of the content-negotiation logic:
+
+```java
+if ((StringUtils.isNotEmpty(output) && output.contains("octet"))
+        || APPLICATION_OCTET_STREAM_VALUE.equalsIgnoreCase(acceptHeader)) {
+
+    if (maxWidth != null && maxHeight != null) {
+        ctx = imageResizeContentProcessor.process(content.getStream(),
+                Map.of(IMAGE_RESIZE_PARAM_MAX_WIDTH,  maxWidth,
+                       IMAGE_RESIZE_PARAM_MAX_HEIGHT, maxHeight,
+                       IMAGE_RESIZE_PARAM_FORMAT,     content.getFormat()));
+    }
+    dispositionType = IMAGE_API_VALUE_OUTPUT_INLINE_OCTET.equalsIgnoreCase(output)
+            ? DISPOSITION_TYPE_INLINE
+            : DISPOSITION_TYPE_ATTACHMENT;
+    type = content.getContentType();
+
+} else {
+    // base64 encoded original format, optionally resized first
+    if (maxWidth != null && maxHeight != null) {
+        ctx = imageResizeContentProcessor
+                .then(base64EncoderContentProcessor)
+                .then(dataUrlEncoderContentProcessor)
+                .process(content.getStream(), Map.of(...));
+    } else {
+        ctx = base64EncoderContentProcessor
+                .then(dataUrlEncoderContentProcessor)
+                .process(content.getStream(), Map.of(...));
+    }
+    type = TEXT_PLAIN_VALUE;
+}
+```
+
+The behaviour:
+
+| Client signal | Server response |
+| --- | --- |
+| `Accept: application/octet-stream` or `?output=octet` | Raw bytes, `Content-Disposition: attachment`. |
+| `?output=inline_octet` | Raw bytes, `Content-Disposition: inline` — drop straight into `<img src="...">` via cookie auth. |
+| Anything else | A base64 data-URL string the UI can drop into `<img src="data:image/png;base64,...">` directly. Useful for SPAs that hit the JSON API. |
+
+If `maxWidth` and `maxHeight` are both present, `ImageResizeContentProcessor` runs first — using `BufferedImage` under the hood to scale the picture down before either streaming or base64-encoding it.
+
+### The processor pipeline
+
+The image flow demonstrates the **content processor chain**:
+
+```java
+imageResizeContentProcessor
+    .then(base64EncoderContentProcessor)
+    .then(dataUrlEncoderContentProcessor)
+    .process(content.getStream(), Map.of(...));
+```
+
+Each `ContentProcessor.process(...)` produces a new `ContentProcessorContext` whose `inputStream` is the transformed stream of the previous step. `then(...)` returns a fluent chain. The whole pipeline is lazy — bytes are read on demand by whoever consumes the final `inputStream`. The shared `ExecutorService` for any async stages is provided by `ContentStoreConfig`:
+
+```java
+@Bean(BEAN_NAME_EXECUTOR)
+ExecutorService contentProcessorExecutor() {
+    return Executors.newCachedThreadPool();
+}
+```
+
+### Upload — two flavours
+
+A photo can be uploaded as either `multipart/form-data` (same as documents) or as a JSON body containing a `data:` URL:
+
+```java
+@POST
+@Consumes({ MediaType.TEXT_PLAIN, MediaType.TEXT_HTML, MediaType.APPLICATION_JSON })
+public ImageCreateResponse createImage(
+        @PathParam(DOCUMENT_API_PARAM_ENTITY_TYPE) final String entityType,
+        @PathParam(DOCUMENT_API_PARAM_ENTITY_ID)   final Long   entityId,
+        final InputStream body) { ... }
+```
+
+The body is run through `DataUrlDecoderContentProcessor` → `Base64DecoderContentProcessor` and only then handed to the content store. That's how mobile clients capture a photo and POST it as a single JSON string.
+
+## Command and event integration
+
+| Action | Command | Handler | Business event |
+| --- | --- | --- | --- |
+| Upload document | `DocumentCreateCommand` | `DocumentCreateCommandHandler` | `DocumentCreatedBusinessEvent` |
+| Update document | `DocumentUpdateCommand` | `DocumentUpdateCommandHandler` | _(intentionally none today — there's a TODO in the code)_ |
+| Delete document | `DocumentDeleteCommand` | `DocumentDeleteCommandHandler` | `DocumentDeletedBusinessEvent` |
+| Upload image | `ImageCreateCommand` | `ImageCreateCommandHandler` | — |
+| Delete image | `ImageDeleteCommand` | `ImageDeleteCommandHandler` | — |
+
+All five go through the **modern `CommandDispatcher`** (`org.apache.fineract.command.core.CommandDispatcher`), not the legacy `m_portfolio_command_source` queue. This means the documents API does **not** participate in Maker–Checker. See [Command Processing → Dispatching and handlers](/command/dispatching-and-handlers) for the dispatcher.
+
+Business events are emitted via `BusinessEventNotifierService` and picked up by the messaging fan-out described in [Core → Messaging and events](/core/messaging-and-events).
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Documents API" href="/api/documents" icon="file">
+    The OpenAPI definitions for `/v1/{entityType}/{entityId}/documents` and `/.../images`.
+  </Card>
+  <Card title="Content store and S3" href="/documents/content-store-and-s3" icon="cloud">
+    The two `ContentStoreService` implementations and the S3 client wiring.
+  </Card>
+  <Card title="Users, roles, permissions" href="/security/users-roles-permissions" icon="lock">
+    Which permission names guard upload/download/delete.
+  </Card>
+  <Card title="Messaging and events" href="/core/messaging-and-events" icon="bell">
+    `DocumentCreated`/`DocumentDeleted` business events.
+  </Card>
+</CardGroup>

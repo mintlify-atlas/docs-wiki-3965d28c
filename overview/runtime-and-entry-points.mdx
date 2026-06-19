@@ -1,0 +1,348 @@
+---
+title: "Fineract Runtime, Boot Sequence and Entry Points Reference"
+sidebarTitle: "Runtime & Entry"
+description: "Trace from gradlew devRun through ServerApplication.main to the first served HTTPS request, plus every supported runnable Gradle task."
+---
+
+There is exactly one `public static void main(String[] args)` in the Fineract codebase: `org.apache.fineract.ServerApplication`. Everything else — Tomcat startup, Liquibase migration of every tenant DB, Jersey resource discovery, Quartz scheduler activation, Spring Batch CoB scheduling, external event producer wiring — is bean construction triggered by that single Spring Boot bootstrap. This page is the linear walk‑through of that boot, citing the real classes that participate.
+
+<Note>
+Source files referenced below: `fineract-provider/src/main/java/org/apache/fineract/ServerApplication.java`, `infrastructure/core/boot/FineractWebApplicationConfiguration.java`, `infrastructure/core/boot/FineractLiquibaseOnlyApplicationConfiguration.java`, `infrastructure/core/jersey/JerseyConfig.java`, `infrastructure/core/config/SecurityConfig.java`, `src/main/resources/application.properties`.
+</Note>
+
+## The `main()`
+
+`ServerApplication` is intentionally tiny. It extends `SpringBootServletInitializer` so the same class works as the entry point for both the embedded‑Tomcat fat JAR and the Tomcat WAR build (`fineract-war`).
+
+```java
+package org.apache.fineract;
+
+import java.io.IOException;
+import org.apache.fineract.infrastructure.core.boot.FineractLiquibaseOnlyApplicationConfiguration;
+import org.apache.fineract.infrastructure.core.boot.FineractWebApplicationConfiguration;
+import org.springframework.boot.autoconfigure.jdbc.DataSourceProperties;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.web.servlet.support.SpringBootServletInitializer;
+import org.springframework.context.annotation.Import;
+
+public class ServerApplication extends SpringBootServletInitializer {
+
+    @Import({ FineractWebApplicationConfiguration.class,
+              FineractLiquibaseOnlyApplicationConfiguration.class })
+    private static final class Configuration {}
+
+    @Override
+    protected SpringApplicationBuilder configure(SpringApplicationBuilder builder) {
+        return configureApplication(builder);
+    }
+
+    private static SpringApplicationBuilder configureApplication(SpringApplicationBuilder builder) {
+        return builder.sources(Configuration.class);
+    }
+
+    public static void main(String[] args) throws IOException {
+        configureApplication(new SpringApplicationBuilder(ServerApplication.class)).run(args);
+    }
+}
+```
+
+Three things to notice:
+
+1. The inner `Configuration` class is private and has *no* annotation of its own. Its only purpose is to carry `@Import` of the two real configurations.
+2. **Both** `FineractWebApplicationConfiguration` and `FineractLiquibaseOnlyApplicationConfiguration` are imported. They are mutually exclusive at runtime because each is gated by a `@Conditional` on the Spring profile (`web` vs `liquibase-only`).
+3. The same `configureApplication` method is reused by `SpringBootServletInitializer.configure(...)` so deploying the WAR to an external Tomcat traverses the identical Spring graph.
+
+The `bootJar` manifest declares `Main-Class: org.springframework.boot.loader.launch.PropertiesLauncher`; `springBoot { mainClass = 'org.apache.fineract.ServerApplication' }` in `fineract-provider/build.gradle` sets the start class that the launcher delegates to.
+
+## The two boot configurations
+
+### `FineractWebApplicationConfiguration` (the default)
+
+```java
+@Configuration
+@EnableAutoConfiguration(exclude = { DataSourceAutoConfiguration.class, HibernateJpaAutoConfiguration.class,
+        DataSourceTransactionManagerAutoConfiguration.class, GsonAutoConfiguration.class,
+        JdbcTemplateAutoConfiguration.class, LiquibaseAutoConfiguration.class })
+@EnableTransactionManagement
+@EnableWebSecurity
+@EnableConfigurationProperties({ FineractProperties.class, LiquibaseProperties.class })
+@ComponentScan(basePackages = "org.apache.fineract.**")
+@IntegrationComponentScan(basePackages = "org.apache.fineract.**")
+@Conditional(FineractWebApplicationCondition.class)
+@Slf4j
+public abstract class FineractWebApplicationConfiguration implements InitializingBean {
+
+    @Override
+    public void afterPropertiesSet() throws Exception {
+        log.warn("Fineract is running in web application mode");
+    }
+}
+```
+
+Six Spring Boot auto‑configurations are deliberately disabled so Fineract can drive them per tenant:
+
+| Excluded | Why |
+| --- | --- |
+| `DataSourceAutoConfiguration` | The data source is a routing data source built per‑tenant by `TenantDataSourceFactory`. |
+| `HibernateJpaAutoConfiguration` | JPA provider is EclipseLink, not Hibernate. |
+| `DataSourceTransactionManagerAutoConfiguration` | A JPA‑aware transaction manager is built manually in `JpaConfig`. |
+| `GsonAutoConfiguration` | Fineract instantiates its own `Gson` with custom adapters. |
+| `JdbcTemplateAutoConfiguration` | Multiple `JdbcTemplate`s — one per tenant — managed by `JdbcConfig`. |
+| `LiquibaseAutoConfiguration` | Liquibase is invoked per tenant by `TenantDatabaseUpgradeService`, not once globally. |
+
+The `@ComponentScan(basePackages = "org.apache.fineract.**")` is the magic that makes every other sub‑project's `@Component`, `@Service`, `@Repository`, `@Path` and `@Configuration` bean visible. Combined with `@IntegrationComponentScan`, it also covers Spring Integration `@MessagingGateway` beans used by the external event pipeline.
+
+### `FineractLiquibaseOnlyApplicationConfiguration`
+
+```java
+@Conditional(FineractLiquibaseOnlyApplicationCondition.class)
+@Slf4j
+@EnableConfigurationProperties({ FineractProperties.class, LiquibaseProperties.class })
+@Import({ HikariCpConfig.class, JdbcConfig.class })
+@ComponentScan(basePackages = {
+    "org.apache.fineract.infrastructure.core.service.migration",
+    "org.apache.fineract.infrastructure.core.service.database",
+    "org.apache.fineract.infrastructure.core.service.tenant" })
+public class FineractLiquibaseOnlyApplicationConfiguration implements InitializingBean {
+
+    @Override
+    public void afterPropertiesSet() throws Exception {
+        log.warn("Fineract is running in Liquibase only mode");
+    }
+}
+```
+
+A drastically narrower scan: only the `migration`, `database`, and `tenant` service packages from `fineract-core`. No Tomcat is started; no Jersey is wired; no command bus is built. The container runs Liquibase against every tenant and exits. Use this mode in a Kubernetes init container or a CI step to migrate schemas without standing the API up.
+
+The conditions themselves are tiny `ProfileCondition` subclasses in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/condition/`:
+
+```java
+public class FineractWebApplicationCondition extends ProfileCondition {
+    @Override
+    protected boolean matches(List<String> activeProfiles) {
+        return !activeProfiles.contains(FineractProfiles.LIQUIBASE_ONLY);
+    }
+}
+```
+
+Hence the default — no profile set — means "web mode".
+
+## Boot sequence (Mermaid)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User (gradlew / java -jar)
+    participant JVM as JVM
+    participant SA as ServerApplication.main
+    participant SB as SpringApplication
+    participant ENV as Environment (application.properties + FINERACT_* env)
+    participant CTX as ApplicationContext
+    participant CFG as FineractWebApplicationConfiguration
+    participant DS as TenantDetailsService + HikariCpConfig
+    participant LQ as TenantDatabaseUpgradeService (Liquibase)
+    participant SEC as SecurityConfig.filterChain
+    participant JR as JerseyConfig.@PostConstruct setup
+    participant QZ as Quartz + Spring Batch
+    participant EX as External event producer
+    participant TC as Embedded Tomcat
+    participant CL as HTTPS client
+
+    U->>JVM: java -jar fineract-provider.jar
+    JVM->>SA: invoke main(args)
+    SA->>SB: SpringApplicationBuilder(ServerApplication.class).run(args)
+    SB->>ENV: load application.properties, resolve FINERACT_* placeholders
+    SB->>CTX: refresh()
+    CTX->>CFG: instantiate (active profile != liquibase-only)
+    CFG->>CTX: @ComponentScan("org.apache.fineract.**")
+    CTX->>DS: build HikariCpConfig, JdbcConfig, routing DataSource
+    DS->>LQ: TenantDatabaseUpgradeService.upgradeAllTenants()
+    LQ->>LQ: run tenant-store changelogs, then tenant/ for each tenant
+    CTX->>SEC: build SecurityFilterChain (basic auth, instance mode, CoB, idempotency)
+    CTX->>JR: JerseyConfig ctor registers MultiPartFeature, ValidationFeature
+    JR->>CTX: @PostConstruct discovers @Path beans, registers each
+    CTX->>QZ: SchedulerJobListenerConfig wires Quartz triggers
+    CTX->>EX: ExternalEventJMSConfiguration / ExternalEventKafkaConfiguration
+    CTX->>TC: TomcatWebServer.start() binds 0.0.0.0:8443 with keystore.jks
+    Note over CTX,TC: applicationReady event fires
+    CL->>TC: GET /fineract-provider/actuator/health
+    TC->>SEC: pass through filter chain
+    SEC->>JR: dispatch to /api/v1/...
+    JR->>CL: 200 OK with body
+```
+
+## What happens behind each filter beans during refresh
+
+`SecurityConfig.filterChain(HttpSecurity http)` (in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java`) wires the runtime filter order. The wired beans, in execution order:
+
+| Filter bean | Purpose |
+| --- | --- |
+| `TenantAwareBasicAuthenticationFilter` | Resolves `Fineract-Platform-TenantId` header → loads tenant → sets `ThreadLocalContextUtil`. |
+| `RequestResponseFilter` | Wraps request/response for downstream logging and audit. |
+| `CorrelationHeaderFilter` | Reads/generates `X-Correlation-ID` (header name from `fineract.correlation.header-name`). |
+| `FineractInstanceModeApiFilter` | Returns `503` if the request type does not match `fineract.mode.*-enabled`. |
+| `LoanCOBApiFilter` *(if `fineract.job.loan-cob-enabled=true`)* | Rejects writes against loans currently being processed by the CoB job. |
+| `ProgressiveLoanModelCheckerFilter` | Guards progressive‑loan‑specific endpoints. |
+| `IdempotencyStoreFilter` | Persists the request body hash to make `POST` retryable. |
+| `TwoFactorAuthenticationFilter` *(if `fineract.security.2fa.enabled=true`)* | OTP enforcement. |
+| `CallerIpTrackingFilter` *(if `fineract.ip-tracking.enabled=true`)* | Persists caller IP. |
+
+The chain is the same for every HTTP request — including `/actuator/health`, which is allow‑listed inside `SecurityConfig`.
+
+## Jersey resource discovery
+
+`JerseyConfig.setup()` runs in `@PostConstruct`, *after* every Spring bean is constructed:
+
+```java
+@PostConstruct
+public void setup() {
+    appCtx.getBeansWithAnnotation(Path.class).values().forEach(this::register);
+    appCtx.getBeansWithAnnotation(Provider.class).values().forEach(this::register);
+}
+```
+
+That is how new domain modules contribute REST endpoints without touching `fineract-provider`: as long as a `@Component @Path("/loans") class LoansApiResource { ... }` exists somewhere on the classpath, `appCtx.getBeansWithAnnotation(Path.class)` will find it.
+
+The `@ApplicationPath("/api")` on `JerseyConfig` is what makes every Jersey URL `${server.servlet.context-path}/api/...` — combined with `server.servlet.context-path=/fineract-provider` from `application.properties`, the final base URL is `https://host:8443/fineract-provider/api/v1/...`.
+
+`WADL_FEATURE_DISABLE` is set to `true` because Fineract publishes OpenAPI via SpringDoc instead of Jersey WADL.
+
+## Servlet / filter chain registered with Tomcat
+
+Spring Boot mounts two top‑level servlets at the path `/`:
+
+- `DispatcherServlet` (Spring MVC) — handles `/actuator/**`, `/login`, OAuth2 endpoints, SpringDoc UI.
+- `JerseyServletRegistration` (auto‑created from `JerseyConfig`) — handles `/api/**`.
+
+In front of both, the `Spring Security Filter Chain` proxy is registered as a single `Filter`, and Spring Security internally fans it out into the bean list above. Tomcat tuning is `application.properties`:
+
+```properties
+server.tomcat.accept-count=${FINERACT_SERVER_TOMCAT_ACCEPT_COUNT:100}
+server.tomcat.max-connections=${FINERACT_SERVER_TOMCAT_MAX_CONNECTIONS:8192}
+server.tomcat.max-http-form-post-size=${FINERACT_SERVER_TOMCAT_MAX_HTTP_FORM_POST_SIZE:2MB}
+server.tomcat.max-keep-alive-requests=${FINERACT_SERVER_TOMCAT_MAX_KEEP_ALIVE_REQUESTS:100}
+server.tomcat.threads.max=${FINERACT_SERVER_TOMCAT_THREADS_MAX:200}
+server.tomcat.threads.min-spare=${FINERACT_SERVER_TOMCAT_THREADS_MIN_SPARE:10}
+```
+
+## Runnable Gradle tasks
+
+All examples below run from the repo root with the wrapper (`./gradlew`).
+
+<CardGroup cols={2}>
+  <Card title="devRun" icon="bolt">
+    `./gradlew devRun` — runs Fineract for development with all quality checks **disabled**: Checkstyle, Spotless, SpotBugs, Modernizer, Errorprone and Javadoc generation are skipped. Defined in `fineract-provider/build.gradle`.
+  </Card>
+  <Card title="bootRun" icon="play">
+    `./gradlew bootRun` — full Spring Boot run with quality gates on. Same launch path as `devRun` but every static analysis task runs first.
+  </Card>
+  <Card title="bootJar" icon="box-archive">
+    `./gradlew clean bootJar` — produces `fineract-provider/build/libs/fineract-provider.jar` (a fat JAR with `PropertiesLauncher` as `Main-Class`).
+  </Card>
+  <Card title=":fineract-war:war" icon="file-zipper">
+    `./gradlew :fineract-war:clean :fineract-war:war` — produces a deployable WAR at `fineract-war/build/libs/` for external Tomcat 10+.
+  </Card>
+  <Card title="jibDockerBuild" icon="docker">
+    `./gradlew :fineract-provider:jibDockerBuild -x test` — builds an OCI image (`fineract:latest`) using the Jib base `azul/zulu-openjdk-alpine:21`.
+  </Card>
+  <Card title="createPGDB" icon="database">
+    `./gradlew createPGDB -PdbName=fineract_tenants` and `-PdbName=fineract_default` — creates the PostgreSQL routing and tenant databases used by `devRun`.
+  </Card>
+</CardGroup>
+
+Additional tasks visible in `fineract-provider/build.gradle`:
+
+| Task | Purpose |
+| --- | --- |
+| `migrateDatabase` | Runs Liquibase to a specific `dbVersion` against `${dbType}://${dbHost}:${dbPort}/${dbName}`. |
+| `setBlankPassword` | Helper that resets the tenants table to `schema_username = 'mifos'`. |
+| `cucumber` | Runs Cucumber tests via `se.thinkcode.cucumber-runner`. `check.dependsOn('cucumber')`. |
+| `prepareInputYaml` | Substitutes the version token into `fineract-input.yaml` for the Swagger generator. |
+| `checkBreakingChanges` | Swagger Brake compares `${apiNew}` against `${apiBaseline}` (`config/swagger/fineract-baseline.json`). |
+| `generateGitProperties` | Emits `git.properties` for actuator's `/info`. |
+
+## Liquibase‑only mode
+
+To migrate without booting Tomcat:
+
+```bash
+SPRING_PROFILES_ACTIVE=liquibase-only \
+java -jar fineract-provider/build/libs/fineract-provider.jar
+```
+
+Because the `FineractLiquibaseOnlyApplicationCondition` matches, the web `@Configuration` is excluded, only `migration`, `database` and `tenant` services from `fineract-core` are scanned, and the process exits when migration finishes. This is the recommended mode for Kubernetes init containers and for the `kubectl-startup.sh` script in `kubernetes/`.
+
+## Profiles and conditions
+
+| Profile | Active configuration | Use case |
+| --- | --- | --- |
+| *(none)* | `FineractWebApplicationConfiguration` | Normal API server. |
+| `liquibase-only` | `FineractLiquibaseOnlyApplicationConfiguration` | Standalone schema migration. |
+| Spring Boot conventional profiles (`prod`, `dev`, …) | Layered on top of either | Use freely. |
+
+`FineractProfiles.LIQUIBASE_ONLY` is the constant compared inside `FineractWebApplicationCondition.matches(...)`.
+
+## Verifying the server is up
+
+After `./gradlew devRun`, the README documents:
+
+```bash
+curl --insecure https://localhost:8443/fineract-provider/actuator/health
+```
+
+Expected response on a fresh instance:
+
+```json
+{"status":"UP","groups":["liveness","readiness"]}
+```
+
+And to hit an authenticated read endpoint with the default credentials `mifos:password` (base64 `bWlmb3M6cGFzc3dvcmQ=`) and the default tenant `default`:
+
+```bash
+curl --location --insecure \
+  https://localhost:8443/fineract-provider/api/v1/clients \
+  --header 'Content-Type: application/json' \
+  --header 'Fineract-Platform-TenantId: default' \
+  --header 'Authorization: Basic bWlmb3M6cGFzc3dvcmQ='
+```
+
+The `Fineract-Platform-TenantId` header is the trigger for `TenantAwareBasicAuthenticationFilter` step in the boot diagram; without it the request gets a `401` because the tenant cannot be resolved.
+
+## Common boot failures and where to look
+
+<Accordion title="Tomcat fails to bind 8443">
+  Check `application.properties` `server.port` and the `FINERACT_SERVER_PORT` env override. The default is 8443 with TLS on (`server.ssl.enabled=true`).
+</Accordion>
+
+<Accordion title="Liquibase exits with 'no tenant_server_connections row'">
+  The `fineract_tenants` routing DB has not been initialised. Run `./gradlew createPGDB -PdbName=fineract_tenants` and `createPGDB -PdbName=fineract_default`, then start `devRun` — the changelog `tenant-store/parts/` will seed the registry.
+</Accordion>
+
+<Accordion title="Every authenticated call returns 401">
+  Most often a missing `Fineract-Platform-TenantId` header. The filter rejects the request before the credentials are even checked.
+</Accordion>
+
+<Accordion title="Jersey 404 for a resource you just added">
+  `JerseyConfig.setup()` only scans beans annotated **both** `@Component` (or another Spring stereotype) **and** `@Path`. A `@Path` class with no Spring stereotype will compile but never register.
+</Accordion>
+
+<Accordion title="Kafka/JMS errors at startup">
+  External event production is opt‑in. Check `fineract.events.external.producer.read-batch-size`, `fineract.remote-job-message-handler.{jms,spring-events}.enabled` and the matching docker‑compose profile (`docker-compose-postgresql-kafka.yml`, `docker-compose-postgresql-activemq.yml`).
+</Accordion>
+
+## Cross‑references
+
+<CardGroup cols={3}>
+  <Card title="Architecture" href="/overview/architecture" icon="sitemap" />
+  <Card title="Repository layout" href="/overview/repository-layout" icon="folder-tree" />
+  <Card title="Module graph" href="/overview/module-graph" icon="diagram-project" />
+  <Card title="Tech stack" href="/overview/tech-stack" icon="layer-group" />
+  <Card title="Request lifecycle" href="/flows/request-lifecycle" icon="arrows-turn-to-dots" />
+  <Card title="Security" href="/security/overview" icon="shield" />
+  <Card title="Command bus" href="/command/overview" icon="diagram-project" />
+  <Card title="CoB" href="/cob/overview" icon="clock-rotate-left" />
+  <Card title="Database" href="/db/overview" icon="database" />
+  <Card title="API" href="/api/overview" icon="plug" />
+  <Card title="Loans" href="/loans/overview" icon="hand-holding-dollar" />
+  <Card title="Gradle build" href="/build/gradle-build" icon="gear" />
+</CardGroup>

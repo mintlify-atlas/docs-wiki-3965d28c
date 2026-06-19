@@ -1,0 +1,122 @@
+---
+title: "Documents — attach files to any entity (KYC, scans, contracts)"
+sidebarTitle: "Documents"
+description: "Upload, list, download and remove file attachments on clients, groups, staff, loans, savings and client identifiers via a polymorphic URL."
+---
+
+The Documents resource attaches arbitrary files (KYC scans, signed contracts, photographs, statements) to a parent entity. The URL is **polymorphic** — `/v1/{entityType}/{entityId}/documents` — and the path's `entityType` segment determines which parent table the document is linked to. Allowed entity types are: `clients`, `staff`, `loans`, `savings`, `client_identifiers`, and `groups`. Files are uploaded as `multipart/form-data` and stored via the platform's pluggable [`ContentRepository`](/documents/content-repository) (file-system or Amazon S3 depending on the [external services configuration](/api/external-services-config)). Each row tracks `name`, `description`, `fileName`, MIME `type`, `size` and a stable storage key; the binary itself is fetched by a separate `…/attachment` GET that streams `application/octet-stream` with a `Content-Disposition: attachment` header.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant CSO as Client Officer
+    participant API as /v1/clients/1/documents
+    participant Detect as ContentDetectorManager
+    participant Cmd as DocumentCreateCommand
+    participant Repo as ContentRepository
+    CSO->>API: POST multipart { name, description, file }
+    API->>Detect: detect MIME if Content-Type missing
+    API->>Cmd: dispatch
+    Cmd->>Repo: store(stream, size)
+    Repo-->>Cmd: storageKey
+    Cmd-->>API: DocumentCreateResponse { resourceId }
+    CSO->>API: GET /v1/clients/1/documents/15/attachment
+    API-->>CSO: 200 octet-stream
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-document/src/main/java/org/apache/fineract/infrastructure/documentmanagement/api/DocumentApiResource.java` | `fineract-document` |
+| `DocumentCreateCommand`, `DocumentUpdateCommand`, `DocumentDeleteCommand` | `infrastructure.documentmanagement.command` |
+| `FileUploadValidator`, `ContentDetectorManager` | `infrastructure.documentmanagement` |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/{entityType}/{entityId}/documents` | List documents | `READ_DOCUMENT` | |
+| GET | `/v1/{entityType}/{entityId}/documents/{documentId}` | Retrieve a Document | `READ_DOCUMENT` | |
+| GET | `/v1/{entityType}/{entityId}/documents/{documentId}/attachment` | Retrieve Binary File | `READ_DOCUMENT` | Streams `application/octet-stream`. |
+| POST | `/v1/{entityType}/{entityId}/documents` | Create a Document | `CREATE_DOCUMENT` | `multipart/form-data`. Mandatory: `file`, `description`. |
+| PUT | `/v1/{entityType}/{entityId}/documents/{documentId}` | Update a Document | `UPDATE_DOCUMENT` | `multipart/form-data`. |
+| DELETE | `/v1/{entityType}/{entityId}/documents/{documentId}` | Remove a Document | `DELETE_DOCUMENT` | |
+
+### Allowed `entityType` values
+
+`clients`, `staff`, `loans`, `savings`, `client_identifiers`, `groups`.
+
+### Multipart parts (POST / PUT)
+
+| Part | Required (POST) | Description |
+|------|-----------------|-------------|
+| `name` | optional | Display name; defaults to filename. |
+| `description` | **required (POST)** | Free-text description. |
+| `file` | **required (POST)** | The binary, sent as a file part. `Content-Length` header must be present and within the platform max. |
+
+### GET /v1/clients/1/documents — list
+
+```json
+[
+  {
+    "id": 15,
+    "parentEntityType": "clients",
+    "parentEntityId": 1,
+    "name": "Passport.jpg",
+    "fileName": "Passport.jpg",
+    "size": 248123,
+    "type": "image/jpeg",
+    "description": "ID — page with photo"
+  }
+]
+```
+
+### POST /v1/clients/1/documents — example using `curl`
+
+```bash
+curl -u mifos:password \
+  -F "name=Passport" \
+  -F "description=ID — page with photo" \
+  -F "file=@passport.jpg" \
+  https://localhost/fineract-provider/api/v1/clients/1/documents
+```
+
+Response:
+
+```json
+{ "resourceId": 15 }
+```
+
+### GET …/attachment
+
+Streams the binary with:
+
+- `Content-Type` — MIME detected on upload (e.g. `image/jpeg`)
+- `Content-Disposition: attachment; filename="Passport.jpg"`
+- `Content-Length` — byte count
+
+### PUT /v1/clients/1/documents/15
+
+Multipart with the same parts; any omitted field leaves the stored value unchanged. The `file` part is optional on PUT — omit it to rename / re-describe without re-uploading.
+
+### DELETE /v1/clients/1/documents/15
+
+```json
+{ "resourceId": 15 }
+```
+
+## Errors
+
+- **400** — file exceeds platform max size; missing `file` on POST; unsupported `entityType`.
+- **403** — `READ_DOCUMENT` / `CREATE_DOCUMENT` etc missing.
+- **404** — `documentId` not found under that `(entityType, entityId)` pair.
+- **415** — bad multipart envelope.
+
+## Related
+
+- [Content repository & storage backends](/documents/content-repository)
+- [External services configuration](/api/external-services-config) — switch between filesystem and S3.
+- [Images (deprecated)](/api/images) — single-image-per-entity legacy API.
+- [`DocumentData`](/models/document)

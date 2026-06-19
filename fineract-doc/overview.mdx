@@ -1,0 +1,422 @@
+---
+title: "fineract-doc — Antora + AsciiDoctor documentation"
+sidebarTitle: "Overview"
+description: "The fineract-doc Gradle sub-project. Antora layout (antora.yml + modules/), AsciiDoctor pipeline (HTML + PDF), generated AsciiDoc fed from fineract-client, and how the rendered docs ship inside the binary distribution."
+---
+
+`fineract-doc` is the Gradle sub-project that builds the **upstream Apache Fineract documentation site**. It is *not* this Mintlify deep-dive wiki — this wiki is a separate documentation project that complements and references the official site. `fineract-doc` is the source of the HTML site at `fineract.apache.org/docs/current/`, the PDF that ships inside the [binary distribution](/war/fineract-war#the-binary-distribution), and the AsciiDoc pages indexed by the Antora-based versioning system.
+
+If you are deciding which doc set to update:
+
+- For platform code commentary, design rationale, dev process — edit `fineract-doc/src/docs/en/chapters/**/*.adoc`.
+- For architectural deep-dives, code-walking, and cross-linked module references — edit **this** wiki.
+- For Antora-published cross-version navigation — edit `fineract-doc/modules/<module>/pages/*.adoc`.
+
+This page is the architectural overview of the upstream doc module. For the per-module breakdown of `modules/ROOT`, `modules/contributor`, `modules/committer`, `modules/community`, and `modules/development`, see [`/fineract-doc/antora-modules`](/fineract-doc/antora-modules).
+
+## Module layout
+
+```
+fineract-doc/
+├── antora.yml                ← Antora component descriptor
+├── build.gradle              ← Asciidoctor JVM convert + PDF tasks
+├── modules/                  ← Antora module roots
+│   ├── ROOT/                 (index, FAQ)
+│   ├── contributor/          (PR guidelines, coding conventions, error handling, logging)
+│   ├── committer/            (committer onboarding)
+│   ├── community/            (governance)
+│   └── development/          (development setup)
+└── src/docs/en/
+    ├── index.adoc            (root document, includes every chapter)
+    ├── config.adoc
+    ├── colophon.adoc
+    ├── glossary.adoc
+    ├── faq.adoc
+    ├── fineract-client.adoc
+    ├── indices.adoc
+    ├── images/               (logos, screenshots)
+    ├── diagrams/             (PlantUML / C4 / Vega sources)
+    ├── resources/themes/
+    └── chapters/
+        ├── appendix/         (property reference, software list)
+        ├── architecture/     (design / batch jobs / business date / persistence / reliable event framework / etc.)
+        ├── command/          (command bus model)
+        ├── custom/           (the custom-modules pattern)
+        ├── deployment/       (apache / appserver / aws / google / kubernetes / local)
+        ├── development/      (docker / git / gpg / IDE / kubernetes flavours / tools)
+        ├── documentation/    (this directory)
+        ├── features/         (per-product features)
+        ├── fsip/             (Fineract Standard Improvement Proposals)
+        ├── release/          (the ASF release process)
+        ├── resilience/       (idempotency, circuit breakers)
+        ├── sdk/              (the Retrofit and Feign SDKs)
+        ├── security/         (basic / 2FA / OAuth / hardening)
+        └── testing/          (unit / integration / Cucumber)
+```
+
+Two **co-existing** publishing surfaces are produced from this directory:
+
+1. **AsciiDoctor JVM (HTML + PDF)** — `src/docs/en/index.adoc` is the root, every chapter is included. Produces the multi-page HTML at `build/docs/html/en/` and the PDF at `build/docs/pdf/en/index.pdf`.
+2. **Antora** — `antora.yml` + `modules/` is the source for the versioned Antora site (see [`/fineract-doc/antora-modules`](/fineract-doc/antora-modules)).
+
+The two surfaces share the AsciiDoc language but have different scopes — AsciiDoctor builds the single-version comprehensive manual, Antora builds the cross-version site.
+
+## High-level pipeline
+
+```mermaid
+flowchart LR
+    src["src/docs/en/index.adoc<br/>+ chapters/*.adoc"]
+    cli["fineract-client:buildAsciidoc<br/>(OpenAPI Generator → asciidoc)"]
+    gen["build/generated/asciidoc"]
+    img["src/docs/en/images"]
+    diag["src/docs/en/diagrams"]
+    asciidoc["asciidoctor (HTML)"]
+    asciipdf["asciidoctorPdf"]
+    html["build/docs/html/en/"]
+    pdf["build/docs/pdf/en/index.pdf"]
+    doc["task doc:Zip<br/>fineract-doc-${version}.zip"]
+    antoramod["modules/<root>/"]
+    antorasite[("antora.yml + modules<br/>(consumed by external Antora playbook)")]
+    src --> asciidoc
+    src --> asciipdf
+    cli --> gen --> src
+    img --> asciidoc
+    diag --> asciidoc
+    img --> asciipdf
+    diag --> asciipdf
+    asciidoc --> html --> doc
+    asciipdf --> pdf --> doc
+    antoramod --> antorasite
+```
+
+## `build.gradle` — the AsciiDoctor pipeline
+
+```groovy
+// fineract-doc/build.gradle (key excerpts)
+buildscript {
+    repositories { mavenCentral(); gradlePluginPortal() }
+    dependencies {
+        classpath 'org.asciidoctor:asciidoctor-gradle-jvm:4.0.5'
+        classpath 'org.asciidoctor:asciidoctor-gradle-jvm-pdf:4.0.5'
+        classpath 'org.yaml:snakeyaml:2.5'
+    }
+}
+
+plugins {
+    id 'org.asciidoctor.jvm.convert' version '4.0.5' apply false
+    id 'org.asciidoctor.jvm.pdf' version '4.0.5' apply false
+}
+
+apply plugin: 'org.asciidoctor.jvm.convert'
+apply plugin: 'org.asciidoctor.jvm.pdf'
+
+asciidoctorPdf {
+    asciidoctorj {
+        version = '2.5.11'
+        modules { pdf.version '2.3.10' }
+    }
+}
+
+asciidoctorj {
+    attributes = [
+        version: "${project.version}",
+        docdate: new Date(),
+        generated: "${buildDir}/generated/asciidoc",
+        imagesdir: "${buildDir}/generated/images",
+        imagesoutdir: "$buildDir/docs/html/en/images",
+        diagramsdir: "${buildDir}/generated/diagrams",
+        years: '2015-2026',
+        revnumber: "${project.version}".toString(),
+        rootdir: "${rootDir}".toString(),
+        baseurl: 'fineract.apache.org',
+    ]
+    modules { diagram.use() }
+    fatalWarnings ~/include file not found|missing callout|image to embed not found or not readable/
+    fatalWarnings missingIncludes()
+}
+
+task copyImages(type: Copy) {
+    from "${projectDir}/src/docs/en/images"
+    into "${buildDir}/generated/images"
+}
+
+task copyDiagrams(type: Copy) {
+    from "${projectDir}/src/docs/en/diagrams"
+    into "${buildDir}/generated/diagrams"
+}
+
+asciidoctor {
+    languages 'en'
+    baseDir 'src/docs'
+    sourceDir 'src/docs'
+    sources { include('index.adoc') }
+    outputDir 'build/docs/html'
+    dependsOn copyImages, copyDiagrams
+    dependsOn(':fineract-client:clean', ':fineract-client:buildAsciidoc')
+}
+
+asciidoctorPdf {
+    languages 'en'
+    baseDir 'src/docs'
+    sourceDir 'src/docs'
+    sources { include('index.adoc') }
+    outputDir 'build/docs/pdf'
+    dependsOn copyImages, copyDiagrams
+    dependsOn(':fineract-client:clean', ':fineract-client:buildAsciidoc')
+}
+
+task doc(type: Zip) {
+    dependsOn(asciidoctor, asciidoctorPdf)
+    into("fineract-${project.version}/html") { from("$buildDir/docs/html") { include "**/*"; exclude "**/.asciidoctor" } }
+    into("fineract-${project.version}/pdf")  { from("$buildDir/docs/pdf")  { include "**/index.pdf"; exclude "**/.asciidoctor"; rename { "fineract-${project.version}.pdf" } } }
+    archiveFileName = "${project.name}-${project.version}.zip"
+}
+```
+
+Things worth highlighting:
+
+| Block                                | What it does                                                                                                                              |
+|--------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------|
+| `asciidoctor-gradle-jvm:4.0.5`        | The Gradle plugin for AsciiDoctor JVM 4.x. HTML rendering goes through this.                                                              |
+| `asciidoctor-gradle-jvm-pdf:4.0.5`    | The PDF backend. PDF rendering pins `asciidoctorj:2.5.11` + `pdf:2.3.10` because of a known incompatibility between the latest versions.   |
+| `attributes.generated`                | Points to `build/generated/asciidoc` — the directory `fineract-client:buildAsciidoc` populates with the REST API reference.                |
+| `attributes.imagesdir` / `imagesoutdir` | Images are copied through `copyImages` from `src/docs/en/images/` to `build/generated/images/`; the rendered HTML pulls them from `build/docs/html/en/images/`. |
+| `modules { diagram.use() }`           | Activates [Asciidoctor Diagram](https://docs.asciidoctor.org/diagram-extension/) — PlantUML, C4, Vega blocks are rendered to SVG/PNG.       |
+| `fatalWarnings ~/include file not found.../` | The build fails on missing includes, missing callouts, or unreadable images. Documentation is held to compiler-strict standards.    |
+| `dependsOn(':fineract-client:clean', ':fineract-client:buildAsciidoc')` | The REST API reference inside the doc is regenerated from the live OpenAPI spec on every build — the doc never goes stale relative to the SDK. See [`/client/fineract-client`](/client/fineract-client#the-openapi-generator-pipeline). |
+
+### Why `fineract-client:buildAsciidoc`?
+
+The `buildAsciidoc` task in [`fineract-client/build.gradle`](/client/fineract-client#the-openapi-generator-pipeline) is one of three OpenAPI Generator targets in that sub-project. It uses `generatorName = 'asciidoc'` to produce a complete API reference as `.adoc` files in `fineract-client/build/generated/asciidoc/`:
+
+```groovy
+// fineract-client/build.gradle (asciidoc generator excerpt)
+task buildAsciidoc(type: org.openapitools.generator.gradle.plugin.tasks.GenerateTask){
+    generatorName = 'asciidoc'
+    inputSpec = "file:///$swaggerFile"
+    outputDir = "$buildDir/generated/asciidoc".toString()
+    configOptions = [
+        appName: 'Apache Fineract REST API',
+        appDescription: '...',
+        infoEmail: 'dev@fineract.apache.org',
+        infoUrl: 'https://fineract.apache.org',
+        licenseInfo: 'Apache 2.0',
+        useMethodAndPath: 'true'
+    ]
+}
+```
+
+The `attributes.generated` AsciiDoctor attribute in `fineract-doc/build.gradle` points at that output, and `chapters/sdk/api.adoc` `include::`s it. Result: the OpenAPI spec → REST API reference path is automated end-to-end.
+
+## The root document — `src/docs/en/index.adoc`
+
+```asciidoc
+:doctitle: Fineract Platform Documentation
+:!show-link-uri:
+
+include::config.adoc[]
+
+= Fineract Documentation
+
+include::license.adoc[leveloffset=+1]
+include::preface.adoc[leveloffset=+1]
+include::colophon.adoc[leveloffset=+1]
+include::introduction.adoc[leveloffset=+1]
+include::chapters/deployment/index.adoc[leveloffset=+1]
+include::chapters/architecture/index.adoc[leveloffset=+1]
+include::chapters/command/index.adoc[leveloffset=+1]
+include::chapters/features/index.adoc[leveloffset=+1]
+include::chapters/development/index.adoc[leveloffset=+1]
+include::chapters/custom/index.adoc[leveloffset=+1]
+include::chapters/resilience/index.adoc[leveloffset=+1]
+include::chapters/security/index.adoc[leveloffset=+1]
+include::chapters/testing/index.adoc[leveloffset=+1]
+include::chapters/documentation/index.adoc[leveloffset=+1]
+include::chapters/release/index.adoc[leveloffset=+1]
+include::chapters/sdk/index.adoc[leveloffset=+1]
+include::faq.adoc[leveloffset=+1]
+include::glossary.adoc[leveloffset=+1]
+include::indices.adoc[leveloffset=+1]
+include::chapters/appendix/index.adoc[]
+```
+
+Each `include::` pulls in a chapter root that itself `include::`s the per-topic files. The order in `index.adoc` is the order in the rendered HTML and PDF.
+
+## The chapters tree (single-version doc)
+
+The chapter structure mirrors how the platform engineers think about Fineract:
+
+<CardGroup cols={2}>
+  <Card title="deployment/">
+    `apache.adoc` (Apache HTTPD reverse proxy), `appserver.adoc`, `aws.adoc`, `google.adoc`, `https.adoc`, `instance-type.adoc`, `kubernetes.adoc`, `local.adoc`, `plugins.adoc`. Covers `apt`, K8s, cloud deployment.
+  </Card>
+  <Card title="architecture/">
+    `design.adoc`, `principles.adoc`, `modules.adoc`, `persistence.adoc`, `technology.adoc`, `system.adoc`, `functional.adoc`, `idempotency.adoc`, `validation.adoc`, `batch-jobs.adoc`, `business-date.adoc`, `api-backward-compatibility.adoc`, `advanced-payment-allocation.adoc`, `reliable-event-framework.adoc`, `loan-locking.adoc`, `history.adoc`, `resources.adoc`. The most-edited chapter set.
+  </Card>
+  <Card title="command/">
+    `intro.adoc`, `architecture.adoc`, `audit.adoc`, `command.adoc`, `handler.adoc`, `hooks.adoc`, `idempotency.adoc`, `observability.adoc`, `query.adoc`, `refactoring.adoc`, `store.adoc`, `validation.adoc`. The deep dive on the command bus.
+  </Card>
+  <Card title="features/">
+    Per-feature white papers — `approved-amount-modification`, `asset-externalization`, `backdated-interest-modification`, `buydown-fee`, `capitalized-income`, `contract-termination`, `downpayment`, `delayed-schedule-captures`, `interest-rate-change-progressive-loans`, `journal-entry-aggregation`, `loan-charges`, `loan-origination-details`, `pause-delinquency`, `re-ageing`, `re-amortization`, `working-capital-amortization-schedule`.
+  </Card>
+  <Card title="custom/">
+    The same plugin pattern this wiki documents under [`/war/custom-modules-acme`](/war/custom-modules-acme): `intro.adoc`, `business-step.adoc`, `custom-batch-job.adoc`, `database-migration.adoc`, `deployment.adoc`, `loan-transaction-processor.adoc`, `service.adoc`, `service-note.adoc`, `outlook.adoc`.
+  </Card>
+  <Card title="security/">
+    `basic.adoc`, `2fa.adoc`, `oauth.adoc`, `harden.adoc`.
+  </Card>
+  <Card title="resilience/">
+    Idempotency, retry, circuit breakers.
+  </Card>
+  <Card title="testing/">
+    `unit.adoc`, `integration.adoc`, `cucumber.adoc`, `cucumber-cheatsheet.adoc`.
+  </Card>
+  <Card title="sdk/">
+    The Retrofit Java SDK — points to the generated AsciiDoc reference (`api.adoc`) and discusses `client.adoc`.
+  </Card>
+  <Card title="documentation/">
+    Meta — how to author this very documentation. `asciidoc.adoc`, `antora.adoc`, `diagram-*.adoc` per diagram dialect, `editor-*.adoc` per IDE.
+  </Card>
+  <Card title="release/">
+    The full ASF release process — 15 `process-stepNN.adoc` files plus configuration recipes for GPG, email, secrets.
+  </Card>
+  <Card title="appendix/">
+    Property reference (`properties-database`, `properties-kafka`, `properties-cache`, `properties-resilience4j`, ...). Software inventory.
+  </Card>
+</CardGroup>
+
+## The Antora half — `antora.yml` + `modules/`
+
+```yaml
+# fineract-doc/antora.yml
+name: modules
+title: Fineract Docs
+version: '~'
+nav:
+- modules/ROOT/nav.adoc
+- modules/contributor/nav.adoc
+- modules/committer/nav.adoc
+- modules/community/nav.adoc
+```
+
+A standalone Antora **component descriptor** declaring the page modules and their navigation. `version: '~'` is Antora's "unversioned" marker; the actual versioning is applied by an external Antora playbook that branches the Git repo per version.
+
+The `modules/` directory enumerates a tighter, contributor-facing subset:
+
+```
+modules/
+├── ROOT/                ← project overview + FAQ
+│   ├── nav.adoc
+│   └── pages/{index.adoc, faq.adoc}
+├── contributor/         ← PR guidelines, conventions, style
+│   ├── nav.adoc
+│   └── pages/{take-your-first-steps, submitting-a-pull-request, key-design-principles,
+│              coding-conventions, checkstyle-and-spotless, error-handling, logging-guidelines}.adoc
+├── committer/           ← committer onboarding
+│   ├── nav.adoc
+│   └── pages/{becoming-a-committer}.adoc
+├── community/           ← governance
+│   ├── nav.adoc
+│   └── pages/{index, governance}.adoc
+└── development/         ← dev setup
+    ├── nav.adoc
+    └── pages/{contributor-guide, development}.adoc
+```
+
+For the navigation contents (`nav.adoc` listings) of each module, see [`/fineract-doc/antora-modules`](/fineract-doc/antora-modules).
+
+## Diagrams
+
+`src/docs/en/diagrams/` holds the diagram sources. Asciidoctor Diagram is registered:
+
+```groovy
+asciidoctorj {
+    modules { diagram.use() }
+}
+```
+
+The supported dialects — judging from the per-dialect cheat sheets under `chapters/documentation/` — are:
+
+- **PlantUML** (`diagram-plantuml-cheatsheet.adoc`)
+- **C4** (`diagram-c4-cheatsheet.adoc`)
+- **Archimate** (`diagram-archimate-cheatsheet.adoc`)
+- **Vega** for data visualisations (`diagram-vega-cheatsheet.adoc`)
+
+PlantUML and C4 dominate the architecture chapter; Vega is used for property reference charts.
+
+## Outputs
+
+After `./gradlew :fineract-doc:doc` you have:
+
+```
+fineract-doc/build/
+├── docs/
+│   ├── html/en/                       (multi-page HTML site, root index.html)
+│   └── pdf/en/index.pdf               (single-PDF rendering)
+├── distributions/
+│   └── fineract-doc-<version>.zip     (HTML + PDF bundled for download)
+└── generated/
+    ├── images/                        (copied from src)
+    ├── diagrams/                      (copied from src; SVG/PNG generated on render)
+    └── asciidoc/                      (REST API reference from fineract-client:buildAsciidoc)
+```
+
+The PDF is also pulled into the binary distribution by `fineract-war` — see [`/war/fineract-war`](/war/fineract-war#the-binary-distribution):
+
+```groovy
+// fineract-war/build.gradle
+from "$rootDir/fineract-doc/build/docs/pdf/en/index.pdf"
+rename ('index.pdf', 'fineract-documentation.pdf')
+```
+
+So `apache-fineract-bin-<version>.tar.gz` always contains the matching doc PDF.
+
+## How edits land
+
+<Steps>
+  <Step title="Edit an `.adoc` file">
+    Either `fineract-doc/src/docs/en/chapters/<area>/<page>.adoc` for the comprehensive manual, or `fineract-doc/modules/<module>/pages/<page>.adoc` for the Antora module.
+  </Step>
+  <Step title="Build locally">
+    `./gradlew :fineract-doc:asciidoctor` for HTML, `:asciidoctorPdf` for PDF, `:doc` for both + the zip. Browse `build/docs/html/en/index.html`.
+  </Step>
+  <Step title="Lint">
+    The `fatalWarnings ~/include file not found.../` rules catch broken references. Run `:fineract-doc:asciidoctor` until clean.
+  </Step>
+  <Step title="Open PR">
+    Same flow as code: `submitting-a-pull-request.adoc` in `modules/contributor/pages/` is the canonical instructions.
+  </Step>
+  <Step title="Antora site rebuilds on merge">
+    The upstream Antora playbook is invoked by the ASF infra build; it picks up the new commit on the `develop` branch.
+  </Step>
+</Steps>
+
+## Versioning model
+
+The project uses **per-Git-branch versioning** for Antora. There is one Antora component (`modules`) with `version: '~'` declared inside the repo; the external playbook overrides the version at build time using `content.branches` patterns, producing a multi-version site at `fineract.apache.org/docs/<version>/`.
+
+For the AsciiDoctor manual, the version comes from `${project.version}` and is rendered into the document title and PDF cover page.
+
+## Relationship to this wiki
+
+Both doc sets are first-class. They differ in audience and depth:
+
+| Property              | `fineract-doc` (this page describes)                    | This Mintlify wiki                                                |
+|-----------------------|----------------------------------------------------------|-------------------------------------------------------------------|
+| Format                | AsciiDoc + Antora                                        | MDX (Mintlify) + Markdown                                         |
+| Versioning            | Per-Git branch via Antora                                | Per-Mintlify environment                                          |
+| Hosting               | `fineract.apache.org/docs/...`                           | Mintlify-hosted                                                   |
+| Audience              | Newcomers, contributors, operators                       | Maintainers, integrators doing deep reads                         |
+| Granularity           | Chapter-level guides                                     | Per-file / per-class reference pages                              |
+| Source authority      | Canonical for *process* (releases, PR rules)             | Canonical for *code* commentary and cross-module flows            |
+| Generated content     | OpenAPI → AsciiDoc REST reference                        | None — handwritten                                                |
+| Build system          | `:fineract-doc:doc`                                      | Mintlify build / GitHub-driven                                    |
+
+Use both. Pull-request guidelines and release process belong in `fineract-doc`; "what does `BusinessEventNotifierServiceImpl` actually do" belongs in this wiki.
+
+## See also
+
+- [`/fineract-doc/antora-modules`](/fineract-doc/antora-modules) — every Antora module enumerated.
+- [`/client/fineract-client`](/client/fineract-client#the-openapi-generator-pipeline) — `buildAsciidoc` task that feeds the API reference.
+- [`/war/fineract-war`](/war/fineract-war#the-binary-distribution) — how the rendered PDF ships inside the release tarball.
+- [`/build/gradle-build`](/build/gradle-build) — the overall Gradle layout.

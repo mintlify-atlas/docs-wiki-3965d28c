@@ -1,0 +1,339 @@
+---
+title: "Authentication Flow"
+description: "Basic auth, OAuth2 / JWT, and Two-Factor Authentication paths through Fineract's security filter chain."
+---
+
+Fineract supports three concurrent authentication modes:
+
+1. **HTTP Basic** — the default; `Authorization: Basic ...` header validated by `TenantAwareBasicAuthenticationFilter`.
+2. **OAuth2 (JWT bearer)** — when `fineract.security.oauth2.enabled=true`, the filter chain plugs in a JWT validator and `FineractJwtAuthenticationTokenConverter`.
+3. **Two-Factor (2FA)** — when `fineract.security.2fa.enabled=true`, a second hop requires an OTP and adds a `TWOFACTOR_AUTHENTICATED` authority before any business endpoint is reachable.
+
+All three coexist with multi-tenant routing: the `Fineract-Platform-TenantId` header is mandatory regardless of auth mode.
+
+## High level
+
+```mermaid
+flowchart LR
+    A[HTTP request] --> B{auth mode?}
+    B -->|basicauth.enabled| C[TenantAwareBasicAuthenticationFilter]
+    B -->|oauth2.enabled| D[JWT BearerToken filter + Converter]
+    C --> E[AuthenticationManager -> PlatformUserDetailsService]
+    D --> E
+    E --> F[SecurityContext has AppUser]
+    F --> G{2fa.enabled?}
+    G -->|no| H[Authorized endpoint]
+    G -->|yes & no TWOFACTOR_AUTHENTICATED| I[/api/*/twofactor]
+    I --> J[OTP delivery + validate]
+    J --> K[TFAccessToken issued]
+    K --> L[2nd request with token]
+    L --> M[TwoFactorAuthenticationFilter validates token]
+    M --> H
+```
+
+## Filter chain order
+
+`fineract-provider/.../infrastructure/core/config/SecurityConfig.java`:
+
+```java
+http.securityMatcher(API_MATCHER.matcher("/api/**"))
+    .authorizeHttpRequests(auth -> { /* ... */ })
+    .httpBasic(hb -> hb.authenticationEntryPoint(basicAuthenticationEntryPoint()))
+    .csrf(AbstractHttpConfigurer::disable)
+    .sessionManagement(smc -> smc.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+    .addFilterBefore(tenantAwareBasicAuthenticationFilter(), SecurityContextHolderFilter.class)
+    .addFilterAfter(requestResponseFilter(), ExceptionTranslationFilter.class)
+    .addFilterAfter(correlationHeaderFilter(), RequestResponseFilter.class)
+    .addFilterAfter(fineractInstanceModeApiFilter(), CorrelationHeaderFilter.class);
+
+if (fineractProperties.getSecurity().getTwoFactor().isEnabled()) {
+    http.addFilterAfter(twoFactorAuthenticationFilter(), CorrelationHeaderFilter.class);
+}
+```
+
+The pre-auth allowlist:
+
+```java
+auth.requestMatchers(API_MATCHER.matcher(HttpMethod.OPTIONS, "/api/**")).permitAll()
+    .requestMatchers(API_MATCHER.matcher(HttpMethod.POST, "/api/*/echo")).permitAll()
+    .requestMatchers(API_MATCHER.matcher(HttpMethod.POST, "/api/*/authentication")).permitAll()
+    .requestMatchers(API_MATCHER.matcher(HttpMethod.PUT, "/api/*/instance-mode")).permitAll()
+    /* ... entity-specific allowlist ... */;
+```
+
+That means `POST /api/v1/authentication` (the login endpoint) is reachable without an existing session; everything else requires `fullyAuthenticated()` and (if 2FA is enabled) the additional `TWOFACTOR_AUTHENTICATED` authority.
+
+## Mode 1 — Basic auth
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant TF as TenantAwareBasicAuthenticationFilter
+    participant DS as AuthTenantDetailsService
+    participant AM as AuthenticationManager
+    participant PD as TenantAwareJpaPlatformUserDetailsService
+    participant DB as Tenant DB (m_appuser)
+    participant SC as SecurityContextHolder
+    participant J as Resource
+
+    C->>TF: GET /api/v1/clients\nFineract-Platform-TenantId: default\nAuthorization: Basic base64(user:pwd)
+    TF->>TF: ThreadLocalContextUtil.reset()
+    TF->>DS: loadTenantById("default", isReportRequest)
+    DS-->>TF: FineractPlatformTenant
+    TF->>TF: ThreadLocalContextUtil.setTenant(tenant)
+    TF->>TF: super.doFilterInternal() decodes Authorization header
+    TF->>AM: authenticate(UsernamePasswordAuthenticationToken)
+    AM->>PD: loadUserByUsername("user")
+    PD->>DB: SELECT * FROM m_appuser WHERE username=?
+    DB-->>PD: row
+    PD-->>AM: AppUser (UserDetails)
+    AM-->>TF: Authentication (authorities)
+    TF->>SC: setAuthentication(auth)
+    TF->>J: filterChain.doFilter()
+    J-->>C: 200 OK
+```
+
+Key details from `TenantAwareBasicAuthenticationFilter` (in `fineract-security`):
+
+- **Tenant resolution runs before authentication** because the user record is in the tenant DB, not the tenant store.
+- The `Basic` token is captured on `ThreadLocalContextUtil` so internal calls that re-authenticate (e.g. when generating signed report URLs) can replay it.
+- `AuthTenantDetailsService.loadTenantById(...)` may apply read-only routing if `isReportRequest=true` (URI contains `report`).
+- `BusinessDateReadPlatformService.getBusinessDates()` is called and pushed into the ThreadLocal so the rest of the request sees the correct per-tenant `BUSINESS_DATE` and `COB_DATE`.
+
+The `BasicAuthenticationEntryPoint` realm is `"Fineract Platform API"` — browsers prompt with this on a 401.
+
+### Properties
+
+```properties
+fineract.security.basicauth.enabled=${FINERACT_SECURITY_BASICAUTH_ENABLED:true}
+fineract.security.hsts.enabled=${FINERACT_SECURITY_HSTS_ENABLED:false}
+fineract.security.cors.enabled=${FINERACT_SECURITY_CORS_ENABLED:true}
+fineract.security.cors.allowed-origin-patterns=${FINERACT_SECURITY_CORS_ALLOWED_ORIGIN_PATTERNS:*}
+fineract.security.cors.allowed-methods=${FINERACT_SECURITY_CORS_ALLOWED_METHODS:*}
+fineract.security.cors.allowed-headers=${FINERACT_SECURITY_CORS_ALLOWED_HEADERS:*}
+fineract.security.cors.exposed-headers=${FINERACT_SECURITY_CORS_EXPOSED_HEADERS:*}
+fineract.security.cors.allow-credentials=${FINERACT_SECURITY_CORS_ALLOW_CREDENTIALS:true}
+```
+
+When `fineract.security.hsts.enabled=true`, the filter chain enforces TLS via Spring's HSTS configuration:
+
+```java
+http.requiresChannel(channel -> channel.anyRequest().requiresSecure())
+    .headers(headers -> headers.httpStrictTransportSecurity(
+        hsts -> hsts.includeSubDomains(true).maxAgeInSeconds(31536000)));
+```
+
+## Mode 2 — OAuth2 (JWT)
+
+When `fineract.security.oauth2.enabled=true`, `SecurityConfig` wires a resource-server JWT validator. The auth header becomes:
+
+```
+Authorization: Bearer eyJhbGciOi...
+```
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant IDP as Identity Provider (Keycloak / Spring Authorization Server)
+    participant TF as TenantAwareAuthenticationFilter (alternate variant)
+    participant JV as JWT validator
+    participant FJ as FineractJwtAuthenticationTokenConverter
+    participant PD as PlatformUserDetailsService
+    participant DB as Tenant DB
+    participant J as Resource
+
+    C->>IDP: POST /oauth2/token (grant_type=authorization_code)
+    IDP-->>C: { access_token: ..., refresh_token: ... }
+    C->>TF: GET /api/v1/clients\nFineract-Platform-TenantId: default\nAuthorization: Bearer ...
+    TF->>TF: resolve tenant (same as Basic flow)
+    TF->>JV: validate JWT signature + expiry + issuer
+    JV-->>TF: Jwt object
+    TF->>FJ: convert Jwt -> FineractJwtAuthenticationToken
+    FJ->>PD: loadUserByUsername(jwt.sub)
+    PD->>DB: SELECT * FROM m_appuser WHERE username=?
+    DB-->>PD: row
+    PD-->>FJ: AppUser
+    FJ-->>TF: FineractJwtAuthenticationToken(AppUser, jwt, authorities)
+    TF->>J: filterChain.doFilter()
+```
+
+`FineractJwtAuthenticationTokenConverter` (in `fineract-security/.../security/converter/`) is responsible for:
+
+- Reading `jwt.getClaims()` and selecting the `username` claim (or whatever the configured IdP issues).
+- Resolving the local `AppUser` via `PlatformUserRepository`.
+- Returning `FineractJwtAuthenticationToken` so the rest of Fineract can keep treating the principal as an `AppUser` (the rest of the system has no awareness of OAuth2).
+
+### Built-in client registration
+
+`application.properties` ships an example "frontend-client" registration used by tests:
+
+```properties
+fineract.security.oauth2.client.registrations.frontend-client.client-id=${FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_ID:frontend-client}
+fineract.security.oauth2.client.registrations.frontend-client.scopes=${FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_SCOPES:read,write}
+fineract.security.oauth2.client.registrations.frontend-client.authorization-grant-types=${FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_GRANTS:authorization_code,refresh_token}
+fineract.security.oauth2.client.registrations.frontend-client.redirect-uris=${FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_REDIRECT:http://localhost:3000/callback}
+fineract.security.oauth2.client.registrations.frontend-client.require-authorization-consent=${FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_CONSENT:false}
+```
+
+When the embedded Spring Authorization Server is enabled (via `AuthorizationServerConfig` in `fineract-provider`), Fineract itself can act as the IdP for dev/test. Production deployments typically front-end with Keycloak or another OIDC provider — see [Basic & OAuth2](/security/basic-and-oauth2).
+
+## Mode 3 — Two-Factor Authentication
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant TF as TenantAwareBasicAuthenticationFilter
+    participant TFR as TwoFactorApiResource
+    participant TFS as TwoFactorService
+    participant DB as TFAccessToken / OTPRequest tables
+    participant N as Notification channel (SMS/email/SMTP)
+    participant TFF as TwoFactorAuthenticationFilter
+    participant J as Resource
+
+    C->>TF: 1st request POST /authentication\nBasic user:pwd
+    TF-->>C: 200 with AuthenticatedUserData (NO TWOFACTOR_AUTHENTICATED)
+    Note over C,TFR: User now must do 2FA
+    C->>TFR: GET /api/v1/twofactor (delivery methods)
+    TFR-->>C: [{method: "email", target: "user@example.com"}, {method: "sms", target: "+44..."}]
+    C->>TFR: POST /api/v1/twofactor?deliveryMethod=email
+    TFR->>TFS: requestOTP(user, method)
+    TFS->>DB: INSERT OTPRequest (hash, deliveryMethod, expiry)
+    TFS->>N: send OTP via configured channel
+    TFS-->>TFR: OTPMetadata (length, validity)
+    TFR-->>C: 200 with OTPMetadata
+    C->>TFR: POST /api/v1/twofactor/validate?token=123456
+    TFR->>TFS: validateOTP(user, token)
+    TFS->>DB: SELECT OTPRequest WHERE hash=hash(token) AND expiry > now
+    TFS->>DB: INSERT TFAccessToken (token, user_id, expiry)
+    TFR-->>C: { token: "tf-...", validFrom, validTo }
+    C->>TFF: 3rd request + Authorization Basic + Fineract-Platform-TFA-Token: tf-...
+    TFF->>DB: SELECT TFAccessToken WHERE token=? AND user_id=? AND not expired
+    TFF->>TFF: SecurityContextHolder.getContext().setAuthentication(...)
+    TFF->>TFF: granted authority TWOFACTOR_AUTHENTICATED added
+    TFF->>J: filterChain.doFilter()
+    J-->>C: 200 OK
+```
+
+### Endpoints
+
+| Path | Resource | Purpose |
+| --- | --- | --- |
+| `GET /api/v1/twofactor` | `TwoFactorApiResource.deliveryMethods` | List the user's available delivery methods (email, SMS) |
+| `POST /api/v1/twofactor` | `TwoFactorApiResource.requestOTP` | Send an OTP through a chosen method |
+| `POST /api/v1/twofactor/validate` | `TwoFactorApiResource.validateOTP` | Exchange the OTP for a `TFAccessToken` |
+| `POST /api/v1/twofactor/invalidate` | `InvalidateTFAccessTokenCommandHandler` | Manually revoke a token (e.g. logout) |
+| `GET /api/v1/twofactor/configuration` | `TwoFactorConfigurationApiResource.retrieveAll` | Read 2FA configuration |
+| `PUT /api/v1/twofactor/configuration` | `UpdateTwoFactorConfigCommandHandler` | Update 2FA configuration |
+
+`SecurityConfig` allowlists these paths specifically:
+
+```java
+.requestMatchers(API_MATCHER.matcher(HttpMethod.POST, "/api/*/twofactor/validate")).fullyAuthenticated()
+.requestMatchers(API_MATCHER.matcher("/api/*/twofactor")).fullyAuthenticated()
+```
+
+— meaning Basic auth (or JWT) must already have succeeded before the 2FA request is allowed. The endpoint requires `fullyAuthenticated` but **not** `TWOFACTOR_AUTHENTICATED` (else the user could never validate).
+
+### Token caching
+
+The TFAccessToken cache is configured separately:
+
+```properties
+fineract.cache.custom-templates.userTFAccessToken.ttl=2h
+fineract.cache.custom-templates.userTFAccessToken.maximum-entries=10000
+```
+
+Tokens persist in `m_appuser_two_factor_access_token` (per `TFAccessToken` entity) and are cached in memory for the configured TTL.
+
+### Configuration
+
+The 2FA configuration is per-tenant and stored in `twofactor_configuration` (managed by `TwoFactorConfigurationService`). It controls:
+
+- The OTP length and validity window.
+- Available delivery methods (email, SMS, etc.).
+- Token TTL after validation.
+- Rate limits and lockout thresholds (paired with `max-login-retry-attempts` global config).
+
+See [Two-factor auth](/security/two-factor-auth) for the operational guide.
+
+## Logout and password reset
+
+`POST /api/v1/twofactor/invalidate` invalidates the current TFAccessToken. To "log out" of Basic, the client just stops sending the header.
+
+Password lifecycle:
+
+| Property | Use |
+| --- | --- |
+| `c_configuration.force-password-reset-days` | Days after which a password expires |
+| `c_configuration.force-password-reset-on-first-login` | If on, new users must change password before any other call |
+| `c_configuration.password-reuse-check-history-count` | Past-N passwords cannot be reused |
+| `c_configuration.max-login-retry-attempts` | Lock account after N failed attempts |
+
+`ForcePasswordResetException` (HTTP 423) and `PasswordResetRequiredException` are mapped to JSON envelopes that prompt the UI to redirect to the password-change screen. See [Password preferences](/security/password-preferences).
+
+## Cross-cutting filters tied to auth
+
+| Filter | Trigger | Purpose |
+| --- | --- | --- |
+| `RequestResponseFilter` | every request | Captures payloads for diagnostics |
+| `CorrelationHeaderFilter` | `fineract.correlation.enabled=true` | Inject `X-Correlation-ID` into MDC |
+| `FineractInstanceModeApiFilter` | always | Honour `fineract.mode.read-enabled`/`write-enabled` |
+| `LoanCOBApiFilter` | always (when loan endpoints touched) | Reject if loan is locked by CoB |
+| `IdempotencyStoreFilter` | always | Replay stored responses for repeated `Idempotency-Key` |
+| `CallerIpTrackingFilter` | `fineract.ip-tracking.enabled=true` | Record originating IP |
+| `BusinessDateFilter` | always | Stamp current business date in ThreadLocal (fallback in fineract-security) |
+
+All of these execute **after** Basic auth resolves so they can use the authenticated `AppUser` and tenant from `ThreadLocalContextUtil`.
+
+## Error envelopes
+
+| Exception | HTTP code | When |
+| --- | --- | --- |
+| `InvalidTenantIdentifierException` | 400 | No or invalid `Fineract-Platform-TenantId` |
+| `AuthenticationCredentialsNotFoundException` | 401 | Missing/invalid Authorization |
+| `BadCredentialsException` | 401 | Wrong username/password |
+| `AccountExpiredException` / `CredentialsExpiredException` | 401 | Password reset required (force-reset) |
+| `NoAuthorizationException` | 403 | User lacks permission |
+| `OTPDeliveryMethodInvalidException` | 400 | Bad delivery method |
+| `OTPTokenInvalidException` | 400 | Wrong / expired OTP |
+| `AccessTokenInvalidIException` | 401 | TFAccessToken missing / expired |
+| `ForcePasswordResetException` | 423 | First-login change required |
+
+## Properties matrix
+
+```properties
+fineract.security.basicauth.enabled=${FINERACT_SECURITY_BASICAUTH_ENABLED:true}
+fineract.security.oauth2.enabled=${FINERACT_SECURITY_OAUTH_ENABLED:false}
+fineract.security.2fa.enabled=${FINERACT_SECURITY_2FA_ENABLED:false}
+fineract.security.hsts.enabled=${FINERACT_SECURITY_HSTS_ENABLED:false}
+
+# CORS
+fineract.security.cors.enabled=${FINERACT_SECURITY_CORS_ENABLED:true}
+fineract.security.cors.allowed-origin-patterns=${FINERACT_SECURITY_CORS_ALLOWED_ORIGIN_PATTERNS:*}
+fineract.security.cors.allowed-methods=${FINERACT_SECURITY_CORS_ALLOWED_METHODS:*}
+fineract.security.cors.allowed-headers=${FINERACT_SECURITY_CORS_ALLOWED_HEADERS:*}
+fineract.security.cors.exposed-headers=${FINERACT_SECURITY_CORS_EXPOSED_HEADERS:*}
+fineract.security.cors.allow-credentials=${FINERACT_SECURITY_CORS_ALLOW_CREDENTIALS:true}
+
+# OAuth2 client (sample)
+fineract.security.oauth2.client.registrations.frontend-client.client-id=...
+fineract.security.oauth2.client.registrations.frontend-client.scopes=read,write
+fineract.security.oauth2.client.registrations.frontend-client.authorization-grant-types=authorization_code,refresh_token
+fineract.security.oauth2.client.registrations.frontend-client.redirect-uris=http://localhost:3000/callback
+fineract.security.oauth2.client.registrations.frontend-client.require-authorization-consent=false
+```
+
+## Related pages
+
+- [Security overview](/security/overview)
+- [Basic & OAuth2](/security/basic-and-oauth2)
+- [Two-factor auth](/security/two-factor-auth)
+- [Filters & CORS](/security/filters-and-cors)
+- [Users, roles, permissions](/security/users-roles-permissions)
+- [Password preferences](/security/password-preferences)
+- [Security API](/security/security-api)
+- [Multi-tenant routing](/flows/multi-tenant-routing)
+- [Request lifecycle](/flows/request-lifecycle)

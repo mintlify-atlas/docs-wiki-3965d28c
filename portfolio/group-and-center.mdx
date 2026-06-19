@@ -1,0 +1,257 @@
+---
+title: "Group & Center"
+description: "The Group aggregate (self-referencing parent), the Center as the top-of-hierarchy group, GroupLevel rules, and the GroupsApiResource / CentersApiResource / GroupsLevelApiResource."
+---
+
+A **Group** in Fineract is a collection of clients (or sub-groups) that meet at the same calendar
+cadence, share a loan officer and — for the [collection sheet](/portfolio/collection-sheet) — are
+processed as one batch. A **Center** is *just a group* whose level is at the top of the
+`m_group_level` chain. Both live in the same `m_group` table, distinguished only by their
+`level_id`.
+
+## Class header — one table for both
+
+```java
+// fineract-core/.../portfolio/group/domain/Group.java
+@Entity
+@Table(name = "m_group")
+public class Group extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @Column(name = "external_id", length = 100, unique = true)
+    private String externalId;
+
+    @Column(name = "status_enum", nullable = false)
+    private Integer status;
+
+    @ManyToOne
+    @JoinColumn(name = "office_id", nullable = false)
+    private Office office;
+
+    @ManyToOne
+    @JoinColumn(name = "staff_id")
+    private Staff staff;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "parent_id")
+    private Group parent;                       // ← self-reference
+
+    @ManyToOne
+    @JoinColumn(name = "level_id", nullable = false)
+    private GroupLevel groupLevel;
+
+    @Column(name = "display_name", length = 100, unique = true)
+    private String name;
+
+    @Column(name = "hierarchy", length = 100)
+    private String hierarchy;                   // materialised "./1/3/12/"
+
+    @OneToMany(fetch = FetchType.EAGER)
+    @JoinColumn(name = "parent_id")
+    private List<Group> groupMembers = new LinkedList<>();
+
+    @ManyToMany
+    @JoinTable(name = "m_group_client",
+        joinColumns = @JoinColumn(name = "group_id"),
+        inverseJoinColumns = @JoinColumn(name = "client_id"))
+    private Set<Client> clientMembers = new HashSet<>();
+    // …
+}
+```
+
+The `parent` reference plus the `hierarchy` materialised path is the trick that lets the same table
+behave as a 2-level (center → group) or 3-level (district → branch-group → village-group) tree —
+configurable through `m_group_level`.
+
+## GroupLevel — the typing layer
+
+```java
+@Entity
+@Table(name = "m_group_level")
+public class GroupLevel … {
+    @Column(name = "parent_id")        private Long parentId;
+    @Column(name = "super_parent")     private boolean superParent;
+    @Column(name = "level_name", unique = true, length = 100) private String levelName;
+    @Column(name = "recursable")       private boolean recursable;
+    @Column(name = "can_have_clients") private boolean canHaveClients;
+}
+```
+
+Out-of-the-box Fineract ships two rows: **Center** (`super_parent=true`, `can_have_clients=false`)
+and **Group** (`parent_id=1`, `can_have_clients=true`). You can swap that for arbitrary chains.
+
+`GroupsLevelApiResource` simply exposes the catalog:
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET` | `/v1/grouplevels` | Returns every `GroupLevel` row |
+
+## Status enum
+
+`GroupingTypeStatus` lives in `fineract-core`:
+
+| Code | State | Notes |
+| ---- | ----- | ----- |
+| `100` | `PENDING` | submitted application |
+| `300` | `ACTIVE` | active group, can hold accounts |
+| `303` | `TRANSFER_IN_PROGRESS` | inter-office transfer in flight |
+| `304` | `TRANSFER_ON_HOLD` | accepted, awaiting finalisation |
+| `600` | `CLOSED` | closed |
+
+## Aggregate map
+
+```mermaid
+graph TB
+    GL[GroupLevel<br/>m_group_level]
+    C[Center<br/>m_group level=top]
+    G[Group<br/>m_group level=child]
+    CL[Client<br/>m_client]
+    O[Office]
+    S[Staff]
+    R[GroupRole<br/>m_group_role]
+    SCH[CalendarInstance<br/>m_calendar_instance]
+    CAL[Calendar<br/>m_calendar]
+
+    GL --> C
+    GL --> G
+    C -->|parent_id| G
+    G -->|M:N via m_group_client| CL
+    G --> O
+    G --> S
+    G --> R
+    R -.->|client_id| CL
+    G -.->|entity_id, entity_type=2| SCH
+    C -.->|entity_id, entity_type=4| SCH
+    SCH --> CAL
+```
+
+`GroupRole` (`m_group_role`) is the optional "President / Secretary / Treasurer" assignment that
+binds a `Client` to a code-value role within a `Group`.
+
+## REST resources
+
+### `GroupsApiResource` — `/v1/groups`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `/template` | Field defaults + dropdown lists |
+| `GET`    | `` | Paged list |
+| `GET`    | `/{groupId}` | Retrieve one (with `associations=` to expand) |
+| `POST`   | `` | Create group |
+| `PUT`    | `/{groupId}` | Update |
+| `DELETE` | `/{groupId}` | Delete (pending only) |
+| `POST`   | `/{groupId}` | Apply command — `activate`, `close`, `assignStaff`, `unassignStaff`, `associateClients`, `disassociateClients`, `transferClients`, `saveCollectionSheet`, `assignRole`, `unassignRole`, `updateRole`, `generateCollectionSheet` |
+| `POST`   | `/{groupId}/command/unassign_staff` | Convenience for `command=unassignStaff` |
+| `GET`    | `/{groupId}/accounts` | Loan + savings summary |
+| `GET`    | `/downloadtemplate` | Excel import template |
+| `POST`   | `/uploadtemplate` | Bulk import |
+| `GET`    | `/{groupId}/glimaccounts` | Group Loans of Individual Members (GLIM) |
+| `GET`    | `/{groupId}/gsimaccounts` | Group Savings of Individual Members (GSIM) |
+
+Handlers (`portfolio.group.handler`): `CreateGroupCommandHandler`, `UpdateGroupCommandHandler`,
+`ActivateGroupCommandHandler`, `CloseGroupCommandHandler`, `AssignGroupStaffCommandHandler`,
+`UnassignGroupStaffCommandHandler`, `AssociateClientsToGroupCommandHandler`,
+`DisassociateClientsFromGroupCommandHandler`, `SaveGroupCollectionSheetCommandHandler`,
+`AssignRoleCommandHandler`, `UnassignRoleCommandHandler`, `UpdateGroupRoleCommandHandler`,
+`DeleteGroupCommandHandler`.
+
+### `CentersApiResource` — `/v1/centers`
+
+A near-mirror of the group resource, but it operates on the *top-of-hierarchy* row and adds the
+"associate groups" verbs:
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `/template` | Center template (different code-value set) |
+| `GET`    | `` | List centers |
+| `GET`    | `/{centerId}` | Retrieve one |
+| `POST`   | `` | Create center |
+| `PUT`    | `/{centerId}` | Update |
+| `DELETE` | `/{centerId}` | Delete |
+| `POST`   | `/{centerId}` | `command=activate`, `close`, `associateGroups`, `disassociateGroups`, `saveCollectionSheet`, `generateCollectionSheet`, `assignStaff`, `unassignStaff` |
+| `GET`    | `/{centerId}/accounts` | Loan + savings summary across child groups |
+| `GET`    | `/downloadtemplate` | Excel import |
+| `POST`   | `/uploadtemplate` | Bulk import |
+
+Handlers: `CreateCenterCommandHandler`, `UpdateCenterCommandHandler`,
+`ActivateCenterCommandHandler`, `CloseCenterCommandHandler`,
+`DeleteCenterCommandHandler`, `AssociateGroupsToCenterCommandHandler`,
+`DisassociateGroupsFromCenterCommandHandler`, `SaveCenterCollectionSheetCommandHandler`,
+`UnassignStaffFromCenterCommandHandler`.
+
+### `GroupsLevelApiResource` — `/v1/grouplevels`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET` | `` | Returns the `GroupLevel` catalog |
+
+## Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : POST /groups (or /centers)
+    PENDING --> ACTIVE : ?command=activate
+    PENDING --> [*]   : DELETE
+    ACTIVE  --> CLOSED : ?command=close
+    ACTIVE  --> TRANSFER_IN_PROGRESS : (via portfolio.transfer)
+    TRANSFER_IN_PROGRESS --> TRANSFER_ON_HOLD : acceptTransfer
+    TRANSFER_ON_HOLD --> ACTIVE : finalise
+```
+
+## Hierarchy materialisation
+
+`Group.hierarchy` is a slash-delimited string `./parent/grand/…/this/` that is recomputed every
+time the parent link is set or moved. Read queries use it as a prefix-filter to scope by office +
+parent without recursing:
+
+```java
+public void setParent(final Group parent) {
+    this.parent = parent;
+    if (this.parent != null) {
+        this.hierarchy = this.parent.hierarchyOf(getId());
+    }
+}
+```
+
+`Office.hierarchy` does the same trick — see [offices](/organisation/offices).
+
+## Read services and template
+
+- `GroupReadPlatformService` — pages and single-row lookup, supports `associations=clientMembers,groupMembers,collectionMeetingCalendar,parentName`.
+- `CenterReadPlatformService` — center-specific lookup + paginated child-group expansion.
+- `GroupingsServiceImpl` and `GroupingsServiceJpaRepositoryImpl` — back the create/update/close
+  handlers.
+- `GroupLevelRepository` — backs `GroupsLevelApiResource`.
+
+## Group ⇆ Calendar wiring
+
+When a group is created with a meeting cadence, the platform inserts:
+
+1. A `Calendar` row (recurrence, start date, duration).
+2. A `CalendarInstance` row with `entity_type_enum=2` (Group) or `4` (Center) and
+   `entity_id=group.id`.
+
+`Meeting` rows are then generated against that calendar instance. See
+[calendar-and-meetings](/portfolio/calendar-and-meetings) for the full mechanics.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Client" icon="user" href="/portfolio/client">
+    Client membership of groups is the `m_group_client` join table.
+  </Card>
+  <Card title="Calendar & meetings" icon="calendar-days" href="/portfolio/calendar-and-meetings">
+    The meeting schedule attached to a group/center.
+  </Card>
+  <Card title="Collection sheet" icon="table-cells" href="/portfolio/collection-sheet">
+    Per-meeting repayment + deposit batch for a group/center.
+  </Card>
+  <Card title="GLIM loans" icon="hand-holding-dollar" href="/loans/glim-group-loans">
+    Group loans with per-member tracking — `m_group.id` is the loan FK.
+  </Card>
+  <Card title="Offices" icon="building" href="/organisation/offices">
+    Group.office_id and the hierarchical scoping rules.
+  </Card>
+  <Card title="Users & roles" icon="user-shield" href="/useradmin/users-and-roles">
+    Group permission strings (`CREATE_GROUP`, `ASSOCIATECLIENTS_GROUP`, …).
+  </Card>
+</CardGroup>

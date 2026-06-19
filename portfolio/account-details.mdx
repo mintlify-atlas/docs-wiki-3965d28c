@@ -1,0 +1,149 @@
+---
+title: "AccountDetails & cross-product AccountsApiResource"
+description: "The accountdetails read service that aggregates loan + savings + share summaries for clients/groups/centers, and the polymorphic /v1/accounts/{type} dispatcher."
+---
+
+Two small but conceptually important packages live here:
+
+1. **`portfolio.accountdetails`** — a *read-only* aggregator that joins the loan, savings and share
+   sub-systems into a single `AccountSummaryCollectionData` consumed by
+   `/v1/clients/{id}/accounts`, `/v1/groups/{id}/accounts` and `/v1/centers/{id}/accounts`.
+2. **`portfolio.accounts`** — the cross-product `AccountsApiResource` mounted at
+   `/v1/accounts/{type}`, currently used for **share** accounts (with the same dispatcher pattern
+   that `/v1/products/{type}` follows for products — see
+   [products-and-product-mix](/portfolio/products-and-product-mix)).
+
+## `portfolio.accountdetails`
+
+```mermaid
+graph LR
+    UI((REST client))
+    UI -->|"GET /clients/{id}/accounts"| CR[ClientsApiResource]
+    UI -->|"GET /groups/{id}/accounts"|  GR[GroupsApiResource]
+    UI -->|"GET /centers/{id}/accounts"| C[CentersApiResource]
+
+    CR --> ADS[AccountDetailsReadPlatformService]
+    GR --> ADS
+    C  --> ADS
+
+    ADS -->|SQL| LD[(m_loan)]
+    ADS -->|SQL| SD[(m_savings_account)]
+    ADS -->|SQL| GLIM[(glim_accounts)]
+    ADS -->|SQL| SHA[(m_share_account)]
+    ADS -->|guarantor SQL| GUAR[(m_guarantor)]
+    ADS --> ASCD[AccountSummaryCollectionData]
+```
+
+`AccountDetailsReadPlatformServiceJpaRepositoryImpl` is the single implementation. Internally it
+uses three `RowMapper`s — one for each account type — and stitches them into the data carriers
+under `portfolio.accountdetails.data`:
+
+| Class | Holds |
+| ----- | ----- |
+| `AccountSummaryCollectionData` | One bag with `loanAccounts`, `savingsAccounts`, `shareAccounts`, `guarantorAccounts`, `memberLoanAccounts`, `memberSavingsAccounts` (GLIM/GSIM expansions) |
+| `GuarantorAccountSummaryData` | id, accountNo, loanProductId, status, currency |
+| `ShareAccountSummaryData` | id, accountNo, productId, productName, status, currency, totalShares, totalApprovedShares |
+
+The loan/savings shapes themselves come from the loan/savings data carriers
+(`LoanAccountData.LookupOnly`, `SavingsAccountData`).
+
+<Note>
+There is **no** `AccountDetailsApiResource` — the service is invoked directly by the
+`ClientsApiResource.retrieveAssociatedAccounts`, `GroupsApiResource.retrieveAccounts` and
+`CentersApiResource.retrieveAccounts` methods.
+</Note>
+
+## `portfolio.accounts.AccountsApiResource`
+
+Mounted at `/v1/accounts/{type}`, this resource is the **share-account** writer. The `{type}`
+path param has only one supported value today (`share`) — the design anticipates additional
+"polymorphic" account types in the future.
+
+```java
+// fineract-provider/.../portfolio/accounts/api/AccountsApiResource.java
+@Path("/v1/accounts/{type}")
+@Component
+@Tag(name = "Share Account",
+     description = "Share accounts are instances of a particular share product …")
+public class AccountsApiResource {
+    private final ShareAccountReadPlatformService shareAccountReadPlatformService;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    // …
+}
+```
+
+### Endpoints
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`  | `/template` | Field defaults + product list for new application |
+| `GET`  | `` | Page through share accounts |
+| `GET`  | `/{accountId}` | Retrieve one |
+| `POST` | `` | Submit new share application |
+| `POST` | `/{accountId}` | `command=approve`, `undoapproval`, `reject`, `activate`, `close`, `applyadditionalshares`, `approveadditionalshares`, `rejectadditionalshares`, `redeemshares` |
+| `PUT`  | `/{accountId}` | Update share application |
+| `GET`  | `/downloadtemplate` | Excel template |
+| `POST` | `/uploadtemplate` | Bulk import |
+
+The `POST /{accountId}` lifecycle command dispatch sends a `CommandWrapper` with entity
+`SHAREACCOUNT` and action equal to the `command` parameter. See
+[share-products-and-accounts](/portfolio/share-products-and-accounts) for the underlying state
+machine and the matching handlers in `portfolio.shareaccounts.handler.*`.
+
+### Constants — `AccountDetailConstants`
+
+A small helper class (`portfolio.account.AccountDetailConstants`) names the JSON parameter
+keys used by *both* `AccountsApiResource` and the transfer/standing-instruction resources for
+addressing accounts:
+
+```java
+public static final String idParamName = "id";
+public static final String fromOfficeIdParamName  = "fromOfficeId";
+public static final String fromClientIdParamName  = "fromClientId";
+public static final String fromAccountIdParamName = "fromAccountId";
+public static final String fromAccountTypeParamName = "fromAccountType";
+public static final String toOfficeIdParamName    = "toOfficeId";
+public static final String toClientIdParamName    = "toClientId";
+public static final String toAccountIdParamName   = "toAccountId";
+public static final String toAccountTypeParamName = "toAccountType";
+public static final String transferTypeParamName  = "transferType";
+```
+
+These constants are the canonical names used everywhere in
+[account-transfers-and-standing-instructions](/portfolio/account-transfers-and-standing-instructions).
+
+## Sample response shape (`/clients/{id}/accounts`)
+
+```json
+{
+  "loanAccounts": [
+    { "id": 12, "accountNo": "000000012", "productId": 3, "productName": "Group loan", "loanType": { "id": 2, "code": "loanType.group", "value": "Group" }, "status": { "id": 300, "code": "loanStatusType.active", "value": "Active" } }
+  ],
+  "savingsAccounts": [
+    { "id": 7, "accountNo": "000000007", "productId": 1, "productName": "Voluntary savings", "status": { "id": 300 } }
+  ],
+  "shareAccounts": [
+    { "id": 3, "accountNo": "S00000003", "productId": 1, "productName": "Capital shares", "status": { "id": 300 } }
+  ],
+  "guarantorAccounts": [],
+  "memberLoanAccounts": [],
+  "memberSavingsAccounts": []
+}
+```
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Share products & accounts" icon="chart-pie" href="/portfolio/share-products-and-accounts">
+    The underlying share aggregate the dispatcher writes to.
+  </Card>
+  <Card title="Products & product mix" icon="boxes-stacked" href="/portfolio/products-and-product-mix">
+    Same `/v1/{root}/{type}` pattern, on the product side.
+  </Card>
+  <Card title="Loans subsystem" icon="hand-holding-dollar" href="/loans/overview">
+    Source of `loanAccounts` and `memberLoanAccounts` (GLIM).
+  </Card>
+  <Card title="Savings subsystem" icon="piggy-bank" href="/savings/overview">
+    Source of `savingsAccounts` and `memberSavingsAccounts` (GSIM).
+  </Card>
+</CardGroup>

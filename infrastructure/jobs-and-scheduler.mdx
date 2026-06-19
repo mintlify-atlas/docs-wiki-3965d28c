@@ -1,0 +1,596 @@
+---
+title: "Jobs & scheduler — Quartz + Spring Batch integration"
+sidebarTitle: "Jobs & scheduler"
+description: "Quartz schedulers, the JobName catalogue, JobRegisterServiceImpl, the scheduler / jobs / inline-job REST resources, and the stuck-job restart logic that ships with Fineract."
+---
+
+`infrastructure/jobs/` is the bridge between **Quartz** (the trigger fabric) and **Spring Batch** (the job execution engine) for Fineract's batch surface. A Quartz `Trigger` fires according to its cron expression, the `SchedulerJobListener` initialises the tenant context, `JobStarter.run(...)` resolves the Spring Batch `Job` from the bean factory and launches it through a `JobLauncher`. The catalogue of available jobs is the **`JobName` enum** in `fineract-core`; each `JobName` corresponds to a Spring Batch `Job` bean (a tasklet or a partitioned step).
+
+Three concerns are woven through this package:
+
+1. **Per-tenant scheduling** — every `ScheduledJobDetail` row in `job` carries `tenant_id` and `node_id`. The scheduler instance running on a given node only fires jobs targeting that node.
+2. **Manual execution** — the `/v1/scheduler` and `/v1/jobs` API resources let operators pause/resume the scheduler, fire a job ad-hoc, and inspect run history. The `/v1/jobs/{jobName}/inline` endpoint executes a job in-band on the request thread.
+3. **Stuck-job recovery** — `StuckJobListener` runs on every application start and asks `StuckJobExecutorServiceImpl` to restart any Spring Batch `JobExecution` that died in `STARTED` state.
+
+## File inventory
+
+```
+fineract-core
+└── infrastructure/jobs/service/
+    └── JobName.java                                  ← canonical job catalogue (enum)
+
+fineract-provider/infrastructure/jobs/
+├── ScheduledJobRunnerConfig.java                    @EnableBatchProcessing, JobRepository, JobLauncher
+├── api/
+│   ├── SchedulerApiResource.java                    /v1/scheduler (start / stop / status)
+│   ├── SchedulerJobApiResource.java                 /v1/jobs (CRUD, history, manual fire)
+│   ├── InlineJobApiResource.java                    /v1/jobs/{name}/inline
+│   ├── SchedulerJobApiConstants.java
+│   └── *Swagger.java
+├── config/
+│   ├── FineractDataFieldMaxValueIncrementerFactory.java
+│   └── JobNameProviderConfig.java                   wraps JobName.values() → JobNameProvider
+├── data/
+│   ├── JobDetailDataValidator.java
+│   ├── SchedulerDetailData.java
+│   └── partitionedjobs/PartitionedJob.java          enum of partitioned jobs (LOAN_COB)
+├── domain/
+│   ├── ScheduledJobDetail / ScheduledJobDetailRepository
+│   ├── ScheduledJobRunHistory / ScheduledJobRunHistoryRepository
+│   ├── SchedulerDetail / SchedulerDetailRepository
+│   ├── JobExecutionRepository (Spring Batch tables)
+│   ├── JobParameter / JobParameterRepository / RunningJobWithCustomParameters
+├── exception/{JobInProcessExecution, JobNodeIdMismatchingException, JobNotFoundException, OperationNotAllowedException}
+├── filter/
+│   ├── COBApiFilter.java                            blocks loan API while a loan is COB-locked
+│   ├── LoanCOBApiFilter.java / LoanCOBFilterHelper(Impl)
+│   ├── ProgressiveLoanModelCheckerFilter.java
+│   └── WorkingCapitalLoanCOBApiFilter.java / WorkingCapitalLoanCOBFilterHelper(Impl)
+├── handler/{ExecuteJobCommandHandler, UpdateJobDetailCommandhandler}
+└── service/
+    ├── JobRegisterService(Impl)                     Quartz schedulers + Spring Batch wiring
+    ├── JobSchedulerServiceImpl.java                 (alt scheduler hook)
+    ├── JobStarter.java                              invokes JobLauncher with built JobParameters
+    ├── InlineExecutorService.java                   inline-job SPI
+    ├── InlineJobExecuteHandler.java                 InlineJob command handler
+    ├── InlineJobType.java
+    ├── JobParameterDataParser.java
+    ├── SchedularWritePlatformService(Impl)          job CRUD
+    ├── SchedulerJobListener.java                    Quartz JobListener — tenant context + history
+    ├── SchedulerJobRunnerReadServiceImpl.java
+    ├── SchedulerServiceConstants.java
+    ├── SchedulerStopListener.java                   tears down "temp" schedulers after a one-shot run
+    ├── SchedulerTriggerListener.java                Quartz TriggerListener — veto support
+    ├── SchedulerVetoer.java                         centralises veto decisions
+    ├── StuckJobExecutorService(Impl)                resumes STARTED-but-dead JobExecutions
+    ├── StuckJobListener.java                        @ConditionalOnProperty(batch-manager-enabled)
+    ├── jobname/{JobNameData, JobNameProvider, JobNameService, SimpleJobNameProvider}
+    ├── jobparameterprovider/                        per-job parameter providers
+    ├── aggregationjob/                              JOURNAL_ENTRY_AGGREGATION (partitioned step)
+    ├── executealldirtyjobs/                         EXECUTE_DIRTY_JOBS
+    ├── increasedateby1day/                          INCREASE_BUSINESS_DATE_BY_1_DAY + COB variant
+    └── updatenpa/                                   UPDATE_NPA
+```
+
+## The `JobName` catalogue
+
+Every batch job is registered as an entry in this enum. The value to the right of the comma is the human-readable name shown in the `/v1/jobs` API and stored in the `job.name` column.
+
+```java
+// fineract-core/.../infrastructure/jobs/service/JobName.java
+public enum JobName {
+
+    UPDATE_LOAN_ARREARS_AGEING("Update Loan Arrears Ageing"),
+    APPLY_ANNUAL_FEE_FOR_SAVINGS("Apply Annual Fee For Savings"),
+    APPLY_HOLIDAYS_TO_LOANS("Apply Holidays To Loans"),
+    POST_INTEREST_FOR_SAVINGS("Post Interest For Savings"),
+    TRANSFER_FEE_CHARGE_FOR_LOANS("Transfer Fee For Loans From Savings"),
+    ACCOUNTING_RUNNING_BALANCE_UPDATE("Update Accounting Running Balances"),
+    PAY_DUE_SAVINGS_CHARGES("Pay Due Savings Charges"),
+    APPLY_CHARGE_TO_OVERDUE_LOAN_INSTALLMENT("Apply penalty to overdue loans"),
+    EXECUTE_STANDING_INSTRUCTIONS("Execute Standing Instruction"),
+    ADD_ACCRUAL_ENTRIES("Add Accrual Transactions"),
+    UPDATE_NPA("Update Non Performing Assets"),
+    UPDATE_DEPOSITS_ACCOUNT_MATURITY_DETAILS("Update Deposit Accounts Maturity details"),
+    TRANSFER_INTEREST_TO_SAVINGS("Transfer Interest To Savings"),
+    ADD_PERIODIC_ACCRUAL_ENTRIES("Add Periodic Accrual Transactions"),
+    RECALCULATE_INTEREST_FOR_LOAN("Recalculate Interest For Loans"),
+    GENERATE_RD_SCEHDULE("Generate Mandatory Savings Schedule"),
+    GENERATE_LOANLOSS_PROVISIONING("Generate Loan Loss Provisioning"),
+    POST_DIVIDENTS_FOR_SHARES("Post Dividends For Shares"),
+    UPDATE_SAVINGS_DORMANT_ACCOUNTS("Update Savings Dormant Accounts"),
+    ADD_PERIODIC_ACCRUAL_ENTRIES_FOR_LOANS_WITH_INCOME_POSTED_AS_TRANSACTIONS(
+            "Add Accrual Transactions For Loans With Income Posted As Transactions"),
+    EXECUTE_REPORT_MAILING_JOBS("Execute Report Mailing Jobs"),
+    UPDATE_SMS_OUTBOUND_WITH_CAMPAIGN_MESSAGE("Update SMS Outbound with Campaign Message"),
+    SEND_MESSAGES_TO_SMS_GATEWAY("Send Messages to SMS Gateway"),
+    GET_DELIVERY_REPORTS_FROM_SMS_GATEWAY("Get Delivery Reports from SMS Gateway"),
+    GENERATE_ADHOC_CLIENT_SCHEDULE("Generate AdhocClient Schedule"),
+    UPDATE_EMAIL_OUTBOUND_WITH_CAMPAIGN_MESSAGE("Update Email Outbound with campaign message"),
+    EXECUTE_EMAIL("Execute Email"),
+    UPDATE_TRIAL_BALANCE_DETAILS("Update Trial Balance Details"),
+    EXECUTE_DIRTY_JOBS("Execute All Dirty Jobs"),
+    INCREASE_BUSINESS_DATE_BY_1_DAY("Increase Business Date by 1 day"),
+    INCREASE_COB_DATE_BY_1_DAY("Increase COB Date by 1 day"),
+    LOAN_COB("Loan COB"),
+    LOAN_DELINQUENCY_CLASSIFICATION("Loan Delinquency Classification"),
+    SEND_ASYNCHRONOUS_EVENTS("Send Asynchronous Events"),
+    PURGE_EXTERNAL_EVENTS("Purge External Events"),
+    PURGE_PROCESSED_COMMANDS("Purge Processed Commands"),
+    ACCRUAL_ACTIVITY_POSTING("Accrual Activity Posting"),
+    ADD_PERIODIC_ACCRUAL_ENTRIES_FOR_SAVINGS_WITH_INCOME_POSTED_AS_TRANSACTIONS("Add Accrual Transactions For Savings"),
+    JOURNAL_ENTRY_AGGREGATION("Journal Entry Aggregation"),
+    WORKING_CAPITAL_LOAN_COB_JOB("Working Capital Loan COB"),
+    ;
+}
+```
+
+### `JobNameProvider` indirection
+
+The `JobName` enum is hard-coded in `fineract-core`. Custom modules that want to add jobs implement `JobNameProvider` and contribute their entries. `JobNameService` aggregates all providers:
+
+```java
+// jobs/service/jobname/JobNameService.java
+@Component
+public class JobNameService {
+
+    private final Collection<JobNameProvider> providers;
+
+    public JobNameData getJobByHumanReadableName(String jobName) {
+        return getJobNames().stream()
+                .filter(jn -> jobName.equals(jn.getHumanReadableName()))
+                .findAny()
+                .orElseThrow(() -> new IllegalArgumentException("Job not found by name: " + jobName));
+    }
+}
+```
+
+```java
+// jobs/config/JobNameProviderConfig.java
+@Bean
+public JobNameProvider fineractJobNameProvider() {
+    List<JobNameData> jobNames = Arrays.stream(JobName.values())
+            .map(jn -> new JobNameData(jn.name(), jn.toString()))
+            .toList();
+    return new SimpleJobNameProvider(jobNames);
+}
+```
+
+`JobNameData.enumStyleName` is the Spring Batch bean id (`UPDATE_LOAN_ARREARS_AGEING`); `humanReadableName` is what is stored in `job.name`.
+
+## Spring Batch wiring — `ScheduledJobRunnerConfig`
+
+```java
+// jobs/ScheduledJobRunnerConfig.java
+@Configuration(proxyBeanMethods = false)
+@EnableBatchProcessing
+public class ScheduledJobRunnerConfig {
+
+    @Bean
+    public PlatformTransactionManager transactionManager(ObjectProvider<TransactionManagerCustomizers> customizers,
+            List<TransactionLifecycleCallback> callbacks) {
+        ExtendedJpaTransactionManager tx = new ExtendedJpaTransactionManager();
+        tx.setLifecycleCallbacks(callbacks);
+        tx.setValidateExistingTransaction(true);
+        customizers.ifAvailable(c -> c.customize(tx));
+        return tx;
+    }
+
+    @Bean
+    public DataFieldMaxValueIncrementerFactory incrementerFactory(RoutingDataSource routingDataSource) {
+        // The DefaultDataFieldMaxValueIncrementerFactory has to be overridden because Spring 6 introduced
+        // a new MariaDB incrementer that's incompatible with Spring Batch 4.x
+        return new FineractDataFieldMaxValueIncrementerFactory(routingDataSource);
+    }
+
+    @Bean
+    public JobRepository jobRepository(RoutingDataSource routingDataSource,
+            PlatformTransactionManager transactionManager,
+            Jackson2ExecutionContextStringSerializer executionContextSerializer,
+            DataFieldMaxValueIncrementerFactory incrementerFactory) throws Exception {
+        JobRepositoryFactoryBean factory = new JobRepositoryFactoryBean();
+        factory.setDataSource(routingDataSource);
+        factory.setTransactionManager(transactionManager);
+        factory.setIsolationLevelForCreate("ISOLATION_READ_COMMITTED");
+        factory.setSerializer(executionContextSerializer);
+        factory.setIncrementerFactory(incrementerFactory);
+        factory.afterPropertiesSet();
+        return factory.getObject();
+    }
+
+    @Bean
+    public TaskExecutorJobLauncher jobLauncher(JobRepository jobRepository) throws Exception {
+        TaskExecutorJobLauncher launcher = new TaskExecutorJobLauncher();
+        launcher.setJobRepository(jobRepository);
+        launcher.afterPropertiesSet();
+        return launcher;
+    }
+}
+```
+
+Notes:
+
+- The Spring Batch metadata tables (`BATCH_JOB_INSTANCE`, `BATCH_JOB_EXECUTION`, …) live in the **same** routing data source as the rest of Fineract. There is no separate metadata schema — see [Spring Batch](/infrastructure/spring-batch) for the manager/worker split.
+- `FineractDataFieldMaxValueIncrementerFactory` patches around the Spring 6 / Spring Batch 4 mismatch on MariaDB; it explicitly white-lists `MARIADB`, `MYSQL`, `POSTGRES`.
+- `TaskExecutorJobLauncher` (Spring Batch 5) is the default synchronous launcher; it runs jobs on the calling thread unless a custom `TaskExecutor` is set.
+
+## `JobRegisterServiceImpl` — Quartz wiring
+
+This service owns the Quartz `Scheduler` instances. There is one logical scheduler per *group* (most jobs share a default group), held in a static map `SCHEDULERS = HashMap<String, Scheduler>(4)`.
+
+```java
+// jobs/service/JobRegisterServiceImpl.java
+@Service
+public class JobRegisterServiceImpl
+        implements JobRegisterService, ApplicationListener<ContextClosedEvent> {
+
+    @Autowired private SchedularWritePlatformService schedularWritePlatformService;
+    @Autowired private SchedulerJobListener schedulerJobListener;
+    @Autowired private SchedulerTriggerListener globalSchedulerTriggerListener;
+    @Autowired private FineractProperties fineractProperties;
+    @Autowired private JobLocator jobLocator;
+    @Autowired private JobStarter jobStarter;
+    @Autowired private JobParameterDataParser dataParser;
+    @Autowired private JobNameService jobNameService;
+
+    private static final HashMap<String, Scheduler> SCHEDULERS = new HashMap<>(4);
+    private static final String JOB_STARTER_METHOD_NAME = "run";
+    // ...
+}
+```
+
+### Scheduling a job
+
+```java
+// jobs/service/JobRegisterServiceImpl.java
+@Override
+public void scheduleJob(final ScheduledJobDetail scheduledJobDetails) {
+    try {
+        final JobDetail jobDetail = createJobDetail(scheduledJobDetails, Collections.emptySet());
+        scheduledJobDetails.setJobKey(getJobKeyAsString(jobDetail.getKey()));
+        if (!scheduledJobDetails.isActiveSchedular()) {
+            scheduledJobDetails.setNextRunTime(null);
+            scheduledJobDetails.setCurrentlyRunning(false);
+            return;
+        }
+        final Trigger trigger = createTrigger(scheduledJobDetails, jobDetail);
+        final Scheduler scheduler = getScheduler(scheduledJobDetails);
+        scheduler.scheduleJob(jobDetail, trigger);
+        scheduledJobDetails.setNextRunTime(trigger.getNextFireTime());
+        scheduledJobDetails.setErrorLog(null);
+    } catch (final Exception throwable) {
+        scheduledJobDetails.setNextRunTime(null);
+        scheduledJobDetails.setErrorLog(getStackTraceAsString(throwable));
+        log.warn("Could not schedule job: {}", scheduledJobDetails.getJobName(), throwable);
+    }
+    scheduledJobDetails.setCurrentlyRunning(false);
+}
+```
+
+`createScheduler` wraps Spring's `SchedulerFactoryBean`:
+
+```java
+// jobs/service/JobRegisterServiceImpl.java
+private Scheduler createScheduler(final String name, final int noOfThreads, JobListener... jobListeners) throws Exception {
+    final SchedulerFactoryBean schedulerFactoryBean = new SchedulerFactoryBean();
+    schedulerFactoryBean.setSchedulerName(name);
+    schedulerFactoryBean.setGlobalJobListeners(jobListeners);
+    final TriggerListener[] globalTriggerListeners = { globalSchedulerTriggerListener };
+    schedulerFactoryBean.setGlobalTriggerListeners(globalTriggerListeners);
+    final Properties quartzProperties = new Properties();
+    quartzProperties.put(SchedulerFactoryBean.PROP_THREAD_COUNT, Integer.toString(noOfThreads));
+    schedulerFactoryBean.setQuartzProperties(quartzProperties);
+    schedulerFactoryBean.afterPropertiesSet();
+    schedulerFactoryBean.start();
+    return schedulerFactoryBean.getScheduler();
+}
+```
+
+Thread counts come from `SchedulerServiceConstants`:
+
+```java
+// jobs/service/SchedulerServiceConstants.java
+int DEFAULT_THREAD_COUNT = 7;
+int GROUP_THREAD_COUNT   = 1;
+String JOB_KEY_SEPERATOR = " _ ";
+String TRIGGER_TYPE_CRON        = "cron";
+String TRIGGER_TYPE_APPLICATION = "application";
+```
+
+### `createJobDetail` → Spring Batch `Job`
+
+```java
+// jobs/service/JobRegisterServiceImpl.java
+private JobDetail createJobDetail(final ScheduledJobDetail scheduledJobDetail,
+        Set<JobParameterDTO> jobParameterDTOSet) throws Exception {
+    final FineractPlatformTenant tenant = ThreadLocalContextUtil.getTenant();
+
+    JobNameData jobName = jobNameService.getJobByHumanReadableName(scheduledJobDetail.getJobName());
+    Job job;
+    try {
+        job = jobLocator.getJob(jobName.getEnumStyleName());
+    } catch (NoSuchJobException e) {
+        throw new JobIsNotFoundOrNotEnabledException(e, jobName.getEnumStyleName());
+    }
+
+    final MethodInvokingJobDetailFactoryBean jobDetailFactoryBean = new MethodInvokingJobDetailFactoryBean();
+    jobDetailFactoryBean.setName(scheduledJobDetail.getJobName() + "JobDetail" + tenant.getId());
+    jobDetailFactoryBean.setTargetObject(jobStarter);
+    jobDetailFactoryBean.setTargetMethod(JOB_STARTER_METHOD_NAME);
+    jobDetailFactoryBean.setGroup(scheduledJobDetail.getGroupName());
+    jobDetailFactoryBean.setConcurrent(false);
+    jobDetailFactoryBean.setArguments(job, scheduledJobDetail, jobParameterDTOSet, tenant.getTenantIdentifier());
+    jobDetailFactoryBean.afterPropertiesSet();
+    return jobDetailFactoryBean.getObject();
+}
+```
+
+So every Quartz trigger invokes `JobStarter#run(Job, ScheduledJobDetail, Set<JobParameterDTO>, String)`. `JobStarter` is responsible for building `JobParameters` (using the registered `JobParameterProvider`s) and calling `JobLauncher.run(job, params)`.
+
+```mermaid
+sequenceDiagram
+    participant Quartz
+    participant Trigger as SchedulerTriggerListener
+    participant Listener as SchedulerJobListener
+    participant Vetoer as SchedulerVetoer
+    participant Starter as JobStarter
+    participant Launcher as TaskExecutorJobLauncher
+    participant Job as Spring Batch Job
+
+    Quartz->>Trigger: triggerFired(trigger, ctx)
+    Trigger->>Vetoer: veto(trigger, ctx)  (sets tenant context)
+    Vetoer-->>Trigger: false (proceed)
+    Quartz->>Listener: jobToBeExecuted(ctx)
+    Listener->>Listener: ThreadLocalContextUtil.setTenant(...)
+    Quartz->>Starter: run(job, scheduledJobDetail, params, tenantId)
+    Starter->>Starter: build JobParameters (timestamp + custom)
+    Starter->>Launcher: run(Job, JobParameters)
+    Launcher->>Job: execute step(s)
+    Job-->>Launcher: JobExecution
+    Launcher-->>Starter: BatchStatus
+    Quartz->>Listener: jobWasExecuted(ctx, err?)
+    Listener->>Listener: persist ScheduledJobRunHistory
+```
+
+## `SchedulerTriggerListener` and `SchedulerVetoer`
+
+Quartz triggers may be vetoed by a `TriggerListener.vetoJobExecution(...)` returning `true`. Fineract uses this to skip a tick if (a) the scheduler is paused, (b) the job is misfired, or (c) another execution of the same job is already running.
+
+```java
+// jobs/service/SchedulerTriggerListener.java
+@Override
+public boolean vetoJobExecution(final Trigger trigger, final JobExecutionContext context) {
+    final String tenantIdentifier = trigger.getJobDataMap().getString(SchedulerServiceConstants.TENANT_IDENTIFIER);
+    final FineractPlatformTenant existingTenant = ThreadLocalContextUtil.getTenant();
+    boolean contextInitialized = false;
+    try {
+        if (existingTenant == null || !existingTenant.getTenantIdentifier().equals(tenantIdentifier)) {
+            contextInitialized = true;
+            final FineractPlatformTenant tenant = tenantDetailsService.loadTenantById(tenantIdentifier);
+            ThreadLocalContextUtil.setTenant(tenant);
+            ThreadLocalContextUtil.setActionContext(ActionContext.DEFAULT);
+        }
+        return schedulerVetoer.veto(trigger, context);
+    } finally {
+        if (contextInitialized) {
+            ThreadLocalContextUtil.reset();
+        }
+    }
+}
+```
+
+The vetoer reads `SchedulerDetail` and the persistent `ScheduledJobDetail` to decide.
+
+## `SchedulerStopListener` — temp scheduler teardown
+
+Manually fired jobs (via `POST /v1/jobs/{id}?command=executeJob`) get a one-shot Quartz scheduler named `"temp" + scheduledJobDetail.getId()`. After the job runs, `SchedulerStopListener.jobWasExecuted` spawns a thread that calls `jobRegisterService.stopScheduler(schedulerName)`:
+
+```java
+// jobs/service/SchedulerStopListener.java
+@Override
+public void jobWasExecuted(final JobExecutionContext context, final JobExecutionException jobException) {
+    final String schedulerName = context.getTrigger().getJobDataMap().getString(SchedulerServiceConstants.SCHEDULER_NAME);
+    if (schedulerName != null) {
+        final Thread newThread = new Thread(() ->
+            SchedulerStopListener.this.jobRegisterService.stopScheduler(schedulerName));
+        newThread.start();
+    }
+}
+```
+
+The new thread is necessary because `Scheduler.shutdown()` cannot be called from within a job execution thread.
+
+## `StuckJobExecutorServiceImpl` and `StuckJobListener`
+
+A `JobExecution` can be left in `STARTED` if the JVM crashes mid-run. On every application start, the **batch-manager** node walks every tenant, finds stuck `JobInstance` rows, and restarts them.
+
+```java
+// jobs/service/StuckJobListener.java
+@Service
+@ConditionalOnProperty(value = "fineract.mode.batch-manager-enabled", havingValue = "true")
+public class StuckJobListener implements ApplicationListener<ContextRefreshedEvent> {
+
+    @Override
+    public void onApplicationEvent(@NonNull final ContextRefreshedEvent event) {
+        if (jobRegistry.getJobNames().isEmpty()) {
+            return;
+        }
+        tenantDetailsService.findAllTenants().forEach(tenant -> {
+            try {
+                ThreadLocalContextUtil.setTenant(tenant);
+                final var jdbc = jdbcTemplateFactory.createNamedParameterJdbcTemplate(tenant);
+                final List<String> stuckJobNames = jobExecutionRepository.getStuckJobNames(jdbc);
+                if (!stuckJobNames.isEmpty()) {
+                    // set business dates, log in as system user, then:
+                    stuckJobNames.forEach(stuckJobExecutorService::resumeStuckJob);
+                }
+            } finally {
+                ThreadLocalContextUtil.reset();
+            }
+        });
+    }
+}
+```
+
+Restart logic differs for **partitioned** vs **tasklet** jobs:
+
+```java
+// jobs/service/StuckJobExecutorServiceImpl.java
+@Override
+public void resumeStuckJob(String jobName) {
+    List<Long> stuckJobIds = getStuckJobIds(jobName);
+    if (isPartitionedJob(jobName) && areThereStuckJobs(jobName)) {
+        restartPartitionedJobs(jobName, stuckJobIds);
+    } else {
+        restartTaskletJobs(stuckJobIds);
+    }
+}
+```
+
+`PartitionedJob.existsByJobName(...)` reads the enum:
+
+```java
+// jobs/data/partitionedjobs/PartitionedJob.java
+public enum PartitionedJob {
+    LOAN_COB(LoanCOBConstant.LOAN_COB_PARTITIONER_STEP);
+
+    @Getter private final String partitionerStepName;
+
+    public static boolean existsByJobName(String jobName) {
+        for (PartitionedJob job : values()) {
+            if (jobName.equalsIgnoreCase(job.name())) return true;
+        }
+        return false;
+    }
+}
+```
+
+For partitioned jobs, the executor (a) waits until all *partition* step executions complete, (b) marks the partitioner step as `FAILED` in a fresh transaction, then (c) calls `jobOperator.restart(stuckJobId)`. For tasklet jobs, it just calls `restart`.
+
+## REST API surface
+
+### `SchedulerApiResource` — `/v1/scheduler`
+
+```java
+// jobs/api/SchedulerApiResource.java
+@Path("/v1/scheduler")
+@Tag(name = "Scheduler")
+public class SchedulerApiResource {
+    @GET                                 // GET /v1/scheduler        → SchedulerDetailData{active}
+    @POST                                // POST /v1/scheduler?command=start|stop
+}
+```
+
+| Verb | Path | Action |
+|---|---|---|
+| `GET` | `/v1/scheduler` | Return `{active: boolean}` (suspended or not) |
+| `POST` | `/v1/scheduler?command=start` | `jobRegisterService.startScheduler()` |
+| `POST` | `/v1/scheduler?command=stop` | `jobRegisterService.pauseScheduler()` |
+
+Requires `UPDATE_SCHEDULER` (or `ALL_FUNCTIONS`) permission to mutate.
+
+### `SchedulerJobApiResource` — `/v1/jobs`
+
+```java
+// jobs/api/SchedulerJobApiResource.java
+@Path("/v1/jobs")
+@Tag(name = "SCHEDULER JOB", description = "Batch jobs ...")
+public class SchedulerJobApiResource { ... }
+```
+
+| Verb | Path | Action |
+|---|---|---|
+| `GET` | `/v1/jobs` | List all `JobDetailData` |
+| `GET` | `/v1/jobs/{jobId}` / `/short-name/{shortName}` | One job |
+| `GET` | `/v1/jobs/{jobId}/runhistory?offset&limit&orderBy&sortOrder` | Paginated `ScheduledJobRunHistory` |
+| `POST` | `/v1/jobs/{jobId}?command=executeJob` | Manual fire — `ExecuteJobCommandHandler` |
+| `PUT` | `/v1/jobs/{jobId}` | Update cron / display name / active flag — `UpdateJobDetailCommandhandler` |
+
+Both `{jobId}` and `short-name/{shortName}` resolve via `IdTypeResolver` so callers can use the human-readable `SA_PINT`-style codes instead of integer ids.
+
+### `InlineJobApiResource` — `/v1/jobs/{name}/inline`
+
+```java
+// jobs/api/InlineJobApiResource.java
+@Path("/v1/jobs")
+public class InlineJobApiResource {
+
+    @POST
+    @Path("{jobName}/inline")
+    public String executeInlineJob(@PathParam("jobName") final String jobName,
+            final String jsonRequestBody) {
+        final CommandWrapper commandRequest = new CommandWrapperBuilder()
+                .executeInlineJob(jobName).withJson(jsonRequestBody).build();
+        CommandProcessingResult result = commandWritePlatformService.logCommandSource(commandRequest);
+        return serializer.serialize(result);
+    }
+}
+```
+
+Inline jobs run **in the request thread** through `InlineJobExecuteHandler`, which dispatches to the matching `InlineExecutorService` implementation:
+
+```java
+// jobs/service/InlineExecutorService.java
+public interface InlineExecutorService<T> {
+    CommandProcessingResult executeInlineJob(JsonCommand command, String jobName);
+    void execute(List<T> elements, String jobName);
+    default void execute(T element, String jobName) { execute(Collections.singletonList(element), jobName); }
+}
+```
+
+Concrete implementations exist for `LOAN_COB`, `INCREASE_BUSINESS_DATE_BY_1_DAY`, `INCREASE_COB_DATE_BY_1_DAY`, `EXECUTE_DIRTY_JOBS`, and `LOAN_DELINQUENCY_CLASSIFICATION` — see [Loan COB pipeline](/cob/loan-cob-pipeline) for the prototypical case.
+
+## Per-job parameter providers
+
+Custom parameters (e.g. the loan id list for an inline `LOAN_COB`) are injected through `JobParameterProvider`:
+
+```java
+// jobs/service/jobparameterprovider/JobParameterProvider.java
+public interface JobParameterProvider {
+    String getJobName();
+    JobParameters provide(Set<JobParameterDTO> jobParameterDTOs);
+}
+```
+
+`JobStarter` calls every registered provider whose `getJobName()` matches the firing job. The current implementations live in:
+
+- `jobparameterprovider/AbstractJobParameterProvider.java` — base class adding timestamp + tenant id.
+- `jobparameterprovider/LoanCOBJobParameterProvider.java` — adds business date and loan id batch.
+
+## Scheduler stop on shutdown
+
+`JobRegisterServiceImpl` implements `ApplicationListener<ContextClosedEvent>` and shuts down every Quartz scheduler:
+
+```java
+@Override
+public void onApplicationEvent(ContextClosedEvent event) {
+    this.stopAllSchedulers();
+}
+
+@Override
+public void stopAllSchedulers() {
+    for (Scheduler scheduler : SCHEDULERS.values()) {
+        try {
+            scheduler.shutdown();
+        } catch (final SchedulerException e) {
+            log.error("Error occured.", e);
+        }
+    }
+}
+```
+
+The comment in the source explains why it's `ContextClosedEvent` rather than `ContextStoppedEvent`: Spring Boot calls `context.close()` (not `stop()`) when a startup failure aborts the JVM, so registering for `ContextStoppedEvent` would miss the shutdown path.
+
+## COB filters (related, not the scheduler itself)
+
+The `jobs/filter/` package contains servlet filters that reject **inbound** loan API calls while a `LOAN_COB` lock is held. These are documented in [COB pipeline](/cob/loan-cob-pipeline) — included here only because they share the package.
+
+## See also
+
+- [Scheduler API](/api/scheduler) — operator-facing endpoint contract.
+- [Batches & jobs API](/api/batches-and-jobs) — manual job invocation across multiple tenants.
+- [Instance mode](/infrastructure/instance-mode) — `StuckJobListener` activation is gated on `fineract.mode.batch-manager-enabled`.
+- [Spring Batch](/infrastructure/spring-batch) — manager/worker channel topology that powers partitioned jobs.
+- [Loan COB pipeline](/cob/loan-cob-pipeline) — the canonical inline-job use case.
+- [External events](/infrastructure/external-events) — `SEND_ASYNCHRONOUS_EVENTS` and `PURGE_EXTERNAL_EVENTS` jobs.
+- [Report mailing job](/infrastructure/report-mailing-job) — `EXECUTE_REPORT_MAILING_JOBS`.

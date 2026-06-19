@@ -1,0 +1,609 @@
+---
+title: "Schedule Generator"
+description: "ProgressiveLoanScheduleGenerator — how the progressive engine builds a repayment schedule period-by-period off the ProgressiveLoanInterestScheduleModel."
+---
+
+The schedule generator for progressive loans lives at:
+
+```text
+fineract-progressive-loan/src/main/java/org/apache/fineract/portfolio/
+  loanaccount/loanschedule/
+    domain/ProgressiveLoanScheduleGenerator.java
+    data/LoanSchedulePlan.java
+    data/LoanSchedulePlanPeriod.java
+    data/LoanSchedulePlanDisbursementPeriod.java
+    data/LoanSchedulePlanDownPaymentPeriod.java
+    data/LoanSchedulePlanRepaymentPeriod.java
+```
+
+It is a Spring `@Component` that implements the same `LoanScheduleGenerator`
+interface used by Fineract's legacy generators, but it delegates almost all
+of the math to `ProgressiveEMICalculator` and a long-lived
+`ProgressiveLoanInterestScheduleModel`. That model is the difference between
+this generator and every other one in the codebase — see
+[the overview](/progressive-loan/overview) for the high-level picture.
+
+## Public surface
+
+`ProgressiveLoanScheduleGenerator` exposes three "shapes" of API:
+
+<CardGroup cols={3}>
+  <Card title="Embeddable" icon="box">
+    `LoanSchedulePlan generate(MathContext, LoanRepaymentScheduleModelData)` — schedule a brand-new loan with no persistent context. Used by the [embeddable jar](/progressive-loan/embeddable-generator).
+  </Card>
+  <Card title="In-app generate" icon="calendar">
+    `LoanScheduleModel generate(MathContext, LoanApplicationTerms, Set<LoanCharge>, HolidayDetailDTO)` — full schedule from `LoanApplicationTerms` with charges and holiday rules.
+  </Card>
+  <Card title="Reschedule / prepay" icon="rotate">
+    `rescheduleNextInstallments(…)`, `calculatePrepaymentAmount(…)`, `getPeriodInterestTillDate(installment, targetDate)` — re-derived from the saved interest schedule model.
+  </Card>
+</CardGroup>
+
+### Class declaration
+
+```java
+@Component
+public class ProgressiveLoanScheduleGenerator implements LoanScheduleGenerator {
+
+    private final ScheduledDateGenerator scheduledDateGenerator;
+    private final EMICalculator emiCalculator;
+    private final InterestScheduleModelRepositoryWrapper interestScheduleModelRepositoryWrapper;
+
+    private LoanTransactionProcessingService loanTransactionProcessingService;
+
+    public ProgressiveLoanScheduleGenerator(ScheduledDateGenerator scheduledDateGenerator, EMICalculator emiCalculator,
+            InterestScheduleModelRepositoryWrapper interestScheduleModelRepositoryWrapper) { … }
+
+    @Autowired(required = false)
+    public void setLoanTransactionProcessingService(LoanTransactionProcessingService loanTransactionProcessingService) { … }
+```
+
+The `@Autowired(required = false)` setter is the trick that lets the
+embeddable jar instantiate this generator **without** Fineract's whole
+transaction processing service registry — handy for offline / unit-test use.
+
+## Inputs at a glance
+
+```mermaid
+flowchart LR
+  LAT[LoanApplicationTerms] --> SDG[ScheduledDateGenerator]
+  LAT --> EMI[ProgressiveEMICalculator]
+  SDG --> ERP[expectedRepaymentPeriods<br/>LoanScheduleModelRepaymentPeriod]
+  ERP --> EMI
+  CFG[ILoanConfigurationDetails] --> EMI
+  EMI --> M[(ProgressiveLoanInterestScheduleModel)]
+  M --> LOOP[per-period loop]
+  LAT --> LOOP
+  LCHG[Set&lt;LoanCharge&gt;] --> LOOP
+  HOL[HolidayDetailDTO] --> SDG
+  LOOP --> LSM[LoanScheduleModel]
+  LSM --> LSP[LoanSchedulePlan]
+```
+
+`LoanRepaymentScheduleModelData` (a `record` in `fineract-loan`) is the
+input record for the embeddable path. Its fields cover the bare-minimum
+terms needed to start a schedule:
+
+```java
+public record LoanRepaymentScheduleModelData(
+    @NotNull LocalDate scheduleGenerationStartDate,
+    @NotNull CurrencyData currency,
+    @NotNull BigDecimal disbursementAmount,
+    @NotNull LocalDate disbursementDate,
+    @NotNull int numberOfRepayments,
+    @NotNull int repaymentFrequency,
+    @NotBlank String repaymentFrequencyType,
+    @NotNull BigDecimal annualNominalInterestRate,
+    @NotNull boolean downPaymentEnabled,
+    @NotNull DaysInMonthType daysInMonth,
+    @NotNull DaysInYearType daysInYear,
+    BigDecimal downPaymentPercentage,
+    Integer installmentAmountInMultiplesOf,
+    Integer fixedLength,
+    @NotNull Boolean interestRecognitionOnDisbursementDate,
+    @Nullable DaysInYearCustomStrategyType daysInYearCustomStrategy,
+    @NotNull InterestMethod interestMethod,
+    @NotNull boolean allowPartialPeriodInterestCalculation,
+    @NotNull boolean allowFullTermForTranche) { }
+```
+
+`LoanApplicationTerms.assembleFrom(modelData, mc)` is the converter used by
+the embeddable entrypoint; the in-app generate is given a fully populated
+`LoanApplicationTerms` already.
+
+## The main loop
+
+The heart of the generator is `generate(MathContext, LoanApplicationTerms,
+Set<LoanCharge>, HolidayDetailDTO)`. Annotated excerpt:
+
+```java
+public LoanScheduleModel generate(final MathContext mc, final LoanApplicationTerms loanApplicationTerms,
+        final Set<LoanCharge> loanCharges, final HolidayDetailDTO holidayDetailDTO) {
+
+    // 1. Aggregate charges that are due on disbursement, separately
+    final BigDecimal chargesDueAtTimeOfDisbursement = deriveTotalChargesDueAtTimeOfDisbursement(loanCharges);
+
+    // 2. Pick the schedule start date (disbursement or submitted)
+    final CurrencyData currency = loanApplicationTerms.getCurrency();
+    LocalDate periodStartDate = RepaymentStartDateType.DISBURSEMENT_DATE
+            .equals(loanApplicationTerms.getRepaymentStartDateType())
+                    ? loanApplicationTerms.getExpectedDisbursementDate()
+                    : loanApplicationTerms.getSubmittedOnDate();
+
+    final LoanScheduleParams scheduleParams = LoanScheduleParams.createLoanScheduleParams(currency,
+            Money.of(currency, chargesDueAtTimeOfDisbursement, mc), periodStartDate, Money.zero(currency, mc), mc);
+
+    // 3. Charges whose amount is a % of total interest are deferred
+    final Set<LoanCharge> nonCompoundingCharges = separateTotalCompoundingPercentageCharges(loanCharges);
+
+    // 4. Ask the schedule date generator for the period boundaries
+    final List<LoanScheduleModelRepaymentPeriod> expectedRepaymentPeriods =
+        scheduledDateGenerator.generateRepaymentPeriods(mc, periodStartDate, loanApplicationTerms, holidayDetailDTO);
+
+    // 5. Bootstrap the interest-schedule model from those periods
+    final ProgressiveLoanInterestScheduleModel interestScheduleModel = emiCalculator
+        .generatePeriodInterestScheduleModel(expectedRepaymentPeriods, loanApplicationTerms.toLoanConfigurationDetails(),
+                loanApplicationTerms.getInstallmentAmountInMultiplesOf(), mc);
+
+    // 6. Walk each period — apply rate changes, disbursements, capture
+    //    principal + interest due, attach charges
+    final List<LoanScheduleModelPeriod> periods = new ArrayList<>(expectedRepaymentPeriods.size());
+    prepareDisbursementsOnLoanApplicationTerms(loanApplicationTerms);
+    final List<DisbursementData> disbursementDataList = getSortedDisbursementList(loanApplicationTerms);
+
+    for (LoanScheduleModelRepaymentPeriod repaymentPeriod : expectedRepaymentPeriods) {
+        scheduleParams.setPeriodStartDate(repaymentPeriod.getFromDate());
+        scheduleParams.setActualRepaymentDate(repaymentPeriod.getDueDate());
+
+        // interest-rate changes are applied *before* disbursements within
+        // the same period
+        applyInterestRateChangesOnPeriod(loanApplicationTerms, repaymentPeriod, interestScheduleModel);
+
+        processDisbursements(loanApplicationTerms, disbursementDataList, scheduleParams, interestScheduleModel,
+                periods, chargesDueAtTimeOfDisbursement, false, mc);
+
+        repaymentPeriod.setPeriodNumber(scheduleParams.getInstalmentNumber());
+
+        emiCalculator.findRepaymentPeriod(interestScheduleModel,
+                repaymentPeriod.getFromDate(), repaymentPeriod.getDueDate())
+                .ifPresent(interestRepaymentPeriod -> {
+                    final Money principalDue = interestRepaymentPeriod.getDuePrincipal();
+                    final Money interestDue  = interestRepaymentPeriod.getDueInterest();
+
+                    repaymentPeriod.addPrincipalAmount(principalDue);
+                    repaymentPeriod.addInterestAmount(interestDue);
+                    repaymentPeriod.setOutstandingLoanBalance(interestRepaymentPeriod.getOutstandingLoanBalance());
+
+                    scheduleParams.addTotalCumulativePrincipal(principalDue);
+                    scheduleParams.addTotalCumulativeInterest(interestDue);
+                    scheduleParams.addTotalRepaymentExpected(principalDue.plus(interestDue, mc));
+                });
+
+        applyChargesForCurrentPeriod(repaymentPeriod, loanCharges, scheduleParams, currency, mc);
+        periods.add(repaymentPeriod);
+
+        scheduleParams.incrementInstalmentNumber();
+        scheduleParams.incrementPeriodNumber();
+    }
+    // 7. Tranche disbursements scheduled past maturity
+    if (loanApplicationTerms.isMultiDisburseLoan()) {
+        processDisbursements(loanApplicationTerms, disbursementDataList, scheduleParams, interestScheduleModel,
+                periods, chargesDueAtTimeOfDisbursement, true, mc);
+    }
+    // 8. Recompute non-compounding charges that depend on total interest
+    updatePeriodsWithCharges(currency, scheduleParams, periods, nonCompoundingCharges, mc);
+
+    return LoanScheduleModel.from(periods, currency, interestScheduleModel.getLoanTermInDays(), …);
+}
+```
+
+The thing to notice: at no point does this generator do its own EMI math.
+It asks `emiCalculator.findRepaymentPeriod(…)` for the
+`RepaymentPeriod` object inside the model, then reads
+`getDuePrincipal()` / `getDueInterest()` / `getOutstandingLoanBalance()`
+from it. Every recalculation lives in `ProgressiveEMICalculator`, which
+mutates the `ProgressiveLoanInterestScheduleModel` in place.
+
+## Per-period substeps
+
+<Steps>
+  <Step title="Apply interest-rate changes">
+    `applyInterestRateChangesOnPeriod(...)` filters `loanApplicationTerms.getLoanTermVariations()` for rate-change and interest-pause events that fall inside the current period, then calls `emiCalculator.changeInterestRate(model, date, newRate)` and `emiCalculator.applyInterestPause(model, from, end)`.
+
+    ```java
+    loanApplicationTerms.getLoanTermVariations().getInterestRateFromInstallment().stream()
+        .filter(change -> isDateWithinPeriod(change.getTermVariationApplicableFrom(), repaymentPeriod))
+        .forEach(change -> emiCalculator.changeInterestRate(interestScheduleModel,
+                change.getTermVariationApplicableFrom(), change.getDecimalValue()));
+
+    loanApplicationTerms.getLoanTermVariations().getInterestPauseVariations().stream()
+        .filter(pause -> isDateWithinPeriod(pause.getTermVariationApplicableFrom(), repaymentPeriod))
+        .forEach(pause -> emiCalculator.applyInterestPause(interestScheduleModel,
+                pause.getTermVariationApplicableFrom(), pause.getDateValue()));
+    ```
+  </Step>
+  <Step title="Process disbursements (incl. down payment)">
+    `processDisbursements(...)` is called twice per generate call: once
+    inside the period loop (only matches disbursements *inside* the
+    period), and once after the loop with `includeDisbursementsAfterMaturityDate=true`
+    to handle tranches past maturity in multi-disburse loans.
+
+    Each match goes through three steps:
+    1. Build a `LoanScheduleModelDisbursementPeriod` and add it to the output.
+    2. If `downPaymentEnabled` — compute the percentage, round to the
+       multiplier, create a `LoanScheduleModelDownPaymentPeriod` and
+       advance the installment counter.
+    3. `emiCalculator.addDisbursement(interestScheduleModel,
+       disbursementDate, disbursementRemainingBalance)` — this is what
+       triggers the EMI recompute for all *downstream* periods.
+
+    A maximum-outstanding check fires here too:
+    ```java
+    if (loanApplicationTerms.isMultiDisburseLoan() && loanApplicationTerms.getMaxOutstandingBalance() != null) {
+        Money maxOutstandingBalance = loanApplicationTerms.getMaxOutstandingBalanceMoney();
+        if (outstandingBalance.plus(disbursedAmount).isGreaterThan(maxOutstandingBalance)) {
+            throw new MultiDisbursementOutstandingAmoutException(…);
+        }
+    }
+    ```
+  </Step>
+  <Step title="Pull due amounts off the model">
+    The lambda after `findRepaymentPeriod(...)` is the only place the
+    generator actually reads numbers — it copies the EMI-calculator's
+    `duePrincipal`, `dueInterest`, and `outstandingLoanBalance` into the
+    schedule period. This is the line that lets a single
+    `addDisbursement` / `changeInterestRate` call ripple through every
+    later period without the generator looping again.
+  </Step>
+  <Step title="Apply charges">
+    `applyChargesForCurrentPeriod(...)` runs through `loanCharges`
+    filtering by `loanCharge.isFeeCharge()` / `isPenaltyCharge()` and
+    `isDueAtDisbursement()`, computes the period contribution with
+    `getCumulativeAmountOfCharge(...)` (using the standard
+    `PrincipalInterest` view), and adds to the period.
+  </Step>
+  <Step title="Defer charges that depend on total interest">
+    Charges whose amount is a percentage of the **total interest** of the
+    whole loan can't be evaluated until the loop is over. They are
+    isolated by `separateTotalCompoundingPercentageCharges(...)` and
+    folded in at the end by `updatePeriodsWithCharges(...)`.
+  </Step>
+</Steps>
+
+## Reschedule and prepayment
+
+```java
+@Override
+public LoanScheduleDTO rescheduleNextInstallments(MathContext mc, LoanApplicationTerms terms, Loan loan,
+        HolidayDetailDTO holidayDetailDTO, LoanRepaymentScheduleTransactionProcessor processor, LocalDate rescheduleFrom) {
+    LoanScheduleModel model = generate(mc, terms, loan.getActiveCharges(), holidayDetailDTO);
+    return LoanScheduleDTO.from(null, model);
+}
+```
+
+`rescheduleNextInstallments` is intentionally simple — *generate everything
+fresh*. Because the interest model is fully data-driven, regenerating from
+the updated `LoanApplicationTerms` is enough to materialize the new
+schedule. The `rescheduleFrom` / `rescheduleTill` overloads both delegate
+to the same call.
+
+`calculatePrepaymentAmount(...)` is where the **saved** model from the DB
+comes into play. It refuses to run unless the loan's strategy is the
+advanced payment processor, then reads
+`interestScheduleModelRepositoryWrapper.getSavedModel(loan, transactionDate)`,
+calls `emiCalculator.getOutstandingAmountsTillDate(model, transactionDate)`
+and adjusts for down-payment installments, additional installments, paid
+amounts (when interest recalculation is off), and outstanding
+fees/penalties:
+
+```java
+@Override
+public OutstandingAmountsDTO calculatePrepaymentAmount(MonetaryCurrency currency, LocalDate onDate,
+        LoanApplicationTerms loanApplicationTerms, MathContext mc, Loan loan, HolidayDetailDTO holidayDetailDTO,
+        LoanRepaymentScheduleTransactionProcessor loanRepaymentScheduleTransactionProcessor) {
+
+    if (!(loanRepaymentScheduleTransactionProcessor instanceof AdvancedPaymentScheduleTransactionProcessor processor)) {
+        throw new IllegalStateException("Expected an AdvancedPaymentScheduleTransactionProcessor");
+    }
+
+    List<LoanRepaymentScheduleInstallment> installments = loan.getRepaymentScheduleInstallments();
+    LoanRepaymentScheduleInstallment actualInstallment = findInPeriod(onDate, installments).orElse(installments.get(0));
+
+    LocalDate transactionDate = switch (loanApplicationTerms.getPreClosureInterestCalculationStrategy()) {
+        case TILL_PRE_CLOSURE_DATE     -> onDate;
+        case TILL_REST_FREQUENCY_DATE  -> actualInstallment.getDueDate();
+        case NONE -> throw new IllegalStateException("Unexpected PreClosureInterestCalculationStrategy: NONE");
+    };
+
+    ProgressiveLoanInterestScheduleModel model = interestScheduleModelRepositoryWrapper
+        .getSavedModel(loan, transactionDate).orElseThrow();
+    OutstandingDetails outstandingAmounts = emiCalculator.getOutstandingAmountsTillDate(model, transactionDate);
+
+    OutstandingAmountsDTO result = new OutstandingAmountsDTO(currency)
+            .principal(outstandingAmounts.getOutstandingPrincipal())
+            .interest(outstandingAmounts.getOutstandingInterest());
+
+    if (loan.isProgressiveSchedule()) {
+        loan.getRepaymentScheduleInstallments(LoanRepaymentScheduleInstallment::isDownPayment).stream()
+            .toList()
+            .forEach(i -> result.plusPrincipal(i.getPrincipalOutstanding(loan.getCurrency())));
+    }
+
+    if (!loan.isInterestRecalculationEnabled()) { /* subtract paid interest/principal */ }
+
+    installments.forEach(installment -> {
+        if (installment.isAdditional()) {
+            result.plusPrincipal(installment.getPrincipalOutstanding(currency))
+                  .plusInterest(installment.getInterestOutstanding(currency));
+        }
+        result.plusFeeCharges(installment.getFeeChargesOutstanding(currency))
+              .plusPenaltyCharges(installment.getPenaltyChargesOutstanding(currency));
+    });
+    return result;
+}
+```
+
+`getPeriodInterestTillDate(installment, targetDate)` is similar — it
+loads the saved model and delegates to
+`emiCalculator.getPeriodInterestTillDate(model, fromDate, dueDate, targetDate, false, true)`.
+
+<Warning>
+Both `calculatePrepaymentAmount` and `getPeriodInterestTillDate` throw
+`IllegalStateException` if the loan's processor is not the
+`AdvancedPaymentScheduleTransactionProcessor`. The progressive schedule
+generator is **only** consistent when paired with the progressive
+processor; the legacy processor cannot maintain the saved model.
+</Warning>
+
+## `LoanSchedulePlan` — the DTO returned to non-Fineract consumers
+
+Outside the in-app `LoanScheduleModel`, the generator can produce a
+serializable plain-data object — `LoanSchedulePlan`. The embeddable
+generate path returns this directly:
+
+```java
+public LoanSchedulePlan generate(final MathContext mc, final LoanRepaymentScheduleModelData modelData) {
+    LoanApplicationTerms loanApplicationTerms = LoanApplicationTerms.assembleFrom(modelData, mc);
+    return LoanSchedulePlan.from(generate(mc, loanApplicationTerms, null, null));
+}
+```
+
+```java
+@Data
+public class LoanSchedulePlan {
+    private final List<LoanSchedulePlanPeriod> periods;
+    private final CurrencyData currency;
+    private final int loanTermInDays;
+    private final BigDecimal totalDisbursedAmount;
+    private final BigDecimal totalPrincipalAmount;
+    private final BigDecimal totalInterestAmount;
+    private final BigDecimal totalFeeAmount;
+    private final BigDecimal totalPenaltyAmount;
+    private final BigDecimal totalRepaymentAmount;
+    private final BigDecimal totalOutstandingAmount;
+
+    public static LoanSchedulePlan from(LoanScheduleModel model) { … }
+}
+```
+
+The static `from(LoanScheduleModel)` walks the period list, builds one
+`LoanSchedulePlan*Period` per `LoanScheduleModel*Period`, **and tracks a
+running "total outstanding" value** by subtracting `principalDue` /
+`totalDue` as it goes — so consumers can render each row with a remaining
+balance.
+
+The three period implementations form a sealed-like hierarchy:
+
+```mermaid
+classDiagram
+  class LoanSchedulePlanPeriod {
+    <<interface>>
+    +Integer periodNumber()
+    +LocalDate periodFromDate()
+    +LocalDate periodDueDate()
+  }
+
+  class LoanSchedulePlanDisbursementPeriod {
+    +LocalDate periodFromDate
+    +LocalDate periodDueDate
+    +BigDecimal principalAmount
+    +BigDecimal outstandingLoanBalance
+  }
+
+  class LoanSchedulePlanDownPaymentPeriod {
+    +int periodNumber
+    +BigDecimal principalAmount
+    +BigDecimal totalDueAmount
+    +BigDecimal outstandingLoanBalance
+    +BigDecimal totalOutstandingLoanBalance
+  }
+
+  class LoanSchedulePlanRepaymentPeriod {
+    +int periodNumber
+    +BigDecimal principalAmount
+    +BigDecimal interestAmount
+    +BigDecimal feeAmount
+    +BigDecimal penaltyAmount
+    +BigDecimal totalDueAmount
+    +BigDecimal outstandingLoanBalance
+    +BigDecimal totalOutstandingLoanBalance
+  }
+
+  LoanSchedulePlanPeriod <|.. LoanSchedulePlanDisbursementPeriod
+  LoanSchedulePlanPeriod <|.. LoanSchedulePlanDownPaymentPeriod
+  LoanSchedulePlanPeriod <|.. LoanSchedulePlanRepaymentPeriod
+```
+
+Disbursement periods have `periodNumber() == null` so consumers can use
+`instanceof` (the
+[embeddable Main.java](/progressive-loan/embeddable-generator) does
+exactly that).
+
+## The supporting data model
+
+`ProgressiveLoanInterestScheduleModel` lives in
+`loanproduct/calc/data/`. Its declaration captures what makes
+"progressive" possible:
+
+```java
+@Data
+@Accessors(fluent = true)
+@AllArgsConstructor
+public class ProgressiveLoanInterestScheduleModel {
+
+    private static final String modelVersion = "2";
+    private final List<RepaymentPeriod> repaymentPeriods;
+    private final TreeSet<InterestRate> interestRates;       // reverse-ordered by date
+    @JsonExclude
+    private final ILoanConfigurationDetails loanProductRelatedDetail;
+    private final Integer installmentAmountInMultiplesOf;
+    @JsonExclude private final MathContext mc;
+    @JsonExclude private final Money zero;
+    private final Map<LoanInterestScheduleModelModifiers, Boolean> modifiers;
+
+    @Setter private LocalDate lastOverdueBalanceChange;
+    private List<OverdueBalanceCorrection> overdueCorrections = new ArrayList<>();
+}
+```
+
+Key sibling classes in `loanproduct/calc/data/`:
+
+| Class | Role |
+| --- | --- |
+| `RepaymentPeriod` | One installment in the model. Holds `fromDate`, `dueDate`, `List<InterestPeriod>`, `emi`, `originalEmi`, and a back-reference to the previous period. Uses `Memo` for cached derived values. |
+| `InterestPeriod` | The smallest interest unit inside a `RepaymentPeriod` — a half-period or rate-change sub-segment. |
+| `InterestRate` | A `(date, BigDecimal)` pair stored reverse-ordered so "as of date" lookups are `floor(date)`. |
+| `LoanInterestScheduleModelModifiers` | Enum: `EMI_RECALCULATION`, `INTEREST_RECALCULATION_ENABLED`, `INTEREST_PAUSE_FOR_EMI_CALCULATION`, `COPY`. |
+| `OverdueBalanceCorrection` | A historical `(date, money)` correction posted by the transaction processor. |
+| `EmiAdjustment` | Result of an EMI calculation pass — what the calculator decides to set per period. |
+| `EmiChangeOperation` | A `(type, date, value)` record that lets the calculator describe each in-flight change before applying. |
+| `EqualAmortizationValues` | Output of equal-amortization calculations (re-age, re-amortize). |
+| `OutstandingDetails` | Snapshot returned by `getOutstandingAmountsTillDate`: principal + interest. |
+| `PeriodDueDetails` | Snapshot returned by `getDueAmounts`: principal/interest due as of a target date. |
+| `ProcessedTransactionData` | Lightweight (`date, principal, interest, …`) record handed to `addRepaymentPeriods`. |
+| `LoanReAgeParameterData` | Params for re-age operations: number of installments, first due date, frequency. |
+| `RepaymentScheduleInstallmentData` | Plain-data installment used by `generateInstallmentInterestScheduleModel` so the calculator can re-bootstrap a model from already-persisted installments. |
+
+## EMI calculator — the entry points the generator depends on
+
+`EMICalculator` is the interface; `ProgressiveEMICalculator` is the only
+implementation. The methods the schedule generator (and the embeddable
+jar) actually touch:
+
+```java
+@NotNull
+ProgressiveLoanInterestScheduleModel generatePeriodInterestScheduleModel(
+        @NotNull List<LoanScheduleModelRepaymentPeriod> periods,
+        @NotNull ILoanConfigurationDetails loanProductRelatedDetail,
+        Integer installmentAmountInMultiplesOf, MathContext mc);
+
+@NotNull
+ProgressiveLoanInterestScheduleModel generateInstallmentInterestScheduleModel(
+        @NotNull List<RepaymentScheduleInstallmentData> installments, @NotNull ILoanConfigurationDetails details,
+        Integer installmentAmountInMultiplesOf, MathContext mc);
+
+Optional<RepaymentPeriod> findRepaymentPeriod(ProgressiveLoanInterestScheduleModel scheduleModel,
+        LocalDate fromDate, LocalDate dueDate);
+
+void addDisbursement(ProgressiveLoanInterestScheduleModel scheduleModel, LocalDate disbursementDueDate, Money disbursedAmount);
+
+void changeInterestRate(ProgressiveLoanInterestScheduleModel scheduleModel,
+        LocalDate newInterestSubmittedOnDate, BigDecimal newInterestRate);
+
+void applyInterestPause(ProgressiveLoanInterestScheduleModel scheduleModel, LocalDate fromDate, LocalDate endDate);
+
+Money getOutstandingLoanBalanceOfPeriod(ProgressiveLoanInterestScheduleModel scheduleModel, LocalDate targetDate);
+OutstandingDetails getOutstandingAmountsTillDate(ProgressiveLoanInterestScheduleModel model, LocalDate targetDate);
+
+@NotNull
+Money getPeriodInterestTillDate(@NotNull ProgressiveLoanInterestScheduleModel scheduleModel,
+        @NotNull LocalDate periodFromDate, @NotNull LocalDate periodDueDate, @NotNull LocalDate targetDate,
+        boolean includeChargebackInterest, boolean fixedInterestTillDate);
+```
+
+In addition, the *transaction processor* and *re-age / re-amortize*
+features use the rest of the API:
+`payInterest`, `payPrincipal`, `creditPrincipal`, `creditInterest`,
+`addCapitalizedIncome`, `addBalanceCorrection`,
+`addRepaymentPeriods`, `recalculateModelOverdueAmountsTillDate`,
+`updateModelRepaymentPeriodsDuringReAge`,
+`updateModelRepaymentPeriodsDuringReAmortization`,
+`updateModelRepaymentPeriodsDuringReAmortizationWithEqualInterestSplit`,
+`reAgeEqualAmortization`,
+`precalculateReAgeEqualAmortizationAmount`,
+`calculateEqualAmortizationValues`,
+`calculateAdjustedEqualAmortizationValues`,
+`changeDueDate`,
+`getSumOfDueInterestsOnDate`,
+`calculateRateFactorForRepaymentPeriod`,
+`getDueAmounts`, and
+`getOutstandingInterestTillDate`. See
+[Transaction processor](/progressive-loan/transaction-processor) for how
+those are wired into the replay loop.
+
+## How it differs from the legacy generator
+
+<AccordionGroup>
+  <Accordion title="One EMI, mutated forever vs. recomputed per disbursement">
+    Legacy generators recompute the entire schedule whenever
+    something changes — and may produce small drift between subsequent
+    runs because charge / rounding state is rebuilt each time. The
+    progressive generator keeps the same
+    `ProgressiveLoanInterestScheduleModel` instance through the whole
+    loop, so:
+
+    - `addDisbursement` only re-EMIs *downstream* periods.
+    - `changeInterestRate` and `applyInterestPause` are atomic on the
+      same model.
+    - `getDuePrincipal()` / `getDueInterest()` already reflect every
+      prior mutation by the time the loop reads them.
+  </Accordion>
+  <Accordion title="Plug-and-play with the embeddable jar">
+    Because the generator's two collaborators (`ScheduledDateGenerator`
+    and `InterestScheduleModelRepositoryWrapper`) are injected via
+    constructor, the embeddable jar can supply trivial fakes
+    (`DefaultScheduledDateGenerator`, `NoopInterestScheduleModelRepositoryWrapper`)
+    and still get correct schedules with the same code. The legacy
+    generators couple to JPA-backed services and cannot be lifted out.
+  </Accordion>
+  <Accordion title="Prepayment uses the persisted model, not a fresh recalculation">
+    Legacy `calculatePrepaymentAmount` recomputes the schedule and
+    derives outstanding from there. The progressive version reads the
+    *previously saved* model out of `m_loan_interest_schedule_model` via
+    `InterestScheduleModelRepositoryWrapper.getSavedModel(loan,
+    transactionDate)` and computes the outstanding amounts directly from
+    it. This is what keeps prepayment numbers consistent with whatever
+    sequence of in-flight transactions has been processed against the
+    loan.
+  </Accordion>
+  <Accordion title="Plan vs. Model">
+    The legacy generator's `LoanScheduleModel` is internal. The
+    progressive generator also publishes a flat **`LoanSchedulePlan`**
+    DTO with no JPA references, no `Money` objects, just `BigDecimal` —
+    designed for non-Fineract consumers (the embeddable jar, internal
+    test APIs, future scheduler microservice).
+  </Accordion>
+</AccordionGroup>
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Progressive overview" href="/progressive-loan/overview" icon="circle-info">
+    Module layout, file inventory, and how the schedule generator fits into the larger system.
+  </Card>
+  <Card title="Transaction processor" href="/progressive-loan/transaction-processor" icon="arrows-spin">
+    What runs after the schedule exists — repayments, charges, re-aging, and the `ChangeOperation` replay loop.
+  </Card>
+  <Card title="Embeddable jar" href="/progressive-loan/embeddable-generator" icon="box-archive">
+    Same generator, no Fineract runtime — `Main.java` walkthrough.
+  </Card>
+  <Card title="Legacy schedule" href="/loans/repayment-schedule" icon="book">
+    The original generator and how its terms map onto the progressive model.
+  </Card>
+  <Card title="Internal API" href="/api/internal-progressive-loan" icon="flask">
+    `v1/internal/loan/progressive/{loanId}/model` — get / save / delete the saved interest model. Test profile only.
+  </Card>
+  <Card title="Loans overview" href="/loans/overview" icon="building-columns">
+    Full Loans-module map: where progressive vs. legacy is selected.
+  </Card>
+</CardGroup>

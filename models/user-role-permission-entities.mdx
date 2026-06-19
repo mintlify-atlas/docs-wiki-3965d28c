@@ -1,0 +1,161 @@
+---
+title: "AppUser, Role & Permission"
+sidebarTitle: "Users, Roles & Permissions"
+description: "Persistent model for Fineract's RBAC: m_appuser users with @JoinTable to m_role, which in turn has @JoinTable to m_permission. AppUserPreviousPassword tracks rotated passwords."
+---
+
+Fineract uses classic role-based access control. The model is intentionally small:
+
+- a user (`m_appuser`) belongs to many roles via `m_appuser_role`,
+- a role (`m_role`) grants many permissions via `m_role_permission`,
+- a permission (`m_permission`) is a single `actionName + "_" + entityName` code that is checked at
+  every write endpoint and can additionally be flagged with `can_maker_checker = true` to send
+  matching commands through the [maker-checker workflow](/command/maker-checker).
+
+The two join tables are **not separate `@Entity` classes** — they are declared inline with
+`@JoinTable` on `AppUser.roles` and `Role.permissions`.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_appuser ||--o{ m_appuser_role : "appuser_id"
+    m_role ||--o{ m_appuser_role : "role_id"
+    m_role ||--o{ m_role_permission : "role_id"
+    m_permission ||--o{ m_role_permission : "permission_id"
+    m_office ||--o{ m_appuser : "office_id"
+    m_staff ||--o{ m_appuser : "staff_id"
+    m_appuser ||--o{ m_appuser_previous_password : "user_id"
+```
+
+## `AppUser` — `m_appuser`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/useradministration/domain/AppUser.java`
+- Extends `AbstractPersistableCustom<Long>`, implements `PlatformUser` (Spring `UserDetails` style)
+- Unique constraint `username_org` on `(username)`
+
+### Identity
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `username` | `username` | `VARCHAR(100)` | NO | Unique |
+| `email` | `email` | `VARCHAR(100)` | NO | |
+| `firstname` | `firstname` | `VARCHAR(100)` | NO | |
+| `lastname` | `lastname` | `VARCHAR(100)` | NO | |
+
+### Credentials
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `password` | `password` | `VARCHAR` | NO | BCrypt-hashed; rotated via [Change Password](/api/users#change-password) |
+| `nonexpired` | `accountNonExpired` | `BOOLEAN` | NO | Spring Security flag |
+| `nonlocked` | `accountNonLocked` | `BOOLEAN` | NO | Cleared by failed-login lockout |
+| `nonexpired_credentials` | `credentialsNonExpired` | `BOOLEAN` | NO | |
+| `enabled` | `enabled` | `BOOLEAN` | NO | Soft-disable |
+| `firsttime_login_remaining` | `firstTimeLoginRemaining` | `BOOLEAN` | NO | Force password change after admin-created user |
+| `is_deleted` | `deleted` | `BOOLEAN` | NO | Soft delete |
+| `failed_login_attempts` | `failedLoginAttempts` | `INT` | NO | Used by the retry-limit policy |
+| `is_login_retries_enabled` | `loginRetryLimitEnabled` | `BOOLEAN` | NO | Per-user opt-in |
+| `last_time_password_updated` | `lastTimePasswordUpdated` | `DATE` | YES | |
+| `password_never_expires` | `passwordNeverExpires` | `BOOLEAN` | NO | Exempts user from `PasswordValidationPolicy` |
+| `cannot_change_password` | `cannotChangePassword` | `BOOLEAN` | YES | |
+| `password_reset_required` | `passwordResetRequired` | `BOOLEAN` | NO | |
+
+### Org membership
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `office_id` | `office` → `Office` | `BIGINT` | NO | `@ManyToOne` |
+| `staff_id` | `staff` → `Staff` | `BIGINT` | YES | Optional link to a [staff record](/models/group-and-center-entities) |
+
+### Roles join table
+
+```java
+@ManyToMany(fetch = FetchType.EAGER)
+@JoinTable(name = "m_appuser_role",
+    joinColumns = @JoinColumn(name = "appuser_id"),
+    inverseJoinColumns = @JoinColumn(name = "role_id"))
+private Set<Role> roles;
+```
+
+This creates the `m_appuser_role` table with columns `appuser_id` (→ `m_appuser.id`) and `role_id`
+(→ `m_role.id`). Both sides eagerly load so a single login call materializes the full permission
+set for `SecurityContext`.
+
+## `Role` — `m_role`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/useradministration/domain/Role.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint `unq_name` on `(name)`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR(100)` | NO | Unique |
+| `description` | `description` | `VARCHAR(500)` | NO | |
+| `is_disabled` | `disabled` | `BOOLEAN` | NO | Soft-disable; disabled roles do not grant permissions even if attached |
+
+### Permissions join table
+
+```java
+@ManyToMany(fetch = FetchType.EAGER)
+@JoinTable(name = "m_role_permission",
+    joinColumns = @JoinColumn(name = "role_id"),
+    inverseJoinColumns = @JoinColumn(name = "permission_id"))
+private Set<Permission> permissions = new HashSet<>();
+```
+
+`m_role_permission` therefore stores `(role_id, permission_id)` pairs. Helpers
+`updatePermission(Permission, boolean)`, `hasPermissionTo(code)` and `getPermissions()` are the
+canonical API used by Fineract's command-handler authorization filter.
+
+## `Permission` — `m_permission`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/useradministration/domain/Permission.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `grouping` | `grouping` | `VARCHAR(45)` | NO | UI grouping, e.g. `portfolio`, `transaction_loan` |
+| `code` | `code` | `VARCHAR(100)` | NO | `actionName + "_" + entityName` — what the authorization filter checks against |
+| `entity_name` | `entityName` | `VARCHAR(100)` | YES | e.g. `LOAN`, `CLIENT` |
+| `action_name` | `actionName` | `VARCHAR(100)` | YES | e.g. `CREATE`, `APPROVE`, `DELETE` |
+| `can_maker_checker` | `canMakerChecker` | `BOOLEAN` | NO | If true, commands matching this code are parked as `AWAITING_APPROVAL` in [`m_portfolio_command_source`](/models/audit-and-maker-checker-entities) |
+
+The `code` is generated in the constructor as `actionName + "_" + entityName`, mirroring
+`CommandSource.getPermissionCode()` — that's how a `CommandSource` row finds its matching
+`Permission`.
+
+The toggle `enableMakerChecker(boolean)` flips `can_maker_checker` and is the single mutator the
+admin API uses to add/remove a permission from the maker-checker queue.
+
+## `AppUserPreviousPassword` — `m_appuser_previous_password`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/useradministration/domain/AppUserPreviousPassword.java`
+- Tracks rotated passwords so the validation policy can reject re-use of the last N
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `user_id` | `userId` | FK to `m_appuser` |
+| `removal_date` | `removalDate` | Set when the password was rotated out |
+| `password` | `password` | Old BCrypt hash |
+
+Used by `PasswordValidationPolicy` (also under `useradministration/domain`) — the policy itself is
+**not** an entity, it's a Spring-managed strategy.
+
+## How the pieces compose
+
+1. The authentication filter looks up the `AppUser` by `username`, loads `roles` eagerly, and from
+   each enabled `Role` collects every `Permission.code` into the `SecurityContext` authorities.
+2. Every write endpoint is annotated with the expected `Permission.code`; the command-handler
+   filter checks the authority set.
+3. If the matched `Permission.canMakerChecker == true`, the command is **not** executed directly —
+   a [`CommandSource`](/models/audit-and-maker-checker-entities#commandsource--m_portfolio_command_source)
+   row is parked with status `AWAITING_APPROVAL` instead.
+
+## Related pages
+
+- [Users & Roles](/useradmin/users-and-roles)
+- [Permissions](/useradmin/permissions)
+- [Two-Factor authentication](/security/two-factor) — extends authentication for users with 2FA enabled
+- [Audit & Maker-Checker entities](/models/audit-and-maker-checker-entities) — `Permission.canMakerChecker` controls parking
+- [Users API](/api/users), [Roles API](/api/roles), [Permissions API](/api/permissions)

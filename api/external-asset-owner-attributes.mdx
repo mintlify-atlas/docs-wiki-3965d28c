@@ -1,0 +1,110 @@
+---
+title: "External Asset Owner — Loan product attributes"
+sidebarTitle: "Loan product attributes"
+description: "Apache Fineract /v1/external-asset-owners/loan-product/{loanProductId}/attributes — per-loan-product key/value overrides used by investor transfers."
+---
+
+When a loan is transferred to an external owner, the `fineract-investor` module reads
+**loan-product–scoped attributes** — extra metadata that lives outside the standard
+`m_product_loan` schema. Use this API to set, read, and update those attributes.
+Typical attribute keys include `INVESTOR_FUND_MAPPING`, `SERVICING_FEE_PERCENT`, and
+custom regulatory tags.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Admin
+    participant API as ExternalAssetOwnerLoanProductAttributesApiResource
+    participant Cmd as Command bus
+    participant DB as m_ext_asset_owner_loan_product_attribute
+    Admin->>API: POST /v1/external-asset-owners/loan-product/3/attributes { key, value }
+    API->>Cmd: createExternalAssetOwnerLoanProductAttribute(3)
+    Admin->>API: GET /v1/external-asset-owners/loan-product/3/attributes?attributeKey=...
+    API->>DB: SELECT * FROM m_ext_asset_owner_loan_product_attribute WHERE loan_product_id = 3
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-investor/.../investor/api/ExternalAssetOwnerLoanProductAttributesApiResource.java` | fineract-investor |
+| `fineract-investor/.../investor/data/ExternalTransferLoanProductAttributesData.java` | fineract-investor |
+| `fineract-investor/.../investor/service/ExternalAssetOwnerLoanProductAttributesReadService.java` | fineract-investor |
+
+Class: `org.apache.fineract.investor.api.ExternalAssetOwnerLoanProductAttributesApiResource`,
+`@Path("/v1/external-asset-owners/loan-product")`. Conditional on
+`InvestorModuleIsEnabledCondition`.
+
+## Endpoint map
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| POST | `/v1/external-asset-owners/loan-product/{loanProductId}/attributes` | `createExternalAssetOwnerLoanProductAttribute` | Adds a key/value |
+| GET | `/v1/external-asset-owners/loan-product/{loanProductId}/attributes` | `getExternalAssetOwnerLoanProductAttributes` | Filter `?attributeKey=` |
+| PUT | `/v1/external-asset-owners/loan-product/{loanProductId}/attributes/{id}` | `updateLoanProductAttribute` | Updates an attribute by id |
+
+## Create
+
+```
+POST /v1/external-asset-owners/loan-product/3/attributes
+Content-Type: application/json
+
+{
+  "attributeKey":   "SERVICING_FEE_PERCENT",
+  "attributeValue": "0.50"
+}
+```
+
+Response:
+
+```json
+{ "resourceId": 4 }
+```
+
+## List
+
+```
+GET /v1/external-asset-owners/loan-product/3/attributes
+```
+
+```json
+{
+  "totalElements": 2,
+  "content": [
+    { "id": 4, "loanProductId": 3, "attributeKey": "SERVICING_FEE_PERCENT", "attributeValue": "0.50" },
+    { "id": 5, "loanProductId": 3, "attributeKey": "INVESTOR_FUND_MAPPING",  "attributeValue": "FUND_A" }
+  ]
+}
+```
+
+Add `?attributeKey=SERVICING_FEE_PERCENT` to narrow to a single key.
+
+## Update
+
+```
+PUT /v1/external-asset-owners/loan-product/3/attributes/4
+Content-Type: application/json
+
+{ "attributeValue": "0.75" }
+```
+
+Response:
+
+```json
+{ "resourceId": 4, "changes": { "attributeValue": "0.75" } }
+```
+
+## Notes
+
+- Attributes are **loan-product scoped**, not per-loan. They control behaviour for all
+  loans of that product during a transfer.
+- The list endpoint returns a paged response (`Page<ExternalTransferLoanProductAttributesData>`)
+  even though there is no `offset`/`limit` query parameter — the platform constructs a
+  single-page result.
+
+## See also
+
+- [External Asset Owners API](/api/external-asset-owners)
+- [Investor module overview](/investor/overview)
+- [Loan products](/api/loan-products)
+- [Investor configuration](/investor/configuration)

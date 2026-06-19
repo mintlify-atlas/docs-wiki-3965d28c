@@ -1,0 +1,229 @@
+---
+title: "Loan Transaction and ChargePaidBy entities"
+sidebarTitle: "Loan Transactions"
+description: "Persistent model for loan transactions, their type vocabulary, transaction-to-installment mappings, charge-paid-by links and related-transaction graphs."
+---
+
+Every monetary or status-changing event on a loan is recorded as a `LoanTransaction` row — disbursements,
+repayments, write-offs, charge payments, accrual postings, refunds and chargebacks. Transactions decompose
+into principal / interest / fee / penalty / over-payment portions, link to the schedule installments they
+satisfy and to the charges they pay, and may relate to other transactions (chargeback → original payment,
+replay → original, etc.).
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_loan ||--o{ m_loan_transaction : "loan_id"
+    m_office ||--o{ m_loan_transaction : "office_id"
+    m_payment_detail ||--o{ m_loan_transaction : "payment_detail_id"
+    m_loan_transaction ||--o{ m_loan_charge_paid_by : "loan_transaction_id"
+    m_loan_charge ||--o{ m_loan_charge_paid_by : "loan_charge_id"
+    m_loan_transaction ||--o{ m_loan_transaction_repayment_schedule_mapping : "loan_transaction_id"
+    m_loan_repayment_schedule ||--o{ m_loan_transaction_repayment_schedule_mapping : "loan_repayment_schedule_id"
+    m_loan_transaction ||--o{ m_loan_transaction_relation : "from_loan_transaction_id"
+    m_loan_transaction ||--o{ m_loan_transaction_relation : "to_loan_transaction_id"
+    m_loan_charge ||--o{ m_loan_transaction_relation : "to_loan_charge_id"
+    m_code_value ||--o{ m_loan_transaction : "classification_cv_id"
+```
+
+## `LoanTransaction` — `m_loan_transaction`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanTransaction.java`
+- Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`
+- Unique constraint: `external_id` → `external_id_UNIQUE`
+- Uses `@Version Long version` for optimistic locking
+
+### Identity & references
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `version` | `version` | `BIGINT` | YES | `@Version` |
+| `loan_id` | `loan` → `Loan` | `BIGINT` | NO | |
+| `office_id` | `office` → `Office` | `BIGINT` | NO | Office at time of transaction |
+| `payment_detail_id` | `paymentDetail` → `PaymentDetail` | `BIGINT` | YES | Cheque/transfer reference, etc. |
+| `transaction_type_enum` | `typeOf` | `INT` | NO | `LoanTransactionType.value` |
+| `transaction_date` | `dateOf` | `DATE` | NO | Effective business date |
+| `submitted_on_date` | `submittedOnDate` | `DATE` | NO | When entered into the system |
+| `external_id` | `externalId` | `VARCHAR(100)` | YES | Unique |
+| `reversal_external_id` | `reversalExternalId` | `VARCHAR(100)` | YES | Unique, set when reversed |
+| `classification_cv_id` | `classification` → `CodeValue` | `BIGINT` | YES | Custom classification |
+
+### Amounts
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `amount` | `amount` | `DECIMAL(19,6)` | Gross transaction amount |
+| `principal_portion_derived` | `principalPortion` | `DECIMAL(19,6)` | Allocation result |
+| `interest_portion_derived` | `interestPortion` | `DECIMAL(19,6)` | |
+| `fee_charges_portion_derived` | `feeChargesPortion` | `DECIMAL(19,6)` | |
+| `penalty_charges_portion_derived` | `penaltyChargesPortion` | `DECIMAL(19,6)` | |
+| `overpayment_portion_derived` | `overPaymentPortion` | `DECIMAL(19,6)` | |
+| `unrecognized_income_portion` | `unrecognizedIncomePortion` | `DECIMAL(19,6)` | |
+| `outstanding_loan_balance_derived` | `outstandingLoanBalance` | `DECIMAL(19,6)` | Running balance after this transaction |
+
+### Reversal / adjustment
+
+| Column | Field |
+| --- | --- |
+| `is_reversed` | `reversed` |
+| `reversed_on_date` | `reversedOnDate` |
+| `manually_adjusted_or_reversed` | `manuallyAdjustedOrReversed` |
+| `charge_refund_charge_type` | `chargeRefundChargeType` (`F`=fee, `P`=penalty) |
+
+### Collections
+
+| Mapping | Target | Cascade | Fetch |
+| --- | --- | --- | --- |
+| `@OneToMany(mappedBy="loanTransaction", orphanRemoval=true)` | `Set<LoanChargePaidBy>` | ALL | LAZY |
+| `@OneToMany(mappedBy="loanTransaction", orphanRemoval=true)` | `Set<LoanCollateralManagement>` | ALL | LAZY |
+| `@OneToMany(mappedBy="loanTransaction", orphanRemoval=true)` | `Set<LoanTransactionToRepaymentScheduleMapping>` | ALL | LAZY |
+| `@OneToMany(mappedBy="fromTransaction", orphanRemoval=true)` | `Set<LoanTransactionRelation>` | ALL | LAZY |
+| `@OneToOne(mappedBy="loanTransaction", orphanRemoval=true)` | `LoanReAgeParameter` | ALL | LAZY |
+| `@OneToOne(mappedBy="loanTransaction", orphanRemoval=true)` | `LoanReAmortizationParameter` | ALL | LAZY |
+
+## `LoanTransactionType` enum
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanTransactionType.java`
+- Persisted as `INT` via converter (column `transaction_type_enum`)
+
+| Code | dbValue | Code key |
+| --- | --- | --- |
+| `INVALID` | 0 | `loanTransactionType.invalid` |
+| `DISBURSEMENT` | 1 | `loanTransactionType.disbursement` |
+| `REPAYMENT` | 2 | `loanTransactionType.repayment` |
+| `CONTRA` | 3 | `loanTransactionType.contra` |
+| `WAIVE_INTEREST` | 4 | `loanTransactionType.waiver` |
+| `REPAYMENT_AT_DISBURSEMENT` | 5 | `loanTransactionType.repaymentAtDisbursement` |
+| `WRITEOFF` | 6 | `loanTransactionType.writeOff` |
+| `MARKED_FOR_RESCHEDULING` | 7 | `loanTransactionType.marked.for.rescheduling` |
+| `RECOVERY_REPAYMENT` | 8 | `loanTransactionType.recoveryRepayment` |
+| `WAIVE_CHARGES` | 9 | `loanTransactionType.waiveCharges` |
+| `ACCRUAL` | 10 | `loanTransactionType.accrual` |
+| `INITIATE_TRANSFER` | 12 | `loanTransactionType.initiateTransfer` |
+| `APPROVE_TRANSFER` | 13 | `loanTransactionType.approveTransfer` |
+| `WITHDRAW_TRANSFER` | 14 | `loanTransactionType.withdrawTransfer` |
+| `REJECT_TRANSFER` | 15 | `loanTransactionType.rejectTransfer` |
+| `REFUND` | 16 | `loanTransactionType.refund` |
+| `CHARGE_PAYMENT` | 17 | `loanTransactionType.chargePayment` |
+| `REFUND_FOR_ACTIVE_LOAN` | 18 | `loanTransactionType.refund` |
+| `INCOME_POSTING` | 19 | `loanTransactionType.incomePosting` |
+| `CREDIT_BALANCE_REFUND` | 20 | `loanTransactionType.creditBalanceRefund` |
+| `MERCHANT_ISSUED_REFUND` | 21 | `loanTransactionType.merchantIssuedRefund` |
+| `PAYOUT_REFUND` | 22 | `loanTransactionType.payoutRefund` |
+| `GOODWILL_CREDIT` | 23 | `loanTransactionType.goodwillCredit` |
+| `CHARGE_REFUND` | 24 | `loanTransactionType.chargeRefund` |
+| `CHARGEBACK` | 25 | `loanTransactionType.chargeback` |
+| `CHARGE_ADJUSTMENT` | 26 | `loanTransactionType.chargeAdjustment` |
+| `CHARGE_OFF` | 27 | `loanTransactionType.chargeOff` |
+| `DOWN_PAYMENT` | 28 | `loanTransactionType.downPayment` |
+| `REAGE` | 29 | `loanTransactionType.reAge` |
+| `REAMORTIZE` | 30 | `loanTransactionType.reAmortize` |
+| `INTEREST_PAYMENT_WAIVER` | 31 | `loanTransactionType.interestPaymentWaiver` |
+| `ACCRUAL_ACTIVITY` | 32 | `loanTransactionType.accrualActivity` |
+| `INTEREST_REFUND` | 33 | `loanTransactionType.interestRefund` |
+| `ACCRUAL_ADJUSTMENT` | 34 | `loanTransactionType.accrualAdjustment` |
+| `CAPITALIZED_INCOME` | 35 | `loanTransactionType.capitalizedIncome` |
+| `CAPITALIZED_INCOME_AMORTIZATION` | 36 | `loanTransactionType.capitalizedIncomeAmortization` |
+| `CAPITALIZED_INCOME_ADJUSTMENT` | 37 | `loanTransactionType.capitalizedIncomeAdjustment` |
+| `CONTRACT_TERMINATION` | 38 | `loanTransactionType.contractTermination` |
+| `CAPITALIZED_INCOME_AMORTIZATION_ADJUSTMENT` | 39 | `loanTransactionType.capitalizedIncomeAmortizationAdjustment` |
+| `BUY_DOWN_FEE` | 40 | `loanTransactionType.buyDownFee` |
+| `BUY_DOWN_FEE_ADJUSTMENT` | 41 | `loanTransactionType.buyDownFeeAdjustment` |
+| `BUY_DOWN_FEE_AMORTIZATION` | 42 | `loanTransactionType.buyDownFeeAmortization` |
+| `BUY_DOWN_FEE_AMORTIZATION_ADJUSTMENT` | 43 | `loanTransactionType.buyDownFeeAmortizationAdjustment` |
+
+Code 11 is unused in the current enum (`ACCRUAL` already took 10, the next reserved id was bumped).
+
+## `LoanTransactionRelation` — `m_loan_transaction_relation`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanTransactionRelation.java`
+
+Captures relationships between two transactions, or between a transaction and a charge (the `CHARGEBACK`
+case points at the charge that was being refunded).
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `from_loan_transaction_id` | `fromTransaction` → `LoanTransaction` | `BIGINT` | NO |
+| `to_loan_transaction_id` | `toTransaction` → `LoanTransaction` | `BIGINT` | YES |
+| `to_loan_charge_id` | `toCharge` → `LoanCharge` | `BIGINT` | YES |
+| `relation_type_enum` | `relationType` | `INT` | NO |
+
+Exactly one of `to_loan_transaction_id` / `to_loan_charge_id` is set per row.
+
+## `LoanTransactionRelationTypeEnum`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanTransactionRelationTypeEnum.java`
+
+| Code | dbValue | Code key |
+| --- | --- | --- |
+| `INVALID` | 0 | `loanTransactionType.invalid` |
+| `CHARGEBACK` | 1 | `loanTransactionRelationType.chargeback` |
+| `CHARGE_ADJUSTMENT` | 2 | `loanTransactionRelationType.chargeAdjustment` |
+| `REPLAYED` | 3 | `loanTransactionRelationType.replayed` |
+| `RELATED` | 4 | `loanTransactionRelationType.related` |
+| `ADJUSTMENT` | 5 | `loanTransactionRelationType.adjustment` |
+
+`REPLAYED` is the canonical relation used by the loan reprocessing engine to link a transaction
+generated by replay to the original.
+
+## `LoanChargePaidBy` — `m_loan_charge_paid_by`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanChargePaidBy.java`
+
+Each row is a (transaction, charge) pairing recording how much of the transaction paid which charge —
+and optionally which installment that charge was on.
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `loan_transaction_id` | `loanTransaction` → `LoanTransaction` | `BIGINT` | NO |
+| `loan_charge_id` | `loanCharge` → `LoanCharge` | `BIGINT` | NO |
+| `amount` | `amount` | `DECIMAL(19,6)` | NO |
+| `installment_number` | `installmentNumber` | `INT` | YES |
+
+## `LoanTransactionToRepaymentScheduleMapping` — `m_loan_transaction_repayment_schedule_mapping`
+
+The runtime mapping between a `LoanTransaction` and the `LoanRepaymentScheduleInstallment` rows whose
+portions it paid. Each row carries the same principal / interest / fee / penalty breakdown found on the
+transaction so that the original allocation is preserved even when the schedule is later regenerated.
+
+The class lives at
+`fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanTransactionToRepaymentScheduleMapping.java`.
+There is no per-installment-charge mapping entity named "LoanInstallmentChargeMapping" in the codebase;
+that role is filled by `LoanInstallmentCharge` (see [Loan charge entities](/models/loan-charge-entities)).
+
+## `LoanInstallmentCharge` — `m_loan_installment_charge`
+
+Although covered in detail on the charges page, `LoanInstallmentCharge` is the per-installment
+allocation row that `LoanChargePaidBy.installment_number` references:
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `loan_charge_id` | `loancharge` → `LoanCharge` | `BIGINT` | NO |
+| `loan_schedule_id` | `installment` → `LoanRepaymentScheduleInstallment` | `BIGINT` | NO |
+| `amount` | `amount` | `DECIMAL(19,6)` | NO |
+| `amount_paid_derived` | `amountPaid` | `DECIMAL(19,6)` | YES |
+| `amount_waived_derived` | `amountWaived` | `DECIMAL(19,6)` | YES |
+| `amount_writtenoff_derived` | `amountWrittenOff` | `DECIMAL(19,6)` | YES |
+| `amount_outstanding_derived` | `amountOutstanding` | `DECIMAL(19,6)` | NO |
+| `amount_through_charge_payment` | `amountThroughChargePayment` | `DECIMAL(19,6)` | YES |
+| `is_paid_derived` | `paid` | `BOOLEAN` | NO |
+| `waived` | `waived` | `BOOLEAN` | NO |
+
+## Indexes and constraints
+
+| Table | Constraint | Columns |
+| --- | --- | --- |
+| `m_loan_transaction` | `external_id_UNIQUE` (unique) | `external_id` |
+| `m_loan_transaction` | unique | `reversal_external_id` |
+| `m_loan_transaction` | unique (length 1) | `charge_refund_charge_type` |
+
+## Cross-references
+
+- Parent: [Loan entities](/models/loan-entities)
+- Schedule installments paid: [Loan schedule entities](/models/loan-schedule-entities)
+- Charges paid: [Loan charge entities](/models/loan-charge-entities)
+- Domain narrative: [Loan transactions](/loans/loan-transactions),
+  [Transaction processors](/loans/transaction-processors),
+  [Accrual and accrual activity](/loans/accrual-and-accrual-activity)
+- REST API: [Loan transactions](/api/loan-transactions)

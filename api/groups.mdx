@@ -1,0 +1,263 @@
+---
+title: "Groups API — /v1/groups CRUD, Membership and GLIM/GSIM"
+sidebarTitle: "Groups"
+description: "The /v1/groups REST surface — create, list, fetch, update, delete plus the dispatch endpoint for activation, client association, transfers, collection sheets and GLIM/GSIM accounts."
+---
+
+`GroupsApiResource` mirrors the shape of `ClientsApiResource` for the group aggregate: full CRUD,
+a single dispatch URL for every lifecycle and membership command, an accounts overview, bulk
+upload/download templates and a pair of GLIM/GSIM read endpoints. Group levels (used to model the
+center → group → client hierarchy depth) are served separately by `GroupsLevelApiResource`.
+
+## Representative call: create a pending group, activate it, associate clients
+
+```mermaid
+sequenceDiagram
+    participant U as UI
+    participant R as /v1/groups
+    participant CB as Command bus
+    participant DB as m_group
+    U->>R: POST { name:"Pending Group", officeId:1, active:false }
+    R->>CB: createGroup
+    CB->>DB: INSERT pending row
+    CB-->>R: groupId=2
+    R-->>U: 200
+    U->>R: POST /v1/groups/2?command=activate { activationDate }
+    R->>CB: activateGroup
+    CB-->>R: changes={status}
+    R-->>U: 200
+    U->>R: POST /v1/groups/2?command=associateClients { clientMembers:[7,9] }
+    R->>CB: associateClientsToGroup
+    CB->>DB: INSERT into m_group_client
+    R-->>U: 200
+```
+
+## Source files
+
+| Concern | File |
+| --- | --- |
+| Resource class | `fineract-provider/src/main/java/org/apache/fineract/portfolio/group/api/GroupsApiResource.java` |
+| Group levels | `fineract-provider/src/main/java/org/apache/fineract/portfolio/group/api/GroupsLevelApiResource.java` |
+| Swagger schemas | `GroupsApiResourceSwagger` |
+| Permission prefix | `GROUP` (`CREATE_GROUP`, `READ_GROUP`, `UPDATE_GROUP`, `DELETE_GROUP`, `ACTIVATE_GROUP`, `CLOSE_GROUP`, `ASSOCIATECLIENTS_GROUP`, …) |
+| Resource name | `GroupingTypesApiConstants.GROUP_RESOURCE_NAME = "group"` |
+
+## Endpoint table
+
+Paths are relative to `/api/v1`.
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET  | `/groups/template` | Retrieve group template | `READ_GROUP` | Query: `officeId`, `staffInSelectedOfficeOnly`, `center` flag. |
+| GET  | `/groups` | List groups (paginated) | `READ_GROUP` | See query table. |
+| GET  | `/groups/{groupId}` | Retrieve a group | `READ_GROUP` | `?associations=clientMembers,calendars`, `?roles=true`. |
+| POST | `/groups` | Create a group | `CREATE_GROUP` | Mandatory: `name`, `officeId`, `active`, `activationDate` if `active=true`. |
+| PUT  | `/groups/{groupId}` | Update a group | `UPDATE_GROUP` |   |
+| DELETE | `/groups/{groupId}` | Delete a group | `DELETE_GROUP` | Pending and unassociated only. |
+| POST | `/groups/{groupId}?command=...` | Dispatch lifecycle / membership / collection-sheet commands | per command (below) |   |
+| POST | `/groups/{groupId}/command/unassign_staff` | Unassign a staff (dedicated URL — for backward compatibility) | `UNASSIGNSTAFF_GROUP` |   |
+| GET  | `/groups/{groupId}/accounts` | Group accounts overview (loans + savings) | `READ_GROUP` |   |
+| GET  | `/groups/downloadtemplate` | Download bulk import XLS | `READ_GROUP` |   |
+| POST | `/groups/uploadtemplate` | Upload bulk import XLS | `CREATE_GROUP` | multipart. |
+| GET  | `/groups/{groupId}/glimaccounts` | List GLIM (group loan individual monitoring) accounts | `READ_GLIM` |   |
+| GET  | `/groups/{groupId}/gsimaccounts` | List GSIM (group savings individual monitoring) accounts | `READ_GSIM` |   |
+| GET  | `/grouplevels` | List configured group levels (`GroupsLevelApiResource`) | `READ_GROUPLEVEL` | Hierarchy depth metadata. |
+
+### List query parameters
+
+| Param | Type | Notes |
+| --- | --- | --- |
+| `officeId` | Long | Filter by office. |
+| `externalId` | string | Exact match. |
+| `name` | string | Substring match. |
+| `staffId` | Long | Filter by assigned staff. |
+| `underHierarchy` | string | Office hierarchy path. |
+| `paged` | bool | When `false`, return all rows. |
+| `offset`, `limit`, `orderBy`, `sortOrder` | — | See [/api/conventions-and-pagination](/api/conventions-and-pagination). |
+| `orphansOnly` | bool | Groups not attached to a center. |
+
+## Create a group — POST /v1/groups
+
+Mandatory: `name`, `officeId`, `active`. If `active=true` also `activationDate`. Optional:
+`externalId`, `staffId`, `clientMembers` (array of client ids), `submittedOnDate`.
+
+### Request
+
+```json
+{
+  "officeId": 1,
+  "name": "Pending Group",
+  "active": false
+}
+```
+
+### Response
+
+```json
+{
+  "officeId": 1,
+  "groupId": 2,
+  "resourceId": 2
+}
+```
+
+## Retrieve one — GET /v1/groups/{groupId}
+
+```json
+{
+  "id": 1,
+  "accountNo": "000000001",
+  "name": "First Group",
+  "status": { "id": 300, "code": "groupingStatusType.active", "value": "Active" },
+  "active": true,
+  "activationDate": [2014, 3, 4],
+  "externalId": "000-1A",
+  "officeId": 1,
+  "officeName": "Head Office",
+  "hierarchy": ".1.",
+  "timeline": {
+    "submittedOnDate": [2014, 3, 4],
+    "submittedByUsername": "mifos",
+    "activatedOnDate":  [2014, 3, 4]
+  }
+}
+```
+
+## Update — PUT /v1/groups/{groupId}
+
+```json
+{ "name": "First Group (changed)" }
+```
+
+Response:
+
+```json
+{
+  "officeId": 1,
+  "groupId": 1,
+  "resourceId": 1,
+  "changes": { "name": "First Group (changed)" }
+}
+```
+
+## Delete — DELETE /v1/groups/{groupId}
+
+Only when pending and unassociated. Returns `{ officeId, groupId, resourceId }`.
+
+## Lifecycle and membership commands
+
+The single URL `POST /v1/groups/{groupId}?command=...` dispatches between the following commands.
+The exhaustive list is the `@Operation(summary=...)` text on `activateOrGenerateCollectionSheet`.
+
+| `command=` | Permission | Mandatory body fields |
+| --- | --- | --- |
+| `activate` | `ACTIVATE_GROUP` | `activationDate` |
+| `associateClients` | `ASSOCIATECLIENTS_GROUP` | `clientMembers` (array) |
+| `disassociateClients` | `DISASSOCIATECLIENTS_GROUP` | `clientMembers` (array) |
+| `transferClients` | `TRANSFERCLIENTS_GROUP` | `destinationGroupId`, `clients`; optional `inheritDestinationGroupLoanOfficer` (default `true`), `transferActiveLoans` (default `true`) |
+| `generateCollectionSheet` | `GENERATECOLLECTIONSHEET_GROUP` | `calendarId`, `transactionDate` |
+| `saveCollectionSheet` | `SAVECOLLECTIONSHEET_GROUP` | `calendarId`, `transactionDate`, `actualDisbursementDate`; optional `clientsAttendance`, `bulkRepaymentTransaction`, `bulkDisbursementTransactions` |
+| `assignStaff` | `ASSIGNSTAFF_GROUP` | `staffId`; optional `inheritStaffForClientAccounts` |
+| `unassignStaff` | `UNASSIGNSTAFF_GROUP` | `staffId` |
+| `close` | `CLOSE_GROUP` | `closureDate`, `closureReasonId` |
+| `assignRole` | `ASSIGNROLE_GROUP` | `clientId`, `role` (CodeValue id under `GROUPROLE`) |
+| `unassignRole` | `UNASSIGNROLE_GROUP` | `roleId` query param |
+| `updateRole` | `UPDATEROLE_GROUP` | `role` |
+
+### Associate clients — request / response
+
+```json
+{ "clientMembers": [1, 2, 7] }
+```
+
+```json
+{
+  "officeId": 1,
+  "groupId": 1,
+  "resourceId": 1,
+  "changes": { "clientMembers": [ { "id": 1 }, { "id": 2 }, { "id": 7 } ] }
+}
+```
+
+### Transfer clients — request
+
+```json
+{
+  "destinationGroupId": 2,
+  "clients": [7, 9],
+  "inheritDestinationGroupLoanOfficer": true,
+  "transferActiveLoans": true
+}
+```
+
+### Unassign staff via dedicated URL — POST /v1/groups/{groupId}/command/unassign_staff
+
+```json
+{ "staffId": 1 }
+```
+
+Response (`PostGroupsGroupIdCommandUnassignStaffResponse`):
+
+```json
+{
+  "officeId": 1,
+  "groupId": 1,
+  "resourceId": 1,
+  "changes": {}
+}
+```
+
+## Group accounts — GET /v1/groups/{groupId}/accounts
+
+Returns both group-level accounts and aggregated member-level accounts:
+
+```json
+{
+  "loanAccounts": [ { "id": 5, "accountNo": "000000005", "productId": 1, "status": { "id": 300, "value": "Active" } } ],
+  "savingsAccounts": [ { "id": 7, "accountNo": "000000007", "productId": 2, "status": { "id": 300 } } ],
+  "memberLoanAccounts": [],
+  "memberSavingsAccounts": []
+}
+```
+
+## GLIM / GSIM
+
+| Endpoint | Returns |
+| --- | --- |
+| `GET /groups/{groupId}/glimaccounts` | GLIM parent account + child loan accounts per member. |
+| `GET /groups/{groupId}/gsimaccounts` | GSIM parent account + child savings accounts per member. |
+
+These exist to support the "single group loan rolled up from per-member sub-loans" use-case.
+Both return arrays of `Glim*Account` / `Gsim*Account` data summaries.
+
+## Group levels — GET /v1/grouplevels
+
+`GroupsLevelApiResource` exposes a single read endpoint returning the configured hierarchy levels.
+
+```json
+[
+  { "id": 1, "levelName": "Center",   "parentLevelId": null, "superParent": true,  "childLevelId": 2 },
+  { "id": 2, "levelName": "Group",    "parentLevelId": 1,    "superParent": false, "childLevelId": null }
+]
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.group.name.cannot.be.blank` | Missing name. |
+| 400 | `validation.msg.group.activationDate.in.the.future` | Activation date later than today. |
+| 403 | `error.msg.group.has.active.loan` | Close attempted with active loans. |
+| 403 | `error.msg.client.cannot.be.disassociated.has.active.jlg.loan` | Disassociate while JLG loan active. |
+| 404 | `error.msg.group.id.invalid` | Unknown groupId. |
+| 409 | `error.msg.platform.service.group.conflict` | Concurrent modification. |
+
+See [/api/error-model](/api/error-model).
+
+## Related pages
+
+- [Groups and centers](/portfolio/group-and-center)
+- [Centers API](/api/centers)
+- [Meetings & calendars](/api/meetings-and-calendars)
+- [Conventions & pagination](/api/conventions-and-pagination)
+- [Error model](/api/error-model)

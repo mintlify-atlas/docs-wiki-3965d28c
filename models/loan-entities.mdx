@@ -1,0 +1,263 @@
+---
+title: "Loan, LoanStatus, disbursement detail entities"
+sidebarTitle: "Loan core"
+description: "The Loan aggregate root, its lifecycle status enums, status-change history and multi-tranche disbursement detail rows backing m_loan."
+---
+
+The `Loan` aggregate is the largest persistent entity in Fineract. It is mapped to `m_loan` and owns
+dozens of child collections — schedule installments, transactions, charges, collateral, term variations,
+disbursement details and status history. This page covers the root entity, the two status enums, the
+`LoanEvent` event vocabulary used by the state machine, the `LoanStatusChangeHistory` audit table and
+the multi-tranche `LoanDisbursementDetails` rows. Schedule, transaction and charge children have their
+own pages.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_office ||--o{ m_loan : "via client/group"
+    m_client ||--o{ m_loan : "client_id"
+    m_group ||--o{ m_loan : "group_id"
+    m_product_loan ||--o{ m_loan : "product_id"
+    m_fund ||--o{ m_loan : "fund_id"
+    m_staff ||--o{ m_loan : "loan_officer_id"
+    m_loan ||--o{ m_loan_status_change_history : "loan_id"
+    m_loan ||--o{ m_loan_disbursement_detail : "loan_id"
+    m_loan ||--o{ m_loan_repayment_schedule : "loan_id"
+    m_loan ||--o{ m_loan_transaction : "loan_id"
+    m_loan ||--o{ m_loan_charge : "loan_id"
+    m_loan ||--o{ m_loan_collateral_management : "loan_id"
+    m_loan ||--o{ m_loan_officer_assignment_history : "loan_id"
+    m_loan ||--o{ m_loan_term_variations : "loan_id"
+```
+
+## `Loan` — `m_loan`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/Loan.java`
+- Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`
+- Class is annotated `@Component` and `@Entity` because the aggregate is registered as a Spring bean for
+  certain orchestration hooks; the JPA part is the part that matters here.
+
+### Table-level uniqueness
+
+```java
+@Table(name = "m_loan", uniqueConstraints = {
+    @UniqueConstraint(columnNames = { "account_no" },   name = "loan_account_no_UNIQUE"),
+    @UniqueConstraint(columnNames = { "external_id" },  name = "loan_externalid_UNIQUE")
+})
+```
+
+### Identity & references
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `account_no` | `accountNumber` | `VARCHAR(20)` | NO | Unique — `loan_account_no_UNIQUE` |
+| `external_id` | `externalId` | `ExternalId` | YES | Unique — wrapped VO |
+| `client_id` | `client` → `Client` | `BIGINT` | YES | Set for INDIVIDUAL, JLG, GLIM child loans |
+| `group_id` | `group` → `Group` | `BIGINT` | YES | Set for GROUP, JLG, GLIM loans |
+| `glim_id` | `glim` → `GroupLoanIndividualMonitoringAccount` | `BIGINT` | YES | Set only for GLIM bundles |
+| `loan_type_enum` | `loanType` | `INT` | NO | `AccountType` — INDIVIDUAL / GROUP / JLG / GLIM |
+| `product_id` | `loanProduct` → `LoanProduct` | `BIGINT` | NO | Required |
+| `fund_id` | `fund` → `Fund` | `BIGINT` | YES | EAGER |
+| `loan_officer_id` | `loanOfficer` → `Staff` | `BIGINT` | YES | EAGER, tracked via `LoanOfficerAssignmentHistory` |
+| `loanpurpose_cv_id` | `loanPurpose` → `CodeValue` | `BIGINT` | YES | Code: `LoanPurpose` |
+| `loan_transaction_strategy_code` | `transactionProcessingStrategyCode` | `VARCHAR` | NO | e.g. `mifos-standard-strategy` |
+| `loan_transaction_strategy_name` | `transactionProcessingStrategyName` | `VARCHAR` | YES | Cached display |
+
+### Status & sub-status
+
+| Column | Java field | Type | Notes |
+| --- | --- | --- | --- |
+| `loan_status_id` | `loanStatus` | `INT` | Converted via `LoanStatusConverter` to `LoanStatus` enum |
+| `loan_sub_status_id` | `loanSubStatus` | `INT` | Converted via `LoanSubStatusConverter` |
+
+### Embedded value objects
+
+| Annotation | Java field | Wrapped table |
+| --- | --- | --- |
+| `@Embedded` | `loanRepaymentScheduleDetail` → `LoanProductRelatedDetail` | Per-account snapshot of product config |
+| `@Embedded` | `summary` → `LoanSummary` | Derived totals (principal/interest/fee/penalty paid/outstanding/waived) |
+| `@Embedded` | `loanTopupDetails` → `LoanTopupDetails` | Top-up parent reference |
+
+### Lifecycle dates
+
+| Column | Java field |
+| --- | --- |
+| `submittedon_date` | `submittedOnDate` |
+| `rejectedon_date` / `rejectedon_userid` | `rejectedOnDate`, `rejectedBy` |
+| `withdrawnon_date` / `withdrawnon_userid` | `withdrawnOnDate`, `withdrawnBy` |
+| `approvedon_date` / `approvedon_userid` | `approvedOnDate`, `approvedBy` |
+| `expected_disbursedon_date` | `expectedDisbursementDate` |
+| `disbursedon_date` / `disbursedon_userid` | `actualDisbursementDate`, `disbursedBy` |
+| `closedon_date` / `closedon_userid` | `closedOnDate`, `closedBy` |
+| `writtenoffon_date` | `writtenOffOnDate` |
+| `rescheduledon_date` / `rescheduledon_userid` | `rescheduledOnDate`, `rescheduledByUser` |
+| `expected_maturedon_date` / `maturedon_date` | `expectedMaturityDate`, `actualMaturityDate` |
+| `expected_firstrepaymenton_date` | `expectedFirstRepaymentOnDate` |
+| `interest_calculated_from_date` | `interestChargedFromDate` |
+| `overpaidon_date` | `overpaidOnDate` |
+| `chargedoff_on_date` / `charged_off_by_userid` / `charge_off_reason_cv_id` | `chargedOffOnDate`, `chargedOffBy`, `chargeOffReason` |
+| `accrued_till` | `accruedTill` |
+| `interest_recalcualated_on` | `interestRecalculatedOn` |
+| `last_closed_business_date` | `lastClosedBusinessDate` |
+
+### Term & amount fields
+
+| Column | Java field | Type | Notes |
+| --- | --- | --- | --- |
+| `term_frequency` | `termFrequency` | `INT` | |
+| `term_period_frequency_enum` | `termPeriodFrequencyType` | `PeriodFrequencyType` | |
+| `principal_amount_proposed` | `proposedPrincipal` | `DECIMAL(19,6)` | |
+| `approved_principal` | `approvedPrincipal` | `DECIMAL(19,6)` | |
+| `net_disbursal_amount` | `netDisbursalAmount` | `DECIMAL(19,6)` | Approved − up-front charges |
+| `fixed_emi_amount` | `fixedEmiAmount` | `DECIMAL(19,6)` | |
+| `max_outstanding_loan_balance` | `maxOutstandingLoanBalance` | `DECIMAL(19,6)` | Multi-tranche cap |
+| `total_overpaid_derived` | `totalOverpaid` | `DECIMAL(19,6)` | Derived |
+| `total_recovered_derived` | `totalRecovered` | `DECIMAL(19,6)` | Derived |
+| `guarantee_amount_derived` | `guaranteeAmountDerived` | `DECIMAL(19,6)` | |
+| `fixed_principal_percentage_per_installment` | `fixedPrincipalPercentagePerInstallment` | `DECIMAL(5,2)` | |
+| `loan_counter` | `loanCounter` | `INT` | Nth loan for the borrower |
+| `loan_product_counter` | `loanProductCounter` | `INT` | Nth loan for the borrower under this product |
+
+### Booleans & flags
+
+| Column | Field |
+| --- | --- |
+| `sync_disbursement_with_meeting` | `syncDisbursementWithMeeting` |
+| `is_npa` | `isNpa` |
+| `create_standing_instruction_at_disbursement` | `createStandingInstructionAtDisbursement` |
+| `is_floating_interest_rate` | `isFloatingInterestRate` |
+| `interest_rate_differential` | `interestRateDifferential` |
+| `is_topup` | `isTopup` |
+| `is_fraud` | `fraud` |
+| `is_charged_off` | `chargedOff` |
+| `enable_installment_level_delinquency` | `enableInstallmentLevelDelinquency` |
+| `allow_full_term_for_tranche` | `allowFullTermForTranche` |
+
+### Collections
+
+| Mapping | Target | Cascade | Fetch |
+| --- | --- | --- | --- |
+| `@OneToMany(mappedBy="loan", orphanRemoval=true)` | `Set<LoanCharge> charges` | ALL | LAZY |
+| `@OneToMany(mappedBy="loan", orphanRemoval=true)` | `Set<LoanTrancheCharge> trancheCharges` | ALL | LAZY |
+| `@OneToMany(mappedBy="loan", orphanRemoval=true)` | `Set<LoanCollateral> collateral` (legacy) | ALL | LAZY |
+| `@OneToMany(mappedBy="loan", orphanRemoval=true)` | `Set<LoanCollateralManagement> loanCollateralManagements` | ALL | LAZY |
+| `@OneToMany(mappedBy="loan", orphanRemoval=true)` | `Set<LoanOfficerAssignmentHistory>` | ALL | LAZY |
+| `@OneToMany(mappedBy="loan", orphanRemoval=true)` | `List<LoanRepaymentScheduleInstallment>` | ALL | LAZY |
+| `@OneToMany(mappedBy="loan", orphanRemoval=true)` | `List<LoanTransaction>` | ALL | LAZY |
+| `@OneToMany(mappedBy="loan", orphanRemoval=true)` | `List<LoanDisbursementDetails>` | ALL | LAZY |
+| `@OneToMany(mappedBy="loan", orphanRemoval=true)` | `List<PostDatedChecks>` | ALL | LAZY |
+| `@OneToMany(mappedBy="loan", orphanRemoval=true)` | `List<LoanTermVariations>` | ALL | LAZY |
+| `@OneToMany(mappedBy="loan", orphanRemoval=true)` | `List<LoanPaymentAllocationRule>` | ALL | LAZY |
+| `@OneToMany(mappedBy="loan", orphanRemoval=true)` | `List<LoanCreditAllocationRule>` | ALL | LAZY |
+| `@OneToMany @JoinTable(m_loan_rate)` | `List<Rate>` | — | LAZY |
+| `@OneToOne (mappedBy="loan")` | `LoanInterestRecalculationDetails` | — | LAZY |
+
+`Loan` is created through static factory methods — `newIndividualLoanApplication`,
+`newGroupLoanApplication`, `newIndividualLoanApplicationFromGroup`, `newGlimLoanApplication` — all of
+which initialise a fresh aggregate in `SUBMITTED_AND_PENDING_APPROVAL` status.
+
+## `LoanStatus` enum
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanStatus.java`
+
+| Code | dbValue | Code key |
+| --- | --- | --- |
+| `INVALID` | 0 | `loanStatusType.invalid` |
+| `SUBMITTED_AND_PENDING_APPROVAL` | 100 | `loanStatusType.submitted.and.pending.approval` |
+| `APPROVED` | 200 | `loanStatusType.approved` |
+| `ACTIVE` | 300 | `loanStatusType.active` |
+| `TRANSFER_IN_PROGRESS` | 303 | `loanStatusType.transfer.in.progress` |
+| `TRANSFER_ON_HOLD` | 304 | `loanStatusType.transfer.on.hold` |
+| `WITHDRAWN_BY_CLIENT` | 400 | `loanStatusType.withdrawn.by.client` |
+| `REJECTED` | 500 | `loanStatusType.rejected` |
+| `CLOSED_OBLIGATIONS_MET` | 600 | `loanStatusType.closed.obligations.met` |
+| `CLOSED_WRITTEN_OFF` | 601 | `loanStatusType.closed.written.off` |
+| `CLOSED_RESCHEDULE_OUTSTANDING_AMOUNT` | 602 | `loanStatusType.closed.reschedule.outstanding.amount` |
+| `OVERPAID` | 700 | `loanStatusType.overpaid` |
+
+## `LoanSubStatus` enum
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanSubStatus.java`
+
+| Code | dbValue | Code key |
+| --- | --- | --- |
+| `INVALID` | 0 | `loanSubStatusType.invalid` |
+| `FORECLOSED` | 100 | `loanSubStatusType.foreclosed` |
+| `CONTRACT_TERMINATION` | 900 | `loanSubStatusType.contractTermination` |
+
+## `LoanEvent` enum
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanEvent.java`
+
+`LoanEvent` is a Java-side enum (not persisted) describing the events the state machine reacts to. The
+implementation does not store an `ordinal()` — the enum only exists to drive
+`DefaultLoanLifecycleStateMachine.transition`.
+
+| Event | Triggers |
+| --- | --- |
+| `LOAN_CREATED` | Initial submission |
+| `LOAN_REJECTED`, `LOAN_WITHDRAWN` | Pre-approval rejection paths |
+| `LOAN_APPROVED`, `LOAN_APPROVAL_UNDO` | Approval / undo |
+| `LOAN_DISBURSED`, `LOAN_DISBURSAL_UNDO`, `LOAN_DISBURSAL_UNDO_LAST` | Disbursement and reversals |
+| `LOAN_REPAYMENT_OR_WAIVER`, `REPAID_IN_FULL`, `LOAN_REFUND` | Repayment-style transactions |
+| `WRITE_OFF_OUTSTANDING`, `WRITE_OFF_OUTSTANDING_UNDO` | Write-off |
+| `LOAN_RECOVERY_PAYMENT` | Post write-off recovery |
+| `LOAN_OVERPAYMENT`, `LOAN_CREDIT_BALANCE_REFUND` | Overpaid state |
+| `LOAN_CHARGE_PAYMENT`, `LOAN_CHARGE_ADDED`, `LOAN_CHARGE_ADJUSTMENT` | Charge transactions |
+| `LOAN_CHARGEBACK`, `LOAN_ADJUST_TRANSACTION` | Adjustments |
+| `LOAN_RESCHEDULE` | Reschedule approval |
+| `LOAN_EDIT_MULTI_DISBURSE_DATE` | Multi-tranche date edit |
+| `LOAN_FORECLOSURE`, `LOAN_CLOSED`, `LOAN_CONTRACT_TERMINATION` | Closure paths |
+| `LOAN_INITIATE_TRANSFER`, `LOAN_REJECT_TRANSFER`, `LOAN_WITHDRAW_TRANSFER`, `LOAN_COMPLETE_TRANSFER` | Inter-office transfer |
+| `INTERST_REBATE_OWED` | Interest rebate owed (legacy spelling preserved) |
+
+## `LoanStatusChangeHistory` — `m_loan_status_change_history`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanStatusChangeHistory.java`
+- Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `loan_id` | `loan` → `Loan` | `BIGINT` | NO | |
+| `status_code` | `status` | `INT` | NO | Stored via `LoanStatusConverter` |
+| `status_change_business_date` | `businessDate` | `DATE` | NO | Business date at time of transition |
+
+Every transition the state machine performs produces a row, so the table is the canonical audit trail
+for status changes.
+
+## `LoanDisbursementDetails` — `m_loan_disbursement_detail`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanDisbursementDetails.java`
+- Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `loan_id` | `loan` → `Loan` | `BIGINT` | NO | |
+| `expected_disburse_date` | `expectedDisbursementDate` | `DATE` | YES | |
+| `disbursedon_date` | `actualDisbursementDate` | `DATE` | YES | Null until tranche disbursed |
+| `principal` | `principal` | `DECIMAL(19,6)` | NO | Tranche amount |
+| `net_disbursal_amount` | `netDisbursalAmount` | `DECIMAL(19,6)` | YES | After up-front charges |
+| `is_reversed` | `reversed` | `BOOLEAN` | NO | Reversed via undo-disbursement |
+
+Multi-tranche products produce one `LoanDisbursementDetails` row per tranche. For a single-disbursement
+product there is a single row that mirrors `Loan.actualDisbursementDate`.
+
+## Indexes and constraints
+
+| Table | Constraint / Index | Columns |
+| --- | --- | --- |
+| `m_loan` | `loan_account_no_UNIQUE` (unique) | `account_no` |
+| `m_loan` | `loan_externalid_UNIQUE` (unique) | `external_id` |
+
+## Cross-references
+
+- Product configuration: [Loan product entities](/models/loan-product-entities)
+- Schedule: [Loan schedule entities](/models/loan-schedule-entities)
+- Transactions: [Loan transaction entities](/models/loan-transaction-entities)
+- Charges: [Loan charge entities](/models/loan-charge-entities)
+- Collateral: [Collateral entities](/models/collateral-entities)
+- Guarantors: [Guarantor entities](/models/guarantor-entities)
+- Reschedule: [Reschedule entities](/models/reschedule-entities)
+- Domain narrative: [Loan domain model](/loans/loan-domain-model), [Loan lifecycle](/loans/loan-lifecycle-and-state-machine)
+- REST API: [Loans](/api/loans), [Loan disbursement detail](/api/loan-disbursement-detail)

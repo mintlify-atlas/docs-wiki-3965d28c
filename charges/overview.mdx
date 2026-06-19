@@ -1,0 +1,327 @@
+---
+title: "Charges subsystem overview"
+description: "How the fineract-charge module models fees and penalties for loans, savings, shares and clients, and how they plug into the rest of the platform."
+---
+
+The `fineract-charge` module owns the **Charge definition** — the template that says "this is a 2 % loan
+processing fee" or "this is a flat 50.00 annual savings maintenance fee". Charge definitions are then
+attached to **loan products / savings products** (so every new account inherits them) or attached **directly
+to an individual account** (so a specific client gets a one-off fee). Inside the loan or savings aggregate
+the template is rehydrated into per-account child entities — `LoanCharge`, `SavingsAccountCharge`,
+`ShareAccountCharge`, `ClientCharge` — which carry the actual due dates, paid/waived amounts, and
+installment-level allocations.
+
+This page maps the module shape, the three enums that drive everything, and the lifecycle of a charge from
+template to journal entry.
+
+## Module shape
+
+```
+fineract-charge/
+└── src/main/java/org/apache/fineract/portfolio/charge/
+    ├── api/                ChargesApiResource + ApiConstants + Swagger schemas
+    ├── domain/             Charge entity, ChargeAppliesTo, ChargeCalculationType, ChargePaymentMode, repository
+    ├── exception/          ChargeNotFoundException, ChargeCannotBeAppliedToException, …
+    ├── handler/            CreateChargeDefinitionCommandHandler, Update…, Delete…
+    ├── request/            ChargeRequest (the @RequestBody DTO)
+    ├── serialization/      ChargeDefinitionCommandFromApiJsonDeserializer (validation)
+    └── service/            ChargeReadPlatformService, ChargeWritePlatformService, ChargeEnumerations, ChargeDropdownReadPlatformService
+```
+
+`ChargeTimeType` itself lives in `fineract-core`
+(`org.apache.fineract.portfolio.charge.domain.ChargeTimeType`) because it is referenced from loan, savings,
+client and share modules. The rest of the `org.apache.fineract.portfolio.charge.domain` package — including
+`Charge` itself — sits in `fineract-charge`.
+
+<Tip>
+  Per-account charge entities are **not** in `fineract-charge`. `LoanCharge` lives in `fineract-loan`,
+  `SavingsAccountCharge` in `fineract-savings`, `ClientCharge` in `fineract-provider/.../client/charge`,
+  `ShareAccountCharge` in `fineract-provider/.../shareaccounts`. The Charge definition is the contract; each
+  account module owns the runtime allocation.
+</Tip>
+
+## Where charges plug in
+
+```mermaid
+graph TD
+    CHG[Charge<br/>m_charge]
+    LP[LoanProduct] -->|m_product_loan_charge| CHG
+    SP[SavingsProduct] -->|m_savings_product_charge| CHG
+    SHP[ShareProduct] -->|m_share_product_charge| CHG
+    LP --> L[Loan]
+    SP --> SA[SavingsAccount]
+    SHP --> SHA[ShareAccount]
+    L -->|m_loan_charge| LC[LoanCharge]
+    SA -->|m_savings_account_charge| SAC[SavingsAccountCharge]
+    SHA -->|m_share_account_charge| SHAC[ShareAccountCharge]
+    C[Client] -->|m_client_charge| CC[ClientCharge]
+    LC --> CHG
+    SAC --> CHG
+    SHAC --> CHG
+    CC --> CHG
+    LC -->|tax_group_id| TG[TaxGroup]
+    CHG -->|tax_group_id| TG
+    CHG -->|income_or_liability_account_id| GL[GLAccount]
+    CHG -->|payment_type_id| PT[PaymentType]
+    LC --> LIC[LoanInstallmentCharge]
+    LC --> LCPB[LoanChargePaidBy]
+    LCPB --> LT[LoanTransaction]
+    SAC --> SACPB[SavingsAccountChargePaidBy]
+```
+
+A `Charge` row is essentially a reusable template. The product join tables
+(`m_product_loan_charge`, `m_savings_product_charge`, `m_share_product_charge`) pick a charge per product;
+when a loan or savings account is assembled, the matching child rows are created in
+`m_loan_charge` / `m_savings_account_charge`. Each child row keeps a pointer back to the `m_charge` row so
+that read paths can serve the definition data (calculation type, GL account, tax group) without copying
+every column.
+
+## The three driving enums
+
+A `Charge` is fully described by four enums plus a single `amount` (interpreted as money for `FLAT` and as a
+percentage for the others). The four enums are:
+
+<CardGroup cols={2}>
+  <Card title="ChargeAppliesTo" icon="layer-group">
+    Which sub-system the charge belongs to: `LOAN`, `SAVINGS`, `CLIENT`, `SHARES`.
+  </Card>
+  <Card title="ChargeTimeType" icon="clock">
+    When the charge fires — disbursement, installment, withdrawal, annual fee, overdue installment, …
+  </Card>
+  <Card title="ChargeCalculationType" icon="calculator">
+    How the amount is computed — flat, % of principal, % of interest, % of disbursement amount, …
+  </Card>
+  <Card title="ChargePaymentMode" icon="credit-card">
+    `REGULAR` (collected as part of repayment / withdrawal) or `ACCOUNT_TRANSFER` (debited from a linked
+    savings account).
+  </Card>
+</CardGroup>
+
+### ChargeAppliesTo
+
+`fineract-charge/.../domain/ChargeAppliesTo.java`:
+
+```java
+public enum ChargeAppliesTo {
+    INVALID(0,  "chargeAppliesTo.invalid"),
+    LOAN(1,     "chargeAppliesTo.loan"),
+    SAVINGS(2,  "chargeAppliesTo.savings"),
+    CLIENT(3,   "chargeAppliesTo.client"),
+    SHARES(4,   "chargeAppliesTo.shares");
+}
+```
+
+This single enum drives the entire validation matrix: once you pick `LOAN`, only `validLoanValues()` of
+`ChargeTimeType` and `validValuesForLoan()` of `ChargeCalculationType` are accepted by
+`ChargeDefinitionCommandFromApiJsonDeserializer`.
+
+### ChargeTimeType (lives in fineract-core)
+
+This is the largest enum. It tells the runtime *when* the charge becomes due.
+
+| Value | Constant | Applies to |
+| --- | --- | --- |
+| 1 | `DISBURSEMENT` | Loan |
+| 2 | `SPECIFIED_DUE_DATE` | Loan and Savings |
+| 3 | `SAVINGS_ACTIVATION` | Savings |
+| 4 | `SAVINGS_CLOSURE` | Savings |
+| 5 | `WITHDRAWAL_FEE` | Savings |
+| 6 | `ANNUAL_FEE` | Savings |
+| 7 | `MONTHLY_FEE` | Savings |
+| 8 | `INSTALMENT_FEE` | Loan |
+| 9 | `OVERDUE_INSTALLMENT` | Loan |
+| 10 | `OVERDRAFT_FEE` | Savings |
+| 11 | `WEEKLY_FEE` | Savings |
+| 12 | `TRANCHE_DISBURSEMENT` | Loan (multi-disbursement) |
+| 13 | `SHAREACCOUNT_ACTIVATION` | Shares |
+| 14 | `SHARE_PURCHASE` | Shares |
+| 15 | `SHARE_REDEEM` | Shares |
+| 16 | `SAVINGS_NOACTIVITY_FEE` | Savings |
+
+The static `validXxxValues()` methods on the enum are the single source of truth for cross-module validation:
+
+```java
+public static Object[] validLoanValues() {
+    return new Integer[] {
+        DISBURSEMENT.getValue(),       SPECIFIED_DUE_DATE.getValue(),
+        INSTALMENT_FEE.getValue(),     OVERDUE_INSTALLMENT.getValue(),
+        TRANCHE_DISBURSEMENT.getValue() };
+}
+
+public static Object[] validSavingsValues() {
+    return new Integer[] {
+        SPECIFIED_DUE_DATE.getValue(), SAVINGS_ACTIVATION.getValue(),
+        SAVINGS_CLOSURE.getValue(),    WITHDRAWAL_FEE.getValue(),
+        ANNUAL_FEE.getValue(),         MONTHLY_FEE.getValue(),
+        OVERDRAFT_FEE.getValue(),      WEEKLY_FEE.getValue(),
+        SAVINGS_NOACTIVITY_FEE.getValue() };
+}
+```
+
+`Charge.fromJson(...)` and the deserializer both call these to reject impossible combinations such as
+`{ chargeAppliesTo: SAVINGS, chargeTimeType: DISBURSEMENT }`.
+
+### ChargeCalculationType
+
+`fineract-charge/.../domain/ChargeCalculationType.java`:
+
+```java
+public enum ChargeCalculationType {
+    INVALID(0,                          "chargeCalculationType.invalid"),
+    FLAT(1,                             "chargeCalculationType.flat"),
+    PERCENT_OF_AMOUNT(2,                "chargeCalculationType.percent.of.amount"),
+    PERCENT_OF_AMOUNT_AND_INTEREST(3,   "chargeCalculationType.percent.of.amount.and.interest"),
+    PERCENT_OF_INTEREST(4,              "chargeCalculationType.percent.of.interest"),
+    PERCENT_OF_DISBURSEMENT_AMOUNT(5,   "chargeCalculationType.percent.of.disbursement.amount");
+}
+```
+
+Per-domain whitelists:
+
+| Domain | Allowed calculation types |
+| --- | --- |
+| Loan | `FLAT`, `PERCENT_OF_AMOUNT`, `PERCENT_OF_AMOUNT_AND_INTEREST`, `PERCENT_OF_INTEREST`, `PERCENT_OF_DISBURSEMENT_AMOUNT` |
+| Savings | `FLAT`, `PERCENT_OF_AMOUNT` |
+| Shares | `FLAT`, `PERCENT_OF_AMOUNT` |
+| Client | `FLAT` |
+| Share-account activation | `FLAT` |
+| Tranche disbursement | `FLAT`, `PERCENT_OF_DISBURSEMENT_AMOUNT` |
+
+Convenience predicates:
+
+```java
+public boolean isPercentageBased() {
+    return isPercentageOfAmount()
+        || isPercentageOfAmountAndInterest()
+        || isPercentageOfInterest()
+        || isPercentageOfDisbursementAmount();
+}
+public boolean hasInterest() {
+    return isPercentageOfInterest() || isPercentageOfAmountAndInterest();
+}
+```
+
+These are what `LoanChargeAssembler` uses to decide which base amount to multiply by when materialising a
+percentage charge against an installment.
+
+### ChargePaymentMode
+
+`fineract-charge/.../domain/ChargePaymentMode.java`:
+
+```java
+public enum ChargePaymentMode {
+    REGULAR(0,           "chargepaymentmode.regular"),
+    ACCOUNT_TRANSFER(1,  "chargepaymentmode.accounttransfer");
+}
+```
+
+`ACCOUNT_TRANSFER` mode wires the charge into the **account transfers** subsystem — when the charge becomes
+due, an automatic transfer is initiated from a linked savings account using `AccountTransferDetails` /
+`AccountTransfersWritePlatformService`. `REGULAR` charges are collected inline from the loan repayment or
+savings withdrawal that triggers them.
+
+## End-to-end lifecycle
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as Admin UI / REST client
+    participant CAR as ChargesApiResource
+    participant CMD as Command bus
+    participant H as CreateChargeDefinitionCommandHandler
+    participant WS as ChargeWritePlatformService
+    participant D as ChargeDefinitionCommandFromApiJsonDeserializer
+    participant DB as m_charge
+
+    UI->>CAR: POST /v1/charges { ChargeRequest }
+    CAR->>CMD: CommandWrapper.createCharge()
+    CMD->>H: handle(JsonCommand)
+    H->>WS: createCharge(command)
+    WS->>D: validateForCreate(json)
+    D-->>WS: ok
+    WS->>WS: Charge.fromJson(...)
+    WS->>DB: INSERT m_charge
+    WS-->>CMD: CommandProcessingResult(chargeId)
+    CMD-->>UI: 200 { resourceId }
+```
+
+Once persisted, the charge is referenced from product or account JSON like:
+
+```json
+{
+  "chargeId": 14,
+  "amount": 2.0,
+  "dueDate": "01 March 2025",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+When a `Loan` is created or a `LoanCharge` is added directly, `LoanChargeAssembler` reads the
+`ChargeTimeType`, `ChargeCalculationType` and `amount` from the referenced `Charge` and materialises the
+runtime row in `m_loan_charge` (and, for `INSTALMENT_FEE`, the per-installment rows in
+`m_loan_installment_charge`). See [Loans → Charges & fees](/loans/charges-and-fees) for how that
+materialisation interacts with the schedule and the transaction processor.
+
+## Penalty vs fee
+
+`Charge.penalty` is a boolean column (`is_penalty`). The semantic difference matters in two places:
+
+1. **Loan summary aggregation.** `LoanSummary` tracks `feeChargesCharged/Paid/Waived/Outstanding` and
+   `penaltyChargesCharged/Paid/Waived/Outstanding` as separate columns, so the schedule generator and the
+   transaction processor keep penalties on their own ledger.
+2. **Accounting.** Loan products map *fee income* and *penalty income* to different GL accounts in the
+   product-to-account mapping (see [Accounting overview](/accounting/overview)).
+
+`ChargeDueAtDisbursementCannotBePenaltyException` enforces that a charge with
+`chargeTimeType == DISBURSEMENT` cannot also have `penalty == true` — disbursement-time costs are always
+fees.
+
+## Cross-cutting integrations
+
+| Integration | How |
+| --- | --- |
+| Tax | `Charge.taxGroup` (`@ManyToOne` to `m_tax_group`). When set, fee amount is grossed-up using the rates active for the charge's due date (see [Tax overview](/tax/overview)). |
+| Accounting | `Charge.account` (`@ManyToOne` to `m_gl_account`, column `income_or_liability_account_id`). Used as the income account override when posting journal entries for the charge. |
+| Payment type | `Charge.paymentType` + `Charge.enablePaymentType`. Limits the charge to a specific payment channel (cash, ACH, mobile money, …). |
+| Free withdrawals | `enableFreeWithdrawal` + `freeWithdrawalFrequency` + `restartFrequency` model "first N withdrawals per period free" on savings. |
+| Monthly / annual fees | `feeOnDay` + `feeOnMonth` + `feeInterval` + `feeFrequency` schedule recurring savings fees. |
+| Overdue installment | `OVERDUE_INSTALLMENT` charges are applied by `LoanArrearsAgeingService` and the CoB `ApplyChargeForOverdueLoansBusinessStep`. |
+| GLIM | A charge applied to a parent GLIM loan is allocated pro-rata across child loans by `GLIMAccountWritePlatformService`. |
+
+## Module dependencies
+
+`fineract-charge` keeps a thin set of compile dependencies:
+
+| Depends on | Why |
+| --- | --- |
+| `fineract-core` | `ChargeTimeType`, `AbstractPersistableCustom`, `JsonCommand`, validation helpers |
+| `fineract-accounting` | `GLAccount` reference on `Charge` |
+| `fineract-tax` | `TaxGroup` reference on `Charge` |
+
+It is consumed by `fineract-loan`, `fineract-savings`, `fineract-progressive-loan`,
+`fineract-working-capital-loan` and the various account modules in `fineract-provider`. No portfolio module
+duplicates the `Charge` entity — they all reference `m_charge` via `Charge` and reuse the enums above.
+
+## Where to read next
+
+<CardGroup cols={2}>
+  <Card title="Charge domain" href="/charges/charge-domain">
+    Every field on `m_charge`, every enum value, every validation rule.
+  </Card>
+  <Card title="Charges API" href="/charges/charge-api">
+    `ChargesApiResource` endpoints, request DTOs, permission checks.
+  </Card>
+  <Card title="Loan charges" href="/loans/charges-and-fees">
+    How `LoanCharge`, `LoanInstallmentCharge` and `LoanChargePaidBy` carry the runtime allocation.
+  </Card>
+  <Card title="Savings overview" href="/savings/overview">
+    Where `SavingsAccountCharge` fits in the savings account lifecycle.
+  </Card>
+  <Card title="Tax overview" href="/tax/overview">
+    How `TaxGroup` on a charge produces the per-component tax breakdown.
+  </Card>
+  <Card title="Accounting overview" href="/accounting/overview">
+    Where the GL account on a charge ends up in the journal entries.
+  </Card>
+</CardGroup>

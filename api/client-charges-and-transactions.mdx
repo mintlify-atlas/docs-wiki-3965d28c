@@ -1,0 +1,227 @@
+---
+title: "Client Charges and Client Transactions APIs"
+sidebarTitle: "Charges & transactions"
+description: "REST endpoints for applying, paying, waiving and inactivating client charges and for reading or undoing client-level transactions, including external-id alternates."
+---
+
+Client charges and client transactions are two related but distinct REST surfaces. Charges are
+fees (one-off or recurring) booked against a client's implicit charge account; transactions are
+the resulting cash movements (`PAY_CHARGE`, `WAIVE_CHARGE`) plus any transactions imported from
+loans and savings that reference this client. Both resources sit under `/v1/clients/{clientId}` and
+both expose external-id variants for the transaction reads/undos.
+
+## Representative call: apply then pay a charge
+
+```mermaid
+sequenceDiagram
+    participant U as UI
+    participant CH as /v1/clients/1/charges
+    participant TX as /v1/clients/1/transactions
+    participant CB as Command bus
+    U->>CH: POST { chargeId:1, dueDate:"04 March 2009", amount:10 }
+    CH->>CB: createClientCharge(1)
+    CB-->>CH: { resourceId: 12 }
+    CH-->>U: 200 { resourceId:12, clientId:1 }
+    U->>CH: POST /12?command=paycharge { amount:10, transactionDate:"..." }
+    CH->>CB: payClientCharge(1,12)
+    CB-->>CH: { resourceId: 7 } (transaction id)
+    CH-->>U: 200
+    U->>TX: GET /transactions/7
+    TX-->>U: 200 { type:{ code:PAY_CHARGE }, amount:10, ... }
+```
+
+## Source files
+
+| Concern | File | Permission prefix |
+| --- | --- | --- |
+| Charges resource | `fineract-provider/.../client/api/ClientChargesApiResource.java` | `CLIENTCHARGE` (`CREATE_*`, `READ_*`, `WAIVE_*`, `PAY_*`, `DELETE_*`, `INACTIVATE_*`) |
+| Transactions resource | `fineract-provider/.../client/api/ClientTransactionsApiResource.java` | `CLIENTTRANSACTION` (`READ_*`, `UNDO_*`) |
+| Swagger schemas | `ClientChargesApiResourceSwagger`, `ClientTransactionsApiResourceSwagger` | — |
+| Command constants | `ClientApiConstants.CLIENT_CHARGE_COMMAND_PAY_CHARGE` (`"paycharge"`), `..._WAIVE_CHARGE` (`"waive"`), `..._INACTIVATE_CHARGE` (`"inactivate"`) | — |
+
+## Client charges — `/v1/clients/{clientId}/charges`
+
+### Endpoint table
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| GET  | `/clients/{clientId}/charges` | List client charges (paginated) | `READ_CLIENTCHARGE` |
+| GET  | `/clients/{clientId}/charges/template` | Charge template (`chargeOptions`) | `READ_CLIENTCHARGE` |
+| GET  | `/clients/{clientId}/charges/{chargeId}` | Retrieve one | `READ_CLIENTCHARGE` |
+| POST | `/clients/{clientId}/charges` | Add a charge | `CREATE_CLIENTCHARGE` |
+| POST | `/clients/{clientId}/charges/{chargeId}?command=paycharge` | Pay charge | `PAY_CLIENTCHARGE` |
+| POST | `/clients/{clientId}/charges/{chargeId}?command=waive` | Waive charge | `WAIVE_CLIENTCHARGE` |
+| POST | `/clients/{clientId}/charges/{chargeId}?command=inactivate` | Inactivate an active recurring charge | `INACTIVATE_CLIENTCHARGE` |
+| DELETE | `/clients/{clientId}/charges/{chargeId}` | Delete a charge | `DELETE_CLIENTCHARGE` |
+
+### List query parameters
+
+| Param | Type | Notes |
+| --- | --- | --- |
+| `chargeStatus` | string | `active`, `inactive`, `paid`, `waived`, `all` (default `all`). |
+| `pendingPayment` | bool | When `true`, return only outstanding charges. |
+| `offset`, `limit`, `orderBy`, `sortOrder` | — | See [/api/conventions-and-pagination](/api/conventions-and-pagination). |
+
+### Add a charge — POST /v1/clients/{clientId}/charges
+
+Mandatory: `chargeId`, `dueDate`. Optional: `amount` (defaults to the charge's configured amount).
+
+```json
+{
+  "chargeId": 1,
+  "amount": 10,
+  "dueDate": "04 March 2009",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en"
+}
+```
+
+Response:
+
+```json
+{
+  "officeId": 1,
+  "clientId": 1,
+  "resourceId": 12
+}
+```
+
+### Pay / waive / inactivate — POST /v1/clients/{clientId}/charges/{chargeId}
+
+All three sub-commands share the same URL and are dispatched by `?command=`. Only `paycharge` and
+`waive` accept a body. `inactivate` is a parameterless command.
+
+#### Pay request
+
+```json
+{
+  "amount": 10,
+  "transactionDate": "08 May 2014",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en"
+}
+```
+
+#### Waive request
+
+```json
+{ "transactionDate": "08 May 2014", "dateFormat": "dd MMMM yyyy", "locale": "en" }
+```
+
+#### Response (common)
+
+```json
+{
+  "officeId": 1,
+  "clientId": 1,
+  "resourceId": 7
+}
+```
+
+`resourceId` is the resulting transaction id, suitable for a subsequent
+`GET /clients/{clientId}/transactions/{transactionId}` call.
+
+### Retrieve a charge — GET /v1/clients/{clientId}/charges/{chargeId}
+
+```json
+{
+  "id": 12,
+  "clientId": 1,
+  "chargeId": 1,
+  "name": "Loan application fee",
+  "chargeTimeType": { "id": 2, "code": "chargeTimeType.specifiedDueDate", "value": "Specified due date" },
+  "chargeCalculationType": { "id": 1, "code": "chargeCalculationType.flat", "value": "Flat" },
+  "currency": { "code": "USD", "name": "US Dollar", "decimalPlaces": 2 },
+  "amount": 10.000000,
+  "amountPaid": 0.000000,
+  "amountWaived": 0.000000,
+  "amountOutstanding": 10.000000,
+  "dueDate": [2009, 3, 4],
+  "isPaid": false,
+  "isWaived": false,
+  "isActive": true
+}
+```
+
+### Delete — DELETE /v1/clients/{clientId}/charges/{chargeId}
+
+Per the `@Operation` description, only allowed for charges without any payment or waiver
+transactions. Returns the standard `{ officeId, clientId, resourceId }` envelope.
+
+### Charge-specific errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.clientcharge.chargeId.cannot.be.blank` | Missing chargeId. |
+| 403 | `error.msg.clientcharge.transaction.cannot.be.done` | Pay/waive on a closed client. |
+| 403 | `error.msg.clientcharge.cannot.be.deleted.transactions.exist` | Delete after a transaction was recorded. |
+| 404 | `error.msg.clientcharge.id.invalid` | Unknown chargeId for this client. |
+
+## Client transactions — `/v1/clients/{clientId}/transactions`
+
+### Endpoint table
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| GET  | `/clients/{clientId}/transactions` | List client transactions (paginated) | `READ_CLIENTTRANSACTION` |
+| GET  | `/clients/{clientId}/transactions/{transactionId}` | Retrieve one | `READ_CLIENTTRANSACTION` |
+| POST | `/clients/{clientId}/transactions/{transactionId}` | Undo a transaction | `UNDO_CLIENTTRANSACTION` |
+| GET  | `/clients/external-id/{clientExternalId}/transactions` | List by client external id | `READ_CLIENTTRANSACTION` |
+| GET  | `/clients/external-id/{clientExternalId}/transactions/{transactionId}` | Retrieve by client external id | `READ_CLIENTTRANSACTION` |
+| POST | `/clients/external-id/{clientExternalId}/transactions/{transactionId}` | Undo by client external id | `UNDO_CLIENTTRANSACTION` |
+| GET  | `/clients/{clientId}/transactions/external-id/{transactionExternalId}` | Retrieve by transaction external id | `READ_CLIENTTRANSACTION` |
+| GET  | `/clients/external-id/{clientExternalId}/transactions/external-id/{transactionExternalId}` | Retrieve by both external ids | `READ_CLIENTTRANSACTION` |
+| POST | `/clients/{clientId}/transactions/external-id/{transactionExternalId}` | Undo by transaction external id | `UNDO_CLIENTTRANSACTION` |
+| POST | `/clients/external-id/{clientExternalId}/transactions/external-id/{transactionExternalId}` | Undo by both external ids | `UNDO_CLIENTTRANSACTION` |
+
+The matrix is intentionally exhaustive — every read/undo combination is available with either
+identifier.
+
+### List query parameters
+
+| Param | Type | Notes |
+| --- | --- | --- |
+| `offset`, `limit` | int | Standard pagination. |
+
+### Retrieve a transaction — GET /v1/clients/{clientId}/transactions/{transactionId}
+
+```json
+{
+  "id": 7,
+  "clientId": 1,
+  "officeId": 1,
+  "officeName": "Head Office",
+  "externalId": "TXN-abc-123",
+  "type": { "id": 1, "code": "clientTransactionType.payCharge", "value": "PAY_CHARGE" },
+  "date": [2014, 5, 8],
+  "currency": { "code": "USD", "decimalPlaces": 2 },
+  "amount": 10.000000,
+  "submittedOnDate": [2014, 5, 8],
+  "reversed": false
+}
+```
+
+### Undo a transaction — POST /v1/clients/{clientId}/transactions/{transactionId}
+
+The endpoint takes no body; it simply marks the transaction as reversed and rolls back the side
+effects. The response is the standard `CommandProcessingResult`.
+
+```json
+{ "officeId": 1, "clientId": 1, "resourceId": 7 }
+```
+
+### Common errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 403 | `error.msg.clientTransaction.update.not.allowed` | Undo on a non-reversible type. |
+| 404 | `error.msg.clientTransaction.id.invalid` | Unknown transactionId. |
+| 404 | `error.msg.client.id.invalid` | Unknown clientId/externalId. |
+
+## Related pages
+
+- [Clients API](/api/clients)
+- [Client identifiers and addresses](/api/client-identifiers-and-addresses)
+- [Client aggregate](/portfolio/client)
+- [Conventions & pagination](/api/conventions-and-pagination)
+- [Error model](/api/error-model)

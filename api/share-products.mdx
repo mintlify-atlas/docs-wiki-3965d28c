@@ -1,0 +1,309 @@
+---
+title: "Share Products API"
+sidebarTitle: "Share products"
+description: "Polymorphic /v1/products/{type} surface used for share products — template, list, retrieve, create, command and update flows backed by the command bus."
+---
+
+`ProductsApiResource` (`fineract-provider/.../portfolio/products/api/ProductsApiResource.java`) is a **polymorphic** REST resource: every endpoint takes a `{type}` path parameter and looks up the matching read-platform bean from the Spring context. In practice the only registered type today is `share`, so this resource is the public surface for **share products**. Other product families (loan, savings, fixed-deposit, recurring-deposit) ship their own dedicated `*ProductsApiResource` classes.
+
+```java
+@Path("/v1/products/{type}")
+@Component
+@Tag(name = "Products", description = "")
+@RequiredArgsConstructor
+public class ProductsApiResource {
+
+    private final ApplicationContext applicationContext;
+    private final ApiRequestParameterHelper apiRequestParameterHelper;
+    private final DefaultToApiJsonSerializer<ProductData> toApiJsonSerializer;
+    private final PlatformSecurityContext platformSecurityContext;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+```
+
+`ProductsApiConstants.READPLATFORM_NAME` resolves a bean named `<type>ProductReadPlatformService`. With `type=share` the resolved bean is `ShareProductReadPlatformService`, declared in `fineract-provider/.../portfolio/products/service/`. Any unknown `type` throws `ResourceNotFoundException` (HTTP 404) via the `BeansException` catch block.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as ProductsApiResource
+    participant Ctx as ApplicationContext
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateShareProductCommandHandler
+
+    Client->>API: POST /v1/products/share + JSON
+    API->>API: platformSecurityContext.authenticatedUser()
+    API->>CB: createProduct("share").withJson(body)
+    CB-->>API: CommandWrapper(actionName=CREATE, entityName=SHAREPRODUCT)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H-->>Bus: CommandProcessingResult(resourceId=22)
+    Bus-->>API: result
+    API-->>Client: 200 OK { "resourceId": 22 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-provider/.../portfolio/products/api/ProductsApiResource.java` | JAX-RS resource — five endpoints under `/v1/products/{type}`. |
+| `fineract-provider/.../portfolio/products/api/ProductsApiResourceSwagger.java` | OpenAPI request / response schemas. |
+| `fineract-provider/.../portfolio/products/service/ShareProductReadPlatformService.java` | Read service contract resolved via Spring. |
+| `fineract-provider/.../portfolio/shareproducts/service/ShareProductCommandHandler.java` | `CREATE_SHAREPRODUCT` command handler. |
+| `fineract-core/.../portfolio/shareproducts/constants/ShareProductApiConstants.java` | Field names and validation messages. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/products/{type}/template` | `retrieveTemplateShareProduct` | none enforced in resource | Returns allowed-value lists for product creation. |
+| `GET` | `/v1/products/{type}/{productId}` | `retrieveOneShareProduct` | none enforced in resource | `?template=true` adds dropdowns. |
+| `GET` | `/v1/products/{type}` | `retrieveAllShareProducts` | none enforced in resource | Paged. Mandatory `limit` and `offset`. |
+| `POST` | `/v1/products/{type}` | `createShareProduct` | `CREATE_SHAREPRODUCT` | Routed through `CommandWrapperBuilder.createProduct(type)`. |
+| `POST` | `/v1/products/{type}/{productId}` | `handleCommandsShareProduct` | depends on `command` | Update or close commands keyed by `?command=`. |
+| `PUT` | `/v1/products/{type}/{productId}` | `updateShareProduct` | `UPDATE_SHAREPRODUCT` | Full replace via JSON body. |
+
+Permissions are enforced **inside the command handlers** rather than in the resource — the resource only calls `platformSecurityContext.authenticatedUser()` to require a logged-in user. The command handlers themselves are gated by the command bus permission map (`SHAREPRODUCT_CREATE`, `SHAREPRODUCT_UPDATE`).
+
+## `GET /v1/products/{type}/template`
+
+```java
+@GET
+@Path("template")
+@Operation(summary = "Retrieve Share Product Template", operationId = "retrieveTemplateShareProduct")
+public String retrieveTemplate(@PathParam("type") final String productType,
+        @Context final UriInfo uriInfo) {
+    String serviceName = productType + ProductsApiConstants.READPLATFORM_NAME;
+    ShareProductReadPlatformService service =
+        (ShareProductReadPlatformService) this.applicationContext.getBean(serviceName);
+    ProductData data = service.retrieveTemplate();
+    final ApiRequestJsonSerializationSettings settings =
+        this.apiRequestParameterHelper.process(uriInfo.getQueryParameters());
+    return this.toApiJsonSerializer.serialize(settings, data, service.getResponseDataParams());
+}
+```
+
+Returns a stub `ProductData` populated with allowed-value lists for `currencyOptions`, `chargeOptions`, `accountingMappingOptions` and `minimumActivePeriodFrequencyTypeOptions`. Use the response shape as a hint for what to POST back.
+
+### Path parameters
+
+| Name | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `type` | string | yes | Only `share` is wired today. |
+
+### Errors
+
+| Status | When |
+| --- | --- |
+| 404 | No `<type>ProductReadPlatformService` bean is registered (caught from `BeansException`). |
+| 401 | No active platform user. |
+
+## `GET /v1/products/{type}/{productId}`
+
+```java
+@GET
+@Path("{productId}")
+@Operation(summary = "Retrieve a Share Product", operationId = "retrieveOneShareProduct",
+    description = "Retrieves a Share Product\n\nExample Requests:\n\nproducts/share/1\n\nproducts/share/1?template=true")
+@ApiResponses({
+    @ApiResponse(responseCode = "200",
+        content = @Content(schema = @Schema(implementation = ProductsApiResourceSwagger.GetProductsTypeProductIdResponse.class))) })
+public String retrieveProduct(@PathParam("productId") final Long productId,
+        @PathParam("type") final String productType,
+        @Context final UriInfo uriInfo) { … }
+```
+
+The `?template=true` flag asks the read service to merge the empty template into the returned `ProductData` so a UI can populate edit dropdowns in a single call.
+
+### Response sample
+
+`ProductsApiResourceSwagger.GetProductsTypeProductIdResponse` is empty (the read service streams its own JSON via `getResponseDataParams()`), but a representative payload looks like:
+
+```json
+{
+  "id": 1,
+  "name": "Share Product Co-op A",
+  "shortName": "SPA",
+  "totalShares": 1000,
+  "totalSharesIssued": 0,
+  "currency": { "code": "USD", "name": "US Dollar", "decimalPlaces": 2, "inMultiplesOf": 0 },
+  "unitPrice": 1.0,
+  "shareCapital": 0,
+  "minimumShares": 10,
+  "nominalShares": 10,
+  "maximumShares": 100,
+  "marketPrice": [],
+  "charges": [],
+  "allowDividendCalculationForInactiveClients": false,
+  "lockinPeriod": 0,
+  "lockPeriodTypeEnum": { "id": 0, "code": "lockinPeriodFrequencyType.days", "value": "Days" },
+  "minimumActivePeriod": 0,
+  "minimumActivePeriodForDividendsTypeEnum": { "id": 0, "code": "minimumactiveperiodFrequencyType.days", "value": "Days" },
+  "accountingRule": { "id": 1, "code": "accountingRuleType.none", "value": "NONE" }
+}
+```
+
+## `GET /v1/products/{type}`
+
+```java
+@GET
+@Operation(summary = "List Share Products", operationId = "retrieveAllShareProducts",
+    description = "Lists Share Products\n\nMandatory Fields: limit, offset\n\nExample Requests:\n\nshareproducts")
+@ApiResponses({
+    @ApiResponse(responseCode = "200",
+        content = @Content(schema = @Schema(implementation = ProductsApiResourceSwagger.GetProductsTypeResponse.class))) })
+public String retrieveAllProducts(@PathParam("type") final String productType,
+        @QueryParam("offset") final Integer offset,
+        @QueryParam("limit") final Integer limit,
+        @Context final UriInfo uriInfo) { … }
+```
+
+Returns a `Page<ProductData>` envelope:
+
+```json
+{
+  "totalFilteredRecords": 2,
+  "pageItems": [
+    { "id": 1, "name": "Share Product Co-op A", "shortName": "SPA", "totalShares": 1000, "currency": { "code": "USD" }, "unitPrice": 1.0 },
+    { "id": 2, "name": "Share Product Co-op B", "shortName": "SPB", "totalShares": 5000, "currency": { "code": "USD" }, "unitPrice": 5.0 }
+  ]
+}
+```
+
+### Query parameters
+
+| Name | Type | Notes |
+| --- | --- | --- |
+| `offset` | integer | Skipped rows. |
+| `limit` | integer | Page size. |
+
+## `POST /v1/products/{type}`
+
+```java
+@POST
+@Operation(summary = "Create a Share Product", operationId = "createShareProduct", description = "Creates a Share Product\n\n"
+    + "Mandatory Fields: name, shortName, description, currencyCode, digitsAfterDecimal,inMultiplesOf, locale, totalShares, "
+    + "unitPrice, nominalShares,allowDividendCalculationForInactiveClients,accountingRule\n\n"
+    + "Mandatory Fields for Cash based accounting (accountingRule = 2): shareReferenceId, shareSuspenseId, shareEquityId, incomeFromFeeAccountId\n\n"
+    + "Optional Fields: sharesIssued, minimumShares, maximumShares, minimumActivePeriodForDividends, minimumactiveperiodFrequencyType, "
+    + "lockinPeriodFrequency, lockinPeriodFrequencyType, marketPricePeriods, chargesSelected")
+public String createProduct(@PathParam("type") final String productType,
+        @Parameter(hidden = true) final String apiRequestBodyAsJson) { … }
+```
+
+### Request body
+
+```json
+{
+  "name": "Share Product Co-op A",
+  "shortName": "SPA",
+  "description": "Member equity shares",
+  "currencyCode": "USD",
+  "digitsAfterDecimal": 2,
+  "inMultiplesOf": 0,
+  "locale": "en",
+  "totalShares": 1000,
+  "sharesIssued": 1000,
+  "unitPrice": 1,
+  "minimumShares": 1,
+  "nominalShares": 10,
+  "maximumShares": 100,
+  "allowDividendCalculationForInactiveClients": false,
+  "lockinPeriodFrequency": 1,
+  "lockinPeriodFrequencyType": 0,
+  "minimumActivePeriodForDividends": 0,
+  "minimumactiveperiodFrequencyType": 0,
+  "accountingRule": 1
+}
+```
+
+### Response
+
+```json
+{ "resourceId": 1 }
+```
+
+### Cash-based accounting
+
+When `accountingRule = 2` (CASH_BASED) the JSON must also include:
+
+| Field | GL account role |
+| --- | --- |
+| `shareReferenceId` | Cash / bank account receiving share purchases. |
+| `shareSuspenseId` | Liability bucket for unredeemed share value. |
+| `shareEquityId` | Equity account that receives issued share capital. |
+| `incomeFromFeeAccountId` | Income account for share fees. |
+
+`ShareProductCommandHandler.processCommand` builds a `JsonCommand` and forwards to `ShareProductWritePlatformService.createShareProduct`; validation lives in `ShareProductDataValidator`.
+
+## `POST /v1/products/{type}/{productId}` — command dispatch
+
+```java
+@POST
+@Path("{productId}")
+@Operation(summary = "Handle Share Product commands", operationId = "handleCommandsShareProduct")
+public String handleCommands(@PathParam("type") final String productType,
+        @PathParam("productId") final Long productId,
+        @QueryParam("command") final String commandParam,
+        @Context final UriInfo uriInfo,
+        @Parameter(hidden = true) final String apiRequestBodyAsJson) {
+    CommandWrapper commandWrapper = new CommandWrapperBuilder()
+        .createProductCommand(productType, commandParam, productId)
+        .withJson(apiRequestBodyAsJson).build();
+    final CommandProcessingResult commandProcessingResult =
+        this.commandsSourceWritePlatformService.logCommandSource(commandWrapper);
+    return this.toApiJsonSerializer.serialize(commandProcessingResult);
+}
+```
+
+`CommandWrapperBuilder.createProductCommand(type, command, id)` builds an action key of the form `<COMMAND>_<TYPE>PRODUCT`. The handlers wired today include lifecycle commands such as `activate`, `close` and `inactivate`, all keyed off `?command=…`.
+
+| `?command=` | Generated action | Notes |
+| --- | --- | --- |
+| `activate` | `ACTIVATE_SHAREPRODUCT` | Opens the product for share purchases. |
+| `close` | `CLOSE_SHAREPRODUCT` | Stops further issues. |
+| `inactivate` | `INACTIVATE_SHAREPRODUCT` | Soft block; can be reactivated. |
+
+The body is forwarded as-is; if the command does not need parameters, send `{}`.
+
+## `PUT /v1/products/{type}/{productId}`
+
+```java
+@PUT
+@Path("{productId}")
+@Operation(summary = "Update a Share Product", operationId = "updateShareProduct", description = "Updates a Share Product")
+@RequestBody(content = @Content(schema = @Schema(implementation = ProductsApiResourceSwagger.PutProductsTypeProductIdRequest.class)))
+public String updateProduct(@PathParam("type") final String productType,
+        @PathParam("productId") final Long productId,
+        @Parameter(hidden = true) final String apiRequestBodyAsJson) { … }
+```
+
+The update handler accepts the same field set as create. The response surfaces a `changes` map listing only the fields that actually changed:
+
+```json
+{
+  "resourceId": 1,
+  "changes": {
+    "totalShares": 2000,
+    "unitPrice": 2.0,
+    "locale": "en"
+  }
+}
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.shareproduct.*` | Missing mandatory field or invalid enum value (see `ShareProductDataValidator`). |
+| 403 | `error.msg.no.permission` | User lacks `SHAREPRODUCT_CREATE` / `SHAREPRODUCT_UPDATE`. |
+| 404 | `error.msg.shareproduct.id.invalid` | `productId` does not match an existing product. |
+| 404 | resource not found | Unknown `{type}` (no Spring bean). |
+| 409 | `error.msg.shareproduct.duplicate.name` | `name` / `shortName` collision. |
+
+## See also
+
+- [Portfolio → Share products & accounts](/portfolio/share-products-and-accounts) for the domain model and account-side endpoints.
+- [Share dividend API](/api/share-dividend) for `/v1/shareproduct/{productId}/dividend` payout flow.
+- [Accounting → Product-to-account mapping](/accounting/product-to-account-mapping) for the GL accounts referenced by `accountingRule = 2`.
+- [Charges API](/api/charges) for fee templates listed under `chargesSelected`.

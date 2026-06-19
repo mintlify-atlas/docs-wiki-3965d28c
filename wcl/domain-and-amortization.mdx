@@ -1,0 +1,469 @@
+---
+title: "Domain model & amortisation engine"
+description: "Working-capital loan entities, the ProjectedAmortizationScheduleModel calculator, and the TVM mathematics behind every payment row."
+---
+
+The WC loan aggregate is rooted at `WorkingCapitalLoan` (`m_wc_loan`). It owns a balance, a list of disbursement details, a list of transactions, a list of allocations, a list of breach periods, a list of delinquency range periods, a list of delinquency actions — and a persisted JSON snapshot of its **projected amortisation schedule model** in `m_wc_loan_amortization_model`.
+
+This page walks the entity graph, then drops into the calculator: how the schedule is generated from `(originationFee, netDisbursement, totalPayment, periodRate, dayCount, expectedDate)`, what each column on `ProjectedPayment` means, and how the model rebuilds itself after every payment.
+
+## Entity graph
+
+```mermaid
+erDiagram
+  WorkingCapitalLoan ||--|| WorkingCapitalLoanBalance : "balance"
+  WorkingCapitalLoan ||--o{ WorkingCapitalLoanDisbursementDetails : "tranches"
+  WorkingCapitalLoan ||--o{ WorkingCapitalLoanTransaction : "txns"
+  WorkingCapitalLoanTransaction ||--|| WorkingCapitalLoanTransactionAllocation : "allocation"
+  WorkingCapitalLoan ||--o{ WorkingCapitalLoanPaymentAllocationRule : "rules"
+  WorkingCapitalLoan ||--o{ WorkingCapitalLoanNote : "notes"
+  WorkingCapitalLoan ||--|| ProjectedAmortizationLoanModel : "schedule snapshot"
+  WorkingCapitalLoan ||--o{ WorkingCapitalLoanBreachSchedule : "breach periods"
+  WorkingCapitalLoan ||--o{ WorkingCapitalLoanDelinquencyRangeSchedule : "range periods"
+  WorkingCapitalLoan ||--o{ WorkingCapitalLoanDelinquencyAction : "actions"
+  WorkingCapitalLoan ||--o{ WorkingCapitalLoanDelinquencyRangeScheduleTagHistory : "tag history"
+  WorkingCapitalLoan }o--|| WorkingCapitalLoanProduct : "product"
+  WorkingCapitalLoanProduct ||--|| WorkingCapitalBreach : "breach cfg"
+```
+
+### `WorkingCapitalLoan` — `m_wc_loan`
+
+The aggregate root. From `WorkingCapitalLoan.java`:
+
+```java
+@Entity
+@Table(name = "m_wc_loan", uniqueConstraints = {
+        @UniqueConstraint(columnNames = { "account_no" }, name = "wc_loan_account_no_UNIQUE"),
+        @UniqueConstraint(columnNames = { "external_id" }, name = "wc_loan_externalid_UNIQUE") })
+@Getter
+public class WorkingCapitalLoan extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+    @Version int version;
+    @Column(name = "last_closed_business_date")        private LocalDate lastClosedBusinessDate;
+    @Column(name = "account_no", length = 20)          private String accountNumber;
+    @Column(name = "external_id")                      private ExternalId externalId;
+    @ManyToOne @JoinColumn(name = "client_id")         private Client client;
+    @ManyToOne @JoinColumn(name = "fund_id")           private Fund fund;
+    @ManyToOne @JoinColumn(name = "product_id")        private WorkingCapitalLoanProduct loanProduct;
+    @Column(name = "loan_status_id")                   @Convert(converter = LoanStatusConverter.class) private LoanStatus loanStatus;
+    @Column(name = "loan_counter")                     private Integer loanCounter;          // global
+    @Column(name = "loan_product_counter")             private Integer loanProductCounter;   // per client+product
+    @Column(name = "submittedon_date")                 private LocalDate submittedOnDate;
+    @Column(name = "approvedon_date")                  private LocalDate approvedOnDate;
+    @Column(name = "expected_maturedon_date")          private LocalDate expectedMaturityDate;
+    @Column(name = "principal_amount_proposed")        private BigDecimal proposedPrincipal;
+    @Column(name = "approved_principal")               private BigDecimal approvedPrincipal;
+    @OneToOne(mappedBy = "wcLoan", cascade = ALL, orphanRemoval = true)        private WorkingCapitalLoanBalance balance;
+    @OneToMany(mappedBy = "wcLoan", cascade = ALL, orphanRemoval = true)       private List<WorkingCapitalLoanDisbursementDetails> disbursementDetails;
+    @OrderBy("transactionDate, createdDate, id")
+    @OneToMany(mappedBy = "wcLoan", cascade = ALL, orphanRemoval = true)       private List<WorkingCapitalLoanTransaction> transactions;
+    @Embedded private WorkingCapitalLoanProductRelatedDetails loanProductRelatedDetails;
+    ...
+}
+```
+
+Key observations:
+
+- **`loanStatus` reuses `LoanStatus`** — the classic enum from `fineract-loan`. WC loans never hit `WRITTEN_OFF`, `WITHDRAWN_BY_CLIENT` or `RESCHEDULED`; only the seven states the `WorkingCapitalLoanLifecycleStateMachine` transitions through (see [overview](/wcl/overview)).
+- **`@Version int version`** enables optimistic locking — concurrent CoB writers will collide deliberately rather than silently overwrite.
+- **`loanProductRelatedDetails` is embedded** — the product config is *snapshotted* into the loan at submission. Subsequent product changes do not retro‑affect the loan.
+- **`lastClosedBusinessDate`** is what the CoB pipeline reads to decide whether the loan still needs processing for today's business date (or if the catch‑up service should run it on previous days).
+
+### `WorkingCapitalLoanProductRelatedDetails` — embedded
+
+The snapshot:
+
+```java
+@Embeddable @Getter @Setter
+public class WorkingCapitalLoanProductRelatedDetails {
+    @Embedded private MonetaryCurrency currency;
+    @Column(name = "principal_amount")        private BigDecimal principal;
+    @Column(name = "period_payment_rate")     private BigDecimal periodPaymentRate;
+    @Column(name = "repayment_every")         private Integer repaymentEvery;
+    @Enumerated(EnumType.STRING) @Column(name = "repayment_frequency_enum") private WorkingCapitalLoanPeriodFrequencyType repaymentFrequencyType;
+    @Enumerated(EnumType.STRING) @Column(name = "amortization_type")        private WorkingCapitalAmortizationType amortizationType;
+    @Column(name = "npv_day_count")           private Integer npvDayCount;
+    @Column(name = "discount")                private BigDecimal discount;
+    @ManyToOne @JoinColumn(name = "delinquency_bucket_classification_id")   private DelinquencyBucket delinquencyBucket;
+    @ManyToOne @JoinColumn(name = "breach_id")                              private WorkingCapitalBreach breach;
+    @Column(name = "delinquency_grace_days") private Integer delinquencyGraceDays = 0;
+    @Enumerated(EnumType.STRING) @Column(name = "delinquency_start_type")   private WorkingCapitalLoanDelinquencyStartType delinquencyStartType;
+}
+```
+
+`periodPaymentRate` and `npvDayCount` are the two parameters that drive the calculator (along with `totalPayment`). `delinquencyGraceDays` shifts the first breach period's start date away from the disbursement date; `delinquencyStartType` controls whether range‑schedule delinquency counts from the disbursement or from the first missed payment.
+
+### `WorkingCapitalLoanBalance` — `m_wc_loan_balance`
+
+A single‑row table (one per loan) that the write services keep in sync as transactions are processed:
+
+```java
+@Entity @Table(name = "m_wc_loan_balance")
+public class WorkingCapitalLoanBalance extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+    @OneToOne private WorkingCapitalLoan wcLoan;
+    @Column(name = "principal_outstanding")  private BigDecimal principalOutstanding = ZERO;
+    @Column(name = "total_paid_principal")   private BigDecimal totalPaidPrincipal   = ZERO;
+    @Column(name = "total_payment")          private BigDecimal totalPayment         = ZERO;
+    @Column(name = "realized_income")        private BigDecimal realizedIncome       = ZERO;
+    @Column(name = "unrealized_income")      private BigDecimal unrealizedIncome     = ZERO;
+    @Version @Column(name = "version")       private Integer version;
+}
+```
+
+`totalPayment` is the *contractual* totalPaymentValue (TPV) used by the calculator; it is set at submission/approval and shifts on `regenerate`. `realizedIncome` accumulates the `actualAmortizationAmount` from settled payments; `unrealizedIncome` tracks expected‑but‑not‑yet‑earned income from the unpaid tail.
+
+### `WorkingCapitalLoanDisbursementDetails` — `m_wc_loan_disbursement_detail`
+
+```java
+@Entity @Table(name = "m_wc_loan_disbursement_detail")
+public class WorkingCapitalLoanDisbursementDetails extends AbstractPersistableCustom<Long> {
+    @ManyToOne private WorkingCapitalLoan wcLoan;
+    @Column(name = "expected_disburse_date")  private LocalDate expectedDisbursementDate;
+    @Column(name = "expected_amount")         private BigDecimal expectedAmount;
+    @Column(name = "expected_maturity_date")  private LocalDate expectedMaturityDate;
+    @Column(name = "actual_disburse_date")    private LocalDate actualDisbursementDate;
+    @Column(name = "actual_amount")           private BigDecimal actualAmount;
+    @ManyToOne @JoinColumn(name = "disbursedon_userid") private AppUser disbursedBy;
+}
+```
+
+A single loan can carry many tranches. The CoB business steps detect "is the loan disbursed?" by streaming the disbursement details and looking for *any* non‑null `actualDisbursementDate`:
+
+```java
+final boolean isDisbursed = input.getDisbursementDetails().stream()
+        .map(WorkingCapitalLoanDisbursementDetails::getActualDisbursementDate).anyMatch(Objects::nonNull);
+```
+
+### `WorkingCapitalLoanTransaction` — `m_wc_loan_transaction`
+
+```java
+@Entity @Table(name = "m_wc_loan_transaction")
+public class WorkingCapitalLoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+    @ManyToOne private WorkingCapitalLoan wcLoan;
+    @Column(name = "transaction_type_id") @Convert(converter = LoanTransactionTypeConverter.class)
+    private LoanTransactionType transactionType;
+    @Column(name = "transaction_date")    private LocalDate transactionDate;
+    @Column(name = "submitted_on_date")   private LocalDate submittedOnDate;
+    @Column(name = "transaction_amount")  private BigDecimal transactionAmount;
+    @OneToOne(cascade = ALL, orphanRemoval = true) @JoinColumn(name = "payment_detail_id")
+    private PaymentDetail paymentDetail;
+    @ManyToOne @JoinColumn(name = "classification_cv_id") private CodeValue classification;
+    @Column(name = "external_id")         private ExternalId externalId;
+    @Column(name = "is_reversed")         private boolean reversed;
+    @Column(name = "reversal_external_id") private ExternalId reversalExternalId;
+    @Column(name = "reversed_on_date")    private LocalDate reversedOnDate;
+    @Version @Column(name = "version")    private Integer version;
+    @OneToOne(mappedBy = "wcLoanTransaction", cascade = ALL, orphanRemoval = true)
+    private WorkingCapitalLoanTransactionAllocation allocation;
+}
+```
+
+Two named constructors (`disbursement(...)` and the repayment variant) preset the `transactionType` and zero out the reversal fields. WC transactions reuse the classic `LoanTransactionType` enum, but only `DISBURSEMENT` and `REPAYMENT` are ever produced in the current code paths.
+
+### `WorkingCapitalLoanTransactionAllocation` — `m_wc_loan_transaction_allocation`
+
+```java
+@Entity @Table(name = "m_wc_loan_transaction_allocation")
+public class WorkingCapitalLoanTransactionAllocation extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+    @OneToOne @JoinColumn(name = "wc_loan_transaction_id")
+    private WorkingCapitalLoanTransaction wcLoanTransaction;
+    @Column(name = "principal_portion")        private BigDecimal principalPortion;
+    @Column(name = "fee_charges_portion")      private BigDecimal feeChargesPortion;
+    @Column(name = "penalty_charges_portion")  private BigDecimal penaltyChargesPortion;
+    @Version @Column(name = "version")         private Integer version;
+}
+```
+
+A 1:1 sibling table that breaks each transaction into principal/fee/penalty buckets. WC repayments currently route the entire amount into `principalPortion`; the other fields exist so future fee processors can drop in without a schema migration. The named factory `forPrincipalAllocation` underscores that intent:
+
+```java
+public static WorkingCapitalLoanTransactionAllocation forPrincipalAllocation(
+        final WorkingCapitalLoanTransaction transaction, final BigDecimal principalAmount) {
+    final var allocation = new WorkingCapitalLoanTransactionAllocation();
+    allocation.wcLoanTransaction = transaction;
+    allocation.principalPortion = principalAmount != null ? principalAmount : BigDecimal.ZERO;
+    allocation.feeChargesPortion = BigDecimal.ZERO;
+    allocation.penaltyChargesPortion = BigDecimal.ZERO;
+    return allocation;
+}
+```
+
+### `ProjectedAmortizationLoanModel` — `m_wc_loan_amortization_model`
+
+A side table that stores the calculator's full state as JSON so it survives application restarts:
+
+```java
+@Entity @Table(name = "m_wc_loan_amortization_model")
+public class ProjectedAmortizationLoanModel extends AbstractPersistableCustom<Long> {
+    @Version int version;
+    @OneToOne @JoinColumn(name = "loan_id") private WorkingCapitalLoan loan;
+    @Column(name = "json_model", columnDefinition = "text") private String jsonModel;
+    @Column(name = "business_date")          private LocalDate businessDate;
+    @Column(name = "last_modified_on_utc")   private OffsetDateTime lastModifiedDate;
+    @Column(name = "json_model_version")     private String jsonModelVersion;
+}
+```
+
+The Gson serializer is `ProjectedAmortizationScheduleModelParserServiceGsonImpl` and the wrapper `ProjectedAmortizationScheduleRepositoryWrapperImpl.writeModel(loan, model)` re‑serialises and stamps `businessDate` from `DateUtils.getBusinessLocalDate()`.
+
+### `WorkingCapitalLoanPaymentAllocationRule` — `m_wc_loan_payment_allocation_rule`
+
+A snapshot of the product's payment‑allocation rules (taken at submission). Stores transaction type + a typed list of `WorkingCapitalPaymentAllocationType` enum values that decode the priority order used by future allocation processors.
+
+### Notes & lifecycle events
+
+- `WorkingCapitalLoanNote` (`m_wc_loan_note`) stores free‑form notes tied to a loan and optionally to a transaction.
+- `WorkingCapitalLoanEvent` is the lifecycle‑state‑machine enum (see [overview](/wcl/overview#lifecycle-status-machine)).
+
+## The amortisation engine
+
+The schedule is generated by `org.apache.fineract.portfolio.workingcapitalloan.calc`:
+
+| Class | Responsibility |
+| :--- | :--- |
+| `ProjectedAmortizationScheduleCalculator` | Three‑method interface: `generateModel`, `addDisbursement`, `applyPayment`. |
+| `DefaultProjectedAmortizationScheduleCalculator` | `@Component` that delegates to model static / instance methods. |
+| `ProjectedAmortizationScheduleModel` | Immutable parameters, mutable `appliedPayments` and derived `payments` list. |
+| `ProjectedPayment` | One row of the schedule. |
+| `TvmFunctions` | `rate(nper, pmt, pv)` (Excel `RATE` via Newton‑Raphson) and `discountFactor(rate, days)`. |
+
+### Inputs and derived parameters
+
+```java
+// From ProjectedAmortizationScheduleModel.generate
+final BigDecimal expectedPayment =
+        totalPaymentValue.multiply(periodPaymentRate, mc).divide(BigDecimal.valueOf(npvDayCount), mc);
+
+final int term = netDisbursementAmount.add(originationFeeAmount, mc).divide(expectedPayment, mc)
+        .setScale(0, RoundingMode.UP).intValueExact();
+
+final BigDecimal eir = TvmFunctions.rate(term, expectedPayment.negate(), netDisbursementAmount, mc);
+```
+
+| Parameter | Source | Meaning |
+| :--- | :--- | :--- |
+| `originationFeeAmount` | Product / approval — `loanProductRelatedDetails.discount` | Up‑front fee amortised across the loan. |
+| `netDisbursementAmount` | Approved/actual principal | Cash paid to the borrower (PV of the schedule). |
+| `totalPaymentValue` | `balance.totalPayment` | Total nominal repayment contracted by the borrower. |
+| `periodPaymentRate` | `loanProductRelatedDetails.periodPaymentRate` | Fractional rate applied per day‑count window. |
+| `npvDayCount` | `loanProductRelatedDetails.npvDayCount` | Window denominator (e.g. 30, 360). |
+| `expectedDisbursementDate` | Disbursement details | Day 0 of the schedule. |
+| `expectedPayment` | derived | Constant per‑day expected payment. |
+| `loanTerm` | derived | Number of daily rows; rounded **up**. |
+| `eir` | derived | Periodic effective interest rate solved from PV / payment / term. |
+
+### One row per day
+
+```java
+private List<BigDecimal> buildPaymentList(final Map<LocalDate, BigDecimal> paymentsByDate) {
+    final List<BigDecimal> result = new ArrayList<>(loanTerm);
+    for (int i = 0; i < loanTerm; i++) {
+        final LocalDate paymentDate = expectedDisbursementDate.plusDays(i + 1);
+        result.add(paymentsByDate.get(paymentDate));
+    }
+    return result;
+}
+```
+
+The schedule has one row per day from `expectedDisbursementDate + 1` to `expectedDisbursementDate + loanTerm`, plus a row 0 (the disbursement) and zero or more "tail" rows when payments fall short of expectation.
+
+### Balance recursion
+
+The classical amortising balance recursion:
+
+```java
+// computeBalancesAndAmortizations
+final BigDecimal onePlusRate = BigDecimal.ONE.add(effectiveInterestRate, mc);
+BigDecimal prevBalance = netDisbursementAmount.getAmount();
+for (int i = 0; i < loanTerm; i++) {
+    final BigDecimal balance = prevBalance.multiply(onePlusRate, mc).subtract(expectedPayment, mc);
+    balances.add(balance);
+    expectedAmortizations.add(balance.add(expectedPayment, mc).subtract(prevBalance, mc)); // == prevBalance × EIR
+    prevBalance = balance;
+}
+```
+
+Each row's `expectedAmortizationAmount = prevBalance × EIR`, which equals the interest portion; the residual `expectedPayment − expectedAmort` is principal.
+
+### Discount factors & NPV
+
+For each row `i`, the model computes:
+
+```
+paymentsLeft  = loanTerm − periodNo            (zero for paid periods, see below)
+discountFactor = 1 / (1 + EIR)^paymentsLeft     (via TvmFunctions.discountFactor)
+npvValue      = forecastPayment × discountFactor
+```
+
+`forecastPaymentAmount` is the running expected — that is, the constant `expectedPayment` adjusted to absorb excess from earlier overpayments. The model's `analyzePayments` walks all applied payments and aggregates `excess` and `shortfall`:
+
+```java
+for (int i = 0; i < appliedCount; i++) {
+    final BigDecimal diff = payments.get(i).subtract(expectedPayment, mc);
+    if (diff.signum() > 0) excess = excess.add(diff, mc);
+    else if (diff.signum() < 0) shortfall = shortfall.add(diff.negate(), mc);
+}
+```
+
+`excess` is then *redistributed* across the unpaid tail by `computeRunningExpectedPayments`, lifting `forecastPaymentAmount`. `shortfall` is *appended* as additional tail rows (`buildTailPeriodsAndComputeNpv`).
+
+### Cursor‑based "actual amortisation"
+
+The most subtle piece. When a payment lands, the calculator does **not** split it into interest/principal at the payment date. It instead "consumes" expected‑amortisation rows as if the payment had been paying off whole instalments:
+
+```java
+// computeActualAmortizations
+final BigDecimal expectedPayment = expectedPaymentAmount.getAmount();
+BigDecimal cursor = BigDecimal.ZERO;
+for (int i = 0; i < appliedCount; i++) {
+    final BigDecimal periodsConsumed = payments.get(i).divide(expectedPayment, mc);
+    result.add(consumeExpectedAmortization(expectedAmortizations, cursor, periodsConsumed));
+    cursor = cursor.add(periodsConsumed, mc);
+}
+```
+
+So a payment of `1.5 × expectedPayment` consumes `1.5` periods of expected amortisation (full row `n` + half of row `n+1`). That sum is the row's `actualAmortizationAmount`, the row's `incomeModification = actualAmort − expectedAmort` tells you whether the payment beat or trailed schedule, and the running `cumulativeActualAmort` is capped at `originationFeeAmount` to never amortise more than what was contracted as deferred discount.
+
+### Row layout — `ProjectedPayment`
+
+From `ProjectedPayment.java`:
+
+| Field | Definition |
+| :--- | :--- |
+| `paymentNo` | 1‑based, 0 = the disbursement row. |
+| `date` | `expectedDisbursementDate.plusDays(paymentNo)`. |
+| `count` | `loanTerm + appliedCount − paymentNo`. |
+| `paymentsLeft` | Exponent for the discount factor; zero for already‑paid periods. |
+| `expectedPaymentAmount` | Constant `(TPV × rate) / dayCount`; row 0 holds the negated disbursement. |
+| `forecastPaymentAmount` | Running expected — bumped by excess from earlier overpayments. |
+| `discountFactor` | `1 / (1 + EIR)^paymentsLeft`. |
+| `npvValue` | `forecast × discountFactor`. |
+| `balance` | `balance[i−1] × (1+EIR) − expectedPayment`. |
+| `expectedAmortizationAmount` | `prevBalance × EIR` (interest portion). |
+| `netAmortizationAmount` | First paid: sum of all NPV values; subsequent: `prev − actual`. |
+| `actualPaymentAmount` | The applied payment (null until consumed). |
+| `actualAmortizationAmount` | Cursor‑consumed expected amortisation proportional to payment ratio. |
+| `incomeModification` | `actualAmort − expectedAmort` (always negative for the unpaid tail). |
+| `deferredBalance` | `originationFeeAmount − cumulativeActualAmort` — what's left to recognise. |
+
+### `applyPayment` — the rebuild trigger
+
+```java
+public void applyPayment(final LocalDate paymentDate, final BigDecimal amount) {
+    final LocalDate scheduleDate = normalizePaymentDateForSchedule(paymentDate);
+    final int index = resolvePaymentIndex(scheduleDate);
+    if (index < 0 || index >= loanTerm) {
+        throw new IllegalArgumentException("paymentDate " + paymentDate + " is outside the valid range ["
+                + expectedDisbursementDate.plusDays(1) + " .. " + expectedDisbursementDate.plusDays(loanTerm) + "]");
+    }
+    appliedPayments.add(new AppliedPayment(scheduleDate, amount));
+    rebuildPayments();
+}
+```
+
+`normalizePaymentDateForSchedule` snaps off‑schedule payments forward: an early payment lands on day 1; a payment dropped *between* unpaid rows lands on the nearest unpaid row's date. After each call, `rebuildPayments` regenerates the entire list from scratch using the current `appliedPayments` log.
+
+### `regenerate` — at approval and disbursement
+
+```java
+public ProjectedAmortizationScheduleModel regenerate(final BigDecimal newDiscountAmount,
+        final BigDecimal newNetAmount, final LocalDate newStartDate) {
+    final var newModel = generate(newDiscountAmount, newNetAmount, totalPaymentValue.getAmount(),
+            periodPaymentRate, npvDayCount, newStartDate, mc, currency);
+    newModel.appliedPayments.addAll(appliedPayments);
+    newModel.rebuildPayments();
+    return newModel;
+}
+```
+
+A brand‑new model is built with the new principal/discount/start, but the *applied payments are preserved*. This is what powers undo‑disburse and reset‑on‑approval — see `WorkingCapitalLoanAmortizationScheduleWriteServiceImpl`:
+
+```java
+// On approval and on undo-disbursal, the model is regenerated from approved state:
+private void generateAndSaveForApprovedLoanState(final WorkingCapitalLoan loan) {
+    final BigDecimal discount      = details.getDiscount();
+    final BigDecimal totalPayment  = loan.getBalance().getTotalPayment();
+    final BigDecimal periodRate    = details.getPeriodPaymentRate();
+    final Integer    npvDayCount   = details.getNpvDayCount();
+    final var detail               = loan.getDisbursementDetails().getFirst();
+    final LocalDate  expectedDate  = detail.getExpectedDisbursementDate();
+    final BigDecimal netAmount     = loan.getApprovedPrincipal() != null && loan.getApprovedPrincipal().signum() > 0
+                                       ? loan.getApprovedPrincipal()
+                                       : detail.getExpectedAmount();
+    final var model = ProjectedAmortizationScheduleModel.generate(discount, netAmount, totalPayment,
+            periodRate, npvDayCount, expectedDate, mc, resolveCurrency(loan));
+    scheduleRepositoryWrapper.writeModel(loan, model);
+}
+```
+
+On actual disbursement (`generateAndSaveAmortizationScheduleOnDisbursement`), the same parameters are used but with the **actual** disbursement amount and date — slipping the schedule onto its real calendar.
+
+## TVM functions — Excel RATE in Java
+
+`TvmFunctions.rate(...)` solves for `r` in:
+
+```
+pv·(1+r)^n + pmt·((1+r)^n − 1)/r = 0
+```
+
+using Newton‑Raphson with `TOLERANCE = 1e-10`, `MAX_ITERATIONS = 100`, and an initial guess derived from a linear approximation:
+
+```
+r ≈ 2·(pmt·n + pv) / (pv·n)
+```
+
+`discountFactor(r, days)` returns `(1 + r)^(−days)` with the same math context.
+
+<Tip>
+A common source of confusion: the calculator uses the sign convention from spreadsheets — payments are negative (outgoing) cash flow, present value is positive. `TvmFunctions.rate(term, expectedPayment.negate(), netDisbursementAmount, mc)` is exactly `=RATE(term, -expectedPayment, netDisbursementAmount, 0, 0)` in Excel.
+</Tip>
+
+## A worked example
+
+Assume a 1,000 USD net disbursement, 30 USD origination fee, contracted total payment 1,200 USD, period rate `0.04`, NPV day count `30`, disbursed 2025‑01‑01.
+
+```
+expectedPayment = 1200 × 0.04 / 30                       = 1.60 USD/day
+loanTerm        = ceil((1000 + 30) / 1.60)               = 644 days
+eir             = TvmFunctions.rate(644, −1.60, 1000)    ≈ 0.000314 / day
+maturity        = 2025-01-01 + 644 days                  ≈ 2026-10-07
+```
+
+The schedule has 645 rows: one disbursement, 644 daily payments. Row 1 has `expectedAmort = 1000 × 0.000314 ≈ 0.314`; row 644 has `balance → 0`.
+
+If on 2025‑01‑30 a 5 USD repayment lands (`3.125 × expectedPayment`), `applyPayment` does:
+
+1. Normalises 2025‑01‑30 (it is a valid schedule date — no shift).
+2. Appends `AppliedPayment(2025-01-30, 5)` to the log.
+3. `rebuildPayments` walks all 644 rows from scratch with `appliedCount = 1`:
+   - For row 30 (the consumed row): `actualPaymentAmount = 5`, `actualAmortizationAmount = sum of expectedAmort[30] + 2.125·expectedAmort[31]` (cursor‑consumed).
+   - For rows 31..644: forecast is bumped by the `3.40` excess (`5 − 1.60`) divided across the tail.
+4. The 0 USD tail rows are dropped from the end (the `while (last.forecastPaymentAmount.isZero()) result.removeLast()` loop).
+5. The model is serialised to `m_wc_loan_amortization_model.json_model` and stamped with today's business date.
+
+## How the model is reached at runtime
+
+```mermaid
+flowchart LR
+  API[POST /transactions?command=repayment]
+  HND[RepaymentWorkingCapitalLoanCommandHandler]
+  WPS[WorkingCapitalLoanWritePlatformServiceImpl]
+  CALC[ProjectedAmortizationScheduleModel]
+  WRAP[ProjectedAmortizationScheduleRepositoryWrapperImpl]
+  DB[(m_wc_loan_amortization_model)]
+  EV[WorkingCapitalLoanRepaymentTransactionBusinessEvent]
+  API --> HND --> WPS
+  WPS -->|loadAndDeserialize| WRAP --> DB
+  WPS --> CALC
+  CALC -->|applyPayment + rebuild| WPS
+  WPS -->|writeModel| WRAP
+  WPS --> EV
+```
+
+The `ProjectedAmortizationScheduleRepositoryWrapper` is what hides the Gson read/write from the write services. It also handles `forDeserialization` — a no‑arg secondary constructor on `ProjectedAmortizationScheduleModel` that Gson uses, with `@JsonExclude` on the `MathContext` and `MonetaryCurrency` (which can't round‑trip through JSON cleanly and are injected at deserialisation time).
+
+## See also
+
+- [Working‑capital loan overview](/wcl/overview) — file inventory and lifecycle.
+- [Breach & delinquency](/wcl/breach-and-delinquency) — what consumes the model on every CoB day.
+- [Working‑capital loan CoB](/cob/working-capital-loan-cob) — how the Spring Batch pipeline drives these services.
+- [Repayment schedule (classic loans)](/loans/repayment-schedule) — for contrast with EMI/declining‑balance models.

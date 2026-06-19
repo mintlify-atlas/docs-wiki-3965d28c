@@ -1,0 +1,164 @@
+---
+title: "Codes & Code Values — the platform lookup catalogue"
+sidebarTitle: "Codes & Values"
+description: "Manage code categories (e.g. ADDRESS_TYPE, LoanPurpose) and the code-value rows that populate dropdowns across the entire Fineract UI."
+---
+
+A **code** in Fineract is a category of categorical values — `ADDRESS_TYPE`, `LoanPurpose`, `Gender`, `PaymentType`, etc. — and a **code value** is one row inside that category (e.g. `ADDRESS_TYPE` → `HOME`, `WORK`, `MAILING`). Codes power the lookup dropdowns rendered by client UIs and by data tables (`m_code` rows linked through `is_system_defined` and `m_code_value` rows ordered by `position`). System-defined codes ship with the platform and **cannot be deleted** — only their description and value rows are editable. User-defined codes (created through the API) are fully editable. This page documents both the codes endpoints (`/v1/codes`) and the nested code-values endpoints (`/v1/codes/{codeId}/codevalues` and `/v1/codes/name/{codeName}/codevalues`); they share the same root path but live in two source classes.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as /v1/codes
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    Admin->>API: POST /v1/codes { name:"LoanPurposeReason" }
+    API->>Cmd: createCode
+    Cmd-->>API: { resourceId: 42 }
+    Admin->>API: POST /v1/codes/42/codevalues { name:"Education", position:1, isActive:true }
+    API->>Cmd: createCodeValue
+    Cmd-->>API: { resourceId: 201 }
+    Admin->>API: GET /v1/codes/name/LoanPurposeReason/codevalues
+    API-->>Admin: [ { id:201, name:"Education", ... } ]
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/codes/api/CodesApiResource.java` | `fineract-provider` |
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/codes/api/CodeValuesApiResource.java` | `fineract-provider` |
+| Permission resource names: `CODE`, `CODEVALUE` | |
+
+## Codes endpoints (`/v1/codes`)
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/codes` | Retrieve Codes | `READ_CODE` | |
+| GET | `/v1/codes/{codeId}` | Retrieve a Code | `READ_CODE` | |
+| GET | `/v1/codes/name/{codeName}` | Retrieve a Code by name | `READ_CODE` | |
+| POST | `/v1/codes` | Create a Code | `CREATE_CODE` | Codes created via API are always `systemDefined=false`. |
+| PUT | `/v1/codes/{codeId}` | Update a Code | `UPDATE_CODE` | System-defined codes are read-only. |
+| DELETE | `/v1/codes/{codeId}` | Delete a Code | `DELETE_CODE` | Only non-system codes. |
+
+### GET /v1/codes
+
+```json
+[
+  { "id": 1, "name": "Customer Identifier", "systemDefined": true },
+  { "id": 12, "name": "LoanPurpose", "systemDefined": false }
+]
+```
+
+### POST /v1/codes
+
+```json
+{ "name": "LoanPurposeReason" }
+```
+
+Response:
+
+```json
+{ "resourceId": 42 }
+```
+
+### PUT /v1/codes/{codeId}
+
+```json
+{ "name": "LoanPurposeReasonV2" }
+```
+
+Response:
+
+```json
+{ "resourceId": 42, "changes": { "name": "LoanPurposeReasonV2" } }
+```
+
+### DELETE /v1/codes/{codeId}
+
+```json
+{ "resourceId": 42 }
+```
+
+## Code value endpoints
+
+The same code values can be addressed by **numeric `codeId`** or by **string `codeName`** — they hit the same write path internally.
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/codes/{codeId}/codevalues` | List Code Values | `READ_CODEVALUE` | |
+| GET | `/v1/codes/{codeId}/codevalues/{codeValueId}` | Retrieve a Code description | `READ_CODEVALUE` | |
+| POST | `/v1/codes/{codeId}/codevalues` | Create a Code description | `CREATE_CODEVALUE` | |
+| PUT | `/v1/codes/{codeId}/codevalues/{codeValueId}` | Update a Code description | `UPDATE_CODEVALUE` | |
+| DELETE | `/v1/codes/{codeId}/codevalues/{codeValueId}` | Delete a Code description | `DELETE_CODEVALUE` | |
+| GET | `/v1/codes/name/{codeName}/codevalues` | List Code Values (`retrieveAllCodeValuesByCodeName`) | `READ_CODEVALUE` | |
+| GET | `/v1/codes/name/{codeName}/codevalues/{codeValueId}` | Retrieve a Code description | `READ_CODEVALUE` | |
+| POST | `/v1/codes/name/{codeName}/codevalues` | Create (`createCodeValueByCodeName`) | `CREATE_CODEVALUE` | Looks up the code id by name first. |
+| PUT | `/v1/codes/name/{codeName}/codevalues/{codeValueId}` | Update (`updateCodeValueByCodeName`) | `UPDATE_CODEVALUE` | |
+| DELETE | `/v1/codes/name/{codeName}/codevalues/{codeValueId}` | Delete | `DELETE_CODEVALUE` | |
+
+### GET /v1/codes/1/codevalues
+
+```json
+[
+  { "id": 1, "name": "Passport", "position": 0, "description": null, "isActive": true, "isMandatory": false },
+  { "id": 2, "name": "Drivers License", "position": 1, "description": null, "isActive": true, "isMandatory": false }
+]
+```
+
+### POST /v1/codes/12/codevalues
+
+```json
+{
+  "name": "Education",
+  "description": "Education fees",
+  "position": 1,
+  "isActive": true
+}
+```
+
+Response:
+
+```json
+{ "resourceId": 201 }
+```
+
+### POST /v1/codes/name/LoanPurposeReason/codevalues
+
+Same body as above. The endpoint resolves the code id from `codeName` internally:
+
+```json
+{ "resourceId": 201 }
+```
+
+### PUT /v1/codes/12/codevalues/201
+
+```json
+{ "description": "Education or training fees", "position": 2 }
+```
+
+Response:
+
+```json
+{ "resourceId": 201, "changes": { "description": "Education or training fees", "position": 2 } }
+```
+
+### DELETE /v1/codes/12/codevalues/201
+
+```json
+{ "resourceId": 201 }
+```
+
+## Errors
+
+- **400** — code name duplicates an existing one; trying to update/delete a system-defined code; code value referenced by live data cannot be deleted.
+- **403** — relevant permission missing.
+- **404** — `codeId` / `codeValueId` / `codeName` not found.
+
+## Related
+
+- [Client identifiers](/api/client-identifiers-and-addresses) — `documentTypeId` references a `Customer Identifier` code value.
+- [Payment Types](/api/payment-types) — optional linkage to a code value.
+- [Data tables](/infrastructure/datatables) — datatable columns can be backed by code values.
+- [`CodeData`, `CodeValueData`](/models/code)

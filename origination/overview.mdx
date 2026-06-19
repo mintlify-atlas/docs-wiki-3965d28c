@@ -1,0 +1,376 @@
+---
+title: "Loan origination overview"
+description: "The fineract-loan-origination module: originator network, channel attribution and revenue-share metadata captured before a loan even has a product."
+---
+
+`fineract-loan-origination` is an **optional, side-loaded module** that records *who introduced the
+loan*. It models the network of brokers, agents, branches, partner merchants and digital channels that
+funnel loan applications into Fineract, and links each loan to one or more of those originators for
+downstream revenue-sharing, commission and reporting.
+
+The module deliberately sits next to the loan domain rather than inside it:
+
+- It ships as its own Gradle subproject (`fineract-loan-origination`).
+- Every bean (API resource, command handler, write service, enricher) is guarded by
+  `@ConditionalOnProperty("fineract.module.loan-origination.enabled", havingValue = "true")` —
+  the entire feature is gated behind a single flag.
+- The `Loan` aggregate does **not** own a back-reference to `LoanOriginator`. Coupling happens
+  through a thin join entity (`LoanOriginatorMapping`) and a one-way `LoanOriginatorLinkingService`
+  call from `LoanApplicationWritePlatformServiceJpaRepositoryImpl`.
+
+The pay-off: turning the module off cleanly removes the API surface, the JPA entities, the Avro
+enrichment chain and the command handlers, leaving `fineract-loan` unchanged.
+
+<Info>
+  This page is the entry point for the module. Drill into
+  [Domain & data](/origination/domain-and-data),
+  [Handlers & services](/origination/handlers-and-services),
+  and [API](/origination/api) for the implementation detail.
+  For the REST contract see [Loan Originators API](/api/loan-originators);
+  for how originators are pulled in during application capture see
+  [Loan application & approval](/loans/loan-application-and-approval).
+</Info>
+
+## Why a separate module?
+
+Two pressures drive the split:
+
+<CardGroup cols={2}>
+  <Card title="Compliance / reporting" icon="chart-line">
+    Lenders need a stable identifier for every external introducer (broker, dealer,
+    aggregator, white-label partner) so revenue-share, commission and acquisition
+    cost reports can join cleanly across loan, transaction and adjustment streams.
+  </Card>
+  <Card title="Pre-product capture" icon="user-plus">
+    Origination data is captured *before* a loan product is necessarily chosen and
+    can apply to multiple products. Modelling it inside `LoanProduct` would force a
+    cardinality mismatch; modelling it inside `Loan` would tie reporting to the
+    transactional aggregate.
+  </Card>
+</CardGroup>
+
+## What the module owns
+
+```mermaid
+graph TB
+    subgraph API[REST surface]
+      A1[/v1/loan-originators/]
+      A2[/v1/loans/loanId/originators/originatorId/]
+    end
+    subgraph DOMAIN[Domain]
+      D1[LoanOriginator]
+      D2[LoanOriginatorMapping]
+      D3[LoanOriginatorStatus]
+    end
+    subgraph WRITE[Write path]
+      W1[CreateLoanOriginatorCommandHandler]
+      W2[UpdateLoanOriginatorCommandHandler]
+      W3[DeleteLoanOriginatorCommandHandler]
+      W4[AttachLoanOriginatorCommandHandler]
+      W5[DetachLoanOriginatorCommandHandler]
+      W6[LoanOriginatorWritePlatformServiceImpl]
+    end
+    subgraph READ[Read path]
+      R1[LoanOriginatorReadPlatformServiceImpl]
+      R2[LoanOriginatorMapper - MapStruct]
+    end
+    subgraph LINK[Loan-application linking]
+      L1[LoanOriginatorLinkingServiceImpl]
+      L2[LoanOriginatorHelper - find-or-create]
+      L3[LoanApplicationOriginatorDataValidator]
+    end
+    subgraph EVENTS[External-event enrichment]
+      E1[LoanAccountDataV1OriginatorEnricher]
+      E2[LoanTransactionDataV1OriginatorEnricher]
+      E3[LoanTransactionAdjustmentDataV1OriginatorEnricher]
+      E4[LoanChargeDataV1OriginatorEnricher]
+      E5[LoanOriginatorAvroMapper]
+      E6[LoanOriginatorDetailsResolver]
+    end
+
+    A1 --> W1 & W2 & W3
+    A2 --> W4 & W5
+    W1 & W2 & W3 & W4 & W5 --> W6
+    W6 --> D1 & D2
+    A1 --> R1
+    A2 --> R1
+    R1 --> D1 & D2
+    R1 --> R2
+
+    L1 --> L2 --> D1
+    L1 --> L3
+    L1 --> D2
+
+    E1 & E2 & E3 & E4 --> E6 --> E5 --> D1
+```
+
+The module is intentionally narrow: just enough domain to track originators and their mappings,
+plus the supporting machinery to validate writes, expose reads, and decorate outgoing external
+events.
+
+## Three integration points
+
+Origination data flows into the rest of Fineract through exactly three seams.
+
+### 1. CRUD on the originator catalogue
+
+`LoanOriginatorApiResource` (mounted at `/v1/loan-originators`) provides the standard
+list/get/create/update/delete cycle plus a `template` endpoint that returns selectable code-value
+options for *originator type* (`LoanOriginatorType`) and *channel type*
+(`LoanOriginationChannelType`). Writes flow through `CommandWrapperBuilder` so they participate
+in the same maker–checker, idempotency and audit machinery as the rest of Fineract.
+
+### 2. Attach / detach to a loan
+
+`LoanOriginatorsApiResource` (mounted at `/v1/loans/{loanId}/originators`) exposes attach
+(`POST`) and detach (`DELETE`) operations. Every attach/detach permutation is exposed with both
+internal IDs and external IDs for both the loan and the originator, so integrators never have
+to translate identifiers themselves.
+
+The write service refuses to attach or detach unless the loan is still in *Submitted and Pending
+Approval* — once a loan is approved/active the originator set is frozen:
+
+```java
+if (!loan.isSubmittedAndPendingApproval()) {
+    throw new LoanNotInSubmittedStatusException(loanId, loan.getStatus().getCode());
+}
+```
+
+### 3. Bulk attach during loan application
+
+Most installations don't drive attach/detach as separate API calls — they embed an
+`originators` JSON array directly in the loan-application body. The loan-application pipeline
+calls `LoanOriginatorLinkingServiceImpl#processOriginatorsForLoanApplication`, which validates
+each element, resolves it (by `id`, then by `externalId`), optionally **creates the originator
+on the fly** if `enable_originator_creation_during_loan_application` is enabled, and writes the
+mapping rows in the same transaction as the loan.
+
+See the [Handlers & services](/origination/handlers-and-services) page for the find-or-create
+isolation logic (`Propagation.REQUIRES_NEW` + retry on constraint violation).
+
+## Event enrichment chain
+
+Once originators are linked to a loan, every external event that carries Avro loan data is
+decorated with originator details on the way out. The module ships four
+`DataEnricher<?>` implementations:
+
+| Avro payload | Enricher |
+| --- | --- |
+| `LoanAccountDataV1` | `LoanAccountDataV1OriginatorEnricher` |
+| `LoanTransactionDataV1` | `LoanTransactionDataV1OriginatorEnricher` |
+| `LoanTransactionAdjustmentDataV1` | `LoanTransactionAdjustmentDataV1OriginatorEnricher` |
+| `LoanChargeDataV1` | `LoanChargeDataV1OriginatorEnricher` |
+
+All four delegate to `LoanOriginatorDetailsResolver`, which loads the `LoanOriginatorMapping`s
+for a loan (with `originator`, `originatorType` and `channelType` eagerly fetched) and feeds
+each `LoanOriginator` through `LoanOriginatorAvroMapper#toAvro` to produce a list of
+`OriginatorDetailsV1`. Downstream consumers receive the full originator metadata alongside the
+loan/transaction payload — no extra lookups required.
+
+```mermaid
+sequenceDiagram
+    participant E as External-event publisher
+    participant Enr as LoanAccountDataV1OriginatorEnricher
+    participant Res as LoanOriginatorDetailsResolver
+    participant Repo as LoanOriginatorMappingRepository
+    participant Map as LoanOriginatorAvroMapper
+
+    E->>Enr: enrich(LoanAccountDataV1)
+    Enr->>Res: resolveOriginatorDetails(loanId)
+    Res->>Repo: findByLoanIdWithOriginatorDetails(loanId)
+    Repo-->>Res: List of LoanOriginatorMapping
+    loop per mapping
+        Res->>Map: toAvro(originator)
+        Map-->>Res: OriginatorDetailsV1
+    end
+    Res-->>Enr: List of OriginatorDetailsV1
+    Enr->>E: data.setOriginators(...)
+```
+
+## Lifecycle of an originator
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : create (default ACTIVE if not specified)
+    [*] --> ACTIVE : create
+    PENDING --> ACTIVE : update status=ACTIVE
+    ACTIVE --> INACTIVE : update status=INACTIVE
+    INACTIVE --> ACTIVE : update status=ACTIVE
+    ACTIVE --> [*] : delete (only if no mappings)
+    PENDING --> [*] : delete
+    INACTIVE --> [*] : delete
+```
+
+Status comes from the enum:
+
+```java
+public enum LoanOriginatorStatus {
+    ACTIVE("ACTIVE"), PENDING("PENDING"), INACTIVE("INACTIVE");
+    // ...
+    public static LoanOriginatorStatus fromString(String text) { ... }
+}
+```
+
+Key rules enforced by `LoanOriginatorWritePlatformServiceImpl`:
+
+- **Create** requires a unique `externalId`. Duplicate → `LoanOriginatorDuplicateExternalIdException`.
+- **Attach** requires the originator to be `ACTIVE` *and* the target loan to be in `Submitted and
+  Pending Approval`. Otherwise `LoanOriginatorNotActiveException` or
+  `LoanNotInSubmittedStatusException`.
+- **Detach** also requires `Submitted and Pending Approval`; once the loan moves on, the mapping
+  is sealed in for audit/reporting.
+- **Delete** is refused if any mapping rows reference the originator
+  (`LoanOriginatorCannotBeDeletedException`).
+
+## Worked scenarios
+
+The module mostly stays invisible to the day-to-day loan flow — it only shows up at three
+moments: when you curate the originator catalogue, when a loan application is captured, and
+when external events leave the system.
+
+### Scenario A — pre-registered originator, attach via API
+
+The "classical" pattern, useful when an institution maintains a curated network of brokers and
+the loan application form on the front end can offer a picker:
+
+```mermaid
+sequenceDiagram
+    participant Ops as Ops user
+    participant Front as Loan UI
+    participant API as Fineract REST
+    participant DB as DB
+
+    Ops->>API: POST /v1/loan-originators (externalId, name, ACTIVE)
+    API->>DB: INSERT m_loan_originator
+    API-->>Ops: 200 entityId
+
+    Front->>API: POST /v1/loans (no originators in body)
+    API->>DB: INSERT m_loan (Submitted)
+    API-->>Front: 200 loanId
+
+    Front->>API: POST /v1/loans/loanId/originators/originatorId
+    API->>DB: INSERT m_loan_originator_mapping
+    API-->>Front: 200 mapping
+```
+
+The window for attach/detach closes once the loan is approved.
+
+### Scenario B — inline originators in the loan-application body
+
+The "fast lane" pattern, used by integrators that already know the originator at submit time
+(e.g. a mobile broker app):
+
+```mermaid
+sequenceDiagram
+    participant Broker as Broker app
+    participant API as Fineract REST
+    participant Loan as LoanApplicationWritePlatformService
+    participant Link as LoanOriginatorLinkingService
+    participant Helper as LoanOriginatorHelper
+    participant DB as DB
+
+    Broker->>API: POST /v1/loans (originators array)
+    API->>Loan: submit
+    Loan->>DB: INSERT m_loan
+    Loan->>Link: processOriginatorsForLoanApplication
+    Link->>Helper: findOrCreateOriginatorId (REQUIRES_NEW)
+    Helper->>DB: SELECT externalId, INSERT if missing
+    Helper-->>Link: originatorId
+    Link->>DB: INSERT m_loan_originator_mapping
+    API-->>Broker: 200 loanId
+```
+
+Whether the helper is allowed to create on the fly is gated by the
+`enable_originator_creation_during_loan_application` global property — see the
+configuration table below.
+
+### Scenario C — external event consumer reads originator metadata
+
+Once mappings exist, every Avro event involving the loan automatically carries
+`OriginatorDetailsV1`. No client-side change needed beyond reading the new field:
+
+```mermaid
+sequenceDiagram
+    participant Loan as Loan write path
+    participant Pub as Event publisher
+    participant Enr as Origination enricher chain
+    participant Bus as Message bus
+
+    Loan->>Pub: emit LoanAccountDataV1 / LoanTransactionDataV1
+    Pub->>Enr: enrich(data)
+    Enr->>Enr: resolveOriginatorDetails(loanId)
+    Enr-->>Pub: data.setOriginators(...)
+    Pub->>Bus: publish (with originators)
+```
+
+## Read & write paths at a glance
+
+```mermaid
+flowchart TD
+    subgraph WRITES[Writes]
+      direction LR
+      WA[REST resources] --> WB[CommandWrapperBuilder]
+      WB --> WC[PortfolioCommandSourceWritePlatformService]
+      WC --> WD[Command handler]
+      WD --> WE[LoanOriginatorWritePlatformServiceImpl]
+      WE --> WF[(m_loan_originator)]
+      WE --> WG[(m_loan_originator_mapping)]
+    end
+    subgraph READS[Reads]
+      direction LR
+      RA[REST resources] --> RB[LoanOriginatorReadPlatformServiceImpl]
+      RB --> RC[LoanOriginatorMapper - MapStruct]
+      RB --> WF
+      RB --> WG
+    end
+    subgraph LINK[Application-time linking]
+      direction LR
+      LA[LoanApplicationWritePlatformService] --> LB[LoanOriginatorLinkingServiceImpl]
+      LB --> LC[LoanApplicationOriginatorDataValidator]
+      LB --> LD[LoanOriginatorHelper]
+      LB --> WG
+      LD --> WF
+    end
+    subgraph EVENTS[Event enrichment]
+      direction LR
+      EA[Data enricher chain] --> EB[LoanOriginatorDetailsResolver]
+      EB --> WG
+      EB --> EC[LoanOriginatorAvroMapper]
+    end
+```
+
+## Configuration flags
+
+<AccordionGroup>
+  <Accordion title="fineract.module.loan-origination.enabled">
+    Master switch. When `false` (default) the module compiles in but **no** bean is
+    registered: no REST endpoint, no command handler, no enricher. The loan flow
+    runs as if the module didn't exist.
+  </Accordion>
+  <Accordion title="enable_originator_creation_during_loan_application">
+    Global configuration property read by `LoanOriginatorHelper`. When enabled,
+    `LoanOriginatorLinkingServiceImpl` can **create** a new `LoanOriginator` on
+    the fly during loan application if the supplied `externalId` doesn't yet
+    exist. When disabled, an unknown `externalId` triggers
+    `LoanOriginatorCreationNotAllowedException`. Existing-but-inactive originators
+    always fail with `LoanOriginatorNotActiveException` regardless of this flag.
+  </Accordion>
+</AccordionGroup>
+
+## Where to next
+
+<CardGroup cols={2}>
+  <Card title="Domain & data" icon="database" href="/origination/domain-and-data">
+    Entities, repositories, request/response DTOs and the MapStruct mapper.
+  </Card>
+  <Card title="Handlers & services" icon="gears" href="/origination/handlers-and-services">
+    The five command handlers, write service, find-or-create helper, validators
+    and the enricher chain.
+  </Card>
+  <Card title="API" icon="plug" href="/origination/api">
+    The two API resources, their endpoints and the permission model.
+  </Card>
+  <Card title="REST reference" icon="code" href="/api/loan-originators">
+    Generated reference for `/v1/loan-originators` and `/v1/loans/{loanId}/originators`.
+  </Card>
+</CardGroup>

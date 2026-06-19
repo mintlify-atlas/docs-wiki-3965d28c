@@ -1,0 +1,141 @@
+---
+title: "External Asset Owners — Investor sales, buy-backs and transfers"
+sidebarTitle: "External asset owners"
+description: "Apache Fineract /v1/external-asset-owners — register investor owners, sell loans to them, buy back, search transfers and inspect journal entries."
+---
+
+The **External Asset Owners** API is the public surface of the `fineract-investor`
+module. It lets you (a) register an investor — an external party that buys loan
+assets — and then (b) move individual loans between the tenant balance sheet and that
+investor through *sale*, *intermediary sale*, *buyback*, and *cancel* commands. Every
+movement creates a transfer row, posts journal entries to the investor's GL mapping,
+and emits an external event.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Ops as Operator
+    participant API as ExternalAssetOwnersApiResource
+    participant Cmd as Command bus
+    participant Svc as ExternalAssetOwnersReadService
+    Ops->>API: POST /v1/external-asset-owners { externalId: "OWN-001", name: "Fund A" }
+    API->>Cmd: createExternalAssetOwner
+    Ops->>API: POST /v1/external-asset-owners/transfers/loans/14?command=sale
+    API->>Cmd: saleLoanToExternalAssetOwner
+    Note over Cmd: persists m_external_asset_owner_transfer, schedules transfer
+    Ops->>API: GET /v1/external-asset-owners/transfers?loanId=14
+    API->>Svc: retrieveTransferData(...)
+    API-->>Ops: Page<ExternalTransferData>
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-investor/.../investor/api/ExternalAssetOwnersApiResource.java` | fineract-investor |
+| `fineract-investor/.../investor/data/ExternalTransferData.java` | fineract-investor |
+| `fineract-investor/.../investor/data/ExternalTransferOwnerData.java` | fineract-investor |
+| `fineract-investor/.../investor/data/ExternalOwnerJournalEntryData.java` | fineract-investor |
+| `fineract-investor/.../investor/service/ExternalAssetOwnersReadService.java` | fineract-investor |
+
+Class: `org.apache.fineract.investor.api.ExternalAssetOwnersApiResource`,
+`@Path("/v1/external-asset-owners")`. Conditional on `InvestorModuleIsEnabledCondition`.
+
+## Endpoint map
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| POST | `/v1/external-asset-owners` | `createExternalAssetOwner` | Body: `{ externalId, name }` |
+| GET | `/v1/external-asset-owners` | `retrieveExternalAssetOwners` | Lists all owners |
+| POST | `/v1/external-asset-owners/transfers/loans/{loanId}` | `transferRequestWithLoanId` | `?command=sale\|intermediary-sale\|buyback` |
+| POST | `/v1/external-asset-owners/transfers/loans/external-id/{loanExternalId}` | `transferRequestWithLoanExternalId` | Same commands, external loan id |
+| POST | `/v1/external-asset-owners/transfers/{id}` | `transferRequestWithId` | `?command=cancel` against a transfer id |
+| POST | `/v1/external-asset-owners/transfers/external-id/{externalId}` | `transferRequestWithIdByExternalId` | Same but by transfer externalId |
+| GET | `/v1/external-asset-owners/transfers` | `getTransfers` | Filter by `transferExternalId`, `loanId`, `loanExternalId`; paged |
+| GET | `/v1/external-asset-owners/transfers/active-transfer` | `getActiveTransfer` | Returns latest active transfer for the filter |
+| GET | `/v1/external-asset-owners/transfers/{transferId}/journal-entries` | `getJournalEntriesOfTransfer` | Paged |
+| GET | `/v1/external-asset-owners/owners/external-id/{ownerExternalId}/journal-entries` | `getJournalEntriesOfOwner` | Paged |
+| POST | `/v1/external-asset-owners/search` | `searchInvestorData` | Free-text + date range search |
+
+## Create an owner
+
+```
+POST /v1/external-asset-owners
+Content-Type: application/json
+
+{ "externalId": "OWN-001", "name": "Apollo Income Fund" }
+```
+
+Response:
+
+```json
+{ "resourceId": 1, "resourceExternalId": "OWN-001" }
+```
+
+## Sell a loan
+
+```
+POST /v1/external-asset-owners/transfers/loans/14?command=sale
+Content-Type: application/json
+
+{
+  "ownerExternalId":     "OWN-001",
+  "transferExternalId":  "TX-2024-04-001",
+  "settlementDate":      "12 April 2024",
+  "purchasePriceRatio":  "0.97",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en"
+}
+```
+
+`command` accepts:
+
+| Value | Meaning |
+| --- | --- |
+| `sale` | Sell loan to owner at the given price ratio |
+| `intermediary-sale` | Two-leg sale through an intermediary owner |
+| `buyback` | Reverse a previous sale |
+| `cancel` | Cancel a pending transfer (used with `/transfers/{id}?command=cancel`) |
+
+## List transfers
+
+```
+GET /v1/external-asset-owners/transfers?loanId=14&offset=0&limit=20
+```
+
+Response (`Page<ExternalTransferData>`):
+
+```json
+{
+  "totalElements": 2,
+  "content": [
+    {
+      "transferId": 11,
+      "transferExternalId": "TX-2024-04-001",
+      "loanId": 14,
+      "ownerExternalId": "OWN-001",
+      "status": { "code": "ACTIVE", "value": "Active" },
+      "settlementDate": "2024-04-12",
+      "purchasePriceRatio": "0.97"
+    }
+  ]
+}
+```
+
+## Journal entries
+
+```
+GET /v1/external-asset-owners/transfers/11/journal-entries?offset=0&limit=50
+```
+
+Returns `ExternalOwnerTransferJournalEntryData` — a wrapper around the standard
+[Journal Entries](/api/journal-entries) payload, scoped to GL bookings created when
+the transfer was processed.
+
+## See also
+
+- [External Asset Owner Loan Product Attributes](/api/external-asset-owner-attributes)
+- [Investor module overview](/investor/overview)
+- [Investor transfers](/investor/transfers)
+- [Investor accounting & journal entries](/investor/accounting)
+- [Loans](/api/loans) and [Journal entries](/api/journal-entries)

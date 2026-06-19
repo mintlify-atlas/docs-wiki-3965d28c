@@ -1,0 +1,341 @@
+---
+title: "Accrual Accounting"
+description: "Periodic and upfront accrual: the `runaccruals` API, the accrual scheduled job, the accrual processor for loans, and the receivable / income postings they emit."
+---
+
+Accrual accounting in Fineract recognises interest, fees and penalties as **income earned** before the borrower actually pays. Where cash-based accounting books `Cash → Income` only on receipt, accrual books `Receivable → Income` on the schedule, and `Cash → Receivable` on receipt. Fineract offers two flavours: **periodic accrual** (recognise on every scheduled date up to today) and **upfront accrual** (recognise the full charge or penalty at disbursal, accrue interest over the schedule).
+
+## The accounting strategy enum
+
+```java
+// fineract-core/.../accounting/common/AccountingRuleType.java
+public enum AccountingRuleType {
+    NONE             (1, "accountingRuleType.none",              "No accounting"),
+    CASH_BASED       (2, "accountingRuleType.cash",              "Cash based accounting"),
+    ACCRUAL_PERIODIC (3, "accountingRuleType.accrual.periodic",  "Periodic accrual accounting"),
+    ACCRUAL_UPFRONT  (4, "accountingRuleType.accrual.upfront",   "Upfront accrual accounting");
+}
+```
+
+| Value | Name | Behaviour |
+| --- | --- | --- |
+| 3 | `ACCRUAL_PERIODIC` | Interest, fees and penalties are accrued as they accrue (per installment, per day, per fee schedule). The periodic accrual job posts them up to "today" or a chosen `tillDate`. |
+| 4 | `ACCRUAL_UPFRONT` | Fees and penalties hit income at disbursal. Interest still accrues periodically. |
+
+A loan or savings product carries this on its `accounting_type` column. The product mapping enum `AccrualAccountsForLoan` lists the extra GL accounts an accrual product needs:
+
+```java
+// fineract-core/.../accounting/common/AccountingConstants.java
+public enum AccrualAccountsForLoan {
+    FUND_SOURCE(1), LOAN_PORTFOLIO(2), INTEREST_ON_LOANS(3),
+    INCOME_FROM_FEES(4), INCOME_FROM_PENALTIES(5), LOSSES_WRITTEN_OFF(6),
+    INTEREST_RECEIVABLE(7), FEES_RECEIVABLE(8), PENALTIES_RECEIVABLE(9),
+    TRANSFERS_SUSPENSE(10), OVERPAYMENT(11), INCOME_FROM_RECOVERY(12),
+    /* …charge-off, goodwill, capitalization, buy-down… */
+}
+```
+
+The three receivable slots — `INTEREST_RECEIVABLE`, `FEES_RECEIVABLE`, `PENALTIES_RECEIVABLE` — only exist in the accrual variants.
+
+## REST API — `AccrualAccountingApiResource`
+
+`@Path("/v1/runaccruals")` — full file: `fineract-accounting/.../accrual/api/AccrualAccountingApiResource.java`.
+
+```java
+@Path("/v1/runaccruals")
+@Component
+@Tag(name = "Periodic Accrual Accounting",
+     description = "Periodic Accrual is to accrue the loan income till the specific date or till batch job scheduled time.\n")
+public class AccrualAccountingApiResource {
+
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    private final DefaultToApiJsonSerializer<String> apiJsonSerializerService;
+
+    @POST
+    @Consumes({ MediaType.APPLICATION_JSON })
+    @Produces({ MediaType.APPLICATION_JSON })
+    @Operation(summary = "Executes Periodic Accrual Accounting",
+               operationId = "executePeriodicAccrualAccounting",
+               description = """
+                Mandatory Fields
+
+                tillDate
+                """)
+    @RequestBody(required = true,
+        content = @Content(schema = @Schema(implementation = AccrualAccountingApiResourceSwagger.PostRunaccrualsRequest.class)))
+    public CommandProcessingResult executePeriodicAccrualAccounting(AccrualAccountRequest accrualAccountRequest) {
+        final CommandWrapper commandRequest = new CommandWrapperBuilder().excuteAccrualAccounting()
+                .withJson(apiJsonSerializerService.serialize(accrualAccountRequest)).build();
+        return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+    }
+}
+```
+
+| Verb | Path | Operation | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `/v1/runaccruals` | `executePeriodicAccrualAccounting` | Run periodic accrual for every eligible loan up to `tillDate`. |
+
+### Request body
+
+```java
+// fineract-accounting/.../accrual/request/AccrualAccountRequest.java
+public class AccrualAccountRequest {
+    private String tillDate;
+    private String locale;
+    private String dateFormat;
+}
+```
+
+```http
+POST /v1/runaccruals
+Content-Type: application/json
+
+{
+  "tillDate": "30 June 2024",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+The accepted parameter names are pinned in `AccrualAccountingConstants`:
+
+```java
+public final class AccrualAccountingConstants {
+    public static final String ACCRUE_TILL_PARAM_NAME = "tillDate";
+    public static final String LOCALE_PARAM_NAME      = "locale";
+    public static final String DATE_FORMAT_PARAM_NAME = "dateFormat";
+    public static final String PERIODIC_ACCRUAL_ACCOUNTING_RESOURCE_NAME      = "periodicaccrual";
+    public static final String PERIODIC_ACCRUAL_ACCOUNTING_EXECUTION_ERROR_CODE = "execution.failed";
+}
+```
+
+## Command flow
+
+```mermaid
+sequenceDiagram
+  participant API as POST /v1/runaccruals
+  participant Wrapper as CommandWrapperBuilder
+  participant Handler as ExecutePeriodicAccrualCommandHandler
+  participant Write as AccrualAccountingWritePlatformService
+  participant Loans as LoanAccrualsProcessingService
+  participant Proc as AccrualBasedAccountingProcessorForLoan
+  participant JE as JournalEntryWritePlatformService
+
+  API->>Wrapper: excuteAccrualAccounting()
+  Wrapper->>Handler: dispatch command
+  Handler->>Write: executeLoansPeriodicAccrual(JsonCommand)
+  Write->>Write: AccrualAccountingDataValidator.validate
+  Write->>Loans: addPeriodicAccruals(tillDate)
+  loop each eligible loan
+    Loans->>Loans: compute accrual delta from schedule
+    Loans->>Loans: create LoanTransaction (ACCRUAL)
+    Loans->>Proc: createJournalEntriesForLoan(loanDTO)
+    Proc->>JE: post DR receivable / CR income
+  end
+```
+
+## The write service
+
+```java
+// fineract-provider/.../accrual/service/AccrualAccountingWritePlatformServiceImpl.java
+@Override
+public CommandProcessingResult executeLoansPeriodicAccrual(JsonCommand command) {
+    this.accountingDataValidator.validateLoanPeriodicAccrualData(command.json());
+    LocalDate tillDate = command.localDateValueOfParameterNamed(ACCRUE_TILL_PARAM_NAME);
+    try {
+        this.loanAccrualsProcessingService.addPeriodicAccruals(tillDate);
+    } catch (MultiException e) {
+        final List<ApiParameterError> dataValidationErrors = new ArrayList<>();
+        final DataValidatorBuilder baseDataValidator = new DataValidatorBuilder(dataValidationErrors)
+                .resource(PERIODIC_ACCRUAL_ACCOUNTING_RESOURCE_NAME);
+        baseDataValidator.reset().failWithCodeNoParameterAddedToErrorCode(
+                PERIODIC_ACCRUAL_ACCOUNTING_EXECUTION_ERROR_CODE, e.getMessage());
+        throw new PlatformApiDataValidationException(dataValidationErrors, e);
+    }
+    return CommandProcessingResult.empty();
+}
+```
+
+The validator (`AccrualAccountingDataValidator`) checks the JSON has a non-null `tillDate` and a parseable date with the supplied `locale` / `dateFormat`. The platform-level engine then iterates every loan with a non-cash accounting type whose office is not closed past `tillDate`.
+
+If *any* loan throws while accruing, the failures are wrapped into a `MultiException` and re-thrown as a `PlatformApiDataValidationException` with error code `execution.failed` and resource `periodicaccrual`. The job logs the failed loans but continues — partial progress is committed.
+
+## Scheduled job — Add Accrual Entries
+
+For sites that want accruals on a timer rather than an explicit API call, the same logic runs as a Spring-Batch tasklet:
+
+```java
+// fineract-provider/.../portfolio/loanaccount/jobs/addaccrualentries/AddAccrualEntriesTasklet.java
+@Slf4j
+@RequiredArgsConstructor
+@Component
+public class AddAccrualEntriesTasklet implements Tasklet {
+
+    private final LoanAccrualsProcessingService loanAccrualsProcessingService;
+
+    @Override
+    public RepeatStatus execute(@NonNull final StepContribution contribution,
+                                @NonNull final ChunkContext chunkContext) throws Exception {
+        try {
+            addAccruals(DateUtils.getBusinessLocalDate());
+        } catch (MultiException e) {
+            throw new JobExecutionException(e);
+        }
+        return RepeatStatus.FINISHED;
+    }
+
+    private void addAccruals(final LocalDate tillDate) throws MultiException {
+        loanAccrualsProcessingService.addAccruals(tillDate);
+    }
+}
+```
+
+A sibling tasklet, `AddPeriodicAccrualEntriesTasklet`, calls `addPeriodicAccruals(tillDate)` — the difference is the same as the API split: `addAccruals` posts everything from the loan's last accrual date to now, `addPeriodicAccruals` walks scheduled installments only.
+
+A third tasklet for savings, `AddAccrualTransactionForSavingsTasklet`, runs the same idea on `AccrualBasedAccountingProcessorForSavings`.
+
+| Job key | Tasklet | Resource |
+| --- | --- | --- |
+| `Add Accrual Transactions` | `AddAccrualEntriesTasklet` | Loans |
+| `Add Periodic Accrual Transactions` | `AddPeriodicAccrualEntriesTasklet` | Loans |
+| `Add Accrual Transactions For Savings` | `AddAccrualTransactionForSavingsTasklet` | Savings |
+
+Configure them in `Manage Scheduler Jobs` (see job/scheduler docs).
+
+## `AccrualBasedAccountingProcessorForLoan`
+
+The processor is the bridge between a loan transaction and a GL posting. It implements `AccountingProcessorForLoan` and is selected at runtime by `AccountingProcessorHelper` based on the loan product's accounting type.
+
+```java
+// fineract-provider/.../journalentry/service/AccrualBasedAccountingProcessorForLoan.java
+@Component
+@RequiredArgsConstructor
+public class AccrualBasedAccountingProcessorForLoan implements AccountingProcessorForLoan {
+
+    private final AccountingProcessorHelper helper;
+    private final JournalEntryWritePlatformService journalEntryWritePlatformService;
+
+    @Override
+    public void createJournalEntriesForLoan(final LoanDTO loanDTO) {
+        final Long officeId = loanDTO.getOfficeId();
+        final GLClosure latestGLClosure = this.helper.getLatestClosureByBranch(officeId);
+        final Office office = this.helper.getOfficeById(officeId);
+        for (final LoanTransactionDTO loanTransactionDTO : loanDTO.getNewLoanTransactions()) {
+            final LocalDate transactionDate = loanTransactionDTO.getTransactionDate();
+            this.helper.checkForBranchClosures(latestGLClosure, transactionDate);
+            final LoanTransactionEnumData transactionType = loanTransactionDTO.getTransactionType();
+
+            if (loanTransactionDTO.isReversed()) {
+                journalEntryWritePlatformService.createJournalEntryForReversedLoanTransaction(transactionDate,
+                        loanTransactionDTO.getTransactionId(), officeId);
+                continue;
+            }
+
+            if (transactionType.isDisbursement())            createJournalEntriesForDisbursements(...);
+            if (transactionType.isAccrual()
+              || transactionType.isAccrualAdjustment())      createJournalEntriesForAccruals(...);
+            else if (transactionType.isRepaymentType() …)    createJournalEntriesForRepayments(...);
+            else if (transactionType.isRecoveryRepayment())  createJournalEntriesForRecoveryRepayments(...);
+            else if (transactionType.isRefund())             createJournalEntriesForRefund(...);
+            else if (transactionType.isCreditBalanceRefund()) createJournalEntriesForCreditBalanceRefund(...);
+            else if (transactionType.isWriteOff())           createJournalEntriesForWriteOffs(...);
+            else if (transactionType.isRefundForActiveLoan()) createJournalEntriesForRefundForActiveLoan(...);
+            else if (transactionType.isChargeback())         createJournalEntriesForChargeback(...);
+            else if (transactionType.isChargeAdjustment())   createJournalEntriesForChargeAdjustment(...);
+            else if (transactionType.isChargeOff())          createJournalEntriesForChargeOff(...);
+            else if (transactionType.isInterestPaymentWaiver()
+                  || transactionType.isInterestRefund())     createJournalEntriesForInterestPaymentWaiverOrInterestRefund(...);
+            else if (transactionType.isCapitalizedIncome())  createJournalEntriesForCapitalizedIncome(...);
+            else if (transactionType.isCapitalizedIncomeAmortization())     createJournalEntriesForCapitalizedIncomeAmortization(...);
+            else if (transactionType.isCapitalizedIncomeAdjustment())       createJournalEntriesForCapitalizedIncomeAdjustment(...);
+            else if (transactionType.isCapitalizedIncomeAmortizationAdjustment()) createJournalEntriesForCapitalizedIncomeAmortizationAdjustment(...);
+            else if (transactionType.isBuyDownFee())         createJournalEntriesForBuyDownFee(...);
+            else if (transactionType.isBuyDownFeeAdjustment()) createJournalEntriesForBuyDownFeeAdjustment(...);
+            else if (transactionType.isBuyDownFeeAmortization()) createJournalEntriesForBuyDownFeeAmortization(...);
+            else if (transactionType.isBuyDownFeeAmortizationAdjustment()) createJournalEntriesForBuyDownFeeAmortizationAdjustment(...);
+        }
+    }
+}
+```
+
+Two things to notice:
+
+1. The processor calls `helper.checkForBranchClosures(latestGLClosure, transactionDate)` *per* transaction — see [Closures](/accounting/closures).
+2. Reversed loan transactions short-circuit into `JournalEntryWritePlatformService#createJournalEntryForReversedLoanTransaction`, which fans out the reversal across all originally posted rows.
+
+### Accrual posting shape
+
+For a periodic accrual transaction of 50 USD interest + 10 USD fees + 5 USD penalties:
+
+| GL slot (mapping) | Type | Amount |
+| --- | --- | --- |
+| `INTEREST_RECEIVABLE` | DEBIT | 50.00 |
+| `INTEREST_ON_LOANS` | CREDIT | 50.00 |
+| `FEES_RECEIVABLE` | DEBIT | 10.00 |
+| `INCOME_FROM_FEES` | CREDIT | 10.00 |
+| `PENALTIES_RECEIVABLE` | DEBIT | 5.00 |
+| `INCOME_FROM_PENALTIES` | CREDIT | 5.00 |
+
+When the borrower later repays:
+
+| GL slot | Type | Amount |
+| --- | --- | --- |
+| `FUND_SOURCE` (Cash) | DEBIT | 65.00 |
+| `INTEREST_RECEIVABLE` | CREDIT | 50.00 |
+| `FEES_RECEIVABLE` | CREDIT | 10.00 |
+| `PENALTIES_RECEIVABLE` | CREDIT | 5.00 |
+
+The receivable accounts net to zero once payment lands — that's how the platform reconciles accrual vs cash.
+
+## Upfront accrual
+
+For `ACCRUAL_UPFRONT` products, the disbursal handler posts fees and penalties straight to income, not to receivable. Interest still accrues on schedule through the periodic accrual job. Internally this is one branch in `createJournalEntriesForDisbursements` that adds `DR Cash / CR Income` lines for any upfront charges, while a periodic accrual product would post `DR Receivable / CR Income` only when the charge falls due.
+
+## Capitalized income, buy-down, charge-off — modern accrual features
+
+Recent versions of Fineract have added accrual-aware support for capitalized income, buy-down fees and charge-off:
+
+- `createJournalEntriesForCapitalizedIncome` / `createJournalEntriesForCapitalizedIncomeAmortization` book a deferred-income liability at disbursal and amortise it over the schedule via `DEFERRED_INCOME_LIABILITY` and `INCOME_FROM_CAPITALIZATION`.
+- `createJournalEntriesForBuyDownFee` / `…Amortization` mirror the same shape against `BUY_DOWN_EXPENSE` and `INCOME_FROM_BUY_DOWN`.
+- `createJournalEntriesForChargeOff` moves the loan from `LOAN_PORTFOLIO` to `CHARGE_OFF_EXPENSE`, then reclassifies subsequent income through `INCOME_FROM_CHARGE_OFF_INTEREST` / `_FEES` / `_PENALTY`.
+
+The corresponding parameter names live in `LoanProductAccountingParams` (in `AccountingConstants`):
+
+```java
+DEFERRED_INCOME_LIABILITY("deferredIncomeLiabilityAccountId"),
+INCOME_FROM_CAPITALIZATION("incomeFromCapitalizationAccountId"),
+BUY_DOWN_EXPENSE("buyDownExpenseAccountId"),
+INCOME_FROM_BUY_DOWN("incomeFromBuyDownAccountId"),
+CAPITALIZED_INCOME_CLASSIFICATION_TO_INCOME_ACCOUNT_MAPPINGS("capitalizedIncomeClassificationToIncomeAccountMappings"),
+BUYDOWN_FEE_CLASSIFICATION_TO_INCOME_ACCOUNT_MAPPINGS("buydownfeeClassificationToIncomeAccountMappings"),
+```
+
+See [Product → Account Mapping](/accounting/product-to-account-mapping) for how a loan product binds these placeholders to real GL accounts.
+
+## Errors
+
+| Error code | Cause |
+| --- | --- |
+| `error.msg.periodicaccrual.execution.failed` | A loan in the batch failed to accrue — see logged `MultiException`. |
+| Validation errors from `AccrualAccountingDataValidator` | Missing or malformed `tillDate`. |
+| `GLClosureInvalidException` | An accrual would post into a closed period — the helper raises this before delegating to the journal-entry write service. |
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Product → Account Mapping" icon="link" href="/accounting/product-to-account-mapping">
+    Which GL accounts the accrual processor writes against.
+  </Card>
+  <Card title="Journal Entries" icon="book" href="/accounting/journal-entries">
+    The final posting surface for every accrual.
+  </Card>
+  <Card title="Closures" icon="lock" href="/accounting/closures">
+    Why an accrual can be skipped or rejected.
+  </Card>
+  <Card title="Loans Overview" icon="hand-holding-dollar" href="/loans/overview">
+    Loan side: schedule, transactions, accrual triggers.
+  </Card>
+</CardGroup>
+
+- REST reference: [Journal Entries API](/api/journal-entries) — accrual postings appear with `entityType = LOAN`.
+- ER reference: [GL account entity model](/models/gl-account-entities).

@@ -1,0 +1,331 @@
+---
+title: "Savings transactions"
+description: "SavingsAccountTransaction, the SavingsAccountTransactionType enum, deposit / withdrawal / interest posting / charge flows, and the SavingsAccountTransactionsApiResource."
+---
+
+Every money movement on a savings, fixed deposit or recurring deposit account is a row in
+`m_savings_account_transaction`, represented in code by the `SavingsAccountTransaction` JPA entity
+and tagged with a value from `SavingsAccountTransactionType`.
+
+## Entity shape
+
+```java
+// fineract-savings/.../portfolio/savings/domain/SavingsAccountTransaction.java
+@Entity
+@Table(name = "m_savings_account_transaction")
+public final class SavingsAccountTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "savings_account_id", referencedColumnName = "id", nullable = false)
+    private SavingsAccount savingsAccount;
+
+    @ManyToOne
+    @JoinColumn(name = "office_id", nullable = false)
+    private Office office;
+
+    @ManyToOne(cascade = CascadeType.ALL, optional = true)
+    @JoinColumn(name = "payment_detail_id")
+    private PaymentDetail paymentDetail;
+
+    @Column(name = "transaction_type_enum", nullable = false)
+    private Integer typeOf;
+
+    @Column(name = "transaction_date", nullable = false)
+    // ... + amount, running balance, balance end date, isReversed, isManualTransaction,
+    //       tax details list, links to charges via SavingsAccountChargePaidBy, and a UUID refNo
+}
+```
+
+Each transaction carries:
+
+- **Owning account** and **office** (every transaction is anchored to an office).
+- **Optional `PaymentDetail`** (cash, cheque, bank transfer reference, account number…).
+- **Type** (the discriminator below).
+- **Transaction date** and **submitted date** (the latter recorded in UTC).
+- **Amount**, **running account balance** and the **end date** of the balance segment — these power
+  the interest engine's "end of day balance" calculation.
+- **`isReversed` / `isManualTransaction`** flags.
+- Child collections: tax details (for WHT splits), and `SavingsAccountChargePaidBy` links when the
+  transaction pays a charge.
+
+## `SavingsAccountTransactionType` — the catalog
+
+```java
+// fineract-core/.../portfolio/savings/SavingsAccountTransactionType.java
+public enum SavingsAccountTransactionType {
+
+    INVALID(0,           "savingsAccountTransactionType.invalid"),
+    DEPOSIT(1,           "savingsAccountTransactionType.deposit",        TransactionEntryType.CREDIT),
+    WITHDRAWAL(2,        "savingsAccountTransactionType.withdrawal",     TransactionEntryType.DEBIT),
+    INTEREST_POSTING(3,  "savingsAccountTransactionType.interestPosting",TransactionEntryType.CREDIT),
+    WITHDRAWAL_FEE(4,    "savingsAccountTransactionType.withdrawalFee",  TransactionEntryType.DEBIT),
+    ANNUAL_FEE(5,        "savingsAccountTransactionType.annualFee",      TransactionEntryType.DEBIT),
+    WAIVE_CHARGES(6,     "savingsAccountTransactionType.waiveCharge"),
+    PAY_CHARGE(7,        "savingsAccountTransactionType.payCharge",      TransactionEntryType.DEBIT),
+    DIVIDEND_PAYOUT(8,   "savingsAccountTransactionType.dividendPayout", TransactionEntryType.CREDIT),
+    ACCRUAL(10,          "savingsAccountTransactionType.accrual"),
+    INITIATE_TRANSFER(12,"savingsAccountTransactionType.initiateTransfer"),
+    APPROVE_TRANSFER(13, "savingsAccountTransactionType.approveTransfer"),
+    WITHDRAW_TRANSFER(14,"savingsAccountTransactionType.withdrawTransfer"),
+    REJECT_TRANSFER(15,  "savingsAccountTransactionType.rejectTransfer"),
+    WRITTEN_OFF(16,      "savingsAccountTransactionType.writtenoff"),
+    OVERDRAFT_INTEREST(17,"savingsAccountTransactionType.overdraftInterest", TransactionEntryType.DEBIT),
+    WITHHOLD_TAX(18,     "savingsAccountTransactionType.withholdTax",    TransactionEntryType.DEBIT),
+    ESCHEAT(19,          "savingsAccountTransactionType.escheat",        TransactionEntryType.DEBIT),
+    AMOUNT_HOLD(20,      "savingsAccountTransactionType.onHold",         TransactionEntryType.DEBIT),
+    AMOUNT_RELEASE(21,   "savingsAccountTransactionType.release",        TransactionEntryType.CREDIT);
+}
+```
+
+A few helpers are worth knowing about — they decide whether the type changes the running balance:
+
+```java
+public boolean isCredit() {
+    // AMOUNT_RELEASE is not credit, because the account balance is not changed
+    return isCreditEntryType() && !isAmountRelease();
+}
+
+public boolean isDebit() {
+    // AMOUNT_HOLD, ESCHEAT are not debit, because the account balance is not changed
+    return isDebitEntryType() && !isAmountOnHold() && !isEscheat();
+}
+```
+
+So **`AMOUNT_HOLD` / `AMOUNT_RELEASE`** are recorded but only move the **on-hold** counter, not the
+balance; **`ESCHEAT`** does the inverse for the escheat side. **`ACCRUAL`** is unsigned because it is
+a bookkeeping marker, not a balance change.
+
+### Quick reference by category
+
+<CardGroup cols={2}>
+  <Card title="Customer money">
+    `DEPOSIT (1)`, `WITHDRAWAL (2)`, `INTEREST_POSTING (3)`, `OVERDRAFT_INTEREST (17)`.
+  </Card>
+  <Card title="Charges & tax">
+    `WITHDRAWAL_FEE (4)`, `ANNUAL_FEE (5)`, `WAIVE_CHARGES (6)`, `PAY_CHARGE (7)`,
+    `WITHHOLD_TAX (18)`.
+  </Card>
+  <Card title="Transfer protocol">
+    `INITIATE_TRANSFER (12)`, `APPROVE_TRANSFER (13)`, `WITHDRAW_TRANSFER (14)`,
+    `REJECT_TRANSFER (15)`.
+  </Card>
+  <Card title="Special states">
+    `DIVIDEND_PAYOUT (8)`, `ACCRUAL (10)`, `WRITTEN_OFF (16)`, `ESCHEAT (19)`,
+    `AMOUNT_HOLD (20)`, `AMOUNT_RELEASE (21)`.
+  </Card>
+</CardGroup>
+
+## Where transactions come from
+
+| Origin                                 | Type(s)                                                    | Driver                                                                  |
+| -------------------------------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------- |
+| API: `POST .../transactions?command=deposit`         | `DEPOSIT`                                       | `SavingsAccountDomainServiceJpa.handleDeposit`                          |
+| API: `POST .../transactions?command=withdrawal`      | `WITHDRAWAL`                                    | `SavingsAccountDomainServiceJpa.handleWithdrawal`                       |
+| API: `POST .../transactions?command=force-withdrawal`| `WITHDRAWAL` (with bypass + force event)       | `handleWithdrawal` with `isForceWithdrawal = true`                       |
+| API: `POST .../transactions?command=holdAmount`      | `AMOUNT_HOLD`                                  | `SavingsAccountWritePlatformService.holdAmount`                          |
+| API: `POST .../transactions?command=postInterestAsOn`| `INTEREST_POSTING` (+ optional `WITHHOLD_TAX`) | `postInterest` on aggregate, called by the write service                |
+| Interest job                           | `INTEREST_POSTING` (+ `WITHHOLD_TAX` if TDS on) | `POST_INTEREST_FOR_SAVINGS` tasklet                                     |
+| Annual fee job                         | `ANNUAL_FEE`                                    | `APPLY_ANNUAL_FEE_FOR_SAVINGS` tasklet                                  |
+| Pay due charges job                    | `PAY_CHARGE`                                    | `PAY_DUE_SAVINGS_CHARGES` tasklet                                       |
+| Accrual job                            | `ACCRUAL`                                       | `ADD_PERIODIC_ACCRUAL_ENTRIES_FOR_SAVINGS_WITH_INCOME_POSTED_AS_TRANSACTIONS` |
+| Dormancy job                           | `ESCHEAT`                                       | `UPDATE_SAVINGS_DORMANT_ACCOUNTS` tasklet                               |
+| Transfer flows (`account-transfer`)    | `INITIATE_TRANSFER`, `APPROVE_TRANSFER`, …      | `AccountTransfersWritePlatformService`                                  |
+| Loan write-off, guarantor              | `AMOUNT_HOLD`, `AMOUNT_RELEASE`                 | Guarantor write service / loan domain service                           |
+
+## Deposit / withdrawal flow
+
+The two money-moving APIs all funnel into `SavingsAccountDomainServiceJpa`. The shape is the same on
+both sides:
+
+```mermaid
+sequenceDiagram
+    participant API as SavingsAccountTransactionsApiResource
+    participant CMD as CommandSourceWritePlatformService
+    participant WPS as SavingsAccountWritePlatformService
+    participant DSV as SavingsAccountDomainServiceJpa
+    participant ACC as JournalEntryWritePlatformService
+    participant ENT as SavingsAccount (aggregate)
+    participant EVT as BusinessEventNotifierService
+
+    API->>CMD: logCommandSource(savingsAccountDeposit / Withdrawal)
+    CMD->>WPS: deposit / withdraw command handler
+    WPS->>DSV: handleDeposit / handleWithdrawal
+    DSV->>ENT: validate blocks, run aggregate deposit/withdraw
+    ENT-->>DSV: SavingsAccountTransaction (DEPOSIT or WITHDRAWAL)
+    DSV->>ENT: postInterest or calculateInterestUsing (based on pivot)
+    DSV->>ACC: createJournalEntriesForSavings
+    DSV->>EVT: notifyPostBusinessEvent(SavingsDeposit/WithdrawalBusinessEvent)
+    DSV-->>API: CommandProcessingResult(transactionId)
+```
+
+A few notable rules from the domain service:
+
+- Account-level blocks (`block`, `blockCredits`, `blockDebits`) are checked **before** doing
+  anything: a credit-blocked account rejects deposits with
+  `SavingsAccountCreditsBlockedException`; a debit-blocked account rejects withdrawals with
+  `SavingsAccountDebitsBlockedException`; a full block raises `SavingsAccountBlockedException`.
+- `DepositAccountTransactionNotAllowedException` is thrown when an RD's `allowWithdrawal` is `false`
+  or a non-active FD receives a deposit.
+- The pivot-date config decides which transactions are loaded into memory (only the post-pivot
+  series for high-volume accounts).
+- After every transaction, the service decides whether to **re-post** interest or just **recompute**
+  it depending on whether the new transaction date is before the last closed posting period:
+
+  ```java
+  if (account.isBeforeLastPostingPeriod(transactionDate, backdatedTxnsAllowedTill)) {
+      account.postInterest(...);            // backdated into closed period
+  } else {
+      account.calculateInterestUsing(...);  // current open period
+  }
+  ```
+
+## Interest posting flow
+
+`INTEREST_POSTING` (3) is materialised in two paths:
+
+- **Job-driven** — `POST_INTEREST_FOR_SAVINGS` walks every active savings account and calls
+  `account.postInterest(...)` at the configured posting cadence (monthly / quarterly / biannual /
+  annual).
+- **Ad-hoc** — `POST /v1/savingsaccounts/{id}/transactions?command=postInterestAsOn` lets an
+  operator post interest up to a chosen date.
+
+The aggregate `SavingsAccount.postInterest(...)` runs the
+[interest engine](#) (`PostingPeriod` + `SavingsAccountTransactionDetailsForPostingPeriod` in
+`domain/interest/`) to produce one `INTEREST_POSTING` transaction per posting period since the last
+post, plus a paired `WITHHOLD_TAX` (18) if the account has TDS enabled.
+
+When the account is in overdraft for any portion of the period, the engine produces
+`OVERDRAFT_INTEREST` (17) instead of `INTEREST_POSTING`.
+
+## Charge transactions
+
+Three transaction types model charges:
+
+- `PAY_CHARGE (7)` — generic charge payment (one-off charges, monthly fees, charges due on
+  withdrawal).
+- `WITHDRAWAL_FEE (4)` — a fee specifically attached to a `WITHDRAWAL` transaction.
+- `ANNUAL_FEE (5)` — applied by the annual-fee job once a year.
+
+Each one writes a `SavingsAccountChargePaidBy` link that ties the transaction back to the charge it
+pays (so the UI can render "this charge was paid by these transactions"). `WAIVE_CHARGES (6)`
+records a waiver — it does **not** move money; it just stamps the corresponding
+`SavingsAccountCharge` as waived.
+
+## On-hold flow
+
+When `holdAmount` is invoked, the aggregate creates an `AMOUNT_HOLD (20)` transaction and a
+`DepositAccountOnHoldTransaction` (in `m_deposit_account_on_hold_transaction`). The on-hold
+transaction is not a balance change (`isDebit()` returns false), but it bumps the account's
+`onHoldFunds` counter so the next withdrawal sees a smaller "available balance":
+
+```java
+account.validateAccountBalanceDoesNotBecomeNegative(transactionAmount,
+        transactionBooleanValues.isExceptionForBalanceCheck(),
+        depositAccountOnHoldTransactions, backdatedTxnsAllowedTill,
+        transactionBooleanValues.isForceWithdrawal());
+```
+
+Releasing the hold writes an `AMOUNT_RELEASE (21)` transaction that drops the on-hold counter.
+
+The dedicated REST resource for the on-hold series is
+`DepositAccountOnHoldFundTransactionsApiResource` —
+`GET /v1/savingsaccounts/{savingsId}/onholdtransactions?guarantorFundingId={id}`.
+
+## Transfer-protocol transactions
+
+When an account is part of an inter-account or inter-branch transfer, four marker transactions are
+written by the transfer write service:
+
+- `INITIATE_TRANSFER (12)` — applicant requests the move.
+- `APPROVE_TRANSFER (13)` — transfer approved (status moves to `TRANSFER_IN_PROGRESS`).
+- `WITHDRAW_TRANSFER (14)` — the source account's withdrawal side of an approved transfer.
+- `REJECT_TRANSFER (15)` — transfer rejected; account leaves `TRANSFER_*` state.
+
+These rows are reference-only — they do not move money themselves. The actual `DEPOSIT`/`WITHDRAWAL`
+pair is emitted at approval.
+
+## `SavingsAccountTransactionsApiResource`
+
+```java
+@Path("/v1/savingsaccounts/{savingsId}/transactions")
+public class SavingsAccountTransactionsApiResource {
+```
+
+| Method | Path                       | Operation                                                                                      |
+| ------ | -------------------------- | ---------------------------------------------------------------------------------------------- |
+| GET    | `template`                 | Form bootstrap (payment types, codes, dates).                                                  |
+| GET    | `{transactionId}`          | Retrieve a single transaction.                                                                 |
+| GET    | `search`                   | Type-aware search (date range, type, paged).                                                   |
+| POST   | `query`                    | Advanced query (POST body with `AdvancedQueryRequest`).                                        |
+| POST   | `?command={cmd}`           | **Create a transaction.** `cmd ∈ { deposit, gsimDeposit, withdrawal, force-withdrawal, postInterestAsOn, holdAmount }`. |
+| POST   | `{transactionId}?command={cmd}` | **Adjust** a transaction. `cmd ∈ { undo, reverse, modify, releaseAmount }`.              |
+
+The create endpoint is a thin command-source dispatcher:
+
+```java
+final CommandWrapper commandRequest = switch (StringUtils.trimToEmpty(commandParam)) {
+    case "deposit"            -> builder.savingsAccountDeposit(savingsId).build();
+    case "gsimDeposit"        -> builder.gsimSavingsAccountDeposit(savingsId).build();
+    case "withdrawal"         -> builder.savingsAccountWithdrawal(savingsId).build();
+    case "force-withdrawal"   -> builder.savingsAccountForceWithdrawal(savingsId).build();
+    case "postInterestAsOn"   -> builder.savingsAccountInterestPosting(savingsId).build();
+    case COMMAND_HOLD_AMOUNT  -> builder.holdAmount(savingsId).build();
+    default                   -> throw new UnrecognizedQueryParamException("command", commandParam,
+                                       "deposit", "withdrawal", "force-withdrawal", COMMAND_HOLD_AMOUNT);
+};
+```
+
+The adjust endpoint dispatches to:
+
+```java
+case COMMAND_UNDO_TRANSACTION    -> builder.undoSavingsAccountTransaction(savingsId, transactionId).build();
+case COMMAND_REVERSE_TRANSACTION -> builder.reverseSavingsAccountTransaction(savingsId, transactionId).build();
+case COMMAND_ADJUST_TRANSACTION  -> builder.adjustSavingsAccountTransaction(savingsId, transactionId).build();
+case COMMAND_RELEASE_AMOUNT      -> builder.releaseAmount(savingsId, transactionId).build();
+```
+
+For FD/RD the **parallel** endpoints live at
+`FixedDepositAccountTransactionsApiResource` and `RecurringDepositAccountTransactionsApiResource`
+respectively — see [Savings REST API](/savings/savings-api).
+
+## Charges API surface
+
+`SavingsAccountChargesApiResource`:
+
+```java
+@Path("/v1/savingsaccounts/{savingsAccountId}/charges")
+```
+
+| Method  | Path                                | Operation                                                  |
+| ------- | ----------------------------------- | ---------------------------------------------------------- |
+| GET     | `/`                                 | List charges on the account.                               |
+| GET     | `template`                          | Charge picker (charges allowed on the parent product).     |
+| GET     | `{savingsAccountChargeId}`          | Retrieve one charge.                                       |
+| POST    | `/`                                 | Add a charge to the account.                               |
+| PUT     | `{savingsAccountChargeId}`          | Update charge amount / due date.                           |
+| POST    | `{savingsAccountChargeId}?command=` | Pay / waive / inactivate the charge (`pay`, `waive`, …).   |
+| DELETE  | `{savingsAccountChargeId}`          | Remove a charge.                                           |
+
+## Reversal, undo, modify
+
+Each money-moving transaction supports:
+
+- **undo** — invalidates the most recent transaction (typical for the latest deposit/withdrawal).
+- **reverse** — writes a compensating reversal (sets `isReversed = true`).
+- **modify** — only valid on selected types (e.g. adjust a manually posted interest line).
+- **releaseAmount** — only valid on `AMOUNT_HOLD` rows.
+
+The aggregate is the source of truth for "is this transaction reversible right now?" — its
+`canUndo*` and `canReverse*` checks consider the account status, lock-in window, posting period and
+TDS state.
+
+## See also
+
+- [Savings account domain](/savings/savings-account-domain) — the aggregate that owns this
+  transaction collection.
+- [Savings CoB & jobs](/savings/savings-cob-and-jobs) — jobs that emit `INTEREST_POSTING`,
+  `ANNUAL_FEE`, `PAY_CHARGE`, `ACCRUAL` and `ESCHEAT` rows.
+- [Accounting overview](/accounting/overview) — how journal entries are derived from these types.
+- [Interest rate charts](/savings/interest-rate-charts) — what determines the rate used when an
+  interest-posting transaction is generated for an FD/RD.
+- [Savings REST API](/savings/savings-api) — full method matrix for all transaction resources.

@@ -1,0 +1,341 @@
+---
+title: "Liquibase Changelogs — Layout and Inventory"
+sidebarTitle: "Liquibase changelogs"
+description: "Walk-through of fineract-provider/src/main/resources/db/changelog: the master file, the tenant and tenant-store sub-trees, the 229 numbered parts, the Flyway-era initial_switch contexts, and the module changelogs contributed by fineract-loan, fineract-investor, fineract-savings, fineract-progressive-loan, fineract-loan-origination, fineract-command-jdbc and fineract-working-capital-loan."
+---
+
+Every CREATE TABLE, ALTER, INSERT of reference data, permission row and Pentaho report Fineract
+ever ships goes through a Liquibase changelog. This page enumerates the on-disk structure under
+`fineract-provider/src/main/resources/db/changelog/`, explains how the **master** file wires the
+two contexts together, and walks the **229 numbered tenant parts** plus every per-module
+changelog.
+
+## The master changelog
+
+`db.changelog-master.xml` is the single file Liquibase parses at boot. Stripped of comments:
+
+```xml
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog" ...>
+    <property name="current_date"     value="CURDATE()"           context="mysql"/>
+    <property name="current_date"     value="CURRENT_DATE"        context="postgresql"/>
+    <property name="current_datetime" value="NOW()"/>
+    <property name="uuid"             value="uuid()"              context="mysql"/>
+    <property name="uuid"             value="uuid_generate_v4()"  context="postgresql"/>
+
+    <include file="tenant-store/initial-switch-changelog-tenant-store.xml"
+             relativeToChangelogFile="true"
+             context="tenant_store_db AND initial_switch"/>
+    <include file="tenant-store/changelog-tenant-store.xml"
+             relativeToChangelogFile="true"
+             context="tenant_store_db AND !initial_switch"/>
+
+    <include file="tenant/initial-switch-changelog-tenant.xml"
+             relativeToChangelogFile="true"
+             context="tenant_db AND initial_switch"/>
+    <include file="tenant/changelog-tenant.xml"
+             relativeToChangelogFile="true"
+             context="tenant_db AND !initial_switch"/>
+
+    <!-- Modules — appended to keep auto-increment IDs stable -->
+    <include file="db/changelog/tenant/module/loan/module-changelog-master.xml"
+             context="tenant_db AND !initial_switch"/>
+    <include file="db/changelog/tenant/module/investor/module-changelog-master.xml"
+             context="tenant_db AND !initial_switch"/>
+    <include file="db/changelog/tenant/module/savings/parts/module-changelog-master.xml"
+             context="tenant_db AND !initial_switch"/>
+    <includeAll path="db/custom-changelog"
+                errorIfMissingOrEmpty="false"
+                context="tenant_db AND !initial_switch AND custom_changelog"/>
+    <include file="/db/changelog/tenant/module/progressiveloan/module-changelog-master.xml"
+             context="tenant_db AND !initial_switch"/>
+    <include file="db/changelog/tenant/module/loanorigination/module-changelog-master.xml"
+             context="tenant_db AND !initial_switch"/>
+    <include file="db/changelog/tenant/module/command/module-changelog-master.xml"
+             context="tenant_db AND !initial_switch"/>
+    <include file="db/changelog/tenant/module/workingcapitalloan/module-changelog-master.xml"
+             context="tenant_db AND !initial_switch"/>
+
+    <include file="tenant/final-changelog-tenant.xml"
+             relativeToChangelogFile="true"
+             context="tenant_db AND !initial_switch"/>
+</databaseChangeLog>
+```
+
+Three things to note:
+
+1. **Liquibase contexts** are the on/off switch for include groups. The runtime passes either
+   `tenant_store_db,initial_switch` (for a brand-new tenant store), `tenant_store_db` (for an
+   existing one), `tenant_db,initial_switch` (for a brand-new tenant), or `tenant_db` (for an
+   existing one). The same master file therefore handles all four paths.
+2. **`initial_switch`** is the Flyway-to-Liquibase migration marker. The two switch files contain
+   *only* the parts that were previously Flyway scripts; they run once, populate
+   `DATABASECHANGELOG`, and never run again.
+3. **`<includeAll path="db/custom-changelog">`** lets institutions drop their own XML into a
+   classpath directory and have it applied automatically — opt-in via the `custom_changelog`
+   context.
+
+## tenant-store/ — the routing schema
+
+```text
+tenant-store/
+├── initial-switch-changelog-tenant-store.xml   ← runs parts 0001 + 0002 on first boot
+├── changelog-tenant-store.xml                  ← runs parts 0003..0011 every boot
+├── parts/
+│   ├── 0001_initial_schema.xml                 (CREATE tenant_server_connections, tenants, timezones)
+│   ├── 0002_initial_data.xml                   (INSERT 'default' tenant + sample timezone rows)
+│   ├── 0003_reset_postgresql_sequences.xml
+│   ├── 0004_readonly_database_connection.xml   (RO connection columns)
+│   ├── 0005_jdbc_connection_string.xml         (jdbc_url, jdbc_ro_url)
+│   ├── 0006_drop_retry_parameter_columns.xml
+│   ├── 0007_encrypt_existing_tenant_passwords.xml
+│   ├── 0007_x_extend_tenant_ro_passwords.xml
+│   ├── 0008_encrypt_existing_ro_tenant_passwords.xml
+│   ├── 0009_set_and_encrypt_ro_if_not_exists.xml
+│   ├── 0010_set_datetime_precision.xml
+│   └── 0011_standardize_character_set_and_collation.xml
+└── upgrades/
+    └── 0000_upgrade_to_1.6.xml                 ← one-shot manual upgrade for pre-1.6 installs
+```
+
+`initial-switch-changelog-tenant-store.xml` is two lines:
+
+```xml
+<include file="parts/0001_initial_schema.xml" context="initial_switch"/>
+<include file="parts/0002_initial_data.xml"   context="initial_switch"/>
+```
+
+`changelog-tenant-store.xml` then includes 0003 through 0011 (no `initial_switch` context). This is
+the Flyway/Liquibase split for the routing DB; parts 0001 and 0002 are equivalents of the original
+`V1__mifos-platform-shared-tenants.sql` and `V2__externalize-connection-properties.sql` flyway
+scripts you can still see referenced in `fineract-db/mifospltaform-tenants-first-time-install.sql`.
+
+## tenant/ — the per-organisation schema
+
+```text
+tenant/
+├── initial-switch-changelog-tenant.xml         ← parts 0001 + 0002 on first boot
+├── changelog-tenant.xml                        ← parts 0003..0229 every boot (226 includes)
+├── final-changelog-tenant.xml                  ← part 0146 of FK constraints, run last
+├── parts/                                      ← 229 numbered XML files
+└── upgrades/
+    ├── 0000_upgrade_to_1.5.xml                 ← legacy: V362..V461 (?) of Flyway era
+    └── 0000_upgrade_to_1.6.xml                 ← legacy: 1.5→1.6 migration
+```
+
+`initial-switch-changelog-tenant.xml` is:
+
+```xml
+<include file="parts/0001_initial_schema.xml" context="initial_switch"/>
+<include file="parts/0002_initial_data.xml"   context="initial_switch"/>
+<!-- The first 2 changelog files are ran with the initial_switch context
+     to handle the Flyway -> Liquibase migration -->
+```
+
+`parts/0001_initial_schema.xml` defines the *entire* baseline schema in **834 changeSets** —
+`acc_accounting_rule` through `x_registered_table`. Every later `parts/XXXX_*.xml` is an
+incremental change applied on top.
+
+`final-changelog-tenant.xml` includes one file:
+
+```xml
+<include file="parts/0146_add_final_constraints.xml" relativeToChangelogFile="true"/>
+```
+
+That file deliberately runs **after** every module changelog so that foreign keys spanning
+core + module tables can be added once both sides exist.
+
+### `tenant/parts/` — inventory at a glance
+
+The 229 files (and counting) are numbered chronologically. A condensed roadmap:
+
+| Range        | Theme                                                          |
+|--------------|----------------------------------------------------------------|
+| `0001..0002` | Initial schema + initial reference/permission data (Flyway-era; run under `initial_switch`) |
+| `0003..0004` | PostgreSQL-specific data, camelCase column rename pass         |
+| `0005..0019` | Savings reversal, loan disbursement caps, external IDs, business date, audit overhaul, batch DB tables, journal-entry reversal |
+| `0020..0029` | Many `add_audit_entries*` files, charge-refund, delinquency buckets |
+| `0030..0049` | More audit entries, command-source datetime fix, COB jobs, loan account locks, external event store |
+| `0050..0099` | Reverse-flag disbursement, delinquency tags, loan COB business steps, JSR-310 datetime cleanup, more reports |
+| `0100..0149` | Mostly Postgres specifics (`0044_table_report_query_fix`, `0048_rework_loan_account_locks`, etc.) and the loan / charge audit fan-out; **0146 is reserved for the `add_final_constraints` step** |
+| `0150..0199` | Late additions: configurable jobs, custom-event ext fields, asset-owner aggregation, password-reuse history, originator details |
+| `0200..0229` | Journal-entry aggregation, trial-balance summary patches, originator details, force-withdrawal config, login-retry config, transaction-summary report fixes, character-set/collation standardisation, removal of self-service feature |
+
+A handful of the more recent ones, for orientation:
+
+```text
+0218_standardize_character_set_and_collation.xml
+0219_remove_self_service_feature.xml
+0220_add_login_retry_configuration.xml
+0221_transaction_summary_reports_fix_after_originator_details.xml
+0222_transaction_summary_reports_fix_after_originator_details.xml
+0223_trial_balance_summary_rename_originators_column.xml
+0224_add_allow_cash_and_non_cash_accrual_config.xml
+0225_add_originator_external_ids_to_aggregation_summary.xml
+0226_trial_balance_summary_fix_originator_join_conditions.xml
+0227_postgresql_client_and_loan_trends_reports.xml
+0228_add_configuration_block_transactions_on_closed_overpaid_loans.xml
+0229_trial_balance_summary_fix_empty_space.xml
+```
+
+### `tenant/upgrades/` — pre-Liquibase migration scripts
+
+```text
+upgrades/0000_upgrade_to_1.5.xml      ← Flyway scripts V362..V???
+upgrades/0000_upgrade_to_1.6.xml      ← Flyway scripts to reach Mifos X 1.6
+```
+
+These are **not** referenced from the master changelog. They exist as a fallback for institutions
+that had a Mifos X install older than the `initial_switch` baseline assumed — you would apply
+these manually before pointing Liquibase at the database. The header of `0000_upgrade_to_1.5.xml`
+contains the original Flyway names as comments:
+
+```xml
+<!-- V362__reschedule_interest_to_lrs.sql -->
+<changeSet author="fineract" id="362">
+    <addColumn tableName="m_loan_repayment_schedule">
+        <column name="reschedule_interest_portion" type="decimal(19,6)" .../>
+    </addColumn>
+</changeSet>
+```
+
+## The module changelogs
+
+Once `tenant/changelog-tenant.xml` finishes, the master file pulls in module changelogs in a
+fixed order. **Order matters** — `module-changelog-master.xml` files have to be appended to keep
+auto-increment IDs stable across deployments.
+
+```mermaid
+flowchart TD
+    A[tenant/initial-switch] --> B[tenant/changelog-tenant.xml<br/>parts 0003..0229]
+    B --> C[module/loan]
+    C --> D[module/investor]
+    D --> E[module/savings]
+    E --> F[custom-changelog<br/>opt-in via context]
+    F --> G[module/progressiveloan]
+    G --> H[module/loanorigination]
+    H --> I[module/command]
+    I --> J[module/workingcapitalloan]
+    J --> K[tenant/final-changelog-tenant.xml<br/>part 0146]
+```
+
+<AccordionGroup>
+<Accordion title="module/loan — fineract-loan" icon="hand-holding-dollar">
+Lives in `fineract-loan/src/main/resources/db/changelog/tenant/module/loan/`. The
+`module-changelog-master.xml` includes **34 numbered parts** ranging from `1001_*` up to
+`1034_*`. The most recent:
+
+```text
+1029_add_installment_amount_in_multiples_of_to_loan.xml
+1030_add_loan_undo_contract_termination_event.xml
+1031_loan_merchant_buy_down_fee.xml
+1032_add_classification_to_loan_transaction.xml
+1033_add_reage_reasons_for_loan.xml
+1034_loan_reamortization_parameters.xml
+```
+
+The 1xxx number range was chosen to leave room above the legacy `0xxx` core tree for hundreds of
+additional core changes without colliding.
+</Accordion>
+
+<Accordion title="module/investor — fineract-investor" icon="users-line">
+22 parts (`0001_initial_schema.xml` through `0022_add_external_asser_owner_create_permission.xml`)
+in `fineract-investor/src/main/resources/db/changelog/tenant/module/investor/parts/`. Creates the
+`m_external_asset_owner*` tables, the asset-sale / buyback / intermediary-sale commands and their
+permissions, and a stream of additions for the loan-ownership-transfer Avro events.
+</Accordion>
+
+<Accordion title="module/savings — fineract-savings" icon="piggy-bank">
+2 parts in `fineract-savings/src/main/resources/db/changelog/tenant/module/savings/parts/`. The
+savings core schema still lives in the main `tenant/parts/0001_initial_schema.xml`; this module
+adds savings-specific COB business steps and other recent additions.
+</Accordion>
+
+<Accordion title="module/progressiveloan — fineract-progressive-loan" icon="rotate">
+3 parts numbered `5001..5003`: `create_progressive_loan_model.xml`,
+`add_contract_termination_transaction.xml`, `add_model_version.xml`. The 5xxx range was reserved
+to make it visually obvious that progressive-loan tables are second-generation loans.
+</Accordion>
+
+<Accordion title="module/loanorigination — fineract-loan-origination" icon="file-pen">
+4 parts: `0001_initial_schema.xml`, `0002_permissions.xml`, `0003_mapping_permissions.xml`,
+`0004_add_global_config_originator_creation.xml`. Adds the originator-side data model that backs
+the Loan Origination Workflow.
+</Accordion>
+
+<Accordion title="module/command — fineract-command-jdbc" icon="terminal">
+2 parts: `0001_command_init.xml`, `0002_command_fix_structure.xml`. Owns the JDBC-backed
+command-source tables (`m_command_source`, audit columns) used by the command bus.
+</Accordion>
+
+<Accordion title="module/workingcapitalloan — fineract-working-capital-loan" icon="briefcase">
+27 parts at time of writing — every working-capital-loan schema piece, from `0001_loan_product.xml`
+through `0027_wc_loan_repayment_transaction_external_events.xml`. See
+[Working capital loan events](/avro/working-capital-loan-events) for the matching Avro schemas.
+</Accordion>
+</AccordionGroup>
+
+### Module changelog file format
+
+Each `module-changelog-master.xml` is just a list of `<include file="parts/NNNN_xxx.xml"/>`
+entries in numeric order:
+
+```xml
+<databaseChangeLog ...>
+  <include relativeToChangelogFile="true" file="parts/1001_a.xml"/>
+  ...
+  <include relativeToChangelogFile="true" file="parts/1034_loan_reamortization_parameters.xml"/>
+</databaseChangeLog>
+```
+
+The numbering is **per-module**, not global. Liquibase tracks completed changeSets by
+`(filename, id, author)` so file paths in different modules can reuse the same numbers without
+clashing.
+
+## Writing a new changelog
+
+<Steps>
+  <Step title="Pick the right module">
+    If your change is module-specific, drop it into `<module>/src/main/resources/db/changelog/tenant/module/<module>/parts/`.
+    If it touches the legacy core (a `m_*` table that has not been re-modularised), drop it into
+    `fineract-provider/src/main/resources/db/changelog/tenant/parts/`.
+  </Step>
+  <Step title="Pick the next number">
+    Look at the largest existing `NNNN_*.xml` and add one. Liquibase processes includes in the
+    order they appear, so ordering matters: a new permission row must come after the table it
+    references.
+  </Step>
+  <Step title="Write the changeSet">
+    Single changeSet per change is the convention. `author="fineract"`, integer `id` that is unique
+    *within the file* — most files use `1`. Add `<rollback>` only if Fineract upstream is willing
+    to support rollbacks of your change.
+
+    ```xml
+    <changeSet author="fineract" id="1">
+        <addColumn tableName="m_loan">
+            <column name="new_field" type="VARCHAR(64)"/>
+        </addColumn>
+    </changeSet>
+    ```
+  </Step>
+  <Step title="Register the file">
+    Add it to the right `changelog-*.xml` or `module-changelog-master.xml`. Liquibase does **not**
+    auto-discover files in `parts/`.
+  </Step>
+</Steps>
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="DB overview" icon="database" href="/db/overview">
+    The two-database model and where Liquibase fits in the boot sequence.
+  </Card>
+  <Card title="Tenant & tenant-store" icon="server" href="/db/tenant-and-tenant-store">
+    Column-by-column reference for the tables Liquibase creates.
+  </Card>
+  <Card title="Legacy schema" icon="box-archive" href="/db/legacy-schema">
+    The historical Flyway scripts that pre-date the Liquibase tree.
+  </Card>
+  <Card title="Multi-tenancy" icon="layer-group" href="/core/multi-tenancy">
+    How `auto_update`, `tenant_db` and `tenant_store_db` contexts drive Liquibase at runtime.
+  </Card>
+</CardGroup>

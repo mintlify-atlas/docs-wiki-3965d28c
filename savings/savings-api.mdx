@@ -1,0 +1,348 @@
+---
+title: "Savings REST API reference"
+description: "Every JAX-RS resource in the savings/deposit subsystem — method, path, handler and the command verbs accepted by the dispatching endpoints."
+---
+
+This page is a flat, source-truth-driven catalogue of every JAX-RS resource under the savings /
+deposit subsystem. All paths are JAX-RS `@Path`s; mount them under the platform's API base
+(typically `/fineract-provider/api`) so the user-facing URLs become e.g.
+`/fineract-provider/api/v1/savingsaccounts`. End-user-facing documentation for the savings
+endpoints lives at [`/api/savings-accounts`](/api/savings-accounts).
+
+<Note>
+  Many endpoints reuse a single `?command=` query parameter to dispatch among related actions
+  (approve, activate, close, …). Where this is the case, the table lists each verb separately even
+  though they share the same HTTP method and path.
+</Note>
+
+## Savings accounts
+
+```java
+@Path("/v1/savingsaccounts")
+public class SavingsAccountsApiResource { ... }
+```
+
+### CRUD and lookup
+
+| Method  | Path                         | Operation                                                     |
+| ------- | ---------------------------- | ------------------------------------------------------------- |
+| GET     | `template`                   | Form bootstrap (products, clients, charges, …).               |
+| GET     | `/`                          | Search / list savings accounts.                               |
+| POST    | `/`                          | Create a savings account application (`SUBMITTED`).            |
+| POST    | `/gsim`                      | Create a GSIM parent + per-member savings accounts in one POST. |
+| GET     | `{accountId}`                | Retrieve one savings account.                                 |
+| GET     | `/external-id/{externalId}`  | Retrieve by external id.                                      |
+| PUT     | `{accountId}`                | Modify a not-yet-active application.                          |
+| PUT     | `/external-id/{externalId}`  | Modify by external id.                                        |
+| PUT     | `/gsim/{parentAccountId}`    | Update a GSIM parent.                                         |
+| DELETE  | `{accountId}`                | Delete a non-active application.                              |
+| DELETE  | `/external-id/{externalId}`  | Delete by external id.                                        |
+
+### `?command=` verbs on `POST {accountId}` / `POST /external-id/{externalId}`
+
+The lifecycle and operational verbs are dispatched through the command source:
+
+- `approve`
+- `undoapproval`
+- `reject`
+- `withdrawnByApplicant`
+- `activate`
+- `close`
+- `assignSavingsOfficer`
+- `unassignSavingsOfficer`
+- `updateSavingsOfficer`
+- `calculateInterest`
+- `postInterest`
+- `applyAnnualFees`
+- `blockAccount` / `unblockAccount`
+- `blockCredit`  / `unblockCredit`
+- `blockDebit`   / `unblockDebit`
+
+### GSIM commands — `POST /gsimcommands/{parentAccountId}`
+
+Same verbs, dispatched against the GSIM parent. Source-of-truth dispatcher:
+
+```java
+if (is(commandParam, "reject"))                  builder.rejectGSIMAccountApplication(parentAccountId);
+else if (is(commandParam, "withdrawnByApplicant")) builder.withdrawSavingsAccountApplication(parentAccountId);
+else if (is(commandParam, "approve"))            builder.approveGSIMAccountApplication(parentAccountId);
+else if (is(commandParam, "undoapproval"))       builder.undoGSIMApplicationApproval(parentAccountId);
+else if (is(commandParam, "activate"))           builder.gsimAccountActivation(parentAccountId);
+else if (is(commandParam, "calculateInterest"))  builder.withNoJsonBody().savingsAccountInterestCalculation(parentAccountId);
+else if (is(commandParam, "postInterest"))       builder.savingsAccountInterestPosting(parentAccountId);
+else if (is(commandParam, "applyAnnualFees"))    builder.savingsAccountApplyAnnualFees(parentAccountId);
+else if (is(commandParam, "close"))              builder.closeGSIMApplication(parentAccountId);
+```
+
+### Templates (bulk import / export)
+
+| Method  | Path                                | Operation                          |
+| ------- | ----------------------------------- | ---------------------------------- |
+| GET     | `downloadtemplate`                  | Excel template for bulk creation.  |
+| POST    | `uploadtemplate`                    | Bulk-create from Excel.            |
+| GET     | `transactions/downloadtemplate`     | Excel template for transactions.   |
+| POST    | `transactions/uploadtemplate`       | Bulk-create transactions.          |
+
+## Savings products
+
+```java
+@Path("/v1/savingsproducts")
+public class SavingsProductsApiResource { ... }
+```
+
+| Method  | Path           | Operation                                          |
+| ------- | -------------- | -------------------------------------------------- |
+| POST    | `/`            | Create.                                            |
+| PUT     | `{productId}`  | Update.                                            |
+| GET     | `/`            | List products.                                     |
+| GET     | `{productId}`  | Retrieve.                                          |
+| GET     | `template`     | Bootstrap (charges, currencies, options, charts).  |
+| DELETE  | `{productId}`  | Delete.                                            |
+
+## Savings account transactions
+
+```java
+@Path("/v1/savingsaccounts/{savingsId}/transactions")
+public class SavingsAccountTransactionsApiResource { ... }
+```
+
+| Method  | Path                       | Operation                                                                                              |
+| ------- | -------------------------- | ------------------------------------------------------------------------------------------------------ |
+| GET     | `template`                 | Template (payment types, codes).                                                                       |
+| GET     | `{transactionId}`          | Retrieve one transaction.                                                                              |
+| GET     | `search`                   | Search transactions (date range, type, paging).                                                        |
+| POST    | `query`                    | Advanced query via `PagedLocalRequest<AdvancedQueryRequest>`.                                          |
+| POST    | `?command={cmd}`           | Create a transaction. `cmd ∈ { deposit, gsimDeposit, withdrawal, force-withdrawal, postInterestAsOn, holdAmount }`. |
+| POST    | `{transactionId}?command={cmd}` | Adjust. `cmd ∈ { undo, reverse, modify, releaseAmount }`.                                         |
+
+## Savings account charges
+
+```java
+@Path("/v1/savingsaccounts/{savingsAccountId}/charges")
+public class SavingsAccountChargesApiResource { ... }
+```
+
+| Method  | Path                                                 | Operation                                          |
+| ------- | ---------------------------------------------------- | -------------------------------------------------- |
+| GET     | `/`                                                  | List charges on the account.                        |
+| GET     | `template`                                           | Available charges for the product.                  |
+| GET     | `{savingsAccountChargeId}`                           | Retrieve one charge.                                |
+| POST    | `/`                                                  | Add a charge.                                       |
+| PUT     | `{savingsAccountChargeId}`                           | Update charge amount / due date.                    |
+| POST    | `{savingsAccountChargeId}?command={cmd}`             | `cmd ∈ { pay, waive, inactivate }`.                 |
+| DELETE  | `{savingsAccountChargeId}`                           | Remove.                                             |
+
+## Deposit on-hold transactions
+
+```java
+@Path("/v1/savingsaccounts/{savingsId}/onholdtransactions")
+public class DepositAccountOnHoldFundTransactionsApiResource { ... }
+```
+
+| Method | Path | Operation |
+| ------ | ---- | --------- |
+| GET    | `/`  | List `DepositAccountOnHoldTransaction` rows. Filter by `?guarantorFundingId={id}` to scope to one guarantee. |
+
+## Fixed deposit products
+
+```java
+@Path("/v1/fixeddepositproducts")
+public class FixedDepositProductsApiResource { ... }
+```
+
+| Method  | Path           | Operation                                              |
+| ------- | -------------- | ------------------------------------------------------ |
+| POST    | `/`            | Create (FD-specific fields: term, pre-closure, charts).|
+| PUT     | `{productId}`  | Update.                                                |
+| GET     | `/`            | List.                                                  |
+| GET     | `{productId}`  | Retrieve.                                              |
+| GET     | `template`     | Template (charts, charges, accounting options).        |
+| DELETE  | `{productId}`  | Delete.                                                |
+
+## Fixed deposit accounts
+
+```java
+@Path("/v1/fixeddepositaccounts")
+public class FixedDepositAccountsApiResource { ... }
+```
+
+| Method  | Path                          | Operation                                                                         |
+| ------- | ----------------------------- | --------------------------------------------------------------------------------- |
+| GET     | `template`                    | Bootstrap (products, clients, calendars).                                         |
+| GET     | `/`                           | Search / list FD accounts.                                                        |
+| POST    | `/`                           | Create an FD application.                                                         |
+| GET     | `{accountId}`                 | Retrieve one FD.                                                                  |
+| GET     | `calculate-fd-interest`       | Projects interest / maturity for a hypothetical FD; uses the "before activation" overload. |
+| PUT     | `{accountId}`                 | Modify a non-active application.                                                  |
+| POST    | `{accountId}?command={cmd}`   | Lifecycle / operational commands (see below).                                     |
+| DELETE  | `{accountId}`                 | Delete an application.                                                            |
+| GET     | `{accountId}/template`        | Closure picker (on-closure types, transferable savings).                          |
+| GET     | `downloadtemplate`            | Bulk-import template (accounts).                                                  |
+| POST    | `uploadtemplate`              | Bulk-import accounts.                                                             |
+| GET     | `transaction/downloadtemplate`| Bulk-import template (transactions).                                              |
+| POST    | `transaction/uploadtemplate`  | Bulk-import transactions.                                                         |
+
+### FD `?command=` verbs
+
+- `approve` / `undoapproval`
+- `reject`  / `withdrawnByApplicant`
+- `activate`
+- `calculateInterest` / `postInterest`
+- `close`
+- `prematureClose`
+
+## Fixed deposit account transactions
+
+```java
+@Path("/v1/fixeddepositaccounts/{fixedDepositAccountId}/transactions")
+public class FixedDepositAccountTransactionsApiResource { ... }
+```
+
+| Method  | Path                       | Operation                                                       |
+| ------- | -------------------------- | --------------------------------------------------------------- |
+| GET     | `template`                 | Template.                                                       |
+| GET     | `/`                        | List transactions on the FD.                                    |
+| GET     | `{transactionId}`          | Retrieve.                                                       |
+| POST    | `?command={cmd}`           | `cmd ∈ { deposit, withdrawal }` (limited — RD/FD reject ordinary deposits/withdrawals by default). |
+| POST    | `{transactionId}?command={cmd}` | `cmd ∈ { undo, modify }`.                                  |
+
+## Recurring deposit products
+
+```java
+@Path("/v1/recurringdepositproducts")
+public class RecurringDepositProductsApiResource { ... }
+```
+
+| Method  | Path           | Operation                                                            |
+| ------- | -------------- | -------------------------------------------------------------------- |
+| POST    | `/`            | Create (RD-specific fields: mandatory deposit, frequency, calendars).|
+| PUT     | `{productId}`  | Update.                                                              |
+| GET     | `/`            | List.                                                                |
+| GET     | `{productId}`  | Retrieve.                                                            |
+| GET     | `template`     | Bootstrap.                                                           |
+| DELETE  | `{productId}`  | Delete.                                                              |
+
+## Recurring deposit accounts
+
+```java
+@Path("/v1/recurringdepositaccounts")
+public class RecurringDepositAccountsApiResource { ... }
+```
+
+| Method  | Path                            | Operation                                                                       |
+| ------- | ------------------------------- | ------------------------------------------------------------------------------- |
+| GET     | `template`                      | Bootstrap.                                                                      |
+| GET     | `/`                             | Search / list RD accounts.                                                      |
+| POST    | `/`                             | Create an RD application.                                                       |
+| GET     | `{accountId}`                   | Retrieve.                                                                       |
+| PUT     | `{accountId}`                   | Modify a non-active application.                                                |
+| POST    | `{accountId}?command={cmd}`     | Lifecycle / ops commands.                                                       |
+| DELETE  | `{accountId}`                   | Delete.                                                                         |
+| GET     | `{accountId}/template`          | Closure picker.                                                                 |
+| GET     | `downloadtemplate`              | Bulk-import accounts template.                                                  |
+| POST    | `uploadtemplate`                | Bulk-import accounts.                                                           |
+| GET     | `transactions/downloadtemplate` | Bulk-import transactions template.                                              |
+| POST    | `transactions/uploadtemplate`   | Bulk-import transactions.                                                       |
+
+### RD `?command=` verbs
+
+Same shape as FD: `approve`, `undoapproval`, `reject`, `withdrawnByApplicant`, `activate`,
+`calculateInterest`, `postInterest`, `close`, `prematureClose`.
+
+## Recurring deposit account transactions
+
+```java
+@Path("/v1/recurringdepositaccounts/{recurringDepositAccountId}/transactions")
+public class RecurringDepositAccountTransactionsApiResource { ... }
+```
+
+| Method  | Path                       | Operation                                                  |
+| ------- | -------------------------- | ---------------------------------------------------------- |
+| GET     | `template`                 | Template.                                                  |
+| GET     | `{transactionId}`          | Retrieve.                                                  |
+| POST    | `?command={cmd}`           | `cmd ∈ { deposit, withdrawal }` (installment / closure).   |
+| POST    | `{transactionId}?command={cmd}` | `cmd ∈ { undo, modify }`.                             |
+
+## Interest rate charts
+
+```java
+@Path("/v1/interestratecharts")
+public class InterestRateChartsApiResource { ... }
+```
+
+| Method  | Path           | Operation                                       |
+| ------- | -------------- | ----------------------------------------------- |
+| GET     | `template`     | Form bootstrap (period types).                  |
+| GET     | `/`            | List charts.                                    |
+| GET     | `{chartId}`    | Retrieve a chart with its slabs and incentives. |
+| POST    | `/`            | Create.                                         |
+| PUT     | `{chartId}`    | Update.                                         |
+| DELETE  | `{chartId}`    | Delete.                                         |
+
+## Interest rate chart slabs
+
+```java
+@Path("/v1/interestratecharts/{chartId}/chartslabs")
+public class InterestRateChartSlabsApiResource { ... }
+```
+
+| Method  | Path                | Operation                                            |
+| ------- | ------------------- | ---------------------------------------------------- |
+| GET     | `template`          | Bootstrap (incentive options, period types).         |
+| GET     | `/`                 | List slabs for the chart.                            |
+| GET     | `{chartSlabId}`     | Retrieve.                                            |
+| POST    | `/`                 | Create (incentives can be nested in payload).        |
+| PUT     | `{chartSlabId}`     | Update.                                              |
+| DELETE  | `{chartSlabId}`     | Delete.                                              |
+
+## Internal API
+
+```java
+@Path("/v1/internal/savingsaccounts")
+public class InternalSavingsAccountInformationApiResource { ... }
+```
+
+| Method | Path                  | Operation                                              |
+| ------ | --------------------- | ------------------------------------------------------ |
+| GET    | `status/{statusId}`   | Return the list of savings account ids in `statusId`. |
+
+This is a deployment / introspection endpoint used by integration tests and ops; it bypasses the
+normal command-source pipeline and reads directly from the repository.
+
+## Quick path reference
+
+<CardGroup cols={2}>
+  <Card title="Savings accounts">
+    `/v1/savingsaccounts` — CRUD, lifecycle, GSIM<br/>
+    `/v1/savingsaccounts/{savingsId}/transactions` — money + interest<br/>
+    `/v1/savingsaccounts/{savingsId}/charges` — per-account charges<br/>
+    `/v1/savingsaccounts/{savingsId}/onholdtransactions` — on-hold ledger
+  </Card>
+  <Card title="Products">
+    `/v1/savingsproducts`<br/>
+    `/v1/fixeddepositproducts`<br/>
+    `/v1/recurringdepositproducts`
+  </Card>
+  <Card title="Deposit accounts">
+    `/v1/fixeddepositaccounts` (+ `/{id}/transactions`, `/{id}/template`)<br/>
+    `/v1/recurringdepositaccounts` (+ `/{id}/transactions`, `/{id}/template`)
+  </Card>
+  <Card title="Charts">
+    `/v1/interestratecharts`<br/>
+    `/v1/interestratecharts/{chartId}/chartslabs`
+  </Card>
+  <Card title="Internal">
+    `/v1/internal/savingsaccounts/status/{statusId}`
+  </Card>
+</CardGroup>
+
+## See also
+
+- [Savings overview](/savings/overview) — module structure and lifecycle.
+- [Savings account domain](/savings/savings-account-domain) — what each command verb does on the
+  aggregate.
+- [Savings products](/savings/savings-products) — product configuration model.
+- [Savings transactions](/savings/savings-transactions) — every transaction type and the command
+  dispatchers in detail.
+- [Interest rate charts](/savings/interest-rate-charts) — chart/slab/incentive model.
+- [Public API reference: savings accounts](/api/savings-accounts) — request/response schemas.

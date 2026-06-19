@@ -1,0 +1,175 @@
+---
+title: "REST Error Model — ApiGlobalErrorResponse & Codes"
+sidebarTitle: "Error model"
+description: "How Fineract surfaces validation and runtime errors — the ApiGlobalErrorResponse envelope, parameter-level errors and the exception-to-HTTP-status mapping applied by the platform."
+---
+
+Every non-2xx response from Fineract uses the same JSON envelope. That envelope is built by
+`ApiGlobalErrorResponse` and serialised by the global exception mappers registered in
+`fineract-core`. The envelope is rich enough to drive a UI: it carries a developer message, a user
+message, a globalisation code and a list of parameter-level errors so the client can highlight the
+offending field. This page documents the schema, the static factory shortcuts used by the platform
+and the exception → HTTP status mapping.
+
+## Source files
+
+| Concern | File |
+| --- | --- |
+| Error envelope | `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/data/ApiGlobalErrorResponse.java` |
+| Parameter error | `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/data/ApiParameterError.java` |
+| Validation exception | `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/exception/PlatformApiDataValidationException.java` |
+| Exception mappers | `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/exceptionmapper/*.java` |
+
+## Envelope shape
+
+```json
+{
+  "developerMessage": "Validation errors exist.",
+  "httpStatusCode": "400",
+  "defaultUserMessage": "Validation errors exist.",
+  "userMessageGlobalisationCode": "validation.msg.validation.errors.exist",
+  "errors": [
+    {
+      "developerMessage": "The parameter firstname is mandatory.",
+      "defaultUserMessage": "The parameter firstname is mandatory.",
+      "userMessageGlobalisationCode": "validation.msg.client.firstname.cannot.be.blank",
+      "parameterName": "firstname",
+      "value": null,
+      "args": [ { "value": "firstname" } ]
+    }
+  ]
+}
+```
+
+Top-level fields are declared on `ApiGlobalErrorResponse`:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `developerMessage` | string | Plain-English description aimed at API consumers. |
+| `httpStatusCode` | string | Mirrors the HTTP status of the response. |
+| `defaultUserMessage` | string | Safe to surface to end-users. |
+| `userMessageGlobalisationCode` | string | i18n key — clients look this up in their own catalogue to translate the message. |
+| `errors` | array | Zero or more `ApiParameterError` items. |
+
+Parameter-level errors come from `ApiParameterError`:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `developerMessage` | string | Same string as the user-facing message. |
+| `defaultUserMessage` | string | Localised version (Accept-Language). |
+| `userMessageGlobalisationCode` | string | e.g. `validation.msg.client.firstname.cannot.be.blank`. |
+| `parameterName` | string | Field on the request body that caused the error; `id` when general. |
+| `value` | any | The submitted value (when known). |
+| `args` | array | Substitution arguments referenced by the i18n key (`{0}`, `{1}`). |
+
+## Standard error factories
+
+`ApiGlobalErrorResponse` exposes static factories that map common conditions to fully populated
+envelopes. The platform's `ExceptionMapper`s call these directly.
+
+| Factory | HTTP | Globalisation code | Typical trigger |
+| --- | --- | --- | --- |
+| `unAuthenticated()` | 401 | `error.msg.not.authenticated` | Missing/invalid credentials. |
+| `invalidTenantIdentifier()` | 401 | `error.msg.invalid.tenant.identifier` | `Fineract-Platform-TenantId` header missing or unknown. |
+| `unAuthorized(msg)` | 403 | `error.msg.not.authorized` | Authenticated but lacks the required permission. |
+| `domainRuleViolation(code, msg, args)` | 403 | `validation.msg.domain.rule.violation` | Business rule rejected the request (e.g. close a client with active loans). |
+| `dataIntegrityError(code, msg, param, args)` | 403 | code | Unique constraint violation surfaced from the DB. |
+| `loanIsLocked(loanId)` | 409 | `error.msg.loan.locked` | Loan currently held by a COB step. |
+| `conflict(type, id)` | 409 | `error.msg.platform.service.<type>.conflict` | Concurrent modification on the same aggregate. |
+| `notImplemented(code, msg, args)` | 501 | `validation.msg.not.implemented` | Endpoint stubbed for future versions. |
+| `serviceUnavailable(code, msg)` | 503 | code | Downstream service unavailable. |
+
+## Validation errors (400)
+
+The most common error path. `PlatformApiDataValidationException` is thrown by
+`DataValidatorBuilder` chains inside `*DataValidator` and `*WritePlatformService` classes whenever
+the body fails validation. The mapper turns it into:
+
+```json
+{
+  "developerMessage": "Validation errors exist.",
+  "httpStatusCode": "400",
+  "defaultUserMessage": "Validation errors exist.",
+  "userMessageGlobalisationCode": "validation.msg.validation.errors.exist",
+  "errors": [
+    { "userMessageGlobalisationCode": "validation.msg.client.firstname.cannot.be.blank",
+      "defaultUserMessage": "The parameter firstname is mandatory.",
+      "parameterName": "firstname" },
+    { "userMessageGlobalisationCode": "validation.msg.client.dateOfBirth.in.the.future",
+      "defaultUserMessage": "The parameter dateOfBirth cannot be in the future.",
+      "parameterName": "dateOfBirth", "value": "2099-01-01" }
+  ]
+}
+```
+
+The `errors` array can contain dozens of items — one per rule violated by the request — and the
+client is expected to surface them grouped by `parameterName`.
+
+## Authentication / authorisation errors
+
+| HTTP | When | Body excerpt |
+| --- | --- | --- |
+| 401 | Credentials missing or `Authorization` header invalid | `unAuthenticated()` |
+| 401 | Tenant header missing or unknown | `invalidTenantIdentifier()` |
+| 403 | Wrong tenant, but user authenticated | `unAuthorized("User not allowed for this tenant")` |
+| 403 | Permission check failed inside resource method | `unAuthorized(<permission code>)` |
+| 403 | Password renewal required | `403` with `AuthenticatedUserData` for the UI to redirect |
+
+## Resource not found (404)
+
+`AbstractPlatformResourceNotFoundException` subclasses (`ClientNotFoundException`,
+`GroupNotFoundException`, `LoanNotFoundException`, …) all surface as 404 with the resource's own
+globalisation code.
+
+```json
+{
+  "developerMessage": "The requested resource is not available.",
+  "httpStatusCode": "404",
+  "defaultUserMessage": "Client with identifier 999 does not exist",
+  "userMessageGlobalisationCode": "error.msg.client.id.invalid",
+  "errors": [
+    { "userMessageGlobalisationCode": "error.msg.client.id.invalid",
+      "defaultUserMessage": "Client with identifier 999 does not exist",
+      "parameterName": "id", "value": "999" }
+  ]
+}
+```
+
+## Exception-to-status mapping
+
+The mapping is implemented by individual `jakarta.ws.rs.ext.ExceptionMapper` beans in
+`fineract-core/.../exceptionmapper/`. The most relevant entries are:
+
+| Exception | Mapper | HTTP |
+| --- | --- | --- |
+| `PlatformApiDataValidationException` | `PlatformApiDataValidationExceptionMapper` | 400 |
+| `UnsupportedParameterException` | `UnsupportedParameterExceptionMapper` | 400 |
+| `InvalidJsonException` | `InvalidJsonExceptionMapper` | 400 |
+| `BadCredentialsException`, `AuthenticationException` | `*UnAuthenticatedExceptionMapper` | 401 |
+| `InvalidTenantIdentifierException` | `InvalidTenantIdentifierExceptionMapper` | 401 |
+| `NoAuthorizationException` | `NoAuthorizationExceptionMapper` | 403 |
+| `PlatformDomainRuleException` | `PlatformDomainRuleExceptionMapper` | 403 |
+| `PlatformDataIntegrityException` | `PlatformDataIntegrityExceptionMapper` | 403 |
+| `AbstractPlatformResourceNotFoundException` | `PlatformResourceNotFoundExceptionMapper` | 404 |
+| `RollbackTransactionAsCommandIsNotApprovedByCheckerException` | mapper | 409 |
+| `LoanIsLockedByCobException` | mapper | 409 |
+| `PlatformInternalServerException` | mapper | 500 |
+| `PlatformServiceUnavailableException` | mapper | 503 |
+
+Uncaught exceptions are funnelled through `GenericExceptionMapper` and surface as 500 with code
+`error.msg.platform.server.error`.
+
+## Client handling guidelines
+
+- Always inspect `userMessageGlobalisationCode` — that is the stable contract. The textual
+  `defaultUserMessage` is shipped by the platform's default English bundle and may be replaced.
+- On 400 responses, render `errors[*]` inline against form fields by matching `parameterName`.
+- Treat 409 responses as retryable (`loan.locked`, conflict factories). For other codes a retry
+  will produce the same error.
+
+## Related pages
+
+- [Conventions & pagination](/api/conventions-and-pagination)
+- [Authentication endpoints](/api/authentication-endpoints)
+- [Exception handling](/core/exception-handling)
+- [Validation framework](/core/serialization-and-json)

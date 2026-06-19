@@ -1,0 +1,408 @@
+---
+title: "Users & Roles"
+description: "AppUser and Role entities in fineract-core, the seven user/role @CommandType handlers, and the /v1/users + /v1/roles REST surface."
+---
+
+This page covers the entities and command handlers behind `/v1/users` and `/v1/roles`. For permission semantics and the maker-checker flag see [Permissions](/useradmin/permissions); for the password policy see [Password preferences](/useradmin/password-preferences).
+
+## The `AppUser` entity
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/useradministration/domain/AppUser.java
+@Entity
+@Table(name = "m_appuser",
+       uniqueConstraints = @UniqueConstraint(columnNames = { "username" }, name = "username_org"))
+public class AppUser extends AbstractPersistableCustom<Long> implements PlatformUser {
+
+    @Column(name = "email", nullable = false, length = 100)       private String email;
+    @Column(name = "username", nullable = false, length = 100)    private String username;
+    @Column(name = "firstname", nullable = false, length = 100)   private String firstname;
+    @Column(name = "lastname", nullable = false, length = 100)    private String lastname;
+    @Column(name = "password", nullable = false)                  private String password;
+
+    @Column(name = "nonexpired")                  private boolean accountNonExpired;
+    @Column(name = "nonlocked")                   private boolean accountNonLocked;
+    @Column(name = "failed_login_attempts")       private int failedLoginAttempts;
+    @Column(name = "is_login_retries_enabled")    private boolean loginRetryLimitEnabled;
+    @Column(name = "nonexpired_credentials")      private boolean credentialsNonExpired;
+    @Column(name = "enabled")                     private boolean enabled;
+    @Column(name = "firsttime_login_remaining")   private boolean firstTimeLoginRemaining;
+    @Column(name = "is_deleted")                  private boolean deleted;
+
+    @ManyToOne @JoinColumn(name = "office_id", nullable = false)
+    private Office office;
+
+    @ManyToOne @JoinColumn(name = "staff_id", nullable = true)
+    private Staff staff;
+
+    @ManyToMany(fetch = FetchType.EAGER)
+    @JoinTable(name = "m_appuser_role",
+               joinColumns = @JoinColumn(name = "appuser_id"),
+               inverseJoinColumns = @JoinColumn(name = "role_id"))
+    private Set<Role> roles;
+
+    @Column(name = "last_time_password_updated")  private LocalDate lastTimePasswordUpdated;
+    @Column(name = "password_never_expires")      private boolean passwordNeverExpires;
+    @Column(name = "cannot_change_password")      private Boolean cannotChangePassword;
+    @Column(name = "password_reset_required")     private boolean passwordResetRequired;
+}
+```
+
+Significant invariants encoded in the constructor and `fromJson`:
+
+```java
+public static AppUser fromJson(final Office userOffice, final Staff linkedStaff,
+        final Set<Role> allRoles, final JsonCommand command) {
+
+    final String username = command.stringValueOfParameterNamed("username");
+    String password = command.stringValueOfParameterNamed("password");
+    final Boolean sendPasswordToEmail = command.booleanObjectValueOfParameterNamed("sendPasswordToEmail");
+
+    if (sendPasswordToEmail) {
+        password = new RandomPasswordGenerator(13).generate();
+    }
+
+    boolean passwordNeverExpire = false;
+    if (command.parameterExists(AppUserConstants.PASSWORD_NEVER_EXPIRES)) {
+        passwordNeverExpire = command.booleanPrimitiveValueOfParameterNamed(AppUserConstants.PASSWORD_NEVER_EXPIRES);
+    }
+
+    boolean loginRetryLimitEnabled = false;
+    if (command.parameterExists(AppUserConstants.IS_LOGIN_RETRIES_ENABLED)) {
+        loginRetryLimitEnabled = command.booleanPrimitiveValueOfParameterNamed(AppUserConstants.IS_LOGIN_RETRIES_ENABLED);
+    }
+
+    final boolean userEnabled = true;
+    final boolean userAccountNonExpired = true;
+    final boolean userCredentialsNonExpired = true;
+    final boolean userAccountNonLocked = true;
+    final boolean cannotChangePassword = false;
+
+    // Wrap into Spring Security User (with a dummy authority) for password-encoding
+    final User user = new User(username, password, userEnabled, userAccountNonExpired,
+            userCredentialsNonExpired, userAccountNonLocked,
+            List.of(new SimpleGrantedAuthority("DUMMY_ROLE_NOT_USED_OR_PERSISTED_TO_AVOID_EXCEPTION")));
+
+    final String email = command.stringValueOfParameterNamed("email");
+    final String firstname = command.stringValueOfParameterNamed("firstname");
+    final String lastname = command.stringValueOfParameterNamed("lastname");
+
+    final AppUser appUser = new AppUser(userOffice, user, allRoles, email, firstname, lastname,
+            linkedStaff, passwordNeverExpire, cannotChangePassword);
+    appUser.updateLoginRetryLimitEnabled(resolveLoginRetryLimitEnabled(username, loginRetryLimitEnabled));
+    return appUser;
+}
+```
+
+A freshly created user always has `firstTimeLoginRemaining=true` so the next successful login forces a password change.
+
+### Password operations
+
+```java
+public Map<String, Object> changePassword(final JsonCommand command, final PlatformPasswordEncoder encoder) {
+    final Map<String, Object> actualChanges = new LinkedHashMap<>(1);
+    updatePassword(command, encoder, actualChanges);
+    return actualChanges;
+}
+
+public void updatePassword(final String encodePassword) {
+    if (Boolean.TRUE.equals(cannotChangePassword)) {
+        throw new NoAuthorizationException("Password of this user may not be modified");
+    }
+    this.password = encodePassword;
+    this.firstTimeLoginRemaining = false;
+    this.lastTimePasswordUpdated = DateUtils.getBusinessLocalDate();
+}
+```
+
+`cannot_change_password=true` is a one-way switch — a user with this flag literally cannot have their password updated, even by an admin. Use it for service accounts.
+
+### Permission helpers
+
+`AppUser` implements a family of permission-check helpers that other modules call to short-circuit auth:
+
+```java
+// excerpt from AppUser.java
+public boolean bypassLoanWriteProtection() {
+    return hasAnyPermission("BYPASS_LOAN_WRITE_PROTECTION");
+}
+
+public boolean hasNotPermissionForApproveLoanInPast() {
+    return hasNotPermissionForAnyOf("ALL_FUNCTIONS", "APPROVEINPAST_LOAN");
+}
+
+public boolean hasNotPermissionForReport(final String reportName) {
+    return hasNotPermissionForAnyOf("ALL_FUNCTIONS", "ALL_FUNCTIONS_READ",
+                                    "REPORTING_SUPER_USER", "READ_" + reportName);
+}
+
+public boolean hasNotPermissionForDatatable(final String datatable, final String accessType) {
+    final String matchPermission = accessType + "_" + datatable;
+    return hasNotPermissionForAnyOf("ALL_FUNCTIONS", "ALL_FUNCTIONS_READ", matchPermission);
+}
+```
+
+`hasAnyPermission(String...)` walks `this.roles` (eager-fetched), then each role's `permissions`, looking for any matching `code`. `ALL_FUNCTIONS` is the wildcard for writes; `ALL_FUNCTIONS_READ` is the wildcard for reads. Most endpoint guards call `validateHasReadPermission("USER")` or `validateHasPermission(...)`, which delegate down to this method and throw `NoAuthorizationException` on miss.
+
+## The `Role` entity
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/useradministration/domain/Role.java
+@Entity
+@Table(name = "m_role", uniqueConstraints = { @UniqueConstraint(columnNames = { "name" }, name = "unq_name") })
+public class Role extends AbstractPersistableCustom<Long> implements Serializable {
+
+    @Column(name = "name", unique = true, nullable = false, length = 100)
+    private String name;
+
+    @Column(name = "description", nullable = false, length = 500)
+    private String description;
+
+    @Column(name = "is_disabled", nullable = false)
+    private Boolean disabled;
+
+    @ManyToMany(fetch = FetchType.EAGER)
+    @JoinTable(name = "m_role_permission",
+               joinColumns = @JoinColumn(name = "role_id"),
+               inverseJoinColumns = @JoinColumn(name = "permission_id"))
+    private Set<Permission> permissions = new HashSet<>();
+}
+```
+
+State methods:
+
+```java
+public Boolean isDisabled() { return this.disabled; }
+public void disableRole()   { this.disabled = true; }
+public void enableRole()    { this.disabled = false; }
+
+public boolean hasPermissionTo(final String permissionCode) {
+    for (final Permission permission : this.permissions) {
+        if (permission.hasCode(permissionCode)) return true;
+    }
+    return false;
+}
+
+public boolean updatePermission(final Permission permission, final boolean isSelected) {
+    if (isSelected) return this.permissions.add(permission);
+    else            return this.permissions.remove(permission);
+}
+```
+
+Adding a permission to a role is just `permissions.add(...)`; the M2M relation makes it visible to every user who already holds the role.
+
+## Command handlers
+
+Twelve `@CommandType` handlers cover user and role admin (plus the dedicated maker-checker and password preferences ones detailed on the other pages):
+
+| Handler | `@CommandType(entity, action)` | Service call |
+| --- | --- | --- |
+| `CreateUserCommandHandler` | `USER`, `CREATE` | `AppUserWritePlatformService.createUser(command)` |
+| `UpdateUserCommandHandler` | `USER`, `UPDATE` | `updateUser(command.entityId(), command)` |
+| `DeleteUserCommandHandler` | `USER`, `DELETE` | `deleteUser(command.entityId())` |
+| `ChangeUserPasswordCommandHandler` | `USER`, `CHANGEPWD` | `changeUserPassword(command.entityId(), command)` |
+| `CreateRoleCommandHandler` | `ROLE`, `CREATE` | `RoleWritePlatformService.createRole(command)` |
+| `UpdateRoleCommandHandler` | `ROLE`, `UPDATE` | `updateRole(command.entityId(), command)` |
+| `DeleteRoleCommandHandler` | `ROLE`, `DELETE` | `deleteRole(command.entityId())` |
+| `DisableRoleCommandHandler` | `ROLE`, `DISABLE` | `disableRole(command.entityId())` |
+| `EnableRoleCommandHandler` | `ROLE`, `ENABLE` | `enableRole(command.entityId())` |
+| `UpdateRolePermissionsCommandHandler` | `ROLE`, `PERMISSIONS` | `updateRolePermissions(command.entityId(), command)` |
+| `UpdateMakerCheckerPermissionsCommandHandler` | `PERMISSION`, `UPDATE` | covered on [Permissions](/useradmin/permissions) |
+| `UpdatePasswordPreferencesCommandHandler` | `PASSWORD_PREFERENCES`, `UPDATE` | covered on [Password preferences](/useradmin/password-preferences) |
+
+A typical handler:
+
+```java
+// fineract-provider/.../useradministration/handler/CreateUserCommandHandler.java
+@Service
+@CommandType(entity = "USER", action = "CREATE")
+public class CreateUserCommandHandler implements NewCommandSourceHandler {
+
+    private final AppUserWritePlatformService writePlatformService;
+
+    @Autowired
+    public CreateUserCommandHandler(final AppUserWritePlatformService writePlatformService) {
+        this.writePlatformService = writePlatformService;
+    }
+
+    @Transactional
+    @Override
+    public CommandProcessingResult processCommand(final JsonCommand command) {
+        return this.writePlatformService.createUser(command);
+    }
+}
+```
+
+The handlers do nothing themselves — all the validation and persistence live in `AppUserWritePlatformServiceJpaRepositoryImpl` and `RoleWritePlatformServiceJpaRepositoryImpl`.
+
+## `/v1/users` REST surface
+
+```java
+// fineract-provider/.../useradministration/api/UsersApiResource.java
+@Path("/v1/users")
+public class UsersApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "USER";
+    ...
+}
+```
+
+| Method | Path | Operation | Permission check |
+| --- | --- | --- | --- |
+| `GET` | `/users` | List all users | `READ_USER` |
+| `GET` | `/users/{id}` | Single user (with `?template=true` for office dropdown) | `READ_USER` (with object id) |
+| `GET` | `/users/template` | Template (offices, roles) | `READ_USER` |
+| `POST` | `/users` | Create (auto-generated or sent password) | command bus → `USER/CREATE` |
+| `PUT` | `/users/{id}` | Update | `USER/UPDATE` |
+| `POST` | `/users/{id}/pwd` | Change password | `USER/CHANGEPWD` |
+| `DELETE` | `/users/{id}` | Soft-delete (sets `is_deleted=true`) | `USER/DELETE` |
+| `GET` | `/users/downloadtemplate` | Excel template | (bulk import) |
+| `POST` | `/users/uploadtemplate` | Bulk import users from Excel | (bulk import) |
+
+Write endpoints look identical in shape:
+
+```java
+@POST
+public String create(@Parameter(hidden = true) final String apiRequestBodyAsJson) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder()
+            .createUser()
+            .withJson(apiRequestBodyAsJson)
+            .build();
+    final CommandProcessingResult result = this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+    return this.toApiJsonSerializer.serialize(result);
+}
+```
+
+### Create payload — mandatory fields
+
+```json
+{
+  "username":           "ada.lovelace",
+  "firstname":          "Ada",
+  "lastname":           "Lovelace",
+  "email":              "ada@example.org",
+  "officeId":           1,
+  "roles":              [1, 4],
+  "sendPasswordToEmail": false,
+  "password":           "Secret123!",
+  "repeatPassword":     "Secret123!",
+  "passwordNeverExpires":  false,
+  "isLoginRetriesEnabled": true,
+  "staffId":            12
+}
+```
+
+When `sendPasswordToEmail=true`, `password` is auto-generated server-side (`RandomPasswordGenerator(13)`) and emailed to the address provided.
+
+### Delete
+
+`DELETE /v1/users/{id}` doesn't remove the row. It runs the `USER/DELETE` handler which marks `is_deleted=true`. The user can no longer log in (`AppUserRepository.findByUsername` filters deleted users); their audit history is preserved.
+
+## `/v1/roles` REST surface
+
+```java
+@Path("/v1/roles")
+public class RolesApiResource {
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "ROLE";
+    ...
+}
+```
+
+| Method | Path | Operation |
+| --- | --- | --- |
+| `GET` | `/roles` | List roles |
+| `POST` | `/roles` | Create role |
+| `GET` | `/roles/{id}` | Single role |
+| `POST` | `/roles/{id}?command=enable\|disable` | Toggle disabled flag |
+| `PUT` | `/roles/{id}` | Update name/description |
+| `GET` | `/roles/{id}/permissions` | Permissions of the role + full catalogue |
+| `PUT` | `/roles/{id}/permissions` | Set permission selection |
+| `DELETE` | `/roles/{id}` | Delete role |
+
+### Enable / Disable
+
+`POST /v1/roles/{id}?command=enable|disable` routes through `actionsOnRoles` and the two `@CommandType` handlers `ROLE/ENABLE` and `ROLE/DISABLE`:
+
+```java
+@POST @Path("{roleId}")
+public String actionsOnRoles(final Long roleId, final String commandParam, final String apiRequestBodyAsJson) {
+    final CommandWrapperBuilder builder = new CommandWrapperBuilder().withJson(apiRequestBodyAsJson);
+    CommandProcessingResult result = null;
+    if (is(commandParam, DISABLE)) {
+        final CommandWrapper commandRequest = builder.disableRole(roleId).build();
+        result = this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+    } else if (is(commandParam, ENABLE)) {
+        final CommandWrapper commandRequest = builder.enableRole(roleId).build();
+        result = this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+    }
+    return this.toApiJsonSerializer.serialize(result);
+}
+```
+
+A disabled role still appears on `m_appuser_role` rows but contributes no permissions during `hasAnyPermission` walks.
+
+### Updating permissions
+
+`PUT /v1/roles/{id}/permissions` accepts a JSON body like:
+
+```json
+{
+  "permissions": {
+    "APPROVE_LOAN":   true,
+    "DISBURSE_LOAN":  true,
+    "READ_LOAN":      true,
+    "CREATE_CLIENT":  false
+  }
+}
+```
+
+`UpdateRolePermissionsCommandHandler` calls `RoleWritePlatformService.updateRolePermissions(roleId, command)`, which walks `Role.updatePermission(permission, isSelected)` for each entry. `true` adds; `false` removes. Permissions not mentioned are left as-is.
+
+### Delete constraints
+
+A role cannot be deleted while users hold it:
+
+```java
+// RoleWritePlatformServiceJpaRepositoryImpl.deleteRole (excerpt)
+if (associatedUserCount > 0) {
+    throw new RoleAssociatedException("error.msg.role.cannot.be.deleted.role.is.associated.with.users",
+                                      "Cannot delete role - users are associated with this role");
+}
+```
+
+Detach all users (via `PUT /v1/users/{id}` removing the role) or disable the role first.
+
+## Service layer
+
+`AppUserWritePlatformServiceJpaRepositoryImpl` and `RoleWritePlatformServiceJpaRepositoryImpl` carry the actual work:
+
+```mermaid
+flowchart LR
+  C[CreateUserCommandHandler] --> WPS[AppUserWritePlatformService]
+  WPS --> V[UserDataValidator]
+  WPS --> OR[OfficeRepository]
+  WPS --> SR[StaffRepository]
+  WPS --> RR[RoleRepository]
+  WPS --> ENC[PlatformPasswordEncoder]
+  WPS --> UDS[UserDomainService.create]
+  UDS --> AUR[AppUserRepository]
+  UDS --> PE[PreviousPasswordRepository]
+  UDS --> POL[PasswordValidationPolicyRepository]
+```
+
+Key checks:
+
+- `validateForCreate` / `validateForUpdate` (in `UserDataValidator`) — required fields, regex, length.
+- `OfficeRepository.findById(officeId)` — office must exist.
+- Each `roles` entry resolved via `RoleRepository.findById`.
+- Password validated against active `PasswordValidationPolicy.regex`.
+- `PasswordPreviouslyUsedException` thrown if the new password matches any row in `m_appuser_previous_password` for the user.
+
+## See also
+
+- [User administration overview](/useradmin/overview)
+- [Permissions](/useradmin/permissions) — code naming, maker-checker
+- [Password preferences](/useradmin/password-preferences) — active policy & history
+- [Security — users, roles & permissions](/security/users-roles-permissions)
+- [Users API (REST)](/api/users)
+- [Maker-checker](/command/maker-checker) — `CHECKER_` permissions on `m_role_permission`

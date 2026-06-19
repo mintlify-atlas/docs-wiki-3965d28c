@@ -1,0 +1,337 @@
+---
+title: "Fineract Layered Architecture and Request Flow Reference"
+sidebarTitle: "Architecture"
+description: "How Jersey, Spring Security, the Command Bus, domain modules, JPA and Liquibase compose to handle a multi-tenant Fineract request end to end."
+---
+
+Apache Fineract is a Spring Boot 3 monolith assembled from ~35 Gradle sub‑projects that the `fineract-provider` module fuses into a single deployable JAR. Every HTTP request crosses the same layered pipeline — Tomcat → Spring Security filters → Jersey JAX‑RS resource → a write command bus (or a read query) → a domain service → JPA on an EclipseLink provider → Liquibase‑managed PostgreSQL — and that pipeline runs against one of *N* tenant databases looked up through a thread‑local context. This page maps each layer to the real source paths so the rest of the wiki can reference it.
+
+<Note>
+Source of truth for the boot wiring is `fineract-provider/src/main/java/org/apache/fineract/ServerApplication.java` and the two configurations it `@Import`s: `FineractWebApplicationConfiguration` and `FineractLiquibaseOnlyApplicationConfiguration` (both in `org.apache.fineract.infrastructure.core.boot`).
+</Note>
+
+## The seven layers
+
+<CardGroup cols={2}>
+  <Card title="1. Transport" icon="server">
+    Embedded Tomcat from `spring-boot-starter-tomcat` (declared in `fineract-provider/dependencies.gradle`). `server.port=8443`, context path `/fineract-provider`, TLS on by default — see `application.properties` lines 381‑389.
+  </Card>
+  <Card title="2. Security filters" icon="shield-halved">
+    `SecurityConfig.filterChain(HttpSecurity)` in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java` registers `TenantAwareBasicAuthenticationFilter`, `RequestResponseFilter`, `CorrelationHeaderFilter`, `FineractInstanceModeApiFilter`, `LoanCOBApiFilter`, `IdempotencyStoreFilter`, `TwoFactorAuthenticationFilter`.
+  </Card>
+  <Card title="3. JAX-RS" icon="route">
+    `JerseyConfig extends ResourceConfig` at `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/jersey/JerseyConfig.java`, annotated `@ApplicationPath("/api")`. Discovery is dynamic: `appCtx.getBeansWithAnnotation(Path.class).values().forEach(this::register)`.
+  </Card>
+  <Card title="4. Command Bus" icon="diagram-project">
+    The `fineract-command`, `fineract-command-jdbc`, `fineract-command-audit`, `fineract-command-async` and `fineract-command-disruptor` modules implement the write path. See `/command/overview`.
+  </Card>
+  <Card title="5. Domain modules" icon="cubes">
+    `fineract-loan`, `fineract-savings`, `fineract-accounting`, `fineract-charge`, `fineract-tax`, `fineract-rates`, `fineract-investor`, `fineract-progressive-loan`, etc. Each exposes a JAX‑RS resource and a service package under `org.apache.fineract.portfolio.*` or `org.apache.fineract.accounting.*`.
+  </Card>
+  <Card title="6. Persistence" icon="database">
+    Spring Data JPA + EclipseLink (excluded Hibernate is in `dependencies.gradle`: `exclude group: 'org.hibernate'`). HikariCP from `spring.datasource.hikari.*`. Static weaving via `static-weaving.gradle`.
+  </Card>
+</CardGroup>
+
+The seventh layer is the **migration & schema layer** — Liquibase reads `fineract-provider/src/main/resources/db/changelog/db.changelog-master.xml` and the `tenant/` and `tenant-store/` subfolders to bootstrap and upgrade every tenant DB. See `/db/overview`.
+
+## Request flow (Mermaid)
+
+```mermaid
+flowchart TD
+    A[HTTPS client] -->|TLS 8443| B[Embedded Tomcat<br/>spring-boot-starter-tomcat]
+    B --> C[Spring Security filter chain<br/>SecurityConfig.filterChain]
+    C --> C1[TenantAwareBasicAuthenticationFilter<br/>resolves Fineract-Platform-TenantId]
+    C1 --> C2[RequestResponseFilter +<br/>CorrelationHeaderFilter]
+    C2 --> C3[FineractInstanceModeApiFilter<br/>read/write/batch-manager gates]
+    C3 --> C4[LoanCOBApiFilter +<br/>IdempotencyStoreFilter]
+    C4 --> D[JerseyServlet @ApplicationPath /api<br/>JerseyConfig]
+    D --> E{HTTP method}
+    E -->|GET| F[Read service<br/>JdbcTemplate or JPA repository]
+    E -->|POST/PUT/DELETE| G[CommandWrapperBuilder]
+    G --> H[PortfolioCommandSourceWritePlatformService]
+    H --> I[CommandSourceService<br/>fineract-command-jdbc]
+    I --> J[CommandHandler @CommandType<br/>in domain module]
+    J --> K[Domain service +<br/>JpaRepository / Spring Data]
+    K --> L[(EclipseLink JPA<br/>HikariCP pool)]
+    L --> M[(PostgreSQL tenant DB)]
+    J --> N[BusinessEventNotifierService]
+    N --> O[ExternalEventProducer<br/>JMS / Kafka]
+    F --> P[Response DTO]
+    K --> P
+    P --> B
+```
+
+The pipeline that turns a `POST /api/v1/loans/{id}/transactions` into a row in `m_loan_transaction` is reused for every write endpoint — the only thing that varies between domains is the `CommandHandler` selected at step `J`. The read path bypasses the command bus entirely and goes straight from the Jersey resource to a `Jdbc*ReadPlatformService` that emits a DTO. The full sequence diagram (with class names) lives at `/flows/request-lifecycle`.
+
+## Layer 1 — Transport
+
+The application is a self‑contained Spring Boot fat JAR built by `fineract-provider/build.gradle`:
+
+```groovy
+springBoot {
+    mainClass = 'org.apache.fineract.ServerApplication'
+}
+
+bootJar {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    manifest {
+        attributes('Main-Class': 'org.springframework.boot.loader.launch.PropertiesLauncher',
+                   'Implementation-Title': 'Apache Fineract',
+                   'Implementation-Version': project.version)
+    }
+    archiveClassifier = ''
+    dependsOn resolve
+}
+```
+
+`fineract-provider/dependencies.gradle` brings in `spring-boot-starter-tomcat` as `providedRuntime` so the same artifact can be deployed either as the embedded‑Tomcat JAR built by `bootJar`, or as a WAR via the `fineract-war` sub‑project. TLS is on by default (`server.ssl.enabled=true`, key store `classpath:keystore.jks`) and `server.shutdown=graceful` gives Tomcat 30 seconds to drain in‑flight requests.
+
+## Layer 2 — Security filters
+
+`SecurityConfig` in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java` builds a single `SecurityFilterChain`:
+
+```java
+@Bean
+public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+    // ...
+    http
+        .addFilterBefore(tenantAwareBasicAuthenticationFilter(), SecurityContextHolderFilter.class)
+        .addFilterAfter(requestResponseFilter(),       ExceptionTranslationFilter.class)
+        .addFilterAfter(correlationHeaderFilter(),     RequestResponseFilter.class)
+        .addFilterAfter(fineractInstanceModeApiFilter(), CorrelationHeaderFilter.class);
+
+    if (loanCobEnabled) {
+        http.addFilterAfter(loanCOBApiFilter(),        FineractInstanceModeApiFilter.class)
+            .addFilterAfter(idempotencyStoreFilter(),  LoanCOBApiFilter.class);
+        http.addFilterBefore(progressiveLoanModelCheckerFilter, LoanCOBApiFilter.class);
+    } else {
+        http.addFilterAfter(idempotencyStoreFilter(),  FineractInstanceModeApiFilter.class);
+        http.addFilterAfter(progressiveLoanModelCheckerFilter, FineractInstanceModeApiFilter.class);
+    }
+
+    if (twoFactorEnabled) {
+        http.addFilterAfter(twoFactorAuthenticationFilter(), CorrelationHeaderFilter.class);
+    }
+    // ...
+}
+```
+
+The headline filter is **`TenantAwareBasicAuthenticationFilter`**: it reads the `Fineract-Platform-TenantId` HTTP header, looks the tenant up against the **tenants** database (`fineract_tenants`), and stashes the resolved `FineractPlatformTenant` and its data source in `ThreadLocalContextUtil` (`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/ThreadLocalContextUtil.java`). Every JPA call later in the request pulls its connection from the tenant‑specific Hikari pool keyed by that thread‑local. Toggles come from `application.properties`:
+
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `fineract.security.basicauth.enabled` | `true` | Enables `TenantAwareBasicAuthenticationFilter`. |
+| `fineract.security.oauth2.enabled` | `false` | Switches to OAuth2 resource‑server mode (`spring-boot-starter-oauth2-resource-server`). |
+| `fineract.security.2fa.enabled` | `false` | Inserts `TwoFactorAuthenticationFilter`. |
+| `fineract.security.cors.enabled` | `true` | Applies `CorsConfigurationSource` allowed‑origins. |
+| `fineract.security.hsts.enabled` | `false` | Adds the HSTS response header. |
+
+`/security/overview` walks each filter class in detail.
+
+## Layer 3 — JAX-RS dispatch
+
+Jersey is wired through `JerseyConfig` (`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/jersey/JerseyConfig.java`):
+
+```java
+@Configuration(proxyBeanMethods = false)
+@ApplicationPath("/api")
+public class JerseyConfig extends ResourceConfig {
+
+    JerseyConfig() {
+        register(org.glassfish.jersey.media.multipart.MultiPartFeature.class);
+        register(new AbstractBinder() {
+            @Override protected void configure() {
+                bind(PageableParamProvider.class).to(ValueParamProvider.class).in(Singleton.class);
+            }
+        });
+        register(org.glassfish.jersey.server.validation.ValidationFeature.class);
+        property(ServerProperties.WADL_FEATURE_DISABLE, true);
+    }
+
+    @PostConstruct
+    public void setup() {
+        appCtx.getBeansWithAnnotation(Path.class).values().forEach(this::register);
+        appCtx.getBeansWithAnnotation(Provider.class).values().forEach(this::register);
+    }
+}
+```
+
+Because resource discovery is "find every Spring bean annotated `@Path`", *any* sub‑module on the classpath that publishes a `@Component @Path` class is auto‑registered — that is how `fineract-loan`, `fineract-savings`, `fineract-investor`, `fineract-progressive-loan`, `fineract-mix`, `fineract-report`, etc. plug new endpoints into the same `/fineract-provider/api/v1/...` URL space without editing `fineract-provider`. Multipart upload (CSV import, document attachments) is enabled by registering `MultiPartFeature`. See `/api/overview`.
+
+## Layer 4 — The Command Bus
+
+Write paths never call domain services directly. The Jersey resource builds a `CommandWrapper` via `CommandWrapperBuilder` (in `org.apache.fineract.commands.domain` — `fineract-core`) and forwards it to `PortfolioCommandSourceWritePlatformService`. That service:
+
+1. Serialises the command to a `m_portfolio_command_source` row (audit log).
+2. Looks up a `NewCommandSourceHandler` whose `@CommandType(entity=..., action=...)` matches.
+3. Optionally routes through one of the alternative buses:
+   - `fineract-command-jdbc` — synchronous, JDBC‑backed (default).
+   - `fineract-command-async` — `@Async` worker via Spring's task executor.
+   - `fineract-command-disruptor` — the LMAX `com.lmax:disruptor` ring buffer, declared in `fineract-command-disruptor/dependencies.gradle`.
+   - `fineract-command-audit` — wraps a handler with audit interception.
+4. Invokes the handler; the handler returns a `CommandProcessingResult`.
+
+The full taxonomy of `@CommandType` strings (e.g. `CREATE_LOAN`, `DISBURSE_LOAN`, `APPROVE_SAVINGSACCOUNT`) and the dispatch algorithm live at `/command/overview`. The `fineract-command-test` module provides the test harness used by every domain module's command tests.
+
+## Layer 5 — Domain modules
+
+Each business domain is its own Gradle sub‑project with its own JPA entities, JAX‑RS resource(s), command handlers, and Liquibase changelog fragment. The dependency rule is strict and visible in each module's `dependencies.gradle`:
+
+| Module | Depends on | Top package |
+| --- | --- | --- |
+| `fineract-loan` | `fineract-core`, `fineract-cob`, `fineract-accounting`, `fineract-charge`, `fineract-rates`, `fineract-tax` | `org.apache.fineract.portfolio.loanaccount` |
+| `fineract-savings` | same as loan | `org.apache.fineract.portfolio.savings` |
+| `fineract-progressive-loan` | `fineract-core`, `fineract-accounting`, `fineract-charge`, `fineract-loan` | `org.apache.fineract.portfolio.loanproduct` |
+| `fineract-investor` | `fineract-core`, `fineract-cob`, `fineract-accounting`, `fineract-charge`, `fineract-loan` | `org.apache.fineract.investor` |
+| `fineract-accounting` | `fineract-core`, `fineract-charge` | `org.apache.fineract.accounting` |
+| `fineract-charge` | `fineract-core`, `fineract-tax` | `org.apache.fineract.portfolio.charge` |
+| `fineract-tax`, `fineract-rates`, `fineract-branch`, `fineract-report`, `fineract-mix` | `fineract-core` | `org.apache.fineract.portfolio.*`, `organisation`, `mix` |
+| `fineract-working-capital-loan` | `fineract-core`, `fineract-loan`, `fineract-accounting`, `fineract-cob` | `org.apache.fineract.portfolio` |
+
+`fineract-core` is the only module everyone depends on. It owns the `commands`, `infrastructure.core`, `portfolio.client`, `portfolio.group`, `organisation` and `useradministration` packages. See `/core/overview`. The full graph is at `/overview/module-graph`.
+
+## Layer 6 — Persistence
+
+EclipseLink — not Hibernate — is the JPA provider. The trick is in `fineract-provider/dependencies.gradle`:
+
+```groovy
+implementation ('org.springframework.boot:spring-boot-starter-data-jpa') {
+    exclude group: 'org.hibernate'
+}
+implementation('org.eclipse.persistence:org.eclipse.persistence.jpa') {
+    exclude group: 'org.eclipse.persistence', module: 'jakarta.persistence'
+}
+```
+
+Static weaving (compile‑time entity bytecode enhancement) is configured by `static-weaving.gradle`, applied to every Java subproject in `build.gradle`:
+
+```groovy
+subprojects { subproject ->
+    apply from: rootProject.file('static-weaving.gradle')
+}
+```
+
+Connection pooling is HikariCP, configured from `application.properties` lines 397‑415 (`spring.datasource.hikari.*`, environment overrides `FINERACT_HIKARI_*`). There is one pool for the **tenants registry** database (`fineract_tenants`) and *one pool per tenant* lazily created at first access. The tenant DB list itself lives in `fineract_tenants.tenants` and is read by `TenantDetailsService` (`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/tenant/TenantDetailsService.java`). See `/db/overview`.
+
+## Layer 7 — Liquibase
+
+`LiquibaseAutoConfiguration` is explicitly excluded in `FineractWebApplicationConfiguration` so Fineract can drive Liquibase per tenant rather than once globally:
+
+```java
+@EnableAutoConfiguration(exclude = { DataSourceAutoConfiguration.class, HibernateJpaAutoConfiguration.class,
+        DataSourceTransactionManagerAutoConfiguration.class, GsonAutoConfiguration.class,
+        JdbcTemplateAutoConfiguration.class, LiquibaseAutoConfiguration.class })
+```
+
+Migrations live in `fineract-provider/src/main/resources/db/changelog/`:
+
+```
+db.changelog-master.xml      ← master entry
+tenant-store/                ← runs once against fineract_tenants
+  parts/                     ← initial schema
+  upgrades/                  ← versioned upgrades
+tenant/                      ← runs against EVERY tenant DB
+  parts/                     ← initial business schema
+  upgrades/                  ← versioned upgrades
+```
+
+A dedicated `FineractLiquibaseOnlyApplicationConfiguration` exists so the JAR can be run in *Liquibase‑only* mode (`spring.profiles.active=liquibase-only`) to migrate databases without starting Tomcat — useful for CI and zero‑downtime deploy hooks. The condition is `FineractLiquibaseOnlyApplicationCondition` in `fineract-core`.
+
+## Multi-tenancy boundary
+
+Fineract uses **schema‑per‑tenant** multi‑tenancy, *not* row‑level. The boundary is enforced by two distinct data sources:
+
+```mermaid
+flowchart LR
+    R[Incoming request<br/>header: Fineract-Platform-TenantId: default] --> F[TenantAwareBasicAuthenticationFilter]
+    F --> T[TenantDetailsService.loadTenantById]
+    T --> RTDB[(fineract_tenants<br/>routing DB)]
+    T --> P[Build/reuse HikariDataSource for tenant]
+    P --> TLU[ThreadLocalContextUtil.setTenant]
+    TLU --> APP[Application code]
+    APP -->|JpaRepository call| RDS[Routing DataSource<br/>delegates to thread-local tenant]
+    RDS --> TDB1[(fineract_default)]
+    RDS --> TDB2[(fineract_acme)]
+    RDS --> TDB3[(fineract_xyz)]
+```
+
+The routing database (`fineract_tenants`) holds **only** the tenant directory: hostnames, ports, credentials, and master encryption parameters for each business database. Every other byte — clients, loans, savings, journal entries — lives in the per‑tenant schemas. This is why `fineract-tenants` migrations are kept in their own changelog (`db/changelog/tenant-store/`) and why the routing tables (`tenants`, `tenant_server_connections`) are never visible to business code. The `TenantDataSourceFactory` and `ThreadLocalContextUtil` live in `fineract-core`; details and the full data-source diagram are in `/core/overview`.
+
+<Tip>
+The default tenant identifier is `default`, and the default basic credentials are `mifos:password` (base64 `bWlmb3M6cGFzc3dvcmQ=`). Both ship in the README quickstart and are wired by `application.properties` `fineract.tenant.identifier=default`.
+</Tip>
+
+## Close‑of‑Business (CoB) pipeline
+
+CoB is a Spring Batch job (`spring-boot-starter-batch` in `fineract-provider/dependencies.gradle`) defined by the `fineract-cob` module (`org.apache.fineract.cob` and `org.apache.fineract.cob.loan` packages). It runs once per business day per tenant and walks the loan book in chunks, applying accruals, charge waivers and interest postings.
+
+```mermaid
+flowchart LR
+    Q[Quartz trigger<br/>fineract.job.loan-cob-enabled=true] --> M[JobLauncher: LOAN_COB]
+    M --> PM{Partitioning?<br/>fineract.partitioned-job.partitioned-job-properties[0]}
+    PM -->|Local| LC[ChunkOrientedTasklet<br/>LoanItemReader/Processor/Writer]
+    PM -->|Remote| RP[RemotePartitioningManager]
+    RP -->|JMS or Kafka| W1[Worker node 1]
+    RP --> W2[Worker node 2]
+    W1 --> LC
+    W2 --> LC
+    LC --> LK[LoanCOBApiFilter blocks API<br/>writes against locked loans]
+    LC --> EV[BusinessEvent emitted per loan]
+```
+
+Partitioning is configured by `application.properties`:
+
+```properties
+fineract.partitioned-job.partitioned-job-properties[0].job-name=LOAN_COB
+fineract.partitioned-job.partitioned-job-properties[0].chunk-size=${LOAN_COB_CHUNK_SIZE:100}
+fineract.partitioned-job.partitioned-job-properties[0].partition-size=${LOAN_COB_PARTITION_SIZE:100}
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-core-pool-size=5
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-max-pool-size=5
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-queue-capacity=20
+fineract.partitioned-job.partitioned-job-properties[0].retry-limit=${LOAN_COB_RETRY_LIMIT:5}
+fineract.partitioned-job.partitioned-job-properties[0].poll-interval=${LOAN_COB_POLL_INTERVAL:500}
+```
+
+The HTTP‑side guard is `LoanCOBApiFilter`, which rejects writes to any loan currently being processed; that filter is wired in `SecurityConfig` only when `fineract.job.loan-cob-enabled=true`. Full reader/processor/writer breakdown at `/cob/overview` and `/loans/overview`.
+
+## External event producers
+
+Domain code emits typed events via `BusinessEventNotifierService`. The events are buffered to `m_external_event` (in the tenant DB), then a Spring Integration channel hands them off to one of two producers depending on configuration:
+
+| Producer | Configured by | Source class |
+| --- | --- | --- |
+| **JMS / ActiveMQ** | `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_*` env vars, default broker `tcp://127.0.0.1:61616` | `fineract-provider/.../infrastructure/event/external/producer/jms/JMSMultiExternalEventProducer.java` |
+| **Apache Kafka** | `FINERACT_EXTERNAL_EVENTS_PRODUCER_KAFKA_*`, plus `aws-msk-iam-auth` for AWS MSK | `infrastructure/event/external/config/ExternalEventKafkaConfiguration.java` |
+
+Event payloads are Avro records compiled from schemas in `fineract-avro-schemas/src/main/avro/` (the build runs `:fineract-avro-schemas:buildJavaSdk` before `compileJava` in `fineract-provider`). Both producers and consumers operate on byte‑identical Avro binaries — see `/api/overview` for the event catalogue.
+
+## Instance modes
+
+The same JAR can boot in five orthogonal modes set in `application.properties`:
+
+```properties
+fineract.mode.read-enabled=${FINERACT_MODE_READ_ENABLED:true}
+fineract.mode.write-enabled=${FINERACT_MODE_WRITE_ENABLED:true}
+fineract.mode.batch-worker-enabled=${FINERACT_MODE_BATCH_WORKER_ENABLED:true}
+fineract.mode.batch-manager-enabled=${FINERACT_MODE_BATCH_MANAGER_ENABLED:true}
+```
+
+`FineractInstanceModeApiFilter` returns `503` on any HTTP request that does not match the enabled modes — this is how you spin up a fleet of pure read replicas in front of read‑replica PostgreSQL DBs, separate write nodes, and dedicated Spring Batch worker nodes that listen on Kafka/JMS but never serve HTTP.
+
+## Cross‑references
+
+<CardGroup cols={3}>
+  <Card title="Repository layout" href="/overview/repository-layout" icon="folder-tree" />
+  <Card title="Module graph" href="/overview/module-graph" icon="diagram-project" />
+  <Card title="Tech stack" href="/overview/tech-stack" icon="layer-group" />
+  <Card title="Boot sequence" href="/overview/runtime-and-entry-points" icon="play" />
+  <Card title="Core" href="/core/overview" icon="cube" />
+  <Card title="Security" href="/security/overview" icon="shield" />
+  <Card title="Command bus" href="/command/overview" icon="diagram-project" />
+  <Card title="CoB pipeline" href="/cob/overview" icon="clock-rotate-left" />
+  <Card title="Loans" href="/loans/overview" icon="hand-holding-dollar" />
+  <Card title="Request lifecycle" href="/flows/request-lifecycle" icon="arrows-turn-to-dots" />
+  <Card title="Database / Liquibase" href="/db/overview" icon="database" />
+  <Card title="Gradle build" href="/build/gradle-build" icon="gear" />
+</CardGroup>

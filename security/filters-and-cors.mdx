@@ -1,0 +1,367 @@
+---
+title: "Servlet Filter Chain, CORS and HSTS Configuration"
+sidebarTitle: "Filters & CORS"
+description: "Every servlet filter the security module installs: tenant resolution, basic auth, JWT, two-factor, business date, plus CORS and HSTS configuration."
+---
+
+The Spring Security `SecurityFilterChain` for Fineract is assembled by `SecurityConfig` (Basic Auth) and `AuthorizationServerConfig` (OAuth2). This page walks every filter under `fineract-security/.../filter/` plus the cross-cutting ones from `fineract-core/.../core/filters/` and then covers CORS / HSTS / SSL configuration.
+
+## Order of filters
+
+Both filter chains build a similar pipeline. The Basic Auth chain (`SecurityConfig.filterChain`) inserts filters with these `addFilterBefore`/`addFilterAfter` calls:
+
+```java SecurityConfig.java
+.addFilterBefore(tenantAwareBasicAuthenticationFilter(), SecurityContextHolderFilter.class)
+.addFilterAfter(requestResponseFilter(), ExceptionTranslationFilter.class)
+.addFilterAfter(correlationHeaderFilter(), RequestResponseFilter.class)
+.addFilterAfter(fineractInstanceModeApiFilter(), CorrelationHeaderFilter.class);
+
+if (loanCOBFilterHelper != null) {
+    http.addFilterAfter(loanCOBApiFilter(), FineractInstanceModeApiFilter.class)
+        .addFilterAfter(idempotencyStoreFilter(), LoanCOBApiFilter.class);
+    http.addFilterBefore(progressiveLoanModelCheckerFilter, LoanCOBApiFilter.class);
+} else {
+    http.addFilterAfter(idempotencyStoreFilter(), FineractInstanceModeApiFilter.class);
+    http.addFilterAfter(progressiveLoanModelCheckerFilter, FineractInstanceModeApiFilter.class);
+}
+if (fineractProperties.getIpTracking().isEnabled()) {
+    http.addFilterAfter(callerIpTrackingFilter(), RequestResponseFilter.class);
+}
+if (fineractProperties.getSecurity().getTwoFactor().isEnabled()) {
+    http.addFilterAfter(twoFactorAuthenticationFilter(), CorrelationHeaderFilter.class);
+}
+```
+
+The OAuth2 chain (`AuthorizationServerConfig.protectedEndpoints`) follows the same pattern but uses `TenantAwareAuthenticationFilter` (JWT-aware) and adds `BusinessDateFilter` because the basic-auth filter would normally handle the business date push.
+
+## Filters in the `fineract-security` module
+
+### `TenantAwareBasicAuthenticationFilter`
+
+Located at `fineract-security/.../filter/TenantAwareBasicAuthenticationFilter.java`, this extends Spring's `BasicAuthenticationFilter` and is the first authenticating filter for Basic Auth requests.
+
+Responsibilities (from the JavaDoc and `doFilterInternal`):
+
+1. Reset `ThreadLocalContextUtil` so no prior tenant leaks across threads.
+2. Skip `OPTIONS` requests entirely (CORS preflight).
+3. Resolve the tenant from the `Fineract-Platform-TenantId` header (or the `tenantIdentifier` query parameter when missing) by calling `AuthTenantDetailsService.loadTenantById`.
+4. Push the resolved `FineractPlatformTenant` and current business dates into `ThreadLocalContextUtil`.
+5. Capture the raw `Authorization: Basic ...` token into `ThreadLocalContextUtil.setAuthToken(...)` for downstream services (e.g. reports).
+6. On the very first request after startup, set `baseUrl` system property and switch the cache profile based on `ConfigurationDomainService.isEhcacheEnabled()`.
+7. Delegate to the superclass's `doFilterInternal` to perform credential decoding and auth.
+8. On a missing/invalid tenant header, send HTTP 400 with `WWW-Authenticate: Basic realm="Fineract Platform API"`.
+9. On success, append `X-Notification-Refresh: true|false` based on `UserNotificationService.hasUnreadUserNotifications`.
+
+Key constants:
+
+```java TenantAwareBasicAuthenticationFilter.java
+private static final String TENANT_ID_REQUEST_HEADER = "Fineract-Platform-TenantId";
+private static final boolean EXCEPTION_IF_HEADER_MISSING = true;
+```
+
+The `onSuccessfulAuthentication` override is the only place that adds the notification header:
+
+```java TenantAwareBasicAuthenticationFilter.java
+@Override
+protected void onSuccessfulAuthentication(HttpServletRequest request, HttpServletResponse response, Authentication authResult)
+        throws IOException {
+    super.onSuccessfulAuthentication(request, response, authResult);
+    AppUser user = (AppUser) authResult.getPrincipal();
+    if (userNotificationService.hasUnreadUserNotifications(user.getId())) {
+        response.addHeader("X-Notification-Refresh", "true");
+    } else {
+        response.addHeader("X-Notification-Refresh", "false");
+    }
+}
+```
+
+A `StopWatch` measures the request and emits a `PlatformRequestLog` JSON line at debug level in the `finally` block.
+
+### `TenantAwareAuthenticationFilter`
+
+The OAuth2-mode counterpart. It does **not** authenticate — it just resolves the tenant *before* the JWT validation runs so the user repository query can hit the right schema. Implementation:
+
+```java TenantAwareAuthenticationFilter.java
+protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
+        throws ServletException, IOException {
+    try {
+        String token = resolver.resolve(request);
+        String tenantId;
+        if (token != null) {
+            var jwt = JWTParser.parse(token); // not validated here!
+            var claims = jwt.getJWTClaimsSet();
+            tenantId = (String) claims.getClaim("tenant");
+        } else {
+            tenantId = request.getParameter("tenantId");
+        }
+        ThreadLocalContextUtil.setTenant(tenantDetailsService.loadTenantById(tenantId, false));
+        filterChain.doFilter(request, response);
+    } catch (Exception e) {
+        filterChain.doFilter(request, response); // don't block; real auth will fail later if token is bad
+    } finally {
+        ThreadLocalContextUtil.reset();
+    }
+}
+```
+
+<Warning>
+The comment "not validated here!" is intentional — Spring's `OAuth2ResourceServerConfigurer.jwt()` validates signature, expiry and audience *after* this filter. If you fork this code, keep the validation contract: parsing-only here, validation in the resource server.
+</Warning>
+
+### `BusinessDateFilter`
+
+Added by the OAuth2 chain (the Basic chain piggy-backs on the basic-auth filter for the same work):
+
+```java BusinessDateFilter.java
+@Override
+protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
+        throws ServletException, IOException {
+    if (ThreadLocalContextUtil.getTenant() != null) {
+        HashMap<BusinessDateType, LocalDate> businessDates = businessDateReadPlatformService.getBusinessDates();
+        ThreadLocalContextUtil.setBusinessDates(businessDates);
+    }
+    filterChain.doFilter(request, response);
+}
+```
+
+It only runs if a tenant has been set by the preceding filter, populating `ThreadLocalContextUtil.setBusinessDates(...)` with `BusinessDateReadPlatformService.getBusinessDates()`.
+
+### `TwoFactorAuthenticationFilter`
+
+Detailed walkthrough in [/security/two-factor-auth](/security/two-factor-auth). Added after `CorrelationHeaderFilter` and only when `fineract.security.2fa.enabled=true`:
+
+```java SecurityConfig.java
+if (fineractProperties.getSecurity().getTwoFactor().isEnabled()) {
+    http.addFilterAfter(twoFactorAuthenticationFilter(), CorrelationHeaderFilter.class);
+}
+```
+
+In short, it inspects the `Fineract-Platform-TFA-Token` header, fetches a `TFAccessToken`, and on success adds `TWOFACTOR_AUTHENTICATED` to the current `Authentication`.
+
+## Filters from `fineract-core` registered by the security configs
+
+These filters live in `fineract-core/.../core/filters/` and `fineract-core/.../instancemode/filter/` etc., but they are wired into the chain by `SecurityConfig`/`AuthorizationServerConfig`.
+
+### `RequestResponseFilter`
+
+A thin debug-log filter:
+
+```java RequestResponseFilter.java
+log.debug("Received request: [{}], [{}]", request.getMethod(), request.getRequestURI());
+filterChain.doFilter(request, response);
+log.debug("Sent response: [{}] for [{}], [{}]", response.getStatus(), request.getMethod(), request.getRequestURI());
+```
+
+### `CorrelationHeaderFilter`
+
+Populates MDC with a correlation ID, optionally pulled from a configurable inbound header. Gated by `fineract.correlation.enabled`:
+
+```java CorrelationHeaderFilter.java
+public static final String CORRELATION_ID_KEY = "correlationId";
+
+protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain) {
+    FineractProperties.FineractCorrelationProperties correlationProperties = fineractProperties.getCorrelation();
+    if (correlationProperties.isEnabled()) {
+        handleCorrelations(request, response, filterChain, correlationProperties);
+    } else {
+        filterChain.doFilter(request, response);
+    }
+}
+```
+
+The header name is configurable (`fineract.correlation.header-name`) and the MDC key is shared with logging appenders. Outbound responses get the same header echoed.
+
+### `CallerIpTrackingFilter`
+
+Captures the calling IP from a list of well-known proxy headers and stores it in MDC. Activated by `fineract.ip-tracking.enabled`:
+
+```java CallerIpTrackingFilter.java
+private static final String[] IP_HEADER_CANDIDATES = { "X-Forwarded-For", "Proxy-Client-IP", "WL-Proxy-Client-IP",
+        "HTTP_X_FORWARDED_FOR", "HTTP_X_FORWARDED", "HTTP_X_CLUSTER_CLIENT_IP", "HTTP_CLIENT_IP", "HTTP_FORWARDED_FOR",
+        "HTTP_FORWARDED", "HTTP_VIA", "REMOTE_ADDR" };
+```
+
+The first non-blank value wins.
+
+### `FineractInstanceModeApiFilter`
+
+Located in `fineract-core/.../instancemode/filter/`. Enforces the active *instance mode* (read/write, read-only, batch) read from `FineractProperties.modeProperties`. Requests to write endpoints in a read-only instance get rejected here before reaching the resource.
+
+### `IdempotencyStoreFilter`
+
+Adds support for the `Idempotency-Key` HTTP header — first call stores the response, subsequent calls return the cached payload. Constructed with `FineractRequestContextHolder`, `IdempotencyStoreHelper` and `FineractProperties` in the security config.
+
+### `LoanCOBApiFilter` and `ProgressiveLoanModelCheckerFilter`
+
+Optionally registered when `LoanCOBFilterHelper` is on the classpath. They block requests on loans currently being processed by the Close-of-Business job.
+
+## Filter wiring summary
+
+| Filter | Module | Added by | Enabled when |
+| --- | --- | --- | --- |
+| `TenantAwareBasicAuthenticationFilter` | `fineract-security` | `SecurityConfig` | `fineract.security.basicauth.enabled=true` |
+| `TenantAwareAuthenticationFilter` | `fineract-security` | `AuthorizationServerConfig` | `fineract.security.oauth2.enabled=true` |
+| `BusinessDateFilter` | `fineract-security` | `AuthorizationServerConfig` | OAuth2 mode |
+| `TwoFactorAuthenticationFilter` | `fineract-security` | both | `fineract.security.2fa.enabled=true` |
+| `RequestResponseFilter` | `fineract-core` | both | always |
+| `CorrelationHeaderFilter` | `fineract-core` | both | `fineract.correlation.enabled=true` (no-op otherwise) |
+| `CallerIpTrackingFilter` | `fineract-core` | both | `fineract.ip-tracking.enabled=true` |
+| `FineractInstanceModeApiFilter` | `fineract-core` | both | always |
+| `IdempotencyStoreFilter` | `fineract-core` | both | always |
+| `LoanCOBApiFilter` | `fineract-core` | both | `LoanCOBFilterHelper` bean present |
+| `ProgressiveLoanModelCheckerFilter` | `fineract-core` | both | always |
+| `BasicAuthenticationFilter` (Spring) | Spring Security | base class of `TenantAwareBasicAuthenticationFilter` | Basic mode |
+| `BearerTokenAuthenticationFilter` (Spring) | Spring Security | `oauth2ResourceServer().jwt()` | OAuth2 mode |
+| `OAuth2AuthorizationEndpointFilter` / `OAuth2TokenEndpointFilter` (Spring) | `spring-security-oauth2-authorization-server` | `OAuth2AuthorizationServerConfigurer` | OAuth2 mode |
+| `UsernamePasswordAuthenticationFilter` (Spring) | Spring Security | `.formLogin(...)` | OAuth2 mode (`/login`) |
+| `CsrfFilter` (Spring) | Spring Security | disabled via `csrf(AbstractHttpConfigurer::disable)` | never (all REST chains are CSRF-disabled) |
+| `SecurityContextHolderFilter` (Spring) | Spring Security | implicit | always |
+| `ExceptionTranslationFilter` (Spring) | Spring Security | implicit | always |
+| `CorsFilter` (Spring) | Spring Security | `.cors(Customizer.withDefaults())` | `fineract.security.cors.enabled=true` |
+
+## CORS configuration
+
+CORS is configurable purely via properties bound to `FineractProperties.CorsProperties`:
+
+```java FineractProperties.java
+@Getter @Setter
+public static class CorsProperties {
+    private boolean enabled;
+    private List<String> allowedOriginPatterns;
+    private List<String> allowedMethods;
+    private List<String> allowedHeaders;
+    private List<String> exposedHeaders;
+    private boolean allowCredentials;
+}
+```
+
+Defaults from `application.properties`:
+
+```properties application.properties
+fineract.security.cors.enabled=${FINERACT_SECURITY_CORS_ENABLED:true}
+fineract.security.cors.allowed-origin-patterns=${FINERACT_SECURITY_CORS_ALLOWED_ORIGIN_PATTERNS:*}
+fineract.security.cors.allowed-methods=${FINERACT_SECURITY_CORS_ALLOWED_METHODS:*}
+fineract.security.cors.allowed-headers=${FINERACT_SECURITY_CORS_ALLOWED_HEADERS:*}
+fineract.security.cors.exposed-headers=${FINERACT_SECURITY_CORS_EXPOSED_HEADERS:*}
+fineract.security.cors.allow-credentials=${FINERACT_SECURITY_CORS_ALLOW_CREDENTIALS:true}
+```
+
+Both security configs publish an identical `CorsConfigurationSource` bean from those values:
+
+```java SecurityConfig.java
+@Bean
+public CorsConfigurationSource corsConfigurationSource() {
+    CorsConfiguration config = new CorsConfiguration();
+    FineractProperties.CorsProperties corsConfiguration = fineractProperties.getSecurity().getCors();
+    config.setAllowedOriginPatterns(corsConfiguration.getAllowedOriginPatterns());
+    config.setAllowedMethods(corsConfiguration.getAllowedMethods());
+    config.setAllowedHeaders(corsConfiguration.getAllowedHeaders());
+    config.setExposedHeaders(corsConfiguration.getExposedHeaders());
+    config.setAllowCredentials(corsConfiguration.isAllowCredentials());
+    UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+    source.registerCorsConfiguration("/**", config);
+    return source;
+}
+```
+
+The filter chain enables it conditionally:
+
+```java SecurityConfig.java
+if (fineractProperties.getSecurity().getCors().isEnabled()) {
+    http.cors(Customizer.withDefaults());
+}
+```
+
+<Warning>
+The shipped defaults — `*` for origins, methods, headers and `allowCredentials=true` — are deliberately permissive for development. **Lock them down before production.** Setting `allowCredentials=true` while leaving `allowedOriginPatterns=*` is rejected by browsers (per the CORS spec), so you must enumerate explicit patterns (`https://app.example.com`) for credentialed flows.
+</Warning>
+
+### Practical CORS recipes
+
+<Tabs>
+  <Tab title="Single SPA origin">
+    ```properties
+    fineract.security.cors.allowed-origin-patterns=https://banking.example.com
+    fineract.security.cors.allowed-methods=GET,POST,PUT,DELETE,OPTIONS
+    fineract.security.cors.allowed-headers=Authorization,Content-Type,Fineract-Platform-TenantId,Fineract-Platform-TFA-Token,Idempotency-Key
+    fineract.security.cors.exposed-headers=X-Notification-Refresh,Correlation-Id
+    fineract.security.cors.allow-credentials=true
+    ```
+  </Tab>
+  <Tab title="Public read-only API">
+    ```properties
+    fineract.security.cors.allowed-origin-patterns=*
+    fineract.security.cors.allowed-methods=GET,OPTIONS
+    fineract.security.cors.allow-credentials=false
+    ```
+  </Tab>
+  <Tab title="Disabled">
+    ```properties
+    fineract.security.cors.enabled=false
+    ```
+  </Tab>
+</Tabs>
+
+## HSTS — HTTP Strict Transport Security
+
+Toggled by `fineract.security.hsts.enabled`. When `true`, both chains add:
+
+```java SecurityConfig.java
+if (fineractProperties.getSecurity().getHsts().isEnabled()) {
+    http.requiresChannel(channel -> channel.anyRequest().requiresSecure()).headers(
+            headers -> headers.httpStrictTransportSecurity(hsts -> hsts.includeSubDomains(true).maxAgeInSeconds(31536000)));
+}
+```
+
+The `max-age` is hard-coded to 31,536,000 seconds (1 year) and `includeSubDomains` is on. The `requiresChannel(...).requiresSecure()` ensures HTTPS-only — any HTTP request gets redirected.
+
+## SSL / HTTPS
+
+Spring Boot's standard SSL configuration handles HTTPS:
+
+```properties application.properties
+server.ssl.enabled=${FINERACT_SERVER_SSL_ENABLED:true}
+server.ssl.protocol=TLS
+#server.ssl.ciphers=${FINERACT_SERVER_SSL_CIPHERS:TLS_RSA_WITH_AES_128_CBC_SHA256}
+#server.ssl.enabled-protocols=${FINERACT_SERVER_SSL_PROTOCOLS:TLSv1.2}
+server.ssl.key-store=${FINERACT_SERVER_SSL_KEY_STORE:classpath:keystore.jks}
+server.ssl.key-store-password=${FINERACT_SERVER_SSL_KEY_STORE_PASSWORD:openmf}
+```
+
+When `server.ssl.enabled=true`, `SecurityConfig` additionally requires HTTPS on `/api/**`:
+
+```java SecurityConfig.java
+if (serverProperties.getSsl().isEnabled()) {
+    http.requiresChannel(channel -> channel.requestMatchers(API_MATCHER.matcher("/api/**")).requiresSecure());
+}
+```
+
+See [/security/encryption-and-keystore](/security/encryption-and-keystore) for keystore details.
+
+## Correlating filter behaviour with response headers
+
+| Header | Filter | Direction |
+| --- | --- | --- |
+| `Fineract-Platform-TenantId` | `TenantAwareBasicAuthenticationFilter` | inbound |
+| `Authorization: Basic ...` | `TenantAwareBasicAuthenticationFilter` (basic mode) | inbound |
+| `Authorization: Bearer ...` | `BearerTokenAuthenticationFilter` (OAuth2 mode) | inbound |
+| `Fineract-Platform-TFA-Token` | `TwoFactorAuthenticationFilter` | inbound |
+| `Idempotency-Key` | `IdempotencyStoreFilter` | inbound |
+| `X-Forwarded-For` (and variants) | `CallerIpTrackingFilter` | inbound |
+| `<correlation header name>` | `CorrelationHeaderFilter` | inbound + outbound |
+| `X-Notification-Refresh: true|false` | `TenantAwareBasicAuthenticationFilter.onSuccessfulAuthentication` | outbound |
+| `WWW-Authenticate: Basic realm="Fineract Platform API"` | `BasicAuthenticationEntryPoint` / tenant validation failure | outbound |
+| `WWW-Authenticate: Basic realm="Fineract Platform API Two Factor"` | `TwoFactorAuthenticationFilter` on bad TFA token | outbound |
+| `Strict-Transport-Security: max-age=31536000; includeSubDomains` | HSTS configurer when enabled | outbound |
+| `Access-Control-Allow-Origin` etc. | `CorsFilter` | outbound |
+
+## Related pages
+
+<CardGroup cols={3}>
+  <Card title="Overview" icon="circle-info" href="/security/overview">High-level diagram of the chain.</Card>
+  <Card title="Basic & OAuth2" icon="key" href="/security/basic-and-oauth2">Where filters fit in each mode.</Card>
+  <Card title="Two-Factor" icon="shield-halved" href="/security/two-factor-auth">Detailed look at the 2FA filter.</Card>
+  <Card title="Auth Flow" icon="diagram-project" href="/flows/authentication-flow">End-to-end request lifecycle.</Card>
+  <Card title="Encryption & Keystore" icon="lock-keyhole" href="/security/encryption-and-keystore">HTTPS, keystore.jks.</Card>
+  <Card title="Core overview" icon="cubes" href="/core/overview">Where core filters originate.</Card>
+</CardGroup>

@@ -1,0 +1,207 @@
+---
+title: "Loan repayment schedule entities"
+sidebarTitle: "Loan Schedule"
+description: "Persistent model for repayment installments, schedule history snapshots, interest recalculation details and additional details."
+---
+
+The repayment schedule is the time-series breakdown of a loan into installments, each with its own
+principal, interest, fee and penalty buckets and the matching `_derived` totals of what has been paid,
+waived or written off. This page covers the installment table, the snapshot table that records past
+schedules whenever a reschedule or recalculation rewrites the future, and the two interest-recalculation
+side tables.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_loan ||--o{ m_loan_repayment_schedule : "loan_id"
+    m_loan ||--o{ m_loan_repayment_schedule_history : "loan_id"
+    m_loan_reschedule_request ||--o| m_loan_repayment_schedule_history : "loan_reschedule_request_id"
+    m_loan ||--o| m_loan_recalculation_details : "loan_id"
+    m_loan_repayment_schedule ||--o{ m_loan_interest_recalculation_additional_details : "loan_repayment_schedule_id"
+    m_loan_repayment_schedule ||--o{ m_loan_installment_charge : "loan_schedule_id"
+    m_loan_repayment_schedule ||--o{ m_loan_paid_in_advance : "installment_id"
+```
+
+## `LoanRepaymentScheduleInstallment` — `m_loan_repayment_schedule`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanRepaymentScheduleInstallment.java`
+- Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`
+- Each row is one row in the amortization table — installment number, due date, and the principal/
+  interest/fee/penalty buckets.
+
+### Identity & dates
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `loan_id` | `loan` → `Loan` | `BIGINT` | NO | |
+| `installment` | `installmentNumber` | `INT` | NO | 1-based |
+| `fromdate` | `fromDate` | `DATE` | YES | Period start |
+| `duedate` | `dueDate` | `DATE` | NO | Period end / due date |
+| `obligations_met_on_date` | `obligationsMetOnDate` | `DATE` | YES | When fully paid |
+| `completed_derived` | `obligationsMet` | `BOOLEAN` | NO | Mirrors `obligations_met_on_date != null` |
+
+### Principal
+
+| Column | Field |
+| --- | --- |
+| `principal_amount` | `principal` |
+| `principal_completed_derived` | `principalCompleted` |
+| `principal_writtenoff_derived` | `principalWrittenOff` |
+
+### Interest
+
+| Column | Field |
+| --- | --- |
+| `interest_amount` | `interestCharged` |
+| `interest_completed_derived` | `interestPaid` |
+| `interest_waived_derived` | `interestWaived` |
+| `interest_writtenoff_derived` | `interestWrittenOff` |
+| `accrual_interest_derived` | `interestAccrued` |
+| `reschedule_interest_portion` | `rescheduleInterestPortion` |
+
+### Fees
+
+| Column | Field |
+| --- | --- |
+| `fee_charges_amount` | `feeChargesCharged` |
+| `fee_charges_completed_derived` | `feeChargesPaid` |
+| `fee_charges_writtenoff_derived` | `feeChargesWrittenOff` |
+| `fee_charges_waived_derived` | `feeChargesWaived` |
+| `accrual_fee_charges_derived` | `feeAccrued` |
+
+### Penalties
+
+| Column | Field |
+| --- | --- |
+| `penalty_charges_amount` | `penaltyCharges` |
+| `penalty_charges_completed_derived` | `penaltyChargesPaid` |
+| `penalty_charges_writtenoff_derived` | `penaltyChargesWrittenOff` |
+| `penalty_charges_waived_derived` | `penaltyChargesWaived` |
+| `accrual_penalty_charges_derived` | `penaltyAccrued` |
+
+### Advance / late / credit
+
+| Column | Field |
+| --- | --- |
+| `total_paid_in_advance_derived` | `totalPaidInAdvance` |
+| `total_paid_late_derived` | `totalPaidLate` |
+| `credits_amount` | `credits` |
+| `credited_interest` | `creditedInterest` |
+| `credited_fee` | `creditedFee` |
+| `credited_penalty` | `creditedPenalty` |
+
+### Flags
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `recalculated_interest_component` | `recalculatedInterestComponent` | True if added by interest recalculation |
+| `is_additional` | `additional` | True for additional installments created by recalculation |
+| `is_down_payment` | `downPayment` | True for the down-payment installment |
+| `is_re_aged` | `reAged` | True for re-aged installments |
+
+### Collections
+
+| Mapping | Target |
+| --- | --- |
+| `@OneToMany(mappedBy="loanRepaymentScheduleInstallment", orphanRemoval=true)` | `Set<LoanInterestRecalcualtionAdditionalDetails>` |
+| `@OneToMany(mappedBy="loanRepaymentScheduleInstallment", orphanRemoval=true)` | `Set<PostDatedChecks>` |
+| `@OneToMany(mappedBy="installment", orphanRemoval=true)` | `Set<LoanInstallmentCharge>` |
+| `@OneToMany(mappedBy="installment", orphanRemoval=true)` | `Set<LoanPaidInAdvance>` (where applicable) |
+
+## `LoanRepaymentScheduleHistory` — `m_loan_repayment_schedule_history`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/loanschedule/domain/LoanRepaymentScheduleHistory.java`
+- Snapshots of the schedule taken before a reschedule, recalculation or term variation rewrites it.
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `loan_id` | `loan` → `Loan` | `BIGINT` | NO | |
+| `loan_reschedule_request_id` | `loanRescheduleRequest` → `LoanRescheduleRequest` | `BIGINT` | YES | Set when snapshot is tied to a reschedule |
+| `installment` | `installmentNumber` | `INT` | NO | |
+| `fromdate` | `fromDate` | `DATE` | YES | |
+| `duedate` | `dueDate` | `DATE` | NO | |
+| `principal_amount` | `principal` | `DECIMAL(19,6)` | YES | |
+| `interest_amount` | `interestCharged` | `DECIMAL(19,6)` | YES | |
+| `fee_charges_amount` | `feeChargesCharged` | `DECIMAL(19,6)` | YES | |
+| `penalty_charges_amount` | `penaltyCharges` | `DECIMAL(19,6)` | YES | |
+| `created_date` | (legacy `LocalDate`) | `DATE` | YES | |
+| `lastmodified_date` | (legacy `LocalDate`) | `DATE` | YES | |
+| `createdby_id` | (legacy) | `BIGINT` | YES | |
+| `lastmodifiedby_id` | (legacy) | `BIGINT` | YES | |
+| (UTC) `created_on_utc` | (audit field) | `TIMESTAMP` | YES | |
+| (UTC) `last_modified_on_utc` | (audit field) | `TIMESTAMP` | YES | |
+| `version` | `version` | `INT` | YES | Optimistic-locking style version |
+
+The history table keeps the *old* installment lines; when you reverse a reschedule the
+`LoanScheduleHistoryWritePlatformService` deletes the current installments and restores the snapshot.
+
+## `LoanInterestRecalculationDetails` — `m_loan_recalculation_details`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanInterestRecalculationDetails.java`
+- One-to-one with the loan; only present when the product has `interest_recalculation_enabled=true`.
+
+### Rest schedule
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `loan_id` | `loan` → `Loan` | `BIGINT` | NO | |
+| `compound_type_enum` | `interestRecalculationCompoundingMethod` | `INT` | NO | `InterestRecalculationCompoundingMethod` |
+| `reschedule_strategy_enum` | `rescheduleStrategyMethod` | `INT` | NO | `LoanRescheduleStrategyMethod` |
+| `rest_frequency_type_enum` | `restFrequencyType` | `INT` | NO | `RecalculationFrequencyType` |
+| `rest_frequency_interval` | `restInterval` | `INT` | NO | |
+| `rest_frequency_nth_day_enum` | `restFrequencyNthDay` | `INT` | YES | |
+| `rest_frequency_weekday_enum` | `restFrequencyWeekday` | `INT` | YES | |
+| `rest_frequency_on_day` | `restFrequencyOnDay` | `INT` | YES | |
+
+### Compounding schedule
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `compounding_frequency_type_enum` | `compoundingFrequencyType` | `INT` | YES |
+| `compounding_frequency_interval` | `compoundingInterval` | `INT` | YES |
+| `compounding_frequency_nth_day_enum` | `compoundingFrequencyNthDay` | `INT` | YES |
+| `compounding_frequency_weekday_enum` | `compoundingFrequencyWeekday` | `INT` | YES |
+| `compounding_frequency_on_day` | `compoundingFrequencyOnDay` | `INT` | YES |
+| `is_compounding_to_be_posted_as_transaction` | `isCompoundingToBePostedAsTransaction` | `BOOLEAN` | YES |
+| `allow_compounding_on_eod` | `allowCompoundingOnEod` | `BOOLEAN` | YES |
+
+### Other
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `pre_close_interest_calculation_strategy` | `preClosureInterestCalculationStrategy` | `LoanPreCloseInterestCalculationStrategy` |
+| `disallow_interest_calc_on_past_due` | `disallowInterestCalculationOnPastDue` | |
+
+## `LoanInterestRecalcualtionAdditionalDetails` — `m_loan_interest_recalculation_additional_details`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanInterestRecalcualtionAdditionalDetails.java`
+- Per-installment rows recording the additional interest portion that the recalculation engine has
+  attributed to a given effective date. (The class-name typo `Recalcualtion` is preserved in source.)
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `loan_repayment_schedule_id` | `loanRepaymentScheduleInstallment` → `LoanRepaymentScheduleInstallment` | `BIGINT` | NO |
+| `effective_date` | `effectiveDate` | `DATE` | YES |
+| `amount` | `amount` | `DECIMAL(19,6)` | NO |
+
+## Indexes and constraints
+
+| Table | Constraint / Index | Columns |
+| --- | --- | --- |
+| `m_loan_repayment_schedule` | (implicit) FK to `m_loan(id)` | `loan_id` |
+| `m_loan_repayment_schedule_history` | FK to `m_loan(id)` | `loan_id` |
+| `m_loan_recalculation_details` | FK to `m_loan(id)` (one-to-one) | `loan_id` |
+
+The schedule entities themselves do not declare any `@UniqueConstraint`; downstream code enforces "one
+row per `(loan_id, installment)`" by reading installments through `loanTransactionDataValidator`.
+
+## Cross-references
+
+- Parent loan: [Loan entities](/models/loan-entities)
+- Installment-level charges: [Loan charge entities](/models/loan-charge-entities)
+- Reschedule snapshots: [Reschedule entities](/models/reschedule-entities)
+- Progressive loan in-memory model: [Progressive loan entities](/models/progressive-loan-entities)
+- Domain narrative: [Repayment schedule generation](/loans/repayment-schedule-generation),
+  [Interest recalculation](/loans/interest-recalculation)
+- REST API: [Loan schedule](/api/loan-schedule), [Reschedule loans](/api/reschedule-loans)

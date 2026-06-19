@@ -1,0 +1,130 @@
+---
+title: "Group, Center and Group Role entities"
+sidebarTitle: "Groups & Centers"
+description: "Persistent model for groups, centers, group levels, group-client membership and group roles backing the m_group cluster."
+---
+
+In Fineract a *Group* and a *Center* share a single self-referencing `m_group` table. The distinction is
+made by `level_id` pointing at a `GroupLevel` row whose `super_parent` is true (centers) or false
+(ordinary groups). A center is just a parent group that cannot directly hold clients. This page covers
+the four `@Entity` classes — `Group`, `GroupLevel`, `GroupRole`, plus the `GroupingTypeStatus` enum —
+that compose the cluster, plus the `m_group_client` join table that links group membership to
+[Client entities](/models/client-entities).
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_group_level ||--o{ m_group : "level_id"
+    m_group ||--o{ m_group : "parent_id"
+    m_office ||--o{ m_group : "office_id"
+    m_staff ||--o{ m_group : "staff_id"
+    m_group ||--o{ m_group_client : "group_id"
+    m_client ||--o{ m_group_client : "client_id"
+    m_group ||--o{ m_group_roles : "group_id"
+    m_client ||--o{ m_group_roles : "client_id"
+    m_code_value ||--o{ m_group_roles : "role_cv_id"
+    m_group ||--o{ m_staff_assignment_history : "center_id"
+```
+
+## `Group` — `m_group`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/group/domain/Group.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `account_no` | `accountNumber` | `VARCHAR(20)` | NO | Unique |
+| `external_id` | `externalId` | `VARCHAR(100)` | YES | Unique |
+| `status_enum` | `status` | `INT` | NO | `GroupingTypeStatus.value` |
+| `activation_date` | `activationDate` | `DATE` | YES | Required when moving to ACTIVE |
+| `activatedon_userid` | `activatedBy` → `AppUser` | `BIGINT` | YES | |
+| `office_id` | `office` → `Office` | `BIGINT` | NO | Owning office |
+| `staff_id` | `staff` → `Staff` | `BIGINT` | YES | Loan officer / field officer |
+| `parent_id` | `parent` → `Group` | `BIGINT` | YES | Self-FK: groups → center |
+| `level_id` | `groupLevel` → `GroupLevel` | `BIGINT` | NO | Drives the center/group/JLG distinction |
+| `display_name` | `name` | `VARCHAR(100)` | YES | Unique |
+| `hierarchy` | `hierarchy` | `VARCHAR(100)` | YES | Materialised path of office IDs |
+| `closure_reason_cv_id` | `closureReason` → `CodeValue` | `BIGINT` | YES | Code: `GroupClosureReason` |
+| `closedon_date` | `closureDate` | `DATE` | YES | |
+| `closedon_userid` | `closedBy` → `AppUser` | `BIGINT` | YES | |
+| `submittedon_date` | `submittedOnDate` | `DATE` | YES | |
+| `submittedon_userid` | `submittedBy` → `AppUser` | `BIGINT` | YES | |
+
+### Collections
+
+| Mapping | Target | Cascade | Fetch |
+| --- | --- | --- | --- |
+| `@OneToMany @JoinColumn(name="parent_id")` | `List<Group> groupMembers` | — | EAGER |
+| `@ManyToMany` via `m_group_client (group_id, client_id)` | `Set<Client> clientMembers` | — | LAZY (default) |
+| `@OneToMany(mappedBy="center", orphanRemoval=true)` | `Set<StaffAssignmentHistory> staffHistory` | ALL | LAZY |
+| `@OneToMany(mappedBy="group")` | `Set<GroupRole> groupRole` | REMOVE | LAZY |
+
+The `m_group_client` join table is shared with `Client.groups` — group membership is therefore a
+bidirectional `@ManyToMany`.
+
+## `GroupLevel` — `m_group_level`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/group/domain/GroupLevel.java`
+- Reference data: rows are seeded by `V1__initial_schema.sql` and rarely changed at runtime.
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `parent_id` | `parentId` | `BIGINT` | YES | Points at the parent `GroupLevel` |
+| `super_parent` | `superParent` | `BOOLEAN` | NO | True for the root level (centers) |
+| `level_name` | `levelName` | `VARCHAR(100)` | NO | Unique |
+| `recursable` | `recursable` | `BOOLEAN` | NO | If true the level may nest under itself |
+| `can_have_clients` | `canHaveClients` | `BOOLEAN` | NO | False for centers, true for leaf groups |
+
+Default rows: `Center` (super_parent, recursable=false, canHaveClients=false) → `Group`
+(recursable=false, canHaveClients=true).
+
+## `GroupRole` — `m_group_roles`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/group/domain/GroupRole.java`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `group_id` | `group` → `Group` | `BIGINT` | NO | Owning group |
+| `client_id` | `client` → `Client` | `BIGINT` | NO | The member playing the role |
+| `role_cv_id` | `role` → `CodeValue` | `BIGINT` | NO | Code: `GroupRole` (e.g. President, Treasurer) |
+
+`GroupRole` is a thin assignment record; an exception is thrown if the same `(group, client, role)`
+tuple is added twice, but the constraint is enforced at application level.
+
+## `GroupingTypeStatus` enum
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/group/domain/GroupingTypeStatus.java`
+
+| Code | dbValue | Code key | Description |
+| --- | --- | --- | --- |
+| `INVALID` | 0 | `groupingStatusType.invalid` | Sentinel |
+| `PENDING` | 100 | `groupingStatusType.pending` | Submitted, awaiting activation |
+| `ACTIVE` | 300 | `groupingStatusType.active` | In operation |
+| `TRANSFER_IN_PROGRESS` | 303 | `clientStatusType.transfer.in.progress` | Inter-office transfer started |
+| `TRANSFER_ON_HOLD` | 304 | `clientStatusType.transfer.on.hold` | Transfer paused |
+| `CLOSED` | 600 | `groupingStatusType.closed` | Closed |
+
+The same enum is reused for both centers and groups — the lifecycle is identical.
+
+## Indexes and constraints
+
+The `m_group` table relies on declared `unique=true` on `account_no`, `external_id` and `display_name`;
+the `m_group_level.level_name` column is also unique. There are no `@UniqueConstraint`-grouped composite
+constraints on the entity, but `m_group_client` enforces a primary key on `(group_id, client_id)` at the
+schema level so duplicate membership rows fail at insert time.
+
+## How Groups participate in lending
+
+- Loans created against a group set `m_loan.group_id`; see [Loan entities](/models/loan-entities).
+- Group meetings are anchored on `Calendar` rows whose `entity_type_enum` is `GROUP`, see
+  [Calendar & Meeting entities](/models/calendar-and-meeting-entities).
+- JLG (Joint Liability Group) loans use the same `Group` aggregate with `Loan.loanType=JLG` and
+  additionally set `client_id` on each child loan.
+
+## Cross-references
+
+- Members and roles: [Client entities](/models/client-entities)
+- Meeting schedules: [Calendar & Meeting entities](/models/calendar-and-meeting-entities)
+- Domain narrative: [Groups & Centers](/portfolio/groups-and-centers)
+- REST API: [Groups](/api/groups), [Centers](/api/centers)

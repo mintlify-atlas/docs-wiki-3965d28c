@@ -1,0 +1,502 @@
+---
+title: "Maker-Checker (Four-Eyes) Reference"
+sidebarTitle: "Maker-checker"
+description: "How AWAITING_APPROVAL commands become a checker inbox, the MakercheckersApiResource endpoints, the permission codes (CHECKER_<ACTION>_<ENTITY>, CHECKER_SUPER_USER), and the same-user / cleanup rules."
+---
+
+Maker-checker (sometimes "four-eyes") is the workflow where one user *initiates* a state-changing operation and a *different* user must approve it before it takes effect. In Fineract the same `m_portfolio_command_source` row that records a processed command is the row that, when flagged for maker-checker, sits in `AWAITING_APPROVAL` until a checker acts on it. There is no separate approvals table and there is no separate approvals service. The `/v1/makercheckers` REST resource is a thin queue-management surface on top of the same audit machinery — query, approve, reject, delete.
+
+## The four moving parts
+
+```mermaid
+flowchart LR
+    A[REST resource<br/>builds CommandWrapper] --> B{maker-checker<br/>enabled for permission?}
+    B -- no --> P[SynchronousCommand<br/>ProcessingService.executeCommand] --> H[Handler runs] --> R1[m_portfolio_command_source<br/>status = PROCESSED]
+    B -- yes --> S1[SaveInitial<br/>status = UNDER_PROCESSING] --> H2[Handler runs in REQUIRES_NEW]
+    H2 -- "result.rollbackTransaction = true" --> R2[markAsAwaitingApproval<br/>status = AWAITING_APPROVAL]
+    R2 --> Q[Checker queries /v1/makercheckers]
+    Q --> C1{approve or reject?}
+    C1 -- approve --> AP[PortfolioCommandSource<br/>WritePlatformService.approveEntry]
+    C1 -- reject --> RJ[rejectEntry → markAsRejected<br/>status = REJECTED]
+    AP --> H3[Rebuild wrapper from row<br/>re-execute handler<br/>isApprovedByChecker = true]
+    H3 --> R3[markAsChecked<br/>status = PROCESSED]
+```
+
+The four parts:
+
+1. **The permission registry** — which permission codes have the maker-checker bit on.
+2. **The save-and-rollback flow** — `SynchronousCommandProcessingService` rolls back the user transaction but keeps the audit row because the row is written in `REQUIRES_NEW`.
+3. **The checker inbox** — `MakercheckersApiResource` reads from the same `m_portfolio_command_source` table, filtered to `status=2 (AWAITING_APPROVAL)` and to permissions the caller has checker rights on.
+4. **The act-on-row endpoints** — approve, reject, delete, each gated by a `CHECKER_<ACTION>_<ENTITY>` permission and the same-user rule.
+
+## Enabling maker-checker for a permission
+
+Every permission is identified by an `<ACTION>_<ENTITY>` code (`DISBURSE_LOAN`, `CREATE_CLIENT`, `APPROVE_LOAN`, etc.). The `m_permission` table has two columns of interest:
+
+| Column | Meaning |
+| --- | --- |
+| `code` | The permission code, e.g. `DISBURSE_LOAN`. |
+| `can_maker_checker` | Boolean flag — when `true`, calls to this permission are queued instead of executed inline. |
+
+Administrators flip `can_maker_checker` per permission via the Permissions API (see [Users, roles, permissions](/security/users-roles-permissions) and [Security API](/security/security-api)). At runtime, `ConfigurationDomainService` and the permission service expose:
+
+```java
+boolean isMakerCheckerEnabledForTask(String taskPermissionCode);
+boolean isSameMakerCheckerEnabled();   // global "checker may equal maker" toggle
+```
+
+When a Jersey resource calls `logCommandSource(wrapper)`, the dispatcher checks the per-permission flag. If on, the handler runs but its `CommandProcessingResult.rollbackTransaction` flag is set, and the dispatcher throws `RollbackTransactionNotApprovedException` — the outer (user) transaction rolls back. The audit row, written in `REQUIRES_NEW`, is then transitioned to `AWAITING_APPROVAL` and persisted. The API call returns `201 Created` with `{ "officeId": ..., "commandId": <auditId>, "resourceId": null }`.
+
+## The legacy `CommandSource` queue model
+
+```java title="fineract-core/.../commands/domain/CommandSource.java (excerpt)"
+public String getPermissionCode() {
+    return this.actionName + "_" + this.entityName;
+}
+
+public void markAsAwaitingApproval() {
+    setStatus(CommandProcessingResultType.AWAITING_APPROVAL);
+}
+
+public boolean isAwaitingApproval() {
+    return getStatusEnum().isAwaitingApproval();
+}
+
+public void markAsChecked(final AppUser checker) {
+    this.checker = checker;
+    this.checkedOnDate = DateUtils.getAuditOffsetDateTime();
+    setStatus(CommandProcessingResultType.PROCESSED);
+}
+
+public void markAsRejected(final AppUser checker) {
+    this.checker = checker;
+    this.checkedOnDate = DateUtils.getAuditOffsetDateTime();
+    setStatus(CommandProcessingResultType.REJECTED);
+}
+```
+
+Three transitions out of `AWAITING_APPROVAL`:
+
+| Transition | Caller | Mutator |
+| --- | --- | --- |
+| `→ PROCESSED` | Checker approves | `markAsChecked(checker)` |
+| `→ REJECTED` | Checker rejects | `markAsRejected(checker)` |
+| `(row deleted)` | Checker deletes | `commandSourceRepository.deleteById(id)` |
+
+All three need the checker to have appropriate permission and they all enforce the same-user rule (see below).
+
+## The Jersey resource: `MakercheckersApiResource`
+
+```java title="fineract-provider/.../commands/api/MakercheckersApiResource.java"
+@Path("/v1/makercheckers")
+@Component
+@Tag(name = "Maker Checker (or 4-eye) functionality")
+@RequiredArgsConstructor
+public class MakercheckersApiResource {
+
+    private static final String COMMAND_APPROVE = "approve";
+    private static final String COMMAND_REJECT  = "reject";
+
+    private final AuditReadPlatformService readPlatformService;
+    private final ApiRequestParameterHelper apiRequestParameterHelper;
+    private final PortfolioCommandSourceWritePlatformService writePlatformService;
+
+    @GET
+    public List<AuditData> retrieveCommands(@Context UriInfo uriInfo,
+            @BeanParam MakerCheckerRequest makerCheckerRequest) {
+        final SQLBuilder extraCriteria = getExtraCriteria(makerCheckerRequest);
+        final ApiRequestJsonSerializationSettings settings =
+            apiRequestParameterHelper.process(uriInfo.getQueryParameters());
+        return readPlatformService.retrieveAllEntriesToBeChecked(
+            extraCriteria, settings.isIncludeJson());
+    }
+
+    @GET @Path("/searchtemplate")
+    public AuditSearchData retrieveAuditSearchTemplate() {
+        return readPlatformService.retrieveSearchTemplate("makerchecker");
+    }
+
+    @POST @Path("{auditId}")
+    public CommandProcessingResult approveMakerCheckerEntry(
+            @PathParam("auditId") Long auditId,
+            @QueryParam("command") String commandParam) {
+
+        CommandProcessingResult result;
+        if (is(commandParam, COMMAND_APPROVE)) {
+            result = writePlatformService.approveEntry(auditId);
+        } else if (is(commandParam, COMMAND_REJECT)) {
+            final Long id = writePlatformService.rejectEntry(auditId);
+            result = CommandProcessingResult.commandOnlyResult(id);
+        } else {
+            throw new UnrecognizedQueryParamException("command", commandParam);
+        }
+        return result;
+    }
+
+    @DELETE @Path("{auditId}")
+    public CommandProcessingResult deleteMakerCheckerEntry(
+            @PathParam("auditId") Long auditId) {
+        final Long id = writePlatformService.deleteEntry(auditId);
+        return CommandProcessingResult.commandOnlyResult(id);
+    }
+}
+```
+
+Four endpoints:
+
+| Verb | Path | Query | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/v1/makercheckers` | filters | List `AWAITING_APPROVAL` rows the caller can act on. |
+| `GET` | `/v1/makercheckers/searchtemplate` | – | Dropdowns scoped to the caller’s checker permissions. |
+| `POST` | `/v1/makercheckers/{auditId}` | `?command=approve` or `?command=reject` | Approve or reject the row. |
+| `DELETE` | `/v1/makercheckers/{auditId}` | – | Drop the row outright. |
+
+### List filtering
+
+```java title="MakercheckersApiResource.getExtraCriteria(...)"
+private SQLBuilder getExtraCriteria(MakerCheckerRequest makerCheckerRequest) {
+    SQLBuilder extraCriteria = new SQLBuilder();
+    extraCriteria.addNonNullCriteria("aud.action_name = ", makerCheckerRequest.getActionName());
+    if (makerCheckerRequest.getEntityName() != null) {
+        extraCriteria.addCriteria("aud.entity_name like ",
+            makerCheckerRequest.getEntityName() + "%");
+    }
+    extraCriteria.addNonNullCriteria("aud.resource_id = ", makerCheckerRequest.getResourceId());
+    extraCriteria.addNonNullCriteria("aud.maker_id   = ", makerCheckerRequest.getMakerId());
+    extraCriteria.addNonNullCriteria("aud.made_on_date >= ",
+        makerCheckerRequest.getMakerDateTimeFrom());
+    extraCriteria.addNonNullCriteria("aud.made_on_date <= ",
+        makerCheckerRequest.getMakerDateTimeTo());
+    extraCriteria.addNonNullCriteria("aud.office_id        = ", makerCheckerRequest.getOfficeId());
+    extraCriteria.addNonNullCriteria("aud.group_id         = ", makerCheckerRequest.getGroupId());
+    extraCriteria.addNonNullCriteria("aud.client_id        = ", makerCheckerRequest.getClientId());
+    extraCriteria.addNonNullCriteria("aud.loan_id          = ", makerCheckerRequest.getLoanId());
+    extraCriteria.addNonNullCriteria("aud.savings_account_id = ",
+        makerCheckerRequest.getSavingsAccountId());
+    return extraCriteria;
+}
+```
+
+These filters are intersected with two implicit ones added by `AuditReadPlatformServiceImpl`:
+
+1. `aud.status = 2` (`AWAITING_APPROVAL`).
+2. `o2.hierarchy like '<caller_hierarchy>%'` — same office data-scope rule as `/v1/audits`.
+
+```java title="AuditReadPlatformServiceImpl"
+@Override
+public List<AuditData> retrieveAllEntriesToBeChecked(
+        SQLBuilder extraCriteria, boolean includeJson) {
+    extraCriteria.addCriteria("aud.status = ", 2);
+    return retrieveEntries("makerchecker", extraCriteria,
+                          " order by aud.id, mk.username", includeJson);
+}
+```
+
+### Search template
+
+`useType = "makerchecker"` makes `retrieveSearchTemplate(...)` filter the action/entity dropdowns down to **only those the caller has checker permission for**. So the UI does not let you pick "approve a DISBURSE_LOAN" if you do not also have `CHECKER_DISBURSE_LOAN`.
+
+## The act-on-row flow: approve
+
+```java title="fineract-core/.../commands/service/PortfolioCommandSourceWritePlatformServiceImpl.java"
+@Override
+public CommandProcessingResult approveEntry(final Long makerCheckerId) {
+    final CommandSource commandSourceInput = validateMakerCheckerTransaction(makerCheckerId);
+    validateIsUpdateAllowed();
+
+    final CommandWrapper wrapper = CommandWrapper.fromExistingCommand(
+        makerCheckerId,
+        commandSourceInput.getActionName(),
+        commandSourceInput.getEntityName(),
+        commandSourceInput.getResourceId(),
+        commandSourceInput.getSubResourceId(),
+        commandSourceInput.getResourceGetUrl(),
+        commandSourceInput.getProductId(),
+        commandSourceInput.getOfficeId(),
+        commandSourceInput.getGroupId(),
+        commandSourceInput.getClientId(),
+        commandSourceInput.getLoanId(),
+        commandSourceInput.getSavingsId(),
+        commandSourceInput.getTransactionId(),
+        commandSourceInput.getCreditBureauId(),
+        commandSourceInput.getOrganisationCreditBureauId(),
+        commandSourceInput.getIdempotencyKey(),
+        commandSourceInput.getLoanExternalId());
+    final JsonElement parsedCommand =
+        this.fromApiJsonHelper.parse(commandSourceInput.getCommandAsJson());
+    final JsonCommand command = JsonCommand.fromExistingCommand(
+        makerCheckerId,
+        commandSourceInput.getCommandAsJson(),
+        parsedCommand,
+        this.fromApiJsonHelper,
+        commandSourceInput.getEntityName(),
+        commandSourceInput.getResourceId(),
+        commandSourceInput.getSubResourceId(),
+        commandSourceInput.getGroupId(),
+        commandSourceInput.getClientId(),
+        commandSourceInput.getLoanId(),
+        commandSourceInput.getSavingsId(),
+        commandSourceInput.getTransactionId(),
+        commandSourceInput.getResourceGetUrl(),
+        commandSourceInput.getProductId(),
+        commandSourceInput.getCreditBureauId(),
+        commandSourceInput.getOrganisationCreditBureauId(),
+        commandSourceInput.getJobName(),
+        commandSourceInput.getLoanExternalId());
+
+    return this.processAndLogCommandService.executeCommand(wrapper, command, true);
+}
+```
+
+<Steps>
+<Step title="Validate the row">
+`validateMakerCheckerTransaction(...)` enforces the four invariants — row exists, status is `AWAITING_APPROVAL`, checker has the right permission, and (if the global "same maker = checker" toggle is off) the checker is not the same person as the maker. Throws otherwise.
+</Step>
+<Step title="Reconstruct the wrapper">
+The saved `command_as_json` plus every breadcrumb column (office id, client id, loan id, idempotency key, …) are turned back into a `CommandWrapper` + `JsonCommand`, exactly as if the original API call had been made.
+</Step>
+<Step title="Re-enter the pipeline with isApprovedByChecker = true">
+The third argument to `executeCommand` is the checker flag. With it true, the dispatcher will *not* short-circuit on the maker-checker permission flag this time. The handler runs and the row transitions to `PROCESSED` via `markAsChecked(checker)`.
+</Step>
+</Steps>
+
+## The validate gate
+
+```java title="PortfolioCommandSourceWritePlatformServiceImpl.validateMakerCheckerTransaction(...)"
+private CommandSource validateMakerCheckerTransaction(final Long makerCheckerId) {
+    final CommandSource commandSource = this.commandSourceRepository.findById(makerCheckerId)
+        .orElseThrow(() -> new CommandNotFoundException(makerCheckerId));
+
+    if (!commandSource.isAwaitingApproval()) {
+        throw new CommandNotAwaitingApprovalException(makerCheckerId);
+    }
+
+    AppUser appUser = this.context.authenticatedUser();
+    String permissionCode = commandSource.getPermissionCode();
+    appUser.validateHasCheckerPermissionTo(permissionCode);
+
+    if (!configurationService.isSameMakerCheckerEnabled() && !appUser.isCheckerSuperUser()) {
+        AppUser maker = commandSource.getMaker();
+        if (maker == null) {
+            throw new UnsupportedCommandException(permissionCode, "Maker user is missing.");
+        }
+        if (Objects.equals(appUser.getId(), maker.getId())) {
+            throw new UnsupportedCommandException(permissionCode,
+                "Can not be checked by the same user.");
+        }
+    }
+    return commandSource;
+}
+```
+
+Four guards:
+
+| Guard | Exception |
+| --- | --- |
+| Row exists | `CommandNotFoundException` |
+| `status == AWAITING_APPROVAL` | `CommandNotAwaitingApprovalException` |
+| Caller has `CHECKER_<permission>` or `CHECKER_SUPER_USER` | `NoAuthorizationException` (via `validateHasCheckerPermissionTo`) |
+| Same-user rule (per `c_configuration.same-maker-checker`) | `UnsupportedCommandException` |
+
+### `validateHasCheckerPermissionTo` and `CHECKER_SUPER_USER`
+
+```java title="fineract-core/.../useradministration/domain/AppUser.java (excerpts)"
+public void validateHasCheckerPermissionTo(final String function) {
+    String checkerPermissionName = "CHECKER_" + function;
+    if (hasNotPermissionTo("CHECKER_SUPER_USER") && hasNotPermissionTo(checkerPermissionName)) {
+        throw new NoAuthorizationException(...);
+    }
+}
+
+public boolean isCheckerSuperUser() {
+    return hasPermissionTo("CHECKER_SUPER_USER");
+}
+```
+
+So for every action `<ACTION>_<ENTITY>` (e.g. `DISBURSE_LOAN`), the checker needs **either** the matching `CHECKER_DISBURSE_LOAN` permission **or** the master `CHECKER_SUPER_USER` permission.
+
+The same-user rule is also waived for `CHECKER_SUPER_USER` — a super-checker can approve their own commands. That is a deliberate escape hatch for operational recovery (super-admin can unstick the queue if no second user is available), and operators should grant `CHECKER_SUPER_USER` sparingly.
+
+## Reject and delete
+
+```java title="PortfolioCommandSourceWritePlatformServiceImpl.rejectEntry(...)"
+@Override
+public Long rejectEntry(final Long makerCheckerId) {
+    final CommandSource commandSourceInput = validateMakerCheckerTransaction(makerCheckerId);
+    validateIsUpdateAllowed();
+    final AppUser maker = this.context.authenticatedUser();
+    commandSourceInput.markAsRejected(maker);
+    this.commandSourceRepository.save(commandSourceInput);
+    if (cleanupServices != null) {
+        for (CleanupService cleanupService : cleanupServices) {
+            cleanupService.cleanup(commandSourceInput);
+        }
+    }
+    return makerCheckerId;
+}
+
+@Transactional
+@Override
+public Long deleteEntry(final Long makerCheckerId) {
+    validateMakerCheckerTransaction(makerCheckerId);
+    validateIsUpdateAllowed();
+    this.commandSourceRepository.deleteById(makerCheckerId);
+    return makerCheckerId;
+}
+```
+
+<CardGroup cols={2}>
+<Card title="Reject: row stays" icon="ban">
+Row transitions to `REJECTED`, `checker_id` and `checked_on_date` are stamped, and any registered `CleanupService` runs. The audit trail keeps the failed attempt — it does not vanish.
+</Card>
+<Card title="Delete: row gone" icon="trash">
+Pure hard delete via `deleteById`. The same validation gates apply, but the row is removed entirely. Use sparingly — once deleted there is no trace beyond DB binlog/WAL.
+</Card>
+</CardGroup>
+
+### `validateIsUpdateAllowed`
+
+Both approve and reject call `validateIsUpdateAllowed()`, which is `SchedulerJobRunnerReadService.isUpdatesAllowed()`. This blocks checker actions while the scheduler is in maintenance mode (COB jobs running, etc.) — see [COB overview](/cob/overview).
+
+## Cleanup hooks
+
+```java title="PortfolioCommandSourceWritePlatformServiceImpl"
+private final List<CleanupService> cleanupServices;
+```
+
+`CleanupService` is an SPI any module can implement. On reject, every registered cleanup service is invoked with the rejected `CommandSource`. Typical use: deleting half-built domain artifacts that were created during the rolled-back handler run (e.g. a draft loan document). The cleanup contract is fire-and-forget — failures are logged but do not block the reject.
+
+## End-to-end REST round trip
+
+<CodeGroup>
+
+```bash title="1. Maker calls disburse — gets queued"
+curl -X POST \
+  -H "Fineract-Platform-TenantId: default" \
+  -u loanofficer.jane:s3cr3t \
+  -H "Content-Type: application/json" \
+  -d '{"actualDisbursementDate":"30 January 2024","transactionAmount":"50000","dateFormat":"dd MMMM yyyy","locale":"en"}' \
+  "https://my.fineract.example/fineract-provider/api/v1/loans/318?command=disburse"
+```
+
+```json title="response (201) — note commandId, no resourceId"
+{ "officeId": 1, "commandId": 90142, "resourceId": null }
+```
+
+```bash title="2. Checker queries inbox"
+curl -sS \
+  -H "Fineract-Platform-TenantId: default" \
+  -u branchmanager.akin:s3cr3t \
+  "https://my.fineract.example/fineract-provider/api/v1/makercheckers?\
+actionName=DISBURSE&entityName=LOAN&includeJson=true"
+```
+
+```json title="response"
+[{
+  "id": 90142,
+  "actionName": "DISBURSE",
+  "entityName": "LOAN",
+  "resourceId": 318,
+  "maker": "loanofficer.jane",
+  "madeOnDate": "2024-01-30T11:42:55+00:00",
+  "checker": null,
+  "checkedOnDate": null,
+  "processingResult": "Awaiting approval",
+  "commandAsJson": "{\"actualDisbursementDate\":\"30 Jan 2024\",\"transactionAmount\":\"50000\"}",
+  "officeName": "Lagos Branch",
+  "clientId": 5512,
+  "loanId": 318,
+  "url": "/loans/318"
+}]
+```
+
+```bash title="3. Checker approves"
+curl -X POST \
+  -H "Fineract-Platform-TenantId: default" \
+  -u branchmanager.akin:s3cr3t \
+  "https://my.fineract.example/fineract-provider/api/v1/makercheckers/90142?command=approve"
+```
+
+```json title="response — full CommandProcessingResult from the handler"
+{
+  "commandId": 90142,
+  "officeId": 1,
+  "clientId": 5512,
+  "loanId": 318,
+  "resourceId": 318,
+  "changes": { "transactionId": "T-9001", ... }
+}
+```
+
+```bash title="alternative — checker rejects"
+curl -X POST \
+  -H "Fineract-Platform-TenantId: default" \
+  -u branchmanager.akin:s3cr3t \
+  "https://my.fineract.example/fineract-provider/api/v1/makercheckers/90142?command=reject"
+```
+
+```json title="response — commandId echoed"
+{ "commandId": 90142 }
+```
+
+</CodeGroup>
+
+See the Swagger schema in `MakercheckersApiResourceSwagger` for the full request/response models, and [Maker-checkers API](/api/makercheckers) for the contract reference.
+
+## Permission catalogue (samples)
+
+Every maker permission has a sibling checker permission. A non-exhaustive sample:
+
+| Maker permission | Checker permission |
+| --- | --- |
+| `CREATE_CLIENT` | `CHECKER_CREATE_CLIENT` |
+| `UPDATE_CLIENT` | `CHECKER_UPDATE_CLIENT` |
+| `DELETE_CLIENT` | `CHECKER_DELETE_CLIENT` |
+| `ACTIVATE_CLIENT` | `CHECKER_ACTIVATE_CLIENT` |
+| `CREATE_LOAN` | `CHECKER_CREATE_LOAN` |
+| `APPROVE_LOAN` | `CHECKER_APPROVE_LOAN` |
+| `DISBURSE_LOAN` | `CHECKER_DISBURSE_LOAN` |
+| `REPAYMENT_LOAN` | `CHECKER_REPAYMENT_LOAN` |
+| `WAIVE_LOAN` | `CHECKER_WAIVE_LOAN` |
+| `WRITEOFF_LOAN` | `CHECKER_WRITEOFF_LOAN` |
+| `CREATE_SAVINGSACCOUNT` | `CHECKER_CREATE_SAVINGSACCOUNT` |
+| `DEPOSIT_SAVINGSACCOUNT` | `CHECKER_DEPOSIT_SAVINGSACCOUNT` |
+| `WITHDRAWAL_SAVINGSACCOUNT` | `CHECKER_WITHDRAWAL_SAVINGSACCOUNT` |
+| `CREATE_JOURNALENTRY` | `CHECKER_CREATE_JOURNALENTRY` |
+| any | `CHECKER_SUPER_USER` (master override) |
+
+The complete list lives in the `m_permission` table seeded by Fineract’s baseline Liquibase migrations.
+
+## Operator runbook
+
+<Steps>
+<Step title="Find stuck rows">
+`GET /v1/makercheckers?makerDateTimeTo=<24h ago>` returns rows older than a day still awaiting approval. Stuck rows usually mean either no eligible checker has logged in or the maker’s office has no other staff with the right permission.
+</Step>
+<Step title="Find your own checker capabilities">
+`GET /v1/makercheckers/searchtemplate` returns the action/entity pairs the caller can approve. If a permission you expect is missing, the role grant is incomplete.
+</Step>
+<Step title="Bulk reject by criteria">
+There is no bulk endpoint. Iterate the list endpoint with paging and call `POST /v1/makercheckers/{auditId}?command=reject` for each. Be mindful of `CleanupService` side-effects.
+</Step>
+<Step title="Configure same-user behaviour">
+`c_configuration` row `same-maker-checker` controls whether a maker can also be the checker. Default is off in most deployments. Combined with `CHECKER_SUPER_USER`, you can model "any user can self-approve except for these high-risk operations".
+</Step>
+</Steps>
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Audit trail" href="/command/audit-trail" icon="clipboard-list">
+The companion `/v1/audits` surface and the shared `m_portfolio_command_source` schema.
+</Card>
+<Card title="Users, roles, permissions" href="/security/users-roles-permissions" icon="shield-halved">
+How `CHECKER_<X>` permissions get granted, the office hierarchy, `validateHasPermissionTo` chain.
+</Card>
+<Card title="Maker-checker API" href="/api/makercheckers" icon="user-check">
+REST contract reference for the four endpoints.
+</Card>
+<Card title="Command overview" href="/command/overview" icon="route">
+Where the AWAITING_APPROVAL state fits in the larger command pipeline.
+</Card>
+</CardGroup>

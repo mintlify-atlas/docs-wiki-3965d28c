@@ -1,0 +1,284 @@
+---
+title: "ShareProduct, ShareAccount & dividends"
+sidebarTitle: "Share Products & Accounts"
+description: "Persistent model for Fineract's share/cooperative product line: ShareProduct template, ShareAccount per member, ShareAccountTransaction (purchased/redeemed shares), ShareAccountCharge fees, and the dividend payout chain."
+---
+
+Fineract supports cooperative-style share accounts where members buy and redeem units of a
+[ShareProduct](#shareproduct--m_share_product) (e.g. *"Class A shares"*). The persistent model
+breaks down into:
+
+- The **product template** — `m_share_product` plus its market-price history and per-product
+  charge join.
+- The **member account** — `m_share_account`, capturing approvals/activations, and its
+  per-transaction history (`m_share_account_transactions`) which doubles as the
+  *purchased-shares* / *redeemed-shares* / *charge-payment* log.
+- **Charges** — `m_share_account_charge` instances of [`Charge`](/models/charge-entities)
+  catalog rows, with `m_share_account_charge_paid_by` linking them to specific transactions.
+- **Dividends** — `m_share_product_dividend_pay_out` per product/period, with one
+  `m_share_account_dividend_details` row per eligible member.
+
+> "PurchasedShares" is **not** a separate entity. It is a *role* played by a
+> `ShareAccountTransaction` row whose `type_enum` is `PURCHASED` (and `status_enum` cycles through
+> `APPLIED → APPROVED → PURCHASED/REJECTED`). The enum
+> [`PurchasedSharesStatusType`](#purchasedsharesstatustype) supplies both the status and the type
+> values.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_share_product ||--o{ m_share_product_market_price : "product_id"
+    m_share_product ||--o{ m_share_product_charge : "product_id"
+    m_charge ||--o{ m_share_product_charge : "charge_id"
+    m_share_product ||--o{ m_share_account : "product_id"
+    m_client ||--o{ m_share_account : "client_id"
+    m_savings_account ||--o| m_share_account : "savings_account_id"
+    m_share_account ||--o{ m_share_account_transactions : "account_id"
+    m_share_account ||--o{ m_share_account_charge : "account_id"
+    m_charge ||--o{ m_share_account_charge : "charge_id"
+    m_share_account_transactions ||--o{ m_share_account_charge_paid_by : "share_transaction_id"
+    m_share_account_charge ||--o{ m_share_account_charge_paid_by : "charge_transaction_id"
+    m_share_product ||--o{ m_share_product_dividend_pay_out : "product_id"
+    m_share_product_dividend_pay_out ||--o{ m_share_account_dividend_details : "dividend_pay_out_id"
+```
+
+## `ShareProduct` — `m_share_product`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/shareproducts/domain/ShareProduct.java`
+- Extends `AbstractAuditableCustom`
+
+### Identity & supply
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR` | NO | Unique |
+| `short_name` | `shortName` | `VARCHAR` | NO | Unique |
+| `description` | `description` | `VARCHAR` | YES | |
+| `external_id` | `externalId` | `VARCHAR(100)` | YES | Unique |
+| `start_date` / `end_date` | `startDate` / `endDate` | `DATE` | YES | Product validity window |
+| (embedded) `MonetaryCurrency` | `currency` | embedded | NO | `currency_code`, `currency_digits`, `currency_multiplesof` |
+| `total_shares` | `totalShares` | `BIGINT` | NO | Authorised |
+| `issued_shares` | `totalSharesIssued` | `BIGINT` | NO | Cumulative issued |
+| `totalsubscribed_shares` | `totalSubscribedShares` | `BIGINT` | YES | Currently held by members |
+| `unit_price` | `unitPrice` | `DECIMAL` | NO | Default price |
+| `capital_amount` | `shareCapital` | `DECIMAL` | NO | Total capital under management |
+
+### Subscription bounds
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `minimum_client_shares` | `minimumShares` | Lower bound per client |
+| `nominal_client_shares` | `nominalShares` | Default subscription |
+| `maximum_client_shares` | `maximumShares` | Upper bound |
+
+### Lock-in & dividends
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `lockin_period_frequency` / `lockin_period_frequency_enum` | `lockinPeriod` / `lockPeriodType` | `PeriodFrequencyType` |
+| `minimum_active_period_frequency` / `minimum_active_period_frequency_enum` | `minimumActivePeriod` / `minimumActivePeriodType` | Threshold a member must be active before becoming dividend-eligible |
+| `allow_dividends_inactive_clients` | `allowDividendCalculationForInactiveClients` | |
+| `accounting_type` | `accountingRule` | `AccountingRuleType` |
+
+### Collections
+
+| Mapping | Target | Cascade |
+| --- | --- | --- |
+| `@OneToMany(mappedBy="product", orphanRemoval=true, OrderBy=fromDate,id)` | `Set<ShareProductMarketPrice>` | `ALL` |
+| `@ManyToMany @JoinTable(m_share_product_charge)` | `Set<Charge>` | — |
+
+## `ShareProductMarketPrice` — `m_share_product_market_price`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/shareproducts/domain/ShareProductMarketPrice.java`
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `product_id` | `product` → `ShareProduct` | |
+| `from_date` | `fromDate` | When this price became effective |
+| `share_value` | `shareValue` | The price per share from this date |
+
+## `ShareAccount` — `m_share_account`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/shareaccounts/domain/ShareAccount.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+### Identity
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `account_no` | `accountNumber` | `VARCHAR(20)` | NO | Unique |
+| `external_id` | `externalId` | `VARCHAR` | YES | |
+| `client_id` | `client` → `Client` | `BIGINT` | YES | |
+| `product_id` | `shareProduct` → `ShareProduct` | `BIGINT` | YES | |
+| `savings_account_id` | `savingsAccount` → `SavingsAccount` | `BIGINT` | YES | Linked savings used for purchases/redemptions |
+| `status_enum` | `status` | `INT` | NO | `ShareAccountStatusType` |
+| (embedded) `MonetaryCurrency` | `currency` | — | NO | |
+
+### Workflow stamps
+
+For each of `submitted`, `approved`, `rejected`, `activated`, `closed`, `modified` the table
+carries a date column and a user FK:
+
+| Date column | User FK | Field |
+| --- | --- | --- |
+| `submitted_date` | `submitted_userid` | `submittedDate` / `submittedBy` |
+| `approved_date` | `approved_userid` | `approvedDate` / `approvedBy` |
+| `rejected_date` | `rejected_userid` | `rejectedDate` / `rejectedBy` |
+| `activated_date` | `activated_userid` | `activatedDate` / `activatedBy` |
+| `closed_date` | `closed_userid` | `closedDate` / `closedBy` |
+| `lastmodified_date` | `lastmodifiedby_id` | `modifiedDate` / `modifiedBy` |
+
+### Holdings
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `total_approved_shares` | `totalSharesApproved` | Sum of APPROVED-status transactions |
+| `total_pending_shares` | `totalSharesPending` | Sum of APPLIED-status transactions awaiting approval |
+
+### Lock-in & dividends (per-account override)
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `allow_dividends_inactive_clients` | `allowDividendCalculationForInactiveClients` | |
+| `lockin_period_frequency` / `lockin_period_frequency_enum` | `lockinPeriodFrequency` / `lockinPeriodFrequencyType` | |
+| `minimum_active_period_frequency` / `minimum_active_period_frequency_enum` | `minimumActivePeriodFrequency` / `minimumActivePeriodFrequencyType` | |
+
+### Collections
+
+| Mapping | Target | Cascade |
+| --- | --- | --- |
+| `@OneToMany(mappedBy="shareAccount", orphanRemoval=true)` | `Set<ShareAccountTransaction>` | `ALL` |
+| `@OneToMany(mappedBy="shareAccount", orphanRemoval=true)` | `Set<ShareAccountCharge>` | `ALL` |
+
+## `ShareAccountTransaction` — `m_share_account_transactions`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/shareaccounts/domain/ShareAccountTransaction.java`
+
+Each row models either a *purchase request*, an *approved/redeemed purchase*, a *redemption* or
+a *charge payment* — all keyed off `type_enum` and `status_enum` taken from
+[`PurchasedSharesStatusType`](#purchasedsharesstatustype).
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `account_id` | `shareAccount` → `ShareAccount` | `BIGINT` | NO | |
+| `transaction_date` | `transactionDate` | `DATE` | YES | |
+| `total_shares` | `totalShares` | `BIGINT` | YES | `null` for pure charge-payment rows |
+| `unit_price` | `shareValue` | `DECIMAL` | YES | Price at this transaction |
+| `amount` | `amount` | `DECIMAL` | YES | `totalShares * shareValue` for purchases |
+| `amount_paid` | `amountPaid` | `DECIMAL` | YES | |
+| `charge_amount` | `chargeAmount` | `DECIMAL` | YES | |
+| `status_enum` | `status` | `INT` | YES | `PurchasedSharesStatusType` workflow state |
+| `type_enum` | `type` | `INT` | YES | `PURCHASED` / `REDEEMED` / `CHARGE_PAYMENT` |
+| `is_active` | `active` | `BOOLEAN` | NO | Soft-cancel |
+
+### Factories
+
+- `new ShareAccountTransaction(date, totalShares, shareValue)` — opens a `PURCHASED` /
+  `APPLIED` row.
+- `createRedeemTransaction(date, totalShares, shareValue)` — `REDEEMED` / `APPROVED`.
+- `createChargeTransaction(date, ShareAccountCharge)` — `CHARGE_PAYMENT` / `APPROVED`.
+
+### Collection
+
+| Mapping | Target | Cascade |
+| --- | --- | --- |
+| `@OneToMany(mappedBy="shareAccountTransaction", orphanRemoval=true)` | `Set<ShareAccountChargePaidBy>` | `ALL` |
+
+## `PurchasedSharesStatusType`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/shareaccounts/domain/PurchasedSharesStatusType.java`
+
+| Value | Name | Role |
+| --- | --- | --- |
+| 0 | `INVALID` | |
+| 100 | `APPLIED` | Member's purchase request awaiting approval |
+| 300 | `APPROVED` | Approved (also used as the status on system-created redeems / charge payments) |
+| 400 | `REJECTED` | Approver rejected the purchase |
+| 500 | `PURCHASED` | Used as `type_enum` for purchase rows |
+| 600 | `REDEEMED` | Used as `type_enum` for redemption rows |
+| 700 | `CHARGE_PAYMENT` | Used as `type_enum` for charge-payment rows |
+
+The enum is overloaded: 100–400 are workflow states stored in `status_enum`, 500–700 are kinds of
+transaction stored in `type_enum`. This is why there is no separate `PurchasedShares` entity —
+the same row carries both roles.
+
+## `ShareAccountCharge` — `m_share_account_charge`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/shareaccounts/domain/ShareAccountCharge.java`
+
+A per-account materialization of a [`Charge`](/models/charge-entities) catalog row.
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `account_id` | `shareAccount` → `ShareAccount` | |
+| `charge_id` | `charge` → `Charge` | Template |
+| `charge_time_enum` | `chargeTime` | One of `SHAREACCOUNT_ACTIVATION`, `SHARE_PURCHASE`, `SHARE_REDEEM` |
+| `charge_calculation_enum` | `chargeCalculation` | `ChargeCalculationType` |
+| `calculation_percentage` | `percentage` | |
+| `calculation_on_amount` | `amountPercentageAppliedTo` | |
+| `amount` | `amount` | |
+| `amount_paid_derived` | `amountPaid` | |
+| `amount_waived_derived` | `amountWaived` | |
+| `amount_writtenoff_derived` | `amountWrittenOff` | |
+| `amount_outstanding_derived` | `amountOutstanding` | |
+| `is_paid_derived` | `paid` | |
+| `waived` | `waived` | |
+| `is_active` | `active` | |
+| `charge_amount_or_percentage` | `amountOrPercentage` | Raw configured value |
+
+### `ShareAccountChargePaidBy` — `m_share_account_charge_paid_by`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/shareaccounts/domain/ShareAccountChargePaidBy.java`
+
+Allocation: which `ShareAccountTransaction` paid how much of which `ShareAccountCharge`.
+
+| Column | Field |
+| --- | --- |
+| `share_transaction_id` | `shareAccountTransaction` → `ShareAccountTransaction` |
+| `charge_transaction_id` | `shareAccountCharge` → `ShareAccountCharge` |
+| `amount` | `amount` |
+
+## Dividends
+
+### `ShareProductDividendPayOutDetails` — `m_share_product_dividend_pay_out`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/shareproducts/domain/ShareProductDividendPayOutDetails.java`
+- Extends `AbstractAuditableCustom`
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `product_id` | `shareProductId` | Not modeled as a `@ManyToOne` — plain `Long` FK |
+| `amount` | `amount` | Total dividend pot |
+| `dividend_period_start_date` | `dividendPeriodStartDate` | |
+| `dividend_period_end_date` | `dividendPeriodEndDate` | |
+| `status` | `status` | `ShareProductDividendStatusType` — INITIATED / APPROVED |
+
+| Mapping | Target |
+| --- | --- |
+| `@OneToMany(mappedBy="productDividentPayOutDetails", orphanRemoval=true)` | `List<ShareAccountDividendDetails>` |
+
+`approveDividendPayout()` flips the status to `APPROVED` once a checker confirms.
+
+### `ShareAccountDividendDetails` — `m_share_account_dividend_details`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/shareaccounts/domain/ShareAccountDividendDetails.java`
+
+Per-member slice of the payout, posted as a savings transaction once approved.
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `account_id` | `shareAccountId` | Plain `Long` FK to `m_share_account` |
+| `amount` | `amount` | Member's portion |
+| `status` | `status` | `ShareAccountDividendStatusType` — INITIATED / POSTED |
+| `savings_transaction_id` | `savingsTransactionId` | Filled in once the dividend has been credited to the linked savings |
+| `dividend_pay_out_id` | `productDividentPayOutDetails` → `ShareProductDividendPayOutDetails` | Parent |
+
+`update(status, savingsTransactionId)` is called after the savings credit succeeds.
+
+## Related pages
+
+- [Share products & accounts](/portfolio/share-products-and-accounts)
+- [Charges](/models/charge-entities) — `Charge.chargeAppliesTo = SHARES` rows feed the share charge join
+- [Savings account entities](/models/savings-account-entities) — `ShareAccount.savingsAccount` links here and dividend payouts land there
+- [Share products API](/api/share-products), [Share accounts API](/api/share-accounts)

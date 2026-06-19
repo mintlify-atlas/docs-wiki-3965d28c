@@ -1,0 +1,584 @@
+---
+title: "MIX XBRL taxonomy"
+description: "fineract-mix turns the MFI Reporting Standards (MIX) taxonomy into an XBRL report. Walk through the mix_taxonomy / mix_taxonomy_mapping / mix_xbrl_namespace schema, the MixReportXBRLBuilder, and the three /v1/mix… endpoints."
+---
+
+The `fineract-mix` module produces an [XBRL](https://www.xbrl.org/) instance document that maps the
+institution's GL balances onto the [Microfinance Information eXchange (MIX)](https://www.themix.org/)
+reporting taxonomy. Three database tables drive it:
+
+- **`mix_taxonomy`** — the static taxonomy: every MIX line item with its prefix/namespace and dimension.
+- **`mix_xbrl_namespace`** — the XBRL prefix-to-URL table used to namespace the output.
+- **`mix_taxonomy_mapping`** — a single per-tenant row that says, for each taxonomy entry, which GL-account
+  arithmetic expression produces its value (e.g. `{1101} + {1102} - {2010}`).
+
+At report time a caller picks a date range and currency, the service runs a balance query against
+`acc_gl_journal_entry`, evaluates each mapping expression against those balances, and emits the result as
+XBRL.
+
+## Module shape
+
+```
+fineract-mix/src/main/java/org/apache/fineract/mix/
+├── api/
+│   ├── MixReportApiResource              (GET /v1/mixreport)
+│   ├── MixTaxonomyApiResource            (GET /v1/mixtaxonomy)
+│   └── MixTaxonomyMappingApiResource     (GET / PUT /v1/mixmapping)
+├── command/
+│   └── MixTaxonomyMappingUpdateCommand   — payload-bearing Command for the mapping write
+├── data/
+│   ├── MixTaxonomyData
+│   ├── MixTaxonomyMappingData
+│   ├── MixTaxonomyMappingUpdateRequest / …Response
+│   ├── MixReportXBRLData (the rendered result holder)
+│   ├── MixReportXBRLContextData (one XBRL <context> per period/dimension)
+│   └── MixReportXBRLNamespaceData
+├── domain/
+│   ├── MixTaxonomy             (mix_taxonomy)
+│   ├── MixTaxonomyMapping      (mix_taxonomy_mapping)
+│   ├── MixReportXBRLNamespace  (mix_xbrl_namespace)
+│   └── …Repository (Spring Data JDBC)
+├── exception/
+│   └── MixReportXBRLMappingInvalidException
+├── handler/
+│   └── MixTaxonomyMappingUpdateCommandHandler
+├── mapping/                      MapStruct converters between entities and DTOs
+└── service/
+    ├── MixTaxonomyReadService(Impl)
+    ├── MixTaxonomyMappingReadService(Impl)
+    ├── MixTaxonomyMappingWriteService(Impl)
+    ├── MixReportXBRLNamespaceReadService(Impl)
+    ├── MixReportXBRLResultService(Impl)        — evaluates mapping expressions
+    └── MixReportXBRLBuilder                    — builds the XML document
+```
+
+The persistence layer uses **Spring Data JDBC** (not JPA) — the domain classes carry
+`org.springframework.data.relational.core.mapping.@Table` rather than `jakarta.persistence.@Entity`. The
+write side for the mapping does not flow through the regular Fineract command-source pipeline; it uses the
+lightweight `org.apache.fineract.command.core.CommandDispatcher` framework instead, with Resilience4j
+retry annotations on the handler.
+
+## The taxonomy table
+
+```java title="fineract-mix/.../domain/MixTaxonomy.java"
+@Table("mix_taxonomy")
+@Getter @Setter @NoArgsConstructor @Accessors(chain = true)
+public final class MixTaxonomy implements Serializable {
+
+    @Id @Column("id")             private Long id;
+    @Column("name")               private String name;
+    @Column("namespace_id")       private Long namespaceId;
+    @Column("dimension")          private String dimension;
+    @Column("type")               private Integer type;
+    @Column("description")        private String description;
+
+    // TODO: this is never used, but creates an error on MySQL (tinyint vs boolean mapping)
+    // @Column("need_mapping") private Boolean needMapping;
+}
+```
+
+Every row is one element from the MIX reporting standards. The columns map directly to the XBRL output:
+
+- **`name`** — the taxonomy element name (becomes the `<…>` tag in the instance document).
+- **`namespace_id`** — FK to `mix_xbrl_namespace`. Each MIX section lives in a separate namespace
+  (`mx-portfolio`, `mx-financials`, etc.).
+- **`dimension`** — optional `dimensionType:dimension` value (e.g. `mx:NoOfAccountsAxis:Loans`). When set
+  it produces an XBRL `<scenario><explicitMember>` inside the context.
+- **`type`** — an integer encoding the section kind: `0` portfolio, `1` balance sheet, `2` income, `3`
+  expense. The builder uses it to decide whether to emit an `instant` context (balance-sheet-style) or a
+  `startDate`/`endDate` context (flow-style income/expense).
+
+The companion DTO has named constants for the type values and a flag for the "portfolio" unit:
+
+```java title="fineract-mix/.../data/MixTaxonomyData.java"
+@Builder @Data @NoArgsConstructor @AllArgsConstructor @Accessors(chain = true)
+public class MixTaxonomyData implements Serializable {
+
+    public static final Integer PORTFOLIO    = 0;
+    public static final Integer BALANCE_SHEET = 1;
+    public static final Integer INCOME       = 2;
+    public static final Integer EXPENSE      = 3;
+
+    private Long id;
+    private String name;
+    private String namespace;   // prefix, joined from mix_xbrl_namespace
+    private String dimension;
+    private Integer type;
+    private String description;
+
+    // TODO: why is this different from the PORTFOLIO constant? This doesn't seem right!
+    @JsonIgnore
+    public boolean isPortfolio() {
+        return this.type == 5;
+    }
+}
+```
+
+<Note>
+  The `isPortfolio()` check uses `type == 5`, but the `PORTFOLIO` constant above is `0`. The codebase
+  carries a `// TODO` for it — `isPortfolio()` only matters when the builder picks between the **pure**
+  unit (`xbrli:pure`, for count-style portfolio elements) and the **currency** unit
+  (`iso4217:{CCY}`). The mismatch is a known wart.
+</Note>
+
+## The namespace table
+
+```java title="fineract-mix/.../domain/MixReportXBRLNamespace.java"
+@Table("mix_xbrl_namespace")
+@Getter @Setter @NoArgsConstructor @Accessors(chain = true)
+public class MixReportXBRLNamespace implements Serializable {
+
+    @Id @Column("id")  private Long id;
+    @Column("prefix")  private String prefix;
+    @Column("url")     private String url;
+}
+```
+
+`prefix` is the XML namespace prefix that gets attached to the root element when a taxonomy in that
+namespace is emitted (e.g. `xmlns:mx="…"`). `url` is the canonical MIX URL. The builder calls
+`MixReportXBRLNamespaceReadService.retrieveNamespaceByPrefix(...)` once per distinct prefix it encounters.
+
+## The mapping table
+
+```java title="fineract-mix/.../domain/MixTaxonomyMapping.java"
+@Table("mix_taxonomy_mapping")
+@Getter @Setter @NoArgsConstructor @Accessors(chain = true)
+public final class MixTaxonomyMapping implements Serializable {
+
+    @Id @Column("id")     private Long id;
+    @Column("identifier") private String identifier;
+    @Column("config")     private String config;
+    @Column("currency")   private String currency;
+}
+```
+
+A single configuration row per tenant. The three writable fields:
+
+- **`identifier`** — the institution's MIX identifier (the XBRL `<entity><identifier>` text).
+- **`config`** — a JSON document mapping `taxonomyId` → mapping expression. The expression is a JavaScript-
+  evaluatable string containing `{glcode}` placeholders.
+- **`currency`** — ISO-4217 currency code emitted on the currency unit.
+
+The DTO shows the JSON shape that the API exposes:
+
+```java title="fineract-mix/.../data/MixTaxonomyMappingData.java"
+@Builder @Data @NoArgsConstructor @AllArgsConstructor @Accessors(chain = true)
+public class MixTaxonomyMappingData {
+    private String identifier;
+    private String config;
+    private String currency;
+}
+```
+
+A `config` value looks like:
+
+```json
+{
+  "13": "{1101} + {1102}",
+  "14": "{1201} - {2010}",
+  "27": "{4000}"
+}
+```
+
+Key = `mix_taxonomy.id`; value = an arithmetic expression where each `{NNNN}` is the `gl_code` of a row
+in `acc_gl_account`.
+
+## REST surface
+
+### `GET /v1/mixtaxonomy` — list taxonomies
+
+```java title="fineract-mix/.../api/MixTaxonomyApiResource.java"
+@Path("/v1/mixtaxonomy")
+@Component
+@Tag(name = "Mix Taxonomy", description = "")
+@RequiredArgsConstructor
+public class MixTaxonomyApiResource {
+
+    private final MixTaxonomyReadService readTaxonomyService;
+
+    @GET
+    @Produces({ MediaType.APPLICATION_JSON })
+    @Operation(summary = "List Mix Taxonomies", operationId = "retrieveAllMixTaxonomies")
+    public List<MixTaxonomyData> retrieveAll() {
+        return readTaxonomyService.retrieveAll();
+    }
+}
+```
+
+A read-only directory of every line item available for mapping. The UI uses this to render the mapping
+editor — one row per taxonomy with a free-text field that the operator fills with a `{glcode}` expression.
+
+### `GET / PUT /v1/mixmapping` — taxonomy mapping
+
+```java title="fineract-mix/.../api/MixTaxonomyMappingApiResource.java"
+@Path("/v1/mixmapping")
+@Component
+@Tag(name = "Mix Mapping", description = "")
+@RequiredArgsConstructor
+public class MixTaxonomyMappingApiResource {
+
+    private final MixTaxonomyMappingReadService readTaxonomyMappingService;
+    private final CommandDispatcher dispatcher;
+
+    @GET
+    @Produces({ MediaType.APPLICATION_JSON })
+    public MixTaxonomyMappingData retrieveTaxonomyMapping() {
+        return this.readTaxonomyMappingService.retrieveTaxonomyMapping();
+    }
+
+    @PUT
+    @Consumes({ MediaType.APPLICATION_JSON })
+    @Produces({ MediaType.APPLICATION_JSON })
+    public MixTaxonomyMappingUpdateResponse updateTaxonomyMapping(final MixTaxonomyMappingUpdateRequest request) {
+        // TODO support multiple configuration file loading; this is the legacy behavior
+        if (request.getId() == null) {
+            request.setId(1L);
+        }
+
+        final var command = new MixTaxonomyMappingUpdateCommand();
+        command.setPayload(request);
+
+        final Supplier<MixTaxonomyMappingUpdateResponse> response = dispatcher.dispatch(command);
+        return response.get();
+    }
+}
+```
+
+Two endpoints:
+
+- `GET` — returns the single mapping row (the read service picks `findAll().stream().findFirst()`,
+  consistent with the "one row per tenant" assumption).
+- `PUT` — accepts a `MixTaxonomyMappingUpdateRequest` (id, identifier, config, currency), defaults the id
+  to `1L` if absent, wraps the payload in a `MixTaxonomyMappingUpdateCommand`, and dispatches via the
+  lightweight `CommandDispatcher`. The handler is the one piece that uses the alternative command
+  framework — see below.
+
+The handler:
+
+```java title="fineract-mix/.../handler/MixTaxonomyMappingUpdateCommandHandler.java"
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class MixTaxonomyMappingUpdateCommandHandler
+        implements CommandHandler<MixTaxonomyMappingUpdateRequest, MixTaxonomyMappingUpdateResponse> {
+
+    private final MixTaxonomyMappingWriteService writeTaxonomyService;
+
+    @Retry(name = "commandMixTaxonomyMappingUpdate", fallbackMethod = "fallback")
+    @Transactional
+    @Override
+    public MixTaxonomyMappingUpdateResponse handle(Command<MixTaxonomyMappingUpdateRequest> command) {
+        return writeTaxonomyService.updateMapping(command.getPayload());
+    }
+
+    @Override
+    public MixTaxonomyMappingUpdateResponse fallback(Command<MixTaxonomyMappingUpdateRequest> command, Throwable t) {
+        return CommandHandler.super.fallback(command, t);
+    }
+}
+```
+
+`@Retry` is Resilience4j; the named `commandMixTaxonomyMappingUpdate` instance reads its policy
+(max attempts, wait duration, exception predicates) from the standard Resilience4j configuration.
+
+### `GET /v1/mixreport` — produce the XBRL document
+
+```java title="fineract-mix/.../api/MixReportApiResource.java"
+@Path("/v1/mixreport")
+@Component
+@Tag(name = "Mix Report", description = "")
+@RequiredArgsConstructor
+public class MixReportApiResource {
+
+    private final MixReportXBRLResultService xbrlResultService;
+    private final MixReportXBRLBuilder xbrlBuilder;
+
+    @GET
+    @Produces({ MediaType.APPLICATION_XML })
+    @Operation(summary = "Retrieve Mix XBRL report", operationId = "retrieveMixReport")
+    public String retrieveXBRLReport(@QueryParam("startDate") final Date startDate,
+                                     @QueryParam("endDate") final Date endDate,
+                                     @QueryParam("currency") final String currency) {
+
+        final var data = xbrlResultService.getXBRLResult(startDate, endDate, currency);
+
+        // TODO: make this type safe?
+        return this.xbrlBuilder.build(data);
+    }
+}
+```
+
+Three query parameters (`startDate`, `endDate`, `currency`), `application/xml` response. The resource is
+a thin pass-through: it asks `MixReportXBRLResultService` for the evaluated values and hands them to the
+builder. **It does not implement `ReportingProcessService`** — this report is reached directly via
+`/v1/mixreport` and is not registered with the `ReportingProcessServiceProvider`. See
+[overview](/reports/overview) for the registered providers.
+
+## The result service — evaluating mapping expressions
+
+```java title="fineract-mix/.../service/MixReportXBRLResultServiceImpl.java"
+@Override
+public MixReportXBRLData getXBRLResult(final Date startDate, final Date endDate, final String currency) {
+
+    final Map<MixTaxonomyData, BigDecimal> config = retrieveTaxonomyConfig(startDate, endDate);
+
+    if (config == null || config.isEmpty()) {
+        throw new MixReportXBRLMappingInvalidException("Mapping is empty");
+    }
+
+    return new MixReportXBRLData().setResultMap(config).setStartDate(startDate).setEndDate(endDate).setCurrency(currency);
+}
+```
+
+The interesting part is `retrieveTaxonomyConfig`. It:
+
+1. Loads the single mapping row.
+2. Parses the JSON `config` field into `Map<taxonomyId,String>`.
+3. Builds an account balance map by running a SQL aggregation over `acc_gl_journal_entry`.
+4. Evaluates each mapping expression by substituting `{glcode}` placeholders with the balances and feeding
+   the result to a JavaScript engine.
+
+```java title="MixReportXBRLResultServiceImpl.processMappingString"
+// Calculate Taxonomy value from expression
+private BigDecimal processMappingString(Map<String, BigDecimal> accountBalanceMap, String mappingString) {
+    final List<String> glCodes = getGLCodes(mappingString);
+    for (final String glcode : glCodes) {
+        final BigDecimal balance = accountBalanceMap.get(glcode);
+        mappingString = mappingString.replaceAll("\\{" + glcode + "\\}", balance != null ? balance.toString() : "0");
+    }
+
+    // evaluate the expression
+    float eval = 0f;
+    try {
+        // TODO: this doesn't work anymore in modern JVMs!!!!
+        final Number value = (Number) SCRIPT_ENGINE.eval(mappingString);
+        if (value != null) {
+            eval = value.floatValue();
+        }
+    } catch (final ScriptException e) {
+        log.error("Problem occurred in processMappingString function", e);
+        throw new IllegalArgumentException(e.getMessage(), e);
+    }
+    return BigDecimal.valueOf(eval);
+}
+```
+
+The `SCRIPT_ENGINE` is built once: `new ScriptEngineManager().getEngineByName("JavaScript")`. The
+in-code `// TODO` flags the fact that recent JDK versions removed the Nashorn engine — running this in
+Java 17+ requires adding a JavaScript engine (GraalVM JS, for example) to the runtime classpath, otherwise
+the engine is `null` and every report fails with NPE.
+
+The `{glcode}` extraction is a simple regex:
+
+```java title="MixReportXBRLResultServiceImpl.getGLCodes"
+public List<String> getGLCodes(final String template) {
+    final ArrayList<String> placeholders = new ArrayList<>();
+    if (template != null) {
+        final Pattern p = Pattern.compile("\\{(.*?)\\}");
+        final Matcher m = p.matcher(template);
+        while (m.find()) {
+            final String match = m.group();
+            final String code = match.substring(1, match.length() - 1);
+            placeholders.add(code);
+        }
+    }
+    return placeholders;
+}
+```
+
+<Warning>
+  The balance-aggregation SQL inside `getAccountSql(...)` is built by string concatenation of `startDate`
+  and `endDate` `java.sql.Date` objects into the WHERE clause. The TODO on it (`should at least use
+  prepared statements`) is accurate — date values are taken from JAX-RS path parameters and not validated
+  by `SqlValidator`, so the endpoint is restricted by `MIX` permissions rather than by SQL safety.
+</Warning>
+
+## The builder — turning balances into XBRL
+
+`MixReportXBRLBuilder.build(MixReportXBRLData)` uses [dom4j](https://dom4j.github.io/) to assemble the
+instance document:
+
+```java title="fineract-mix/.../service/MixReportXBRLBuilder.java"
+// TODO: we should do this with JAXB
+public String build(final Map<MixTaxonomyData, BigDecimal> map, final Date startDate, final Date endDate, final String currency) {
+    Integer instantScenarioCounter = 0;
+    Integer durationScenarioCounter = 0;
+    Map<MixReportXBRLContextData, String> contextMap = new HashMap<>();
+    final Document doc = DocumentHelper.createDocument();
+    Element root = doc.addElement("xbrl");
+
+    root.addElement("schemaRef").addNamespace("link",
+            "http://www.themix.org/sites/default/files/Taxonomy2010/dct/dc-all_2010-08-31.xsd");
+
+    for (final Map.Entry<MixTaxonomyData, BigDecimal> entry : map.entrySet()) {
+        final MixTaxonomyData taxonomy = entry.getKey();
+        final BigDecimal value = entry.getValue();
+        addTaxonomy(root, taxonomy, value, startDate, endDate, instantScenarioCounter, durationScenarioCounter, contextMap);
+    }
+
+    addContexts(root, startDate, endDate, contextMap);
+    addCurrencyUnit(root, currency);
+    addNumberUnit(root);
+
+    doc.setXMLEncoding("UTF-8");
+    return doc.asXML();
+}
+```
+
+For every (taxonomy, value) pair:
+
+```java title="MixReportXBRLBuilder.addTaxonomy (excerpt)"
+final String prefix = taxonomy.getNamespace();
+String qname = taxonomy.getName();
+if (prefix != null && !prefix.isEmpty()) {
+    final MixReportXBRLNamespaceData ns = this.readNamespaceService.retrieveNamespaceByPrefix(prefix);
+    if (ns != null) {
+        rootElement.addNamespace(prefix, ns.getUrl());
+    }
+    qname = prefix + ":" + taxonomy.getName();
+}
+final Element xmlElement = rootElement.addElement(qname);
+
+final String dimension = taxonomy.getDimension();
+final SimpleDateFormat timeFormat = new SimpleDateFormat("MM_dd_yyyy");
+
+MixReportXBRLContextData context = null;
+if (dimension != null) {
+    final List<String> dims = Splitter.on(':').splitToList(dimension);
+    if (dims.size() == 2) {
+        context = new MixReportXBRLContextData().setDimensionType(dims.get(0)).setDimension(dims.get(1)).setPeriodType(
+                taxonomy.getType().equals(MixTaxonomyData.BALANCE_SHEET) || taxonomy.getType().equals(MixTaxonomyData.PORTFOLIO) ? 0 : 1);
+    }
+}
+if (context == null) {
+    context = new MixReportXBRLContextData().setPeriodType(
+            taxonomy.getType().equals(MixTaxonomyData.BALANCE_SHEET) || taxonomy.getType().equals(MixTaxonomyData.PORTFOLIO) ? 0 : 1);
+}
+```
+
+The `periodType` (0 = instant, 1 = duration) is derived from `MixTaxonomyData.type`: balance-sheet and
+portfolio items report as point-in-time `instant` contexts, income/expense items report as
+`startDate`/`endDate` durations.
+
+Contexts are deduplicated through `contextMap` and emitted later:
+
+```java title="MixReportXBRLBuilder.addContexts (excerpt)"
+final Element periodElement = contextElement.addElement("period");
+if (context.getPeriodType() == 0) {
+    periodElement.addElement("instant").addText(format.format(endDate));
+} else {
+    periodElement.addElement("startDate").addText(format.format(startDate));
+    periodElement.addElement("endDate").addText(format.format(endDate));
+}
+
+final String dimension = context.getDimension();
+final String dimType = context.getDimensionType();
+if (dimType != null && dimension != null) {
+    contextElement.addElement("scenario").addElement("explicitMember")
+            .addAttribute("dimension", dimType).addText(dimension);
+}
+```
+
+Two units are always emitted at the bottom of the document — `xbrli:pure` (id `Unit1`) for count-style
+portfolio elements, `iso4217:{ccy}` (id `Unit2`) for monetary balances:
+
+```java title="MixReportXBRLBuilder.addNumberUnit + addCurrencyUnit"
+private void addNumberUnit(final Element root) {
+    final Element numerUnit = root.addElement("unit");
+    numerUnit.addAttribute("id", UNITID_PURE);
+    final Element measure = numerUnit.addElement("measure");
+    measure.addText("xbrli:pure");
+}
+
+private void addCurrencyUnit(final Element root, final String currencyCode) {
+    final Element currencyUnitElement = root.addElement("unit");
+    currencyUnitElement.addAttribute("id", UNITID_CUR);
+    final Element measure = currencyUnitElement.addElement("measure");
+    measure.addText("iso4217:" + currencyCode);
+}
+```
+
+`getUnitRef(taxonomy)` returns `Unit1` (pure) for portfolio elements and `Unit2` (currency) otherwise —
+note again the `isPortfolio() == (type == 5)` quirk mentioned above.
+
+## End-to-end flow
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as REST client
+  participant A as MixReportApiResource
+  participant R as MixReportXBRLResultService
+  participant TM as MixTaxonomyMappingReadService
+  participant TX as MixTaxonomyReadService
+  participant DB as JDBC (acc_gl_*)
+  participant JS as JavaScript engine
+  participant B as MixReportXBRLBuilder
+  participant NS as MixReportXBRLNamespaceReadService
+
+  C->>A: GET /v1/mixreport?startDate=…&endDate=…&currency=USD
+  A->>R: getXBRLResult(startDate, endDate, currency)
+  R->>TM: retrieveTaxonomyMapping()
+  TM-->>R: MixTaxonomyMappingData(config = "{ \"13\": \"{1101}+{1102}\", … }")
+  R->>DB: SELECT debit/credit balances per glcode between dates
+  DB-->>R: Map<glcode, balance>
+  loop per (taxonomyId → expression)
+    R->>R: substitute {glcode} → balance
+    R->>JS: eval("…")
+    JS-->>R: numeric value
+    R->>TX: retrieveOne(taxonomyId)
+    TX-->>R: MixTaxonomyData
+  end
+  R-->>A: MixReportXBRLData(resultMap, dates, currency)
+  A->>B: build(data)
+  loop per taxonomy
+    B->>NS: retrieveNamespaceByPrefix(prefix)
+    NS-->>B: url
+    B->>B: addElement(qname, contextRef, unitRef, decimals, value)
+  end
+  B->>B: addContexts(), addCurrencyUnit(), addNumberUnit()
+  B-->>A: XML string
+  A-->>C: 200 application/xml
+```
+
+## Endpoint summary
+
+| Method | Path                | Operation                       | Purpose                                          |
+| ------ | ------------------- | ------------------------------- | ------------------------------------------------ |
+| GET    | `/v1/mixtaxonomy`   | `retrieveAllMixTaxonomies`      | List taxonomy line items                         |
+| GET    | `/v1/mixmapping`    | `retrieveMixTaxonomyMapping`    | Read the single mapping row                      |
+| PUT    | `/v1/mixmapping`    | `updateMixTaxonomyMapping`      | Write `identifier`, `config`, `currency`         |
+| GET    | `/v1/mixreport`     | `retrieveMixReport`             | Render XBRL for a `[startDate, endDate]` window  |
+
+## Practical notes
+
+<Note>
+  The MIX report **bypasses** `ReportingProcessService`. It is its own JAX-RS endpoint and never appears
+  in `stretchy_report` — running it from `/v1/runreports/…` will fail with
+  `ReportNotFoundException`. To schedule it, schedule the `GET /v1/mixreport` HTTP call externally
+  (cron, Jenkins, etc.) rather than using the [report mailing job](/reports/report-mailing-job).
+</Note>
+
+<Warning>
+  The JavaScript-engine call in `processMappingString` relied on Nashorn. On any JDK that no longer
+  bundles Nashorn (JDK 15+), bring your own engine (e.g. the standalone Nashorn artifact or GraalVM JS)
+  or every call to `/v1/mixreport` will throw NPE on `SCRIPT_ENGINE.eval(...)`. The source carries an
+  explicit `// TODO: this doesn't work anymore in modern JVMs!!!!`.
+</Warning>
+
+## Cross-links
+
+<CardGroup cols={2}>
+  <Card title="Reports SPI overview" icon="layer-group" href="/reports/overview">
+    The contract MIX intentionally does not implement.
+  </Card>
+  <Card title="Runreports & providers" icon="play" href="/reports/runreports-and-providers">
+    For comparison — how SQL/Pentaho reports flow through the `ReportingProcessServiceProvider`.
+  </Card>
+  <Card title="Accounting subsystem" icon="book" href="/accounting/overview">
+    The `acc_gl_journal_entry` / `acc_gl_account` tables MIX aggregates over.
+  </Card>
+  <Card title="Reports REST API" icon="code" href="/api/reports">
+    The companion `/v1/reports` CRUD surface.
+  </Card>
+</CardGroup>

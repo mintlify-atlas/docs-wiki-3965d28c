@@ -1,0 +1,547 @@
+---
+title: "Report mailing job"
+description: "Schedule a stretchy report to run on a recurrence and e-mail the rendered file to a list of recipients — the m_report_mailing_job entity, CRUD API, run history, and the Execute Report Mailing Jobs Spring Batch tasklet."
+---
+
+The **Report Mailing Job** subsystem turns a stretchy report into a recurring e-mail. An operator creates a
+row in `m_report_mailing_job` that points at a `stretchy_report`, specifies an attachment file format
+(`PDF` / `CSV` / `XLS`), a comma-separated list of recipients, an RFC-2445 recurrence rule and a start
+time. A Spring Batch job — `Execute Report Mailing Jobs` — runs periodically, picks up every active job
+whose `next_run_datetime` has passed, renders the report through the standard provider pipeline, e-mails it
+to every recipient, and records a row in `m_report_mailing_job_run_history`.
+
+Everything in this subsystem lives under
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/reportmailingjob/` except the batch
+tasklet itself (which lives next to the other campaign jobs).
+
+## Module shape
+
+```
+fineract-provider/.../infrastructure/reportmailingjob/
+├── ReportMailingJobConstants.java         — entity name, parameter name constants
+├── api/                                    REST resources + Swagger
+│   ├── ReportMailingJobApiResource              (/v1/reportmailingjobs)
+│   └── ReportMailingJobRunHistoryApiResource    (/v1/reportmailingjobrunhistory)
+├── data/                                   DTOs and enums
+│   ├── ReportMailingJobData                     (read DTO)
+│   ├── ReportMailingJobRunHistoryData           (history read DTO)
+│   ├── ReportMailingJobEmailData                (Spring mailer payload)
+│   ├── ReportMailingJobEmailAttachmentFileFormat (enum: PDF / CSV / XLS / XLSX)
+│   ├── ReportMailingJobPreviousRunStatus        (enum: SUCCESS / ERROR)
+│   ├── ReportMailingJobStretchyReportParamDateOption
+│   ├── ReportMailingJobTimelineData
+│   └── ReportMailingJobConfigurationData
+├── domain/                                 JPA aggregate + history + configuration table
+│   ├── ReportMailingJob                         (m_report_mailing_job)
+│   ├── ReportMailingJobRunHistory               (m_report_mailing_job_run_history)
+│   ├── ReportMailingJobConfiguration            (m_report_mailing_job_configuration)
+│   └── …Repository, …RepositoryWrapper
+├── exception/                              not-found exceptions
+├── handler/                                command handlers (CREATE / UPDATE / DELETE)
+├── service/                                read + write services + SMTP sender
+├── util/                                   ReportMailingJobDateUtil (date-token resolution)
+└── validation/                             ReportMailingJobValidator
+```
+
+The batch job that actually fires the run:
+
+```
+fineract-provider/.../infrastructure/campaigns/jobs/executereportmailingjobs/
+├── ExecuteReportMailingJobsConfig    — Spring Batch Job + Step beans
+└── ExecuteReportMailingJobsTasklet   — the loop that picks jobs, renders, mails, records history
+```
+
+## The entity
+
+```java title="fineract-provider/.../reportmailingjob/domain/ReportMailingJob.java"
+@Entity
+@Table(name = "m_report_mailing_job", uniqueConstraints = { @UniqueConstraint(columnNames = { "name" }, name = "unique_name") })
+@Getter @Setter @NoArgsConstructor @Accessors(chain = true)
+public class ReportMailingJob extends AbstractAuditableCustom {
+
+    @Column(name = "name", nullable = false)                                    private String name;
+    @Column(name = "description")                                                private String description;
+    @Column(name = "start_datetime", nullable = false)                           private LocalDateTime startDateTime;
+    @Column(name = "recurrence")                                                 private String recurrence;
+    @Column(name = "email_recipients", nullable = false)                         private String emailRecipients;
+    @Column(name = "email_subject", nullable = false)                            private String emailSubject;
+    @Column(name = "email_message", nullable = false)                            private String emailMessage;
+    @Column(name = "email_attachment_file_format", nullable = false)             private String emailAttachmentFileFormat;
+
+    @ManyToOne @JoinColumn(name = "stretchy_report_id", nullable = false)
+    private Report stretchyReport;
+
+    @Column(name = "stretchy_report_param_map")                                  private String stretchyReportParamMap;
+
+    @Column(name = "previous_run_datetime")                                      private LocalDateTime previousRunDateTime;
+    @Column(name = "next_run_datetime")                                          private LocalDateTime nextRunDateTime;
+    @Column(name = "previous_run_status")                                        private String previousRunStatus;
+    @Column(name = "previous_run_error_log")                                     private String previousRunErrorLog;
+    @Column(name = "previous_run_error_message")                                 private String previousRunErrorMessage;
+    @Column(name = "number_of_runs", nullable = false)                           private Integer numberOfRuns;
+    @Column(name = "is_active", nullable = false)                                private boolean isActive;
+    @Column(name = "is_deleted", nullable = false)                               private boolean isDeleted;
+
+    @ManyToOne(optional = false) @JoinColumn(name = "run_as_userid", nullable = false)
+    private AppUser runAsUser;
+    …
+}
+```
+
+A few details worth highlighting:
+
+- **`stretchyReport`** — a `@ManyToOne` to `Report` (the entity behind `stretchy_report`). The mailing job
+  cannot run a report that is not registered in the metadata table.
+- **`stretchyReportParamMap`** — a JSON-encoded string of `R_…` parameters that get added to the synthetic
+  request when the report is invoked. Stored as a string so the schema does not have to track per-report
+  parameter columns.
+- **`recurrence`** — an RFC-2445 iCalendar `RRULE` fragment such as `FREQ=DAILY;INTERVAL=1`. When blank the
+  job runs once and then deactivates itself.
+- **`nextRunDateTime`** — the scheduler clock. The tasklet picks rows where this is in the past.
+- **`runAsUser`** — the report executes under this user's permissions so that report permissions are
+  honoured even when no caller is logged in.
+
+### Creation from JSON
+
+```java title="ReportMailingJob.newInstance(JsonCommand, Report, AppUser)"
+public static ReportMailingJob newInstance(JsonCommand jsonCommand, final Report stretchyReport, final AppUser runAsUser) {
+    final String name = jsonCommand.stringValueOfParameterNamed(ReportMailingJobConstants.NAME_PARAM_NAME);
+    final String description = jsonCommand.stringValueOfParameterNamed(ReportMailingJobConstants.DESCRIPTION_PARAM_NAME);
+    final String recurrence = jsonCommand.stringValueOfParameterNamed(ReportMailingJobConstants.RECURRENCE_PARAM_NAME);
+    final boolean isActive = jsonCommand.booleanPrimitiveValueOfParameterNamed(ReportMailingJobConstants.IS_ACTIVE_PARAM_NAME);
+    final String emailRecipients = jsonCommand.stringValueOfParameterNamed(ReportMailingJobConstants.EMAIL_RECIPIENTS_PARAM_NAME);
+    final String emailSubject = jsonCommand.stringValueOfParameterNamed(ReportMailingJobConstants.EMAIL_SUBJECT_PARAM_NAME);
+    final String emailMessage = jsonCommand.stringValueOfParameterNamed(ReportMailingJobConstants.EMAIL_MESSAGE_PARAM_NAME);
+    final String stretchyReportParamMap = jsonCommand
+            .stringValueOfParameterNamed(ReportMailingJobConstants.STRETCHY_REPORT_PARAM_MAP_PARAM_NAME);
+    final Integer emailAttachmentFileFormatId = jsonCommand
+            .integerValueOfParameterNamed(ReportMailingJobConstants.EMAIL_ATTACHMENT_FILE_FORMAT_ID_PARAM_NAME);
+    final ReportMailingJobEmailAttachmentFileFormat emailAttachmentFileFormat = ReportMailingJobEmailAttachmentFileFormat
+            .newInstance(emailAttachmentFileFormatId);
+    LocalDateTime startDateTime = LocalDateTime.now(DateUtils.getDateTimeZoneOfTenant());
+    if (jsonCommand.hasParameter(ReportMailingJobConstants.START_DATE_TIME_PARAM_NAME)) {
+        final String startDateTimeString = jsonCommand
+                .stringValueOfParameterNamed(ReportMailingJobConstants.START_DATE_TIME_PARAM_NAME);
+        if (startDateTimeString != null) {
+            final DateTimeFormatter dateTimeFormatter = DateTimeFormatter.ofPattern(jsonCommand.dateFormat())
+                    .withLocale(jsonCommand.extractLocale());
+            startDateTime = LocalDateTime.parse(startDateTimeString, dateTimeFormatter);
+        }
+    }
+
+    return new ReportMailingJob().setName(name).setDescription(description).setStartDateTime(startDateTime).setRecurrence(recurrence)
+            .setEmailRecipients(emailRecipients).setEmailSubject(emailSubject).setEmailMessage(emailMessage)
+            .setEmailAttachmentFileFormat(emailAttachmentFileFormat.getValue()).setStretchyReport(stretchyReport)
+            .setStretchyReportParamMap(stretchyReportParamMap).setNextRunDateTime(startDateTime).setActive(isActive).setDeleted(false)
+            .setRunAsUser(runAsUser);
+}
+```
+
+`nextRunDateTime` is initialized to `startDateTime`, so the first execution happens at the configured
+start time. After every run the tasklet computes the next fire time from the recurrence rule.
+
+## REST surface
+
+### `/v1/reportmailingjobs` — `ReportMailingJobApiResource`
+
+| Method  | Path                                       | Operation                       |
+| ------- | ------------------------------------------ | ------------------------------- |
+| POST    | `/v1/reportmailingjobs`                    | `createReportMailingJob`        |
+| PUT     | `/v1/reportmailingjobs/{entityId}`         | `updateReportMailingJob`        |
+| DELETE  | `/v1/reportmailingjobs/{entityId}`         | `deleteReportMailingJob`        |
+| GET     | `/v1/reportmailingjobs`                    | `retrieveAllReportMailingJobs`  |
+| GET     | `/v1/reportmailingjobs/{entityId}`         | `retrieveOneReportMailingJob`   |
+| GET     | `/v1/reportmailingjobs/template`           | `retrieveTemplateReportMailingJob` |
+
+All three writes go through the command framework, e.g.
+
+```java title="ReportMailingJobApiResource.createReportMailingJob"
+public String createReportMailingJob(@Parameter(hidden = true) final String apiRequestBodyAsJson) {
+    final CommandWrapper commandWrapper = new CommandWrapperBuilder()
+            .createReportMailingJob(ReportMailingJobConstants.REPORT_MAILING_JOB_ENTITY_NAME)
+            .withJson(apiRequestBodyAsJson).build();
+    final CommandProcessingResult commandProcessingResult = this.commandsSourceWritePlatformService.logCommandSource(commandWrapper);
+    return this.reportMailingToApiJsonSerializer.serialize(commandProcessingResult);
+}
+```
+
+The resource enforces `REPORTMAILINGJOB` permissions for reads (`validateHasReadPermission`) and lets the
+command pipeline check write permissions via the standard `REPORTMAILINGJOB / CREATE`, `…/UPDATE`,
+`…/DELETE` action codes.
+
+### `/v1/reportmailingjobrunhistory` — `ReportMailingJobRunHistoryApiResource`
+
+```java title="ReportMailingJobRunHistoryApiResource"
+@Path("/v1/" + ReportMailingJobConstants.REPORT_MAILING_JOB_RUN_HISTORY_RESOURCE_NAME)
+@Component
+@Tag(name = "List Report Mailing Job History", description = "")
+@RequiredArgsConstructor
+public class ReportMailingJobRunHistoryApiResource {
+
+    @GET
+    @Produces({ MediaType.APPLICATION_JSON })
+    public String retrieveAllByReportMailingJobId(@Context final UriInfo uriInfo,
+            @QueryParam("reportMailingJobId") final Long reportMailingJobId,
+            @QueryParam("offset") final Integer offset,
+            @QueryParam("limit") final Integer limit,
+            @QueryParam("orderBy") final String orderBy,
+            @QueryParam("sortOrder") final String sortOrder) {
+        …
+        sqlValidator.validate(orderBy);
+        sqlValidator.validate(sortOrder);
+        final SearchParameters searchParameters = SearchParameters.builder().limit(limit).offset(offset).orderBy(orderBy)
+                .sortOrder(sortOrder).build();
+        final Page<ReportMailingJobRunHistoryData> reportMailingJobRunHistoryData = this.reportMailingJobRunHistoryReadPlatformService
+                .retrieveRunHistoryByJobId(reportMailingJobId, searchParameters);
+        …
+    }
+}
+```
+
+A single endpoint — read-only, paginated, scoped to a single mailing job. The user-supplied `orderBy` and
+`sortOrder` are passed through `SqlValidator.validate(...)` because they end up concatenated into the
+ORDER BY clause of the underlying JDBC query.
+
+## Run history
+
+```java title="fineract-provider/.../reportmailingjob/domain/ReportMailingJobRunHistory.java"
+@Entity
+@Table(name = "m_report_mailing_job_run_history")
+@Getter @Setter @NoArgsConstructor @Accessors(chain = true)
+public class ReportMailingJobRunHistory extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne @JoinColumn(name = "job_id", nullable = false)
+    private ReportMailingJob reportMailingJob;
+
+    @Column(name = "start_datetime", nullable = false) private LocalDateTime startDateTime;
+    @Column(name = "end_datetime",   nullable = false) private LocalDateTime endDateTime;
+    @Column(name = "status",         nullable = false) private String status;
+    @Column(name = "error_message",  nullable = false) private String errorMessage;
+    @Column(name = "error_log",      nullable = false) private String errorLog;
+
+    public static ReportMailingJobRunHistory newInstance(final ReportMailingJob reportMailingJob, final LocalDateTime startDateTime,
+            final LocalDateTime endDateTime, final String status, final String errorMessage, final String errorLog) {
+        return new ReportMailingJobRunHistory().setReportMailingJob(reportMailingJob).setStartDateTime(startDateTime)
+                .setEndDateTime(endDateTime).setStatus(status).setErrorMessage(errorMessage).setErrorLog(errorLog);
+    }
+}
+```
+
+One row per execution: when it started, when it ended, the status string from
+`ReportMailingJobPreviousRunStatus` (`SUCCESS` or `ERROR`), and any captured error message / stack trace.
+
+## The scheduled job
+
+`Execute Report Mailing Jobs` is a Spring Batch job. The configuration lives in
+`ExecuteReportMailingJobsConfig`:
+
+```java title="fineract-provider/.../campaigns/jobs/executereportmailingjobs/ExecuteReportMailingJobsConfig.java"
+@Configuration
+public class ExecuteReportMailingJobsConfig {
+
+    @Bean
+    protected Step executeReportMailingJobsStep() {
+        return new StepBuilder(JobName.EXECUTE_REPORT_MAILING_JOBS.name(), jobRepository)
+                .tasklet(executeReportMailingJobsTasklet(), transactionManager).build();
+    }
+
+    @Bean
+    public Job executeReportMailingJobsJob() {
+        return new JobBuilder(JobName.EXECUTE_REPORT_MAILING_JOBS.name(), jobRepository)
+                .start(executeReportMailingJobsStep())
+                .incrementer(new RunIdIncrementer()).build();
+    }
+
+    @Bean
+    public ExecuteReportMailingJobsTasklet executeReportMailingJobsTasklet() {
+        return new ExecuteReportMailingJobsTasklet(reportMailingJobRepository, reportMailingJobValidator, readReportingService,
+                reportingProcessServiceProvider, reportMailingJobEmailService, reportMailingJobRunHistoryRepository, fineractProperties);
+    }
+}
+```
+
+The job name `EXECUTE_REPORT_MAILING_JOBS` comes from `JobName.EXECUTE_REPORT_MAILING_JOBS("Execute Report
+Mailing Jobs")` in `fineract-core`. Like every other Fineract scheduled job, the cron expression is owned
+by the **Scheduler Jobs** API — tenants configure when to fire it through `/v1/jobs/{jobId}` rather than
+in a properties file.
+
+### The tasklet
+
+```java title="fineract-provider/.../campaigns/jobs/executereportmailingjobs/ExecuteReportMailingJobsTasklet.java"
+@Override
+public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) throws Exception {
+    final Collection<ReportMailingJob> reportMailingJobCollection = reportMailingJobRepository.findByIsActiveTrueAndIsDeletedFalse();
+
+    for (ReportMailingJob reportMailingJob : reportMailingJobCollection) {
+        final LocalDateTime localDateTimeOftenant = DateUtils.getLocalDateTimeOfTenant();
+        final LocalDateTime nextRunDateTime = reportMailingJob.getNextRunDateTime();
+
+        if (nextRunDateTime != null && DateUtils.isBefore(nextRunDateTime, localDateTimeOftenant)) {
+            final ReportMailingJobEmailAttachmentFileFormat emailAttachmentFileFormat = ReportMailingJobEmailAttachmentFileFormat
+                    .newInstance(reportMailingJob.getEmailAttachmentFileFormat());
+
+            if (emailAttachmentFileFormat != null && emailAttachmentFileFormat != ReportMailingJobEmailAttachmentFileFormat.INVALID) {
+                final Report stretchyReport = reportMailingJob.getStretchyReport();
+                final String reportName = (stretchyReport != null) ? stretchyReport.getReportName() : null;
+                final StringBuilder errorLog = new StringBuilder();
+                final Map<String, String> validateStretchyReportParamMap = reportMailingJobValidator
+                        .validateStretchyReportParamMap(reportMailingJob.getStretchyReportParamMap());
+                MultivaluedMap<String, String> reportParams = new MultivaluedStringMap();
+
+                if (validateStretchyReportParamMap != null) {
+                    for (Map.Entry<String, String> e : validateStretchyReportParamMap.entrySet()) {
+                        String key = e.getKey();
+                        String value = e.getValue();
+                        if (StringUtils.containsIgnoreCase(key, "date")) {
+                            ReportMailingJobStretchyReportParamDateOption opt = ReportMailingJobStretchyReportParamDateOption.newInstance(value);
+                            if (opt != ReportMailingJobStretchyReportParamDateOption.INVALID) {
+                                value = ReportMailingJobDateUtil.getDateAsString(opt);
+                            }
+                        }
+                        reportParams.add(key, value);
+                    }
+                }
+
+                generateReportOutputStream(reportMailingJob, emailAttachmentFileFormat, reportParams, reportName, errorLog);
+                updateReportMailingJobAfterJobExecution(reportMailingJob, errorLog, localDateTimeOftenant);
+            }
+        }
+    }
+    return RepeatStatus.FINISHED;
+}
+```
+
+Per active, undeleted job whose `nextRunDateTime` has passed:
+
+1. Resolve the **attachment format** enum from the string column. `INVALID` skips the run.
+2. Parse the `stretchyReportParamMap` JSON and copy it into a `MultivaluedMap` so it looks like an HTTP
+   query string.
+3. Resolve symbolic date tokens — keys that contain "date" are looked up in
+   `ReportMailingJobStretchyReportParamDateOption` and translated into a concrete `yyyy-MM-dd` string by
+   `ReportMailingJobDateUtil`. The standard tokens are things like `TODAY`, `YESTERDAY`,
+   `FIRST_DAY_OF_CURRENT_MONTH`, etc., so an operator can ship a report that always covers "last week"
+   without rewriting it every Monday.
+4. Render the report via `generateReportOutputStream(...)` (see below).
+5. Update timing / status fields and write a history row via `updateReportMailingJobAfterJobExecution`.
+
+### Reusing the provider lookup
+
+The render step does **not** call `RunreportsApiResource`. It calls the same provider chain directly:
+
+```java title="generateReportOutputStream(...)"
+final String reportType = readReportingService.getReportType(reportName, false);
+final ReportingProcessService reportingProcessService = reportingProcessServiceProvider.findReportingProcessService(reportType);
+
+if (reportingProcessService != null) {
+    final Response processReport = reportingProcessService.processRequest(reportName, reportParams);
+    final Object responseObject = (processReport != null) ? processReport.getEntity() : null;
+
+    if (responseObject != null && responseObject.getClass().equals(ByteArrayOutputStream.class)) {
+        final ByteArrayOutputStream byteArrayOutputStream = (ByteArrayOutputStream) responseObject;
+        final String fileLocation = fineractProperties.getContent().getFilesystem().getRootFolder() + File.separator + "";
+        final String fileNameWithoutExtension = fileLocation + File.separator + reportName;
+        if (!new File(fileLocation).isDirectory()) {
+            new File(fileLocation).mkdirs();
+        }
+        if (byteArrayOutputStream.size() == 0) {
+            errorLog.append("Report processing failed, empty output stream created");
+        } else if ((errorLog != null && errorLog.length() == 0) && (byteArrayOutputStream.size() > 0)) {
+            final String fileName = fileNameWithoutExtension + "." + emailAttachmentFileFormat.getValue();
+            sendReportFileToEmailRecipients(reportMailingJob, fileName, byteArrayOutputStream, errorLog);
+        }
+    } else {
+        errorLog.append("Response object entity is not equal to ByteArrayOutputStream ---------- ");
+    }
+} else {
+    errorLog.append(ReportingProcessServiceProvider.SERVICE_MISSING).append(reportType);
+}
+```
+
+Three things matter here:
+
+- It calls `ReportingProcessServiceProvider.findReportingProcessService(reportType)` — the **same**
+  registry that powers `RunreportsApiResource`. The mailing job inherits any provider you have registered,
+  Pentaho or otherwise. See [Runreports & providers](/reports/runreports-and-providers).
+- The provider's `Response.getEntity()` must be a `ByteArrayOutputStream`. The default
+  `DatatableReportingProcessService` and the optional Pentaho provider both satisfy this; a custom provider
+  that streams its entity will be rejected with `Response object entity is not equal to
+  ByteArrayOutputStream`.
+- The rendered file is written under `fineract.content.filesystem.root-folder` (the same root used by the
+  Documents API). The file name is `{reportName}.{attachmentFormat}`. No tenant scoping is applied to the
+  path because the tasklet runs inside a tenant context already.
+
+### E-mail delivery
+
+```java title="ExecuteReportMailingJobsTasklet.sendReportFileToEmailRecipients"
+private void sendReportFileToEmailRecipients(final ReportMailingJob reportMailingJob, final String fileName,
+        final ByteArrayOutputStream byteArrayOutputStream, final StringBuilder errorLog) {
+    final Set<String> emailRecipients = this.reportMailingJobValidator.validateEmailRecipients(reportMailingJob.getEmailRecipients());
+
+    try {
+        final File file = new File(fileName);
+        final FileOutputStream outputStream = new FileOutputStream(file);
+        byteArrayOutputStream.writeTo(outputStream);
+
+        for (String emailRecipient : emailRecipients) {
+            final ReportMailingJobEmailData reportMailingJobEmailData = new ReportMailingJobEmailData().setTo(emailRecipient)
+                    .setText(reportMailingJob.getEmailMessage()).setSubject(reportMailingJob.getEmailSubject()).setAttachment(file);
+
+            reportMailingJobEmailService.sendEmailWithAttachment(reportMailingJobEmailData);
+        }
+
+        outputStream.close();
+    } catch (IOException e) {
+        errorLog.append("...threw an IOException exception: ").append(e).append(" ---------- ");
+    }
+}
+```
+
+`validateEmailRecipients` splits the comma-separated `emailRecipients` field and rejects malformed
+addresses. SMTP configuration is loaded fresh per call from `m_report_mailing_job_configuration` — host,
+port, username, password, TLS / SSL flags — and used to build a `JavaMailSenderImpl` inside
+`ReportMailingJobEmailServiceImpl`.
+
+### Computing the next run
+
+```java title="ExecuteReportMailingJobsTasklet.createNextRecurringDateTime"
+private LocalDateTime createNextRecurringDateTime(final String recurrencePattern, final LocalDateTime startDateTime) {
+    LocalDateTime nextRecurringDateTime = null;
+    if (StringUtils.isNotBlank(recurrencePattern) && startDateTime != null) {
+        final LocalDate nextDayLocalDate = startDateTime.plus(Duration.ofDays(1)).toLocalDate();
+        final LocalDate nextRecurringLocalDate = CalendarUtils.getNextRecurringDate(recurrencePattern, startDateTime.toLocalDate(),
+                nextDayLocalDate);
+        final String nextDateTimeString = nextRecurringLocalDate + " " + startDateTime.getHour() + ":" + startDateTime.getMinute() + ":"
+                + startDateTime.getSecond();
+        final DateTimeFormatter dateTimeFormatter = DateTimeFormatter.ofPattern(DATETIME_FORMAT);
+        nextRecurringDateTime = LocalDateTime.parse(nextDateTimeString, dateTimeFormatter);
+    }
+    return nextRecurringDateTime;
+}
+```
+
+The recurrence string is fed into `CalendarUtils.getNextRecurringDate` (the same iCal helper used by
+loan schedules and group meetings) starting from the day after the previous run. The time-of-day is
+preserved from the original `startDateTime`, so a "weekly" job that started at 06:30 continues to fire at
+06:30. When `recurrence` is blank, the previous-status code deactivates the job (`setActive(false)`) and
+clears `nextRunDateTime` so it never fires again.
+
+### Status update + history row
+
+```java title="updateReportMailingJobAfterJobExecution(...)"
+ReportMailingJobPreviousRunStatus reportMailingJobPreviousRunStatus = ReportMailingJobPreviousRunStatus.SUCCESS;
+reportMailingJob.setPreviousRunErrorLog(null);
+
+if (errorLog != null && errorLog.length() > 0) {
+    reportMailingJobPreviousRunStatus = ReportMailingJobPreviousRunStatus.ERROR;
+    reportMailingJob.setPreviousRunErrorLog(errorLog.toString());
+}
+
+reportMailingJob.increaseNumberOfRunsByOne();
+reportMailingJob.setPreviousRunStatus(reportMailingJobPreviousRunStatus.getValue());
+reportMailingJob.setPreviousRunDateTime(reportMailingJob.getNextRunDateTime());
+
+if (StringUtils.isEmpty(recurrence)) {
+    reportMailingJob.setActive(false);
+    reportMailingJob.setNextRunDateTime(null);
+} else if (nextRunDateTime != null) {
+    final LocalDateTime nextRecurringDateTime = createNextRecurringDateTime(recurrence, nextRunDateTime);
+    reportMailingJob.setNextRunDateTime(nextRecurringDateTime);
+}
+
+reportMailingJobRepository.save(reportMailingJob);
+
+createReportMailingJobRunHistroryAfterJobExecution(reportMailingJob, errorLog, jobStartDateTime,
+        reportMailingJobPreviousRunStatus.getValue());
+```
+
+Both the job and the history row are saved in the same Spring Batch transaction. If anything throws the
+transaction rolls back and the job will be picked up again on the next tick (because `next_run_datetime`
+was never advanced).
+
+## Execution sequence
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant SCH as Scheduler
+  participant TS as ExecuteReportMailingJobsTasklet
+  participant R as ReportMailingJobRepository
+  participant V as ReportMailingJobValidator
+  participant RR as ReadReportingService
+  participant P as ReportingProcessServiceProvider
+  participant S as ReportingProcessService
+  participant E as ReportMailingJobEmailService
+  participant H as RunHistoryRepository
+
+  SCH->>TS: execute(step, context)
+  TS->>R: findByIsActiveTrueAndIsDeletedFalse()
+  loop per job where nextRunDateTime < now
+    TS->>V: validateStretchyReportParamMap(json)
+    V-->>TS: Map<String,String>
+    TS->>RR: getReportType(reportName, false)
+    RR-->>TS: "Table"  / "Pentaho" / …
+    TS->>P: findReportingProcessService(reportType)
+    P-->>TS: provider bean
+    TS->>S: processRequest(reportName, reportParams)
+    S-->>TS: Response (ByteArrayOutputStream)
+    TS->>TS: write file under content root
+    loop per email recipient
+      TS->>E: sendEmailWithAttachment(EmailData)
+      E-->>TS: ok / error
+    end
+    TS->>R: save(reportMailingJob) // status + next_run_datetime
+    TS->>H: save(RunHistory)
+  end
+```
+
+## Configuration table
+
+`m_report_mailing_job_configuration` stores SMTP credentials and a few flags as key/value rows:
+
+| Name                                       | Purpose                                       |
+| ------------------------------------------ | --------------------------------------------- |
+| `SMTP_HOST`                                | Outbound mail server hostname                 |
+| `SMTP_PORT`                                | Outbound mail server port                     |
+| `SMTP_USERNAME` / `SMTP_PASSWORD`          | Auth                                          |
+| `SMTP_USE_TLS`                             | `true` / `false`                              |
+| `SMTP_FROM_ADDRESS`                        | Envelope From                                 |
+
+`ReportMailingJobConfigurationReadPlatformService` reads the full set on each invocation and
+`ReportMailingJobEmailServiceImpl` instantiates a fresh `JavaMailSenderImpl` per send — changes take
+effect on the next run without restarting the platform.
+
+## Practical notes
+
+<Note>
+  **The mailing job calls `processRequest` directly.** A custom provider that wants to be e-mailable must
+  put a `ByteArrayOutputStream` on the response entity (and ideally set the content-type so the
+  filename's extension matches). Streaming entities are rejected outright by the tasklet.
+</Note>
+
+<Tip>
+  The job name is `Execute Report Mailing Jobs` — that is the string to look for in
+  `/v1/jobs` to inspect or change its cron. The default tenant template schedules it every minute.
+</Tip>
+
+<Note>
+  Files are written to `{fineract.content.filesystem.root-folder}/{reportName}.{format}`. The same file
+  name is reused on every run, so the on-disk copy reflects only the **most recent** execution; the e-mail
+  attachment is the authoritative record.
+</Note>
+
+## Cross-links
+
+<CardGroup cols={2}>
+  <Card title="Reports SPI overview" icon="layer-group" href="/reports/overview">
+    The `ReportingProcessService` contract that the tasklet reuses.
+  </Card>
+  <Card title="Runreports & providers" icon="play" href="/reports/runreports-and-providers">
+    How the same provider chain is invoked from the REST API.
+  </Card>
+  <Card title="Reports REST API" icon="code" href="/api/reports">
+    The CRUD surface that maintains the `stretchy_report` rows the mailing job points at.
+  </Card>
+  <Card title="Runreports REST API" icon="play" href="/api/runreports">
+    The execution surface.
+  </Card>
+</CardGroup>

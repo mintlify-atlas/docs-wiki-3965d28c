@@ -1,0 +1,157 @@
+---
+title: "RegisteredDatatable, EntityDatatableChecks entities"
+sidebarTitle: "Datatables"
+description: "Persistent model for Fineract's user-defined extension tables (datatables) — the registry that promotes an arbitrary SQL table into an editable side-table on a domain entity, plus the per-entity 'must be filled' validation rule."
+---
+
+A **datatable** is Fineract's mechanism for letting integrators add columns to a domain entity
+without altering the core schema. The integrator:
+
+1. Creates a SQL table whose first column references the host entity (e.g.
+   `m_client.id` for a client datatable).
+2. Registers the table in `x_registered_table` so the platform knows about it.
+3. Optionally, adds rows to `m_entity_datatable_check` to require the datatable be filled out
+   before a domain action proceeds (e.g. "client cannot be activated until the KYC datatable
+   is populated").
+
+The platform exposes generic CRUD against any registered datatable via `/datatables/{name}`
+endpoints. There is no per-datatable handler — the read/write services introspect the table at
+runtime.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    x_registered_table ||..o{ m_entity_datatable_check : "datatable_name (string)"
+    x_registered_table {
+        bigint id PK
+        string registered_table_name UK
+        string application_table_name
+        string entity_subtype
+        int category
+    }
+    m_entity_datatable_check {
+        bigint id PK
+        string application_table_name
+        string x_registered_table_name
+        int status_enum
+        boolean system_defined
+        bigint product_id
+    }
+```
+
+The link between the two tables is by **table name**, not by FK. The platform looks up
+`m_entity_datatable_check.x_registered_table_name` in `x_registered_table.registered_table_name`
+when evaluating whether a datatable is required for a given operation.
+
+## `RegisteredDatatable` — `x_registered_table`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/dataqueries/domain/RegisteredDatatable.java`
+- Extends `AbstractPersistableCustom<Long>`
+- The `x_` prefix is the convention for extension/datatable tables. The registry itself wears that prefix too.
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `registered_table_name` | `datatableName` | `VARCHAR` | NO | The actual SQL table name (also used in the URL: `/datatables/{datatableName}`) |
+| `application_table_name` | `entity` | `VARCHAR` | NO | The host entity table — `m_client`, `m_group`, `m_loan`, `m_savings_account`, `m_office`, `m_loan_transaction`, `m_savings_account_transaction` |
+| `entity_subtype` | `subtype` | `VARCHAR` | YES | Optional sub-discriminator — e.g. `Person` vs `Entity` for clients |
+| `category` | `category` | `INT` | NO | Free-form integer; used to group datatables in the UI |
+
+### Behaviour
+
+The entity itself has no methods beyond Lombok `@Getter`/`@Setter` plus the all-args constructor.
+All registration logic lives in `RegisterDatatableCommandHandler` and the `DatatableWritePlatformService`,
+which executes the actual DDL to verify the table exists and contains the expected primary-key
+column for the host entity.
+
+### Host table → primary key column convention
+
+| `application_table_name` | Expected FK column on the datatable |
+| --- | --- |
+| `m_client` | `client_id` |
+| `m_group` | `group_id` |
+| `m_loan` | `loan_id` |
+| `m_savings_account` | `savings_account_id` |
+| `m_office` | `office_id` |
+| `m_loan_transaction` | `loan_transaction_id` |
+| `m_savings_account_transaction` | `savings_account_transaction_id` |
+
+A *one-to-one* datatable uses the host id directly as the PK; a *one-to-many* datatable also
+has its own surrogate `id`. The read service decides which shape it has by looking at the
+primary key definition at runtime.
+
+## `EntityDatatableChecks` — `m_entity_datatable_check`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/dataqueries/domain/EntityDatatableChecks.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `application_table_name` | `entity` | `VARCHAR` | NO | The host entity (e.g. `m_client`) |
+| `x_registered_table_name` | `datatableName` | `VARCHAR` | NO | The datatable the check refers to. Matches a `registered_table_name` row in `x_registered_table` |
+| `status_enum` | `status` | `INT` | NO | The lifecycle event at which the datatable becomes mandatory (see below) |
+| `system_defined` | `systemDefined` | `BOOLEAN` | — | Defaults `false`; system rows cannot be edited via the API |
+| `product_id` | `productId` | `BIGINT` | YES | Optional — when set, the check only applies to a specific loan / savings product |
+
+### `status_enum` semantics
+
+The integer is the value of a `StatusEnum` lifecycle marker on the host entity. For a client
+datatable, common values map to:
+
+| Status | Meaning |
+| --- | --- |
+| 100 | Create client |
+| 200 | Approve client (rarely used) |
+| 300 | Activate client |
+| 700 | Close client |
+
+For loan datatables: `100 = create`, `200 = approve`, `300 = disburse`, `700 = close`. The
+write service evaluates the check at the moment the host entity transitions into the given
+state — if the datatable has zero rows for that entity instance, the operation fails with
+`error.msg.entity.datatable.check.failed`.
+
+### Behaviour
+
+```java
+public static EntityDatatableChecks fromJson(final JsonCommand command) {
+    final String entity = command.stringValueOfParameterNamed("entity");
+    final Integer status = command.integerValueSansLocaleOfParameterNamed("status");
+    final String datatableName = command.stringValueOfParameterNamed("datatableName");
+    boolean systemDefined = command.booleanPrimitiveValueOfParameterNamed("systemDefined");
+    Long productId = null;
+    if (command.parameterExists("productId")) {
+        productId = command.longValueOfParameterNamed("productId");
+    }
+    return new EntityDatatableChecks(entity, datatableName, status, systemDefined, productId);
+}
+```
+
+There is no `update` method — checks are immutable once created. To change a check you delete
+the row and create a new one.
+
+## Lifecycle and cross-links
+
+- A datatable is "first-class" once registered: the read service generates an OpenAPI-style
+  swagger spec on the fly, and every CRUD verb (`GET`, `POST`, `PUT`, `DELETE`) on
+  `/datatables/{name}/{entityId}` is available without writing any Java code.
+- Adding a row to `m_entity_datatable_check` is the only way to make a datatable *mandatory*.
+  Without it, datatables are purely additive — clients can be activated whether or not the
+  side-table has been filled in.
+- See [Infrastructure › Datatables](/infrastructure/datatables) for the operational walkthrough,
+  and the [Datatables API reference](/api/datatables) for the read/write surface.
+- Multi-row datatables (with a surrogate PK) are sometimes used to model child collections that
+  do not warrant a Java entity — e.g. additional collateral fields on a loan, beneficiary lists
+  on a client.
+
+## Schema reminders
+
+- `x_registered_table` is the *only* table whose contents drive the existence of API endpoints —
+  the API surface is dynamic.
+- Renaming a datatable means dropping and re-registering: `registered_table_name` is part of the
+  identity, not a label. Existing `m_entity_datatable_check` rows would dangle until updated.
+- `m_entity_datatable_check` does not have a unique constraint on (`application_table_name`,
+  `x_registered_table_name`, `status_enum`, `product_id`); duplicates are theoretically possible
+  but the platform deduplicates at evaluation time.
+- There is no `DataTableMetaData` JPA entity. Metadata about a datatable's columns (the
+  introspection) is read directly from `INFORMATION_SCHEMA.COLUMNS` (or the platform-specific
+  equivalent) by `GenericDataService`.

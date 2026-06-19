@@ -1,0 +1,168 @@
+---
+title: "Maker Checkers API"
+sidebarTitle: "Maker Checkers"
+description: "MakercheckersApiResource — the four-eyes inbox: list pending commands, approve / reject / delete a maker entry, at /v1/makercheckers."
+---
+
+`MakercheckersApiResource` (`fineract-provider/.../commands/api/MakercheckersApiResource.java`) is the **checker inbox**. When a permission is marked as maker-checker, the corresponding command is parked in `m_portfolio_command_source` with status `AWAITING_APPROVAL` instead of being executed. The checker picks it up here, hits `?command=approve` to actually run it, or `?command=reject` to throw it away.
+
+```java
+@Path("/v1/makercheckers")
+@Component
+@Tag(name = "Maker Checker (or 4-eye) functionality")
+@RequiredArgsConstructor
+public class MakercheckersApiResource {
+
+    private static final String COMMAND_APPROVE = "approve";
+    private static final String COMMAND_REJECT  = "reject";
+
+    private final AuditReadPlatformService readPlatformService;
+    private final PortfolioCommandSourceWritePlatformService writePlatformService;
+```
+
+```mermaid
+sequenceDiagram
+    participant Maker
+    participant Bus as Business API
+    participant CS as command_source
+    participant Inbox as /v1/makercheckers
+    participant Checker
+    participant Handler
+
+    Maker->>Bus: POST /v1/loans { … }
+    Bus->>CS: INSERT status=AWAITING_APPROVAL
+    Bus-->>Maker: { "resourceId": null, "commandId": 100123 }
+
+    Checker->>Inbox: GET /v1/makercheckers
+    Inbox-->>Checker: [ { id:100123, actionName:"CREATE", entityName:"LOAN", maker:"jane", ... } ]
+    Checker->>Inbox: POST /v1/makercheckers/100123?command=approve
+    Inbox->>Handler: run the deferred command
+    Handler-->>CS: UPDATE status=PROCESSED, resource_id=42
+    Inbox-->>Checker: { "resourceId": 42 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../commands/api/MakercheckersApiResource.java` | JAX-RS resource. |
+| `.../commands/api/MakercheckersApiResourceSwagger.java` | Schemas. |
+| `.../commands/data/AuditData.java` | Shared with [Audits API](/api/audits). |
+| `.../commands/data/AuditSearchData.java` | Pickers (appUsers, actionNames, entityNames, statuses). |
+| `.../commands/data/request/MakerCheckerRequest.java` | `@BeanParam` for the list query. |
+| `.../commands/service/AuditReadPlatformService.java` | Reader. |
+| `.../commands/service/PortfolioCommandSourceWritePlatformService.java` | `approveEntry`, `rejectEntry`, `deleteEntry`. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| `GET` | `/v1/makercheckers` | `retrieveCommands` | Checker permission for the underlying command (`CHECKER_*`). |
+| `GET` | `/v1/makercheckers/searchtemplate` | `retrieveAuditSearchTemplate` | Picker payload restricted to commands the user can approve. |
+| `POST` | `/v1/makercheckers/{auditId}?command=approve` | Run the deferred command. | `CHECKER_<action>_<entity>` |
+| `POST` | `/v1/makercheckers/{auditId}?command=reject` | Mark as rejected. | `CHECKER_<action>_<entity>` |
+| `DELETE` | `/v1/makercheckers/{auditId}` | Hard delete the row. | `DELETE_AUDIT` or equivalent. |
+
+## `GET /v1/makercheckers`
+
+`@BeanParam MakerCheckerRequest` accepts these query params:
+
+| Name | Notes |
+| --- | --- |
+| `actionName` | Exact match — `CREATE`, `UPDATE`, `DISBURSE`, `APPROVE`, `WRITEOFF`, … |
+| `entityName` | Prefix match (`LIKE 'entityName%'`) — `LOAN`, `LOANPRODUCT`, `CLIENT`, … |
+| `resourceId`, `makerId`, `officeId`, `groupId`, `clientId`, `loanId`, `savingsAccountId` | Equality. |
+| `makerDateTimeFrom`, `makerDateTimeTo` | `yyyy-MM-dd HH:mm:ss`. |
+| `includeJson` | When true (via `?fields=…&includeJson=true`), the `commandAsJson` payload is included. |
+
+```
+GET /v1/makercheckers?entityName=LOAN&actionName=DISBURSE&includeJson=true
+```
+
+```json
+[
+  {
+    "id": 100123,
+    "actionName": "DISBURSE",
+    "entityName": "LOAN",
+    "resourceId": 17,
+    "subresourceId": null,
+    "maker": "jane",
+    "madeOnDate":  "2024-01-15T09:00:00Z",
+    "checker": null,
+    "checkedOnDate": null,
+    "processingResult": "Awaiting Approval",
+    "officeName":   "Head Office",
+    "groupLevelName": null,
+    "groupName":    null,
+    "clientName":   "Acme Co.",
+    "loanAccountNo": "000000045",
+    "savingsAccountNo": null,
+    "clientId": 42,
+    "loanId":   17,
+    "url": "/loans/17?command=disburse",
+    "ip":  "10.0.0.4",
+    "commandAsJson": "{\"transactionAmount\":\"1500\",\"actualDisbursementDate\":\"15 January 2024\"}"
+  }
+]
+```
+
+## `GET /v1/makercheckers/searchtemplate`
+
+```json
+{
+  "appUsers":   [ { "id": 5, "username": "jane", "officeId": 1, "officeName": "Head Office" } ],
+  "actionNames":[ "CREATE", "UPDATE", "DISBURSE", "APPROVE", "WRITEOFF" ],
+  "entityNames":[ "LOAN", "CLIENT" ],
+  "statuses":   [ { "id": 1, "processingResult": "Awaiting Approval" } ]
+}
+```
+
+`actionNames`/`entityNames` are restricted to **commands the requesting user holds CHECKER permission for**.
+
+## `POST /v1/makercheckers/{auditId}?command=approve`
+
+Runs the deferred command. Response is the normal `CommandProcessingResult` of the underlying command — `resourceId` is now populated.
+
+```
+POST /v1/makercheckers/100123?command=approve
+```
+
+```json
+{
+  "officeId": 1,
+  "clientId": 42,
+  "loanId":   17,
+  "resourceId": 17,
+  "changes":  { "transactionAmount": "1500.00", "actualDisbursementDate": "15 January 2024" }
+}
+```
+
+If the underlying command fails, the row stays as `AWAITING_APPROVAL` and the resource returns the command's error.
+
+## `POST /v1/makercheckers/{auditId}?command=reject`
+
+```json
+{ "commandId": 100123 }
+```
+
+## `DELETE /v1/makercheckers/{auditId}`
+
+```json
+{ "commandId": 100123 }
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.invalid.queryparam` | `command` is neither `approve` nor `reject`. |
+| 403 | `error.msg.no.permission` | Missing `CHECKER_*`. |
+| 403 | `error.msg.same.user.cannot.approve.own.command` | Maker is the same user as the would-be checker. |
+| 404 | `error.msg.command.source.not.found` | Unknown `auditId`. |
+
+## See also
+
+- [Audits API](/api/audits) — the same rows, but post-execution. The checker inbox is a *filter* on the audit table.
+- [Maker-Checker](/command/maker-checker) — full design reference.
+- [Permissions / Users API](/api/users) — who can approve what.

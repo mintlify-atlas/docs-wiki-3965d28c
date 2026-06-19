@@ -1,0 +1,88 @@
+---
+title: "External Event Configuration — per-event downstream publishing"
+sidebarTitle: "External Events"
+description: "Enable or disable individual business-event types for posting to the downstream messaging channel consumed by external integrations."
+---
+
+Fineract emits **business events** (loan disbursed, savings deposit, client activated, etc.) onto an internal Spring `ApplicationEvent` bus; the external-events module forwards a subset of these to a downstream message channel (Kafka, ActiveMQ or the in-memory queue, depending on configuration). `/v1/externalevents/configuration` exposes a list with one row per known event type, each holding an `enabled` flag — so administrators can choose which events should travel downstream without code changes. The PUT accepts a single bulk update payload that flips many flags at once, dispatched as `ExternalConfigurationsUpdateCommand`.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as /v1/externalevents/configuration
+    participant Dispatcher
+    Admin->>API: GET /v1/externalevents/configuration
+    API-->>Admin: { externalEventConfigurations: [...] }
+    Admin->>API: PUT { externalEventConfigurations: { LoanDisbursedBusinessEvent: true, ... } }
+    API->>Dispatcher: ExternalConfigurationsUpdateCommand
+    Dispatcher-->>API: ExternalEventConfigurationUpdateResponse
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/api/ExternalEventConfigurationApiResource.java` | `fineract-core` |
+| `ExternalConfigurationsUpdateCommand`, `ExternalEventConfigurationUpdateRequest/Response` | `infrastructure.event.external.command/.data` |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/externalevents/configuration` | List all external event configurations | `READ_EXTERNALEVENTCONFIGURATION` | Returns full event-type list. |
+| PUT | `/v1/externalevents/configuration` | Enable/Disable external events posting | `UPDATE_EXTERNALEVENTCONFIGURATION` | Bulk toggle. |
+
+### GET /v1/externalevents/configuration
+
+```json
+{
+  "externalEventConfigurations": [
+    { "type": "LoanCreatedBusinessEvent", "enabled": true },
+    { "type": "LoanApprovedBusinessEvent", "enabled": true },
+    { "type": "LoanDisbursedBusinessEvent", "enabled": true },
+    { "type": "LoanRepaymentBusinessEvent", "enabled": false },
+    { "type": "SavingsActivateBusinessEvent", "enabled": false },
+    { "type": "ClientActivateBusinessEvent", "enabled": true }
+  ]
+}
+```
+
+### PUT /v1/externalevents/configuration
+
+```json
+{
+  "externalEventConfigurations": {
+    "LoanDisbursedBusinessEvent": true,
+    "LoanRepaymentBusinessEvent": true,
+    "SavingsActivateBusinessEvent": true
+  }
+}
+```
+
+Response:
+
+```json
+{
+  "externalEventConfigurations": {
+    "LoanDisbursedBusinessEvent": true,
+    "LoanRepaymentBusinessEvent": true,
+    "SavingsActivateBusinessEvent": true
+  }
+}
+```
+
+The body is the new desired state for the listed event types — types not in the map keep their current value. The response echoes the applied changes.
+
+## Errors
+
+- **400** — unknown event type name (the type must already be registered in `ExternalEventConfiguration`).
+- **403** — caller lacks the relevant permission.
+
+## Related
+
+- [Notifications](/notifications) — internal in-app notifications, different channel.
+- [Global configuration](/api/global-configuration) — orthogonal tenant-wide toggles.
+- [Events subsystem](/events) — full list of business events.
+- [`ExternalEventConfigurationResponse`](/models/external-event-config)

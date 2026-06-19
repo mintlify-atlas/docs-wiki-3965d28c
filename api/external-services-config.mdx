@@ -1,0 +1,107 @@
+---
+title: "External Services — configure S3, SMTP, SMS and notification providers"
+sidebarTitle: "External Services"
+description: "Retrieve and update the per-service property bags for third-party integrations: Amazon S3, SMTP, SMS gateway and the Notification service."
+---
+
+`/v1/externalservice/{servicename}` stores the connection details for the **third-party services** Fineract calls out to: Amazon S3 (document storage), SMTP (email — drives [report mailing jobs](/api/report-mailing-jobs)), SMS, and the Notification service. Each service is a property bag — a list of `name, value, encrypted` tuples — so settings can be added or rotated without schema migrations. Service names supported in the canonical configuration are **S3** and **SMTP**, with SMS / Notification flavours wired in by some distributions. Sensitive values (S3 secret key, SMTP password) are stored encrypted at rest; the `encrypted` flag in the response tells a UI whether a value should be masked.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as /v1/externalservice/SMTP
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    Admin->>API: GET /v1/externalservice/SMTP
+    API-->>Admin: [ {name:"host",value:"smtp.example.org"}, ... ]
+    Admin->>API: PUT /v1/externalservice/SMTP { host, port, username, password }
+    API->>Cmd: updateExternalServiceProperties("SMTP", json)
+    Cmd-->>API: CommandProcessingResult
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/configuration/api/ExternalServicesConfigurationApiResource.java` | `fineract-provider` |
+| `ExternalServiceConfigurationApiConstant.EXTERNAL_SERVICE_RESOURCE_NAME` | permission resource name |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/externalservice/{servicename}` | Retrieve External Services Configuration | `READ_EXTERNALSERVICES` | `servicename` ∈ `S3`, `SMTP`, `SMS`, `NOTIFICATION` |
+| PUT | `/v1/externalservice/{servicename}` | Update External Service | `UPDATE_EXTERNALSERVICES` | Body is a JSON map of `name` → `value`. |
+
+### Property keys
+
+**S3**
+
+| Key | Encrypted | Description |
+|-----|-----------|-------------|
+| `s3_access_key` | yes | AWS access key id. |
+| `s3_bucket_name` | no | Target bucket name. |
+| `s3_secret_key` | yes | AWS secret access key. |
+
+**SMTP**
+
+| Key | Encrypted | Description |
+|-----|-----------|-------------|
+| `username` | no | Auth username. |
+| `password` | yes | Auth password. |
+| `host` | no | SMTP host. |
+| `port` | no | SMTP port. |
+| `useTLS` | no | `true` / `false`. |
+
+### GET /v1/externalservice/SMTP
+
+```json
+[
+  { "name": "host", "value": "smtp.example.org", "encrypted": false },
+  { "name": "port", "value": "587", "encrypted": false },
+  { "name": "username", "value": "no-reply@example.org", "encrypted": false },
+  { "name": "password", "value": "********", "encrypted": true },
+  { "name": "useTLS", "value": "true", "encrypted": false }
+]
+```
+
+### PUT /v1/externalservice/SMTP
+
+```json
+{
+  "host": "smtp.example.org",
+  "port": "587",
+  "username": "no-reply@example.org",
+  "password": "s3cret",
+  "useTLS": "true"
+}
+```
+
+Response:
+
+```json
+{ "resourceId": 1, "changes": { "password": "s3cret", "host": "smtp.example.org" } }
+```
+
+### PUT /v1/externalservice/S3
+
+```json
+{
+  "s3_access_key": "AKIA…",
+  "s3_secret_key": "wJalrXUtnFEMI…",
+  "s3_bucket_name": "fineract-prod-docs"
+}
+```
+
+## Errors
+
+- **400** — unknown service name; unknown property key for that service.
+- **403** — `READ_EXTERNALSERVICES` / `UPDATE_EXTERNALSERVICES` missing.
+
+## Related
+
+- [Documents](/api/documents) — S3 bucket here is consumed by the content repository.
+- [Report Mailing Jobs](/api/report-mailing-jobs) — SMTP settings drive delivery.
+- [Global Configuration](/api/global-configuration) — tenant-wide flags.
+- [`ExternalServicesPropertiesData`](/models/external-service)

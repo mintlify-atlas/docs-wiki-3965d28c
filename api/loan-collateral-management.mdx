@@ -1,0 +1,105 @@
+---
+title: "Loan collateral management — Read and delete loan-side collateral entries"
+sidebarTitle: "Loan collateral"
+description: "Apache Fineract /v1/loan-collateral-management — read a single loan collateral entry and delete it from the linked loan account."
+---
+
+`LoanCollateralManagementApiResource` is a small companion to the client-side collateral
+catalog. Where [`/api/client-collateral-management`](/api/client-collateral-management)
+defines and tracks collateral *items owned by clients*, this resource manages the *use*
+of a collateral entry against a specific loan account — reading the join-record and
+removing it (with the underlying client collateral allocation released back to the
+client's pool).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Officer
+    participant API as LoanCollateralManagementApiResource
+    participant CmdSvc as PortfolioCommandSourceWritePlatformService
+    participant Loan as LoanCollateralManagement
+    Officer->>API: GET /v1/loan-collateral-management/{collateralId}
+    API-->>Officer: 200 OK { LoanCollateralResponseData }
+    Officer->>API: DELETE /v1/loan-collateral-management/{id}?loanId=<x>
+    API->>CmdSvc: deleteLoanCollateral(loanId, id)
+    CmdSvc->>Loan: release collateral allocation
+    Loan-->>Officer: CommandProcessingResult
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/collateralmanagement/api/LoanCollateralManagementApiResource.java` | fineract-provider |
+| `fineract-provider/.../portfolio/collateralmanagement/data/LoanCollateralResponseData.java` | fineract-provider |
+
+Class: `org.apache.fineract.portfolio.collateralmanagement.api.LoanCollateralManagementApiResource`,
+`@Path("/v1/loan-collateral-management")`,
+`@Tag(name = "Loan Collateral Management")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/loan-collateral-management/{collateralId}` | `getLoanCollateral` | `READ_COLLATERAL` | Single collateral entry on a loan |
+| DELETE | `/v1/loan-collateral-management/{id}` | `deleteLoanCollateral` | `DELETE_COLLATERAL` | `loanId` is taken from the path-parameter context |
+
+The `loanId` path-parameter is declared (`@PathParam("loanId")`) but the resource is
+mounted at a non-`{loanId}` base path. In practice creation and listing of loan-side
+collateral happens through the parent loan resource (`POST /v1/loans` accepts a
+`collateral[]` block, and the loan retrieval includes `?associations=collateral`); this
+resource fills in the per-entry read/delete operations.
+
+## Read a collateral entry
+
+```
+GET /v1/loan-collateral-management/{collateralId}
+```
+
+Returns `LoanCollateralResponseData`:
+
+```json
+{
+  "id": 7,
+  "name": "Gold Necklace",
+  "quantity": 1.0,
+  "total": 25000.00,
+  "totalCollateral": 15000.00,
+  "clientCollateralId": 12,
+  "loanTransactionData": null
+}
+```
+
+`total` is the collateral's market value (basePrice × quantity); `totalCollateral` is
+the value pledged against this loan (after applying the per-collateral pct LTV). The
+`loanTransactionData` field is populated once the loan disburses against this collateral
+or a release transaction occurs.
+
+## Delete a collateral entry
+
+```
+DELETE /v1/loan-collateral-management/{id}
+```
+
+The handler calls `CommandWrapperBuilder.deleteLoanCollateral(loanId, id)`. The
+collateral allocation is released back to the client (the related
+`ClientCollateralManagement` row reclaims its quantity), and an audit row is written.
+
+Deletion is rejected once the loan has disbursed against the collateral; in that case
+the entry must instead be released through a settlement transaction on the parent loan.
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 403 | `error.msg.permission.denied` | Missing `READ_COLLATERAL` / `DELETE_COLLATERAL` |
+| 404 | `error.msg.collateral.not.found` | Unknown collateralId |
+| 409 | `error.msg.loan.collateral.cannot.be.deleted.in.this.status` | Loan disbursed against this collateral |
+
+## See also
+
+- Loan collateral subsystem: [/loans/collateral-and-guarantors](/loans/collateral-and-guarantors)
+- Client-side collateral CRUD: [/api/client-collateral-management](/api/client-collateral-management)
+- Collateral catalog (types): see the collateral catalog endpoints under the portfolio API
+- Guarantors: [/api/guarantors](/api/guarantors)
+- Data model: [/models/collateral-entities](/models/collateral-entities)

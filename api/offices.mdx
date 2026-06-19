@@ -1,0 +1,210 @@
+---
+title: "Offices API"
+sidebarTitle: "Offices"
+description: "OfficesApiResource — CRUD for the office hierarchy plus external-id addressing and Excel bulk import at /v1/offices."
+---
+
+`OfficesApiResource` (`fineract-provider/.../organisation/office/api/OfficesApiResource.java`) maintains the **office hierarchy** (`m_office`). Every other entity in the platform (clients, loans, savings, journal entries, staff, …) hangs off an `officeId`, so the office tree is the foundation of multi-tenant scoping inside a single instance.
+
+```java
+@Path("/v1/offices")
+@Component
+@Tag(name = "Offices", description = "Offices are used to model an MFIs structure. A hierarchical representation of offices is supported. There will always be at least one office (which represents the MFI or an MFIs head office). All subsequent offices added must have a parent office.")
+@RequiredArgsConstructor
+public class OfficesApiResource {
+
+    private static final Set<String> RESPONSE_DATA_PARAMETERS = new HashSet<>(
+        List.of("id", "name", "nameDecorated", "externalId", "openingDate", "hierarchy", "parentId", "parentName", "allowedParents"));
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "OFFICE";
+```
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as OfficesApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateOfficeCommandHandler
+    participant Repo as OfficeRepository
+
+    Client->>API: POST /v1/offices {name, parentId, openingDate, ...}
+    API->>CB: createOffice().withJson(body)
+    CB-->>API: CommandWrapper(CREATE_OFFICE)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>Repo: save(new Office(...) with hierarchy=parent.hierarchy + id + ".")
+    H-->>Bus: CommandProcessingResult(officeId=3, resourceId=3)
+    API-->>Client: 200 OK { "officeId": 3, "resourceId": 3 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-provider/.../organisation/office/api/OfficesApiResource.java` | JAX-RS resource. |
+| `fineract-provider/.../organisation/office/api/OfficesApiResourceSwagger.java` | Schemas. |
+| `fineract-provider/.../organisation/office/api/OfficeSwaggerMapper.java` | DTO ↔ Swagger DTO mapping. |
+| `fineract-core/.../organisation/office/domain/Office.java` | JPA entity. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/offices` | — | `READ_OFFICE` | Paginated by `orderBy`/`sortOrder`. `?includeAllOffices=true` adds soft-deleted offices. |
+| `GET` | `/v1/offices/template` | — | `READ_OFFICE` | Defaults + allowed parents. |
+| `GET` | `/v1/offices/{officeId}` | — | `READ_OFFICE` | `?template=true` adds allowed parents. |
+| `GET` | `/v1/offices/external-id/{externalId}` | — | `READ_OFFICE` | Same shape, addressed by external id. |
+| `POST` | `/v1/offices` | — | `CREATE_OFFICE` | |
+| `PUT` | `/v1/offices/{officeId}` | — | `UPDATE_OFFICE` | |
+| `PUT` | `/v1/offices/external-id/{externalId}` | — | `UPDATE_OFFICE` | Resolves to id then updates. |
+| `GET` | `/v1/offices/downloadtemplate` | — | none enforced | Excel workbook. |
+| `POST` | `/v1/offices/uploadtemplate` | — | none enforced | Multipart upload. |
+
+There is no `DELETE` endpoint — offices accumulate. Set `isActive=false` in the database (no API surface) to retire one.
+
+## `GET /v1/offices`
+
+```java
+public String retrieveOffices(@Context final UriInfo uriInfo,
+        @DefaultValue("false") @QueryParam("includeAllOffices") final boolean onlyManualEntries,
+        @QueryParam("orderBy") final String orderBy,
+        @QueryParam("sortOrder") final String sortOrder) { … }
+```
+
+### Query parameters
+
+| Name | Type | Notes |
+| --- | --- | --- |
+| `includeAllOffices` | bool | Default `false`. `true` returns even hidden / inactive rows. |
+| `orderBy` | string | Whitelisted via `SqlValidator`. |
+| `sortOrder` | `ASC` / `DESC` | |
+| `fields` | string | Standard projection — restrict to listed columns. |
+
+### Response
+
+```json
+[
+  {
+    "id": 1,
+    "name": "Head Office",
+    "nameDecorated": "Head Office",
+    "externalId": null,
+    "openingDate": [2009, 1, 1],
+    "hierarchy": ".",
+    "parentId": null,
+    "parentName": null
+  }
+]
+```
+
+`hierarchy` is a materialised path (`.1.5.` = child 5 of root 1). Branch users see only rows whose `hierarchy` is prefixed by their own.
+
+## `GET /v1/offices/template`
+
+```json
+{
+  "openingDate": [2009, 1, 1],
+  "allowedParents": [
+    { "id": 1, "name": "Head Office", "nameDecorated": "Head Office" }
+  ]
+}
+```
+
+## `GET /v1/offices/{officeId}`
+
+Same shape as a list element. `?template=true` adds `allowedParents`. `?fields=id,name,parentName` projects only the listed columns.
+
+## `GET /v1/offices/external-id/{externalId}`
+
+Addresses an office by its caller-supplied external id (`m_office.external_id`). Same options as `{officeId}`.
+
+## `POST /v1/offices`
+
+```java
+@RequestBody(required = true, content = @Content(schema = @Schema(implementation = OfficesApiResourceSwagger.PostOfficesRequest.class)))
+public String createOffice(@Parameter(hidden = true) final String apiRequestBodyAsJson) { … }
+```
+
+### Request body
+
+```json
+{
+  "name": "Good Friday",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en",
+  "openingDate": "01 July 2007",
+  "parentId": 2,
+  "externalId": "SYS54-88"
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `name` | string | yes | Unique. |
+| `openingDate` | string | yes | Parsed with `dateFormat` + `locale`. |
+| `parentId` | long | yes | Required for every office except the root. |
+| `externalId` | string | no | Unique caller-supplied id. |
+| `locale` / `dateFormat` | string | yes | |
+
+### Response
+
+```json
+{ "officeId": 3, "resourceId": 3 }
+```
+
+The handler builds the materialised path from the parent and writes it into `hierarchy` so range queries stay cheap.
+
+## `PUT /v1/offices/{officeId}`
+
+### Request body
+
+```json
+{
+  "name": "Name is updated",
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en",
+  "openingDate": "01 July 2007",
+  "externalId": "SYS54-88"
+}
+```
+
+### Response
+
+```json
+{
+  "officeId": 3,
+  "resourceId": 3,
+  "changes": { "name": "Name is updated" }
+}
+```
+
+`parentId` is **not** mutable through this endpoint — re-parenting an office would invalidate every downstream `hierarchy` value.
+
+## `PUT /v1/offices/external-id/{externalId}`
+
+Same payload; the resource resolves the office and forwards to the same handler.
+
+## Bulk import
+
+`GET /v1/offices/downloadtemplate?dateFormat=` returns the pre-formatted XLSX workbook. `POST /v1/offices/uploadtemplate` accepts a multipart `file` + `locale` + `dateFormat` body and returns the `importDocumentId` to poll.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.office.name.cannot.be.blank` | Missing name. |
+| 400 | `error.msg.office.opening.date.before.parent.opening.date` | Office cannot open before its parent. |
+| 400 | `error.msg.office.parent.cannot.be.changed` | PUT changed `parentId`. |
+| 403 | `error.msg.no.permission` | Missing `*_OFFICE`. |
+| 404 | `error.msg.office.id.invalid` | Unknown id. |
+| 409 | `error.msg.office.duplicate.name` | Name collision. |
+| 409 | `error.msg.office.duplicate.externalId` | External-id collision. |
+
+## See also
+
+- [Organisation → Offices](/organisation/offices) for the long-form domain reference.
+- [Office transactions API](/api/office-transactions) for inter-office cash movements.
+- [Staff API](/api/staff) — staff are scoped to an office.
+- [Holidays API](/api/holidays) — holidays are scoped to office hierarchies.
+- [GL closures API](/api/gl-closures) — closures are per-office.

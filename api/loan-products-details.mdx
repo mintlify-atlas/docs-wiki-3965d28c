@@ -1,0 +1,101 @@
+---
+title: "Loan products details — Basic product list for catalog UIs"
+sidebarTitle: "Product details"
+description: "Apache Fineract /v1/loanproducts/basic-details — a slim, paginated catalog of loan products for listing pages without the full product graph."
+---
+
+`LoanProductsDetailsApiResource` is a small companion to
+[`LoanProductsApiResource`](/api/loan-products). It returns the *basic-details*
+projection of every loan product — just the headline fields most catalog screens need
+(id, name, short name, status, currency) — without the cost of materialising the full
+product graph (payment allocations, accounting heads, charges, borrower-cycle bands,
+fund mappings…). It also fans out across the optional fineract modules: providers
+implement `LoanProductReadBasicDetailsService` so an environment that has the
+`fineract-progressive-loan` or working-capital modules enabled will include their
+products in the same response.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Client
+    participant API as LoanProductsDetailsApiResource
+    participant Svc as LoanProductReadBasicDetailsService[]
+    Client->>API: GET /v1/loanproducts/basic-details
+    API->>Svc: forEach service.retrieveProducts()
+    Svc-->>API: Collection<LoanProductBasicDetailsData>
+    API-->>Client: 200 OK [ ... ]
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-loan/.../portfolio/loanproduct/api/LoanProductsDetailsApiResource.java` | fineract-loan |
+| `fineract-loan/.../portfolio/loanproduct/data/LoanProductBasicDetailsData.java` | fineract-loan |
+| `fineract-loan/.../portfolio/loanproduct/service/LoanProductReadBasicDetailsService.java` | fineract-loan |
+
+Class: `org.apache.fineract.portfolio.loanproduct.api.LoanProductsDetailsApiResource`,
+`@Path("/v1/loanproducts")`, `@Tag(name = "Loan Products Details")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/loanproducts/basic-details` | `fetchProducts` | `READ_LOANPRODUCT` | Aggregates all `LoanProductReadBasicDetailsService` beans |
+
+The resource holds a `List<LoanProductReadBasicDetailsService>` injected by Spring;
+each module that ships a loan product family contributes an implementation. The handler
+simply concatenates each provider's results.
+
+## Read basic details
+
+```
+GET /v1/loanproducts/basic-details
+```
+
+Response is a JSON array of `LoanProductBasicDetailsData`:
+
+```json
+[
+  {
+    "id": 1,
+    "name": "LP Accrual Accounting",
+    "shortName": "LPAA",
+    "externalId": "2075e308-d4a8-44d9-8203-f5a947b8c2f4",
+    "status": "ACTIVE",
+    "currencyCode": "USD"
+  },
+  {
+    "id": 9,
+    "name": "Progressive Loan Product",
+    "shortName": "PROG",
+    "status": "ACTIVE",
+    "currencyCode": "USD"
+  }
+]
+```
+
+The exact field set is whatever `LoanProductBasicDetailsData` exposes for each module —
+implementations are free to add module-specific markers (`loanScheduleType`,
+`workingCapital` flags). Callers should treat the schema as a superset and ignore
+unknown fields.
+
+## Permissions
+
+The handler calls `securityContext.authenticatedUser().validateHasReadPermission("LOANPRODUCT")`
+before fanning out, so any caller authorised for the standard product list endpoint can
+consume basic-details.
+
+## When to use
+
+| You need… | Endpoint |
+| --- | --- |
+| A product picker / catalog tile list | `GET /v1/loanproducts/basic-details` (this resource) |
+| The full product config to render the new-loan form | `GET /v1/loanproducts/{productId}?template=true` |
+| Drop-down options unrelated to a specific product | `GET /v1/loanproducts/template` |
+
+## See also
+
+- Full product CRUD: [/api/loan-products](/api/loan-products)
+- Domain reference: [/loans/loan-products](/loans/loan-products)
+- Data model: [/models/loan-product-entities](/models/loan-product-entities)

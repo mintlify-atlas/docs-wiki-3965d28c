@@ -1,0 +1,230 @@
+---
+title: "Feature Toggles"
+description: "Module-level fineract.module.* flags, loan transaction processor toggles, and Spring conditional bean keys that switch features on or off at JVM start."
+---
+
+Fineract has two kinds of feature toggles:
+
+1. **JVM-level** — `fineract.module.*` and similar properties read by `FineractProperties` at boot. They gate Spring `@Conditional` bean registration, so disabling a module skips its bean wiring entirely.
+2. **Tenant-level** — rows in `c_configuration`, which control behaviour at request time without restart (see [Global configuration flags](/config/global-configuration-flags)).
+
+This page catalogs every JVM-level toggle and shows which Spring conditional uses it. Tenant-level switches are listed in [Global configuration flags](/config/global-configuration-flags).
+
+## Module-level toggles
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `fineract.module.investor.enabled` | `true` | `FINERACT_MODULE_INVESTOR_ENABLED` | Enables the **Investor / asset-externalisation** module. When false, `fineract-investor` beans are not registered, the loan asset-externalisation business step is disabled, and `/api/v1/investor/**` endpoints return 404 |
+| `fineract.module.loan-origination.enabled` | `true` | `FINERACT_MODULE_LOAN_ORIGINATION_ENABLED` | Enables the **Loan origination workflow** module (`fineract-loan-origination`). When false, origination resources are unregistered and the workflow engine is dormant |
+
+Both are wired via `@ConditionalOnProperty(value = "fineract.module.*.enabled", havingValue = "true")` annotations on the module's `@Configuration` classes. See [Custom modules](/build/custom-modules).
+
+## Instance-mode toggles
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `fineract.mode.read-enabled` | `true` | `FINERACT_MODE_READ_ENABLED` | GETs allowed. When false, `FineractInstanceModeApiFilter` returns 403 |
+| `fineract.mode.write-enabled` | `true` | `FINERACT_MODE_WRITE_ENABLED` | POST/PUT/DELETE allowed |
+| `fineract.mode.batch-worker-enabled` | `true` | `FINERACT_MODE_BATCH_WORKER_ENABLED` | `LoanCOBWorkerConfiguration` (and similar `@Conditional(BatchWorkerCondition.class)` configs) wire batch worker beans |
+| `fineract.mode.batch-manager-enabled` | `true` | `FINERACT_MODE_BATCH_MANAGER_ENABLED` | `LoanCOBManagerConfiguration` (`@Conditional(BatchManagerCondition.class)`) wires the partitioner + job |
+
+A common HA topology runs separate instances per mode: HTTP API frontends with read+write but no batch; a single batch-manager instance; many batch-worker instances.
+
+## Security mode toggles
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `fineract.security.basicauth.enabled` | `true` | `FINERACT_SECURITY_BASICAUTH_ENABLED` | Wires `TenantAwareBasicAuthenticationFilter` in `SecurityConfig` |
+| `fineract.security.oauth2.enabled` | `false` | `FINERACT_SECURITY_OAUTH_ENABLED` | Adds JWT resource-server validation + `FineractJwtAuthenticationTokenConverter` |
+| `fineract.security.2fa.enabled` | `false` | `FINERACT_SECURITY_2FA_ENABLED` | Adds `TwoFactorAuthenticationFilter` and the `TWOFACTOR_AUTHENTICATED` authority requirement |
+| `fineract.security.hsts.enabled` | `false` | `FINERACT_SECURITY_HSTS_ENABLED` | Adds HSTS header + force-HTTPS |
+| `fineract.security.cors.enabled` | `true` | `FINERACT_SECURITY_CORS_ENABLED` | Wires Spring CORS configuration |
+
+See [Authentication flow](/flows/authentication-flow).
+
+## Job toggles
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `fineract.job.loan-cob-enabled` | `true` | `FINERACT_JOB_LOAN_COB_ENABLED` | Master switch for the LOAN_COB Spring Batch job |
+| `fineract.job.journal-entry-aggregation.enabled` | `true` | `FINERACT_JOB_JOURNAL_ENTRY_AGGREGATION_ENABLED` | Daily aggregation of `acc_gl_journal_entry` rows |
+
+## Loan transaction processor toggles
+
+`fineract.loan.transactionprocessor.<strategy>.enabled` is read by the matching `@ConditionalOnProperty` on each processor bean. Disabling a strategy at JVM start prevents its bean from existing — if a product is configured with a disabled strategy code, the system fails with `LoanTransactionProcessingStrategyNotFoundException` unless the fail-open flag is set.
+
+| Property | Default | Env | Bean |
+| --- | --- | --- | --- |
+| `fineract.loan.transactionprocessor.creocore.enabled` | `true` | `FINERACT_LOAN_TRANSACTIONPROCESSOR_CREOCORE_ENABLED` | `CreocoreLoanRepaymentScheduleTransactionProcessor` |
+| `fineract.loan.transactionprocessor.early-repayment.enabled` | `true` | `FINERACT_LOAN_TRANSACTIONPROCESSOR_EARLY_REPAYMENT_ENABLED` | `EarlyRepaymentStrategyLoanRepaymentScheduleTransactionProcessor` |
+| `fineract.loan.transactionprocessor.mifos-standard.enabled` | `true` | `FINERACT_LOAN_TRANSACTIONPROCESSOR_MIFOS_STANDARD_ENABLED` | `FineractStyleLoanRepaymentScheduleTransactionProcessor` (default Mifos style) |
+| `fineract.loan.transactionprocessor.heavensfamily.enabled` | `true` | `FINERACT_LOAN_TRANSACTIONPROCESSOR_HEAVENSFAMILY_ENABLED` | `HeavensFamilyLoanRepaymentScheduleTransactionProcessor` |
+| `fineract.loan.transactionprocessor.interest-principal-penalties-fees.enabled` | `true` | matching env | `InterestPrincipalPenaltiesFeesOrderLoanRepaymentScheduleTransactionProcessor` |
+| `fineract.loan.transactionprocessor.principal-interest-penalties-fees.enabled` | `true` | matching env | `PrincipalInterestPenaltiesFeesOrderLoanRepaymentScheduleTransactionProcessor` |
+| `fineract.loan.transactionprocessor.rbi-india.enabled` | `true` | `FINERACT_LOAN_TRANSACTIONPROCESSOR_RBI_INDIA_ENABLED` | `RBIIndiaLoanRepaymentScheduleTransactionProcessor` |
+| `fineract.loan.transactionprocessor.due-penalty-fee-interest-principal-in-advance-principal-penalty-fee-interest.enabled` | `true` | matching env | RBI-style variant |
+| `fineract.loan.transactionprocessor.due-penalty-interest-principal-fee-in-advance-penalty-interest-principal-fee.enabled` | `true` | matching env | RBI-style variant |
+| `fineract.loan.transactionprocessor.advanced-payment-strategy.enabled` | `true` | `FINERACT_LOAN_TRANSACTIONPROCESSOR_ADVANCED_PAYMENT_STRATEGY_ENABLED` | `AdvancedPaymentScheduleTransactionProcessor` (used by progressive-loan products) |
+| `fineract.loan.transactionprocessor.error-not-found-fail` | `true` | `FINERACT_LOAN_TRANSACTIONPROCESSOR_ERROR_NOT_FOUND_FAIL` | When `true`, throw on missing strategy; when `false`, return null and the caller handles fall-through |
+
+See [Loan transaction processors](/loans/transaction-processors) for the priority rules each strategy applies. The full repayment flow appears in [`flows/loan-repayment-flow`](/flows/loan-repayment-flow).
+
+## Loan status-change history
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `fineract.loan.status-change-history-statuses` | `NONE` | `FINERACT_LOAN_STATUS_CHANGE_HISTORY_STATUSES` | Comma-separated list of statuses to record into `m_loan_status_change_history`. Special values: `NONE` (off), `ALL` (every status), or a list like `ACTIVE,CLOSED_OBLIGATIONS_MET` |
+
+## External events
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `fineract.events.external.enabled` | `false` | `FINERACT_EXTERNAL_EVENTS_ENABLED` | Master switch — when false, no rows are written to `external_event` and no producer beans wake up |
+| `fineract.events.external.producer.jms.enabled` | `false` | `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_ENABLED` | Wires `JMSMultiExternalEventProducer` (`@ConditionalOnProperty`) |
+| `fineract.events.external.producer.kafka.enabled` | `false` | `FINERACT_EXTERNAL_EVENTS_KAFKA_ENABLED` | Wires `KafkaExternalEventProducer` |
+
+When both producer flags are false but `enabled=true`, `NoopExternalEventProducer` is selected (events still pile up in the outbox).
+
+## Remote job message handler
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `fineract.remote-job-message-handler.spring-events.enabled` | `true` | `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED` | Local Spring application events for manager↔worker dispatch |
+| `fineract.remote-job-message-handler.jms.enabled` | `false` | `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_ENABLED` | JMS transport |
+| `fineract.remote-job-message-handler.kafka.enabled` | `false` | `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ENABLED` | Kafka transport |
+| `fineract.remote-job-message-handler.kafka.topic.auto-create` | `true` | matching env | Auto-create the Kafka topic on first use |
+
+See [`flows/cob-job-flow`](/flows/cob-job-flow).
+
+## Content backends
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `fineract.content.filesystem.enabled` | `true` | `FINERACT_CONTENT_FILESYSTEM_ENABLED` | Local filesystem `ContentRepository` |
+| `fineract.content.s3.enabled` | `false` | `FINERACT_CONTENT_S3_ENABLED` | S3 `ContentRepository` (needs `c_configuration.amazon-S3` and `c_external_service_properties.S3.*` too) |
+| `fineract.content.regex-whitelist-enabled` | `true` | `FINERACT_CONTENT_REGEX_WHITELIST_ENABLED` | Filename regex validation |
+| `fineract.content.mime-whitelist-enabled` | `true` | `FINERACT_CONTENT_MIME_WHITELIST_ENABLED` | MIME validation |
+| `fineract.template.regex-whitelist-enabled` | `true` | `FINERACT_TEMPLATE_REGEX_WHITELIST_ENABLED` | Template engine whitelist |
+| `fineract.report.export.s3.enabled` | `false` | `FINERACT_REPORT_EXPORT_S3_ENABLED` | Push report exports to S3 |
+
+## Notification
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `fineract.notification.user-notification-system.enabled` | `true` | `FINERACT_USER_NOTIFICATION_SYSTEM_ENABLED` | In-app notification system; when false, `m_notification` writes are skipped and the API returns empty lists |
+
+## Diagnostics / sampling
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `fineract.sampling.enabled` | `false` | `FINERACT_SAMPLING_ENABLED` | Turn on the per-class sampling diagnostic recorder |
+| `fineract.jpa.statementLoggingEnabled` | `false` | `FINERACT_STATEMENT_LOGGING_ENABLED` | Hibernate / EclipseLink statement logging |
+| `fineract.logging.json.enabled` | `false` | `FINERACT_LOGGING_JSON_ENABLED` | Switch console layout to JSON |
+| `fineract.correlation.enabled` | `false` | `FINERACT_LOGGING_HTTP_CORRELATION_ID_ENABLED` | `CorrelationHeaderFilter` |
+| `fineract.ip-tracking.enabled` | `false` | `FINERACT_CLIENT_IP_TRACKING_ENABLED` | `CallerIpTrackingFilter` |
+
+## Command-bus toggles
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `fineract.command.enabled` | `true` (hard-coded) | — | Master switch (always on in current builds) |
+| `fineract.command.jdbc.enabled` | `true` | `FINERACT_COMMAND_JDBC_ENABLED` | `m_portfolio_command_source` writes |
+| `fineract.command.jdbc.file-dead-letter-queue-enabled` | `false` | `FINERACT_COMMAND_JDBC_FILE_DEAD_LETTER_QUEUE_ENABLED` | Spill failed commands to disk |
+| `fineract.command.audit.enabled` | `true` | `FINERACT_COMMAND_AUDIT_ENABLED` | Audit hooks |
+| `fineract.command.hooks.audit-pre` | `true` | `FINERACT_COMMAND_PROCESSORS_AUDIT_PRE` | Pre-execute hook |
+| `fineract.command.hooks.audit-post` | `true` | `FINERACT_COMMAND_PROCESSORS_AUDIT_POST` | Post-execute hook |
+| `fineract.command.hooks.audit-error` | `true` | `FINERACT_COMMAND_PROCESSORS_AUDIT_ERROR` | Error hook |
+| `fineract.command.hooks.servlet-header-pre` | `true` | `FINERACT_COMMAND_PROCESSORS_SERVLET_HEADER_PRE` | Capture servlet headers |
+| `fineract.command.hooks.timestamp-pre` | `true` | `FINERACT_COMMAND_PROCESSORS_TIMESTAMP_PRE` | Stamp `made_on_date` |
+| `fineract.command.hooks.username-pre` | `true` | `FINERACT_COMMAND_PROCESSORS_USERNAME_PRE` | Stamp `maker_id` |
+
+Two **commented** stanzas indicate experimental modes:
+
+```properties
+# fineract.command.async.enabled=${FINERACT_COMMAND_ASYNC_ENABLED:false}
+# fineract.command.async.timeout=${FINERACT_COMMAND_ASYNC_TIMEOUT:3s}
+# fineract.command.disruptor.enabled=${FINERACT_COMMAND_DISRUPTOR_ENABLED:false}
+# fineract.command.disruptor.ring-buffer-size=${FINERACT_COMMAND_RING_BUFFER_SIZE:1024}
+# fineract.command.disruptor.producer-type=${FINERACT_COMMAND_PRODUCER_TYPE:single}
+```
+
+See [Async execution](/command/async-execution) and [Disruptor pipeline](/command/disruptor-pipeline).
+
+## Liquibase + bootstrap
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `spring.liquibase.enabled` | `true` | `FINERACT_LIQUIBASE_ENABLED` | Run migrations on startup; turn off for replicas that should not touch the schema |
+| `spring.batch.initialize-schema` | `NEVER` | hard-coded | Spring Batch tables managed by Fineract Liquibase |
+| `spring.batch.job.enabled` | `false` | hard-coded | Do not run jobs on application startup |
+
+## Springdoc (OpenAPI)
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `springdoc.api-docs.enabled` | `true` | `SPRINGDOC_API_DOCS_ENABLED` | Generate OpenAPI JSON |
+| `springdoc.swagger-ui.enabled` | `true` | `SPRINGDOC_SWAGGER_UI_ENABLED` | Mount Swagger UI |
+| `springdoc.use-management-port` | `false` | `SPRINGDOC_USE_MANAGEMENT_PORT` | Move docs to actuator port |
+| `springdoc.show-actuator` | `false` | `SPRINGDOC_SHOW_ACTUATOR` | Include actuator endpoints in docs |
+
+## Management / observability
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `management.endpoint.health.probes.enabled` | `true` | hard-coded | k8s liveness/readiness probes |
+| `management.health.livenessState.enabled` | `true` | hard-coded | Liveness state |
+| `management.health.readinessState.enabled` | `true` | hard-coded | Readiness state |
+| `management.health.jms.enabled` | `false` | `FINERACT_MANAGEMENT_HEALTH_JMS_ENABLED` | JMS healthcheck |
+| `management.health.ratelimiters.enabled` | `false` | `FINERACT_MANAGEMENT_HEALTH_RATELIMITERS_ENABLED` | resilience4j healthcheck |
+| `management.tracing.enabled` | `false` | `FINERACT_MANAGEMENT_TRACIING_ENABLED` | Micrometer tracing |
+| `management.otlp.metrics.export.enabled` | `false` | `FINERACT_MANAGEMENT_OLTP_ENABLED` | OTLP export |
+| `management.prometheus.metrics.export.enabled` | `false` | `FINERACT_MANAGEMENT_PROMETHEUS_ENABLED` | Prometheus scrape |
+| `management.metrics.export.cloudwatch.enabled` | `false` | `FINERACT_MANAGEMENT_CLOUDWATCH_ENABLED` | CloudWatch metrics |
+| `spring.cloud.aws.cloudwatch.enabled` | `false` | `FINERACT_MANAGEMENT_CLOUDWATCH_ENABLED` | Spring Cloud AWS CloudWatch (same env) |
+
+## Server / Tomcat
+
+| Property | Default | Env | Effect |
+| --- | --- | --- | --- |
+| `server.ssl.enabled` | `true` | `FINERACT_SERVER_SSL_ENABLED` | TLS on/off (also force-HTTPS in `SecurityConfig`) |
+| `server.compression.enabled` | `true` | `FINERACT_SERVER_COMPRESSION_ENABLED` | Gzip responses |
+| `server.tomcat.accesslog.enabled` | `false` | `FINERACT_SERVER_TOMCAT_ACCESSLOG_ENABLED` | Access log file |
+| `server.tomcat.mbeanregistry.enabled` | `false` | `FINERACT_SERVER_TOMCAT_MBEANREGISTRY_ENABLED` | JMX MBeans |
+| `server.shutdown=graceful` | hard-coded | — | Graceful shutdown on SIGTERM |
+
+## Activation matrix
+
+The interplay between JVM flags and tenant flags decides whether a feature is truly live. Some examples:
+
+| Feature | JVM flag | Tenant flag (`c_configuration`) | External service row |
+| --- | --- | --- | --- |
+| S3 content backend | `fineract.content.s3.enabled=true` | `amazon-S3.enabled=true` | `S3.s3_bucket_name`, `s3_access_key`, `s3_secret_key` |
+| External events to Kafka | `fineract.events.external.enabled=true` + `producer.kafka.enabled=true` | `external_event_configuration` per type | n/a |
+| 2FA login | `fineract.security.2fa.enabled=true` | `twofactor_configuration` (per user setup) | `SMTP_Email_Account.*` and/or `MESSAGE_GATEWAY.*` for OTP delivery |
+| Maker-checker on disbursal | n/a | `maker-checker.enabled=true`, optional `enable-same-maker-checker` | n/a (uses `m_permission.maker_checker_enabled`) |
+| Investor module | `fineract.module.investor.enabled=true` | n/a | n/a |
+| Asset externalisation business step | investor module enabled | `asset-externalization-of-non-active-loans` toggle | n/a |
+| Payment Hub integration | n/a | `enable-payment-hub-integration.enabled=true` | (Payment Hub endpoints configured elsewhere) |
+
+If a feature behaves unexpectedly, walk this matrix top-down.
+
+## Adding a new toggle
+
+1. Add the property to `application.properties` with a `${ENV_NAME:default}` placeholder.
+2. Bind it on `FineractProperties` (or a focused subclass under `fineract-core/.../infrastructure/core/config/`).
+3. Annotate the `@Configuration` or `@Bean` with `@ConditionalOnProperty(value = "fineract.module.your-feature.enabled", havingValue = "true")` if you want **bean-level** gating, or read the property at runtime if you want a soft check.
+4. Document the toggle here and in [Application properties](/config/application-properties).
+
+## Related pages
+
+- [Application properties](/config/application-properties)
+- [Environment variables](/config/environment-variables)
+- [Global configuration flags](/config/global-configuration-flags)
+- [External services](/config/external-services)
+- [Custom modules](/build/custom-modules)
+- [Async execution](/command/async-execution) — async command-bus toggle
+- [Disruptor pipeline](/command/disruptor-pipeline) — disruptor command-bus toggle
+- [Loan transaction processors](/loans/transaction-processors)
+- [Authentication flow](/flows/authentication-flow)
+- [CoB job flow](/flows/cob-job-flow)
+- [External event publishing](/flows/external-event-publishing)

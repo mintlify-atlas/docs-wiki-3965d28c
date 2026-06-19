@@ -1,0 +1,169 @@
+---
+title: "Client Collateral Management API"
+sidebarTitle: "Client collateral"
+description: "REST endpoints under /v1/clients/{clientId}/collaterals for pledging collateral against a client and reading the pledged-value summary used when computing loan eligibility."
+---
+
+`ClientCollateralManagementApiResource` handles the pledged-collateral aggregate that hangs off a
+client — distinct from the older loan-level collateral resource. Each row represents a piece of
+collateral (vehicle, land title, jewellery, …) of a configured `CollateralType`, with a quantity
+and a derived market value used by the loan origination flow to compute borrowing capacity.
+
+## Representative call: pledge new collateral
+
+```mermaid
+sequenceDiagram
+    participant U as UI
+    participant R as /v1/clients/1/collaterals
+    participant CB as Command bus
+    participant DB as m_client_collateral_management
+    U->>R: POST { collateralId:2, quantity:3, ... }
+    R->>CB: addClientCollateral(1)
+    CB->>DB: INSERT row, derive total from CollateralManagementDomain
+    CB-->>R: { resourceId:5 }
+    R-->>U: 200 { clientId:1, resourceId:5 }
+    U->>R: GET /v1/clients/1/collaterals
+    R-->>U: 200 [ {id:5, total: 1500.0, totalCollateral: 1200.0} ]
+```
+
+## Source files
+
+| Concern | File | Notes |
+| --- | --- | --- |
+| Resource class | `fineract-provider/src/main/java/org/apache/fineract/portfolio/collateralmanagement/api/ClientCollateralManagementApiResource.java` | `@Path("/v1/clients/{clientId}/collaterals")` |
+| Permission prefix | `COLLATERAL` (`CREATE_COLLATERAL`, `READ_COLLATERAL`, `UPDATE_COLLATERAL`, `DELETE_COLLATERAL`) | Resource name: `collateral` |
+| Domain entity | `fineract-loan/.../portfolio/collateralmanagement/domain/ClientCollateralManagement.java` | — |
+| Read service | `ClientCollateralManagementReadPlatformService` | — |
+
+## Endpoint table
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET  | `/clients/{clientId}/collaterals` | Get clients collateral products | `READ_COLLATERAL` | Returns pledged collateral list; optional query filters per `UriInfo`. |
+| GET  | `/clients/{clientId}/collaterals/template` | Collateral template (available collateral product list) | `READ_COLLATERAL` |   |
+| GET  | `/clients/{clientId}/collaterals/{clientCollateralId}` | Retrieve one | `READ_COLLATERAL` |   |
+| POST | `/clients/{clientId}/collaterals` | Add new collateral | `CREATE_COLLATERAL` |   |
+| PUT  | `/clients/{clientId}/collaterals/{collateralId}` | Update collateral quantity | `UPDATE_COLLATERAL` |   |
+| DELETE | `/clients/{clientId}/collaterals/{collateralId}` | Delete collateral | `DELETE_COLLATERAL` | Only allowed if no active loan references this pledge. |
+
+## Add collateral — POST /v1/clients/{clientId}/collaterals
+
+The collateral resource consumes the standard JSON command body; the platform constructs an
+`addClientCollateral(clientId)` `CommandWrapper`. Mandatory fields are `collateralId` (the
+`CollateralManagementDomain` id from `m_collateral_management`) and `quantity`.
+
+### Request
+
+```json
+{
+  "collateralId": 2,
+  "quantity": 3,
+  "locale": "en"
+}
+```
+
+### Response
+
+```json
+{
+  "officeId": 1,
+  "clientId": 1,
+  "resourceId": 5
+}
+```
+
+## List — GET /v1/clients/{clientId}/collaterals
+
+Returns the list of pledged-collateral rows, each containing the derived total value computed
+from the underlying `CollateralManagementDomain` (`basePrice`, `pctToBase`).
+
+```json
+[
+  {
+    "id": 5,
+    "name": "Gold Necklace",
+    "quantity": 3,
+    "total": 1500.000000,
+    "totalCollateral": 1200.000000,
+    "clientId": 1
+  }
+]
+```
+
+| Field | Source | Notes |
+| --- | --- | --- |
+| `id` | `m_client_collateral_management.id` | Pledge row id used as `{collateralId}` in update/delete URLs. |
+| `name` | `m_collateral_management.name` | Joined from the collateral product. |
+| `quantity` | `m_client_collateral_management.quantity` | As pledged. |
+| `total` | derived | `quantity × basePrice` (gross). |
+| `totalCollateral` | derived | `total × pctToBase / 100` (net, used by loan eligibility). |
+
+## Retrieve one — GET /v1/clients/{clientId}/collaterals/{clientCollateralId}
+
+Same shape as a list item but inflated with the loan-collateral allocations (which loans, if any,
+currently reference this pledge):
+
+```json
+{
+  "id": 5,
+  "name": "Gold Necklace",
+  "quantity": 3,
+  "total": 1500.000000,
+  "totalCollateral": 1200.000000,
+  "clientId": 1,
+  "loanTransactionData": [
+    { "loanId": 17, "quantity": 1, "total": 500.0 }
+  ]
+}
+```
+
+## Template — GET /v1/clients/{clientId}/collaterals/template
+
+Returns the catalogue of collateral products available for pledging — used to populate the "add
+collateral" dropdown in the UI. Each option is a `CollateralManagementData` summary:
+
+```json
+[
+  { "id": 1, "name": "Land Title",   "basePrice": 50000.0, "pctToBase": 80.0, "unitType": "sqm",  "currency": { "code": "USD" } },
+  { "id": 2, "name": "Gold Necklace","basePrice": 500.0,   "pctToBase": 80.0, "unitType": "gram", "currency": { "code": "USD" } }
+]
+```
+
+## Update — PUT /v1/clients/{clientId}/collaterals/{collateralId}
+
+```json
+{ "quantity": 4, "locale": "en" }
+```
+
+Returns:
+
+```json
+{
+  "officeId": 1,
+  "clientId": 1,
+  "resourceId": 5,
+  "changes": { "quantity": 4 }
+}
+```
+
+## Delete — DELETE /v1/clients/{clientId}/collaterals/{collateralId}
+
+Removes the pledge. Fails if a loan currently allocates from this collateral. Returns the
+standard `{ officeId, clientId, resourceId }` envelope.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.client.collateral.quantity.cannot.be.zero.or.less` | Non-positive quantity. |
+| 403 | `error.msg.client.collateral.is.allocated.to.active.loan` | Delete attempted while a loan still references the pledge. |
+| 404 | `error.msg.client.collateral.id.invalid` | Unknown collateralId for this client. |
+| 404 | `error.msg.collateral.management.id.invalid` | Unknown product `collateralId` in create body. |
+
+## Related pages
+
+- [Clients API](/api/clients)
+- [Collateral management subsystem](/portfolio/collateral-management)
+- [Client aggregate](/portfolio/client)
+- [Loans subsystem](/loans/loan-product-overview)
+- [Error model](/api/error-model)

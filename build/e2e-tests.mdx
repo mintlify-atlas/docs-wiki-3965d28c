@@ -1,0 +1,381 @@
+---
+title: "End-to-End Cucumber Tests"
+sidebarTitle: "E2E Tests"
+description: "The fineract-e2e-tests-core and fineract-e2e-tests-runner modules — JUnit Platform Suite, Cucumber 7.20.1, Allure reporting, ~90 .feature files (20 MB) and ~26 loan step-definition classes."
+---
+
+The end-to-end test layer is split across two Gradle sub-projects. [`fineract-e2e-tests-core`](https://github.com/apache/fineract/tree/develop/fineract-e2e-tests-core) holds the step definitions, the Spring test configuration, the API client wiring, the `TestContext` thread-local, the messaging infrastructure for asserting external events, and the TestRail integration hooks. [`fineract-e2e-tests-runner`](https://github.com/apache/fineract/tree/develop/fineract-e2e-tests-runner) holds the JUnit Platform `@Suite` entry point and roughly 90 `.feature` files (~20 MB of Gherkin) that describe every supported business scenario in plain English.
+
+This page walks both modules.
+
+## What e2e differs from integration
+
+| Aspect | `integration-tests` | `fineract-e2e-tests-*` |
+| --- | --- | --- |
+| Test style | JUnit 5 `@Test` methods, imperative | Cucumber Gherkin scenarios |
+| HTTP client | RestAssured + generated Retrofit client | Generated Retrofit client (`fineract-client`) + custom factories |
+| Fineract instance | Boots its own Tomcat 10 via Cargo | Expects an externally running instance |
+| Spring context | Loaded transitively from `:fineract-provider` | Standalone `TestApplicationConfiguration` |
+| Reporting | `build/reports/tests/test/index.html` (Gradle default) | Allure HTML at `build/reports/allure-report/` |
+| Scale | ~292 classes | ~90 feature files, thousands of scenarios |
+
+The e2e suite is the *acceptance* layer — it talks to a running system the same way an operator would.
+
+## fineract-e2e-tests-core
+
+The core module is laid out by responsibility:
+
+```text
+fineract-e2e-tests-core/src/test/java/org/apache/fineract/test/
+├── api/                  # ApiProperties (env-var-bound), FineractClientConfiguration
+├── config/               # CacheConfiguration, TestApplicationConfiguration, TestDatabaseConfiguration
+├── data/                 # Test data builders and constants
+├── factory/              # ClientRequestFactory, LoanRequestFactory, LoanProductsRequestFactory, ...
+├── helper/               # Utils, ErrorMessageHelper, BusinessDateHelper, ...
+├── initializer/
+│   ├── global/           # FineractGlobalInitializerStep — runs once per Cucumber JVM
+│   ├── scenario/         # FineractScenarioInitializerStep — per scenario
+│   └── suite/            # FineractSuiteInitializerStep — per suite
+├── messaging/            # EventAssertion, EventMessage, store/, config/
+├── service/              # Cross-feature reusable services
+├── stepdef/              # All step definitions
+│   ├── AbstractStepDef.java
+│   ├── assetexternalization/
+│   ├── common/
+│   ├── datatable/
+│   ├── hook/             # InitializingHook, MessagingHook, TestContextLifecycleHook, TestRailLifecycleHook
+│   ├── loan/             # ~26 step-def classes
+│   ├── reporting/
+│   └── saving/
+├── support/              # TestContext (thread-local), TestContextKey, PropertiesFactory, ...
+└── testrail/             # TestRail API integration for @TestRailId mapping
+```
+
+### api/ApiProperties — the runtime config
+
+Every Cucumber scenario eventually hits a configurable Fineract URL. The configuration is bound from properties (test resources or env vars) into a Spring bean:
+
+```java fineract-e2e-tests-core/.../api/ApiProperties.java
+@Component
+@Getter
+public class ApiProperties {
+
+    @Value("${fineract-test.api.base-url}")
+    private String baseUrl;
+    @Value("${fineract-test.api.username}")
+    private String username;
+    @Value("${fineract-test.api.password}")
+    private String password;
+    @Value("${fineract-test.api.strong-password}")
+    private String strongPassword;
+    @Value("${fineract-test.api.tenant-id}")
+    private String tenantId;
+    @Value("${fineract-test.client-read-timeout}")
+    private long readTimeout;
+}
+```
+
+`FineractClientConfiguration` (same package) consumes these and builds the Retrofit-based `fineract-client` instance every step-def class injects.
+
+### config/ — Spring boot of the test JVM
+
+The three classes under `config/`:
+
+| Class | Purpose |
+| --- | --- |
+| `TestApplicationConfiguration` | Top-level `@Configuration` with `@ComponentScan` over `org.apache.fineract.test`. Brings up the test Spring context. |
+| `TestDatabaseConfiguration` | Optional JDBC connection (PostgreSQL or MariaDB) for direct DB assertions when REST doesn't expose them. |
+| `CacheConfiguration` | Spring cache manager so per-scenario state can be reset between runs. |
+
+### stepdef/ — the Cucumber glue
+
+`AbstractStepDef` is the minimal base for every step-def class — it exposes the shared `TestContext`:
+
+```java fineract-e2e-tests-core/.../stepdef/AbstractStepDef.java
+package org.apache.fineract.test.stepdef;
+
+import org.apache.fineract.test.support.TestContext;
+
+public class AbstractStepDef {
+    public TestContext testContext() {
+        return TestContext.INSTANCE;
+    }
+}
+```
+
+`TestContext` is a thread-local key-value store keyed by `TestContextKey` enum constants — scenario state passes between steps without instance fields. This pattern is required because Cucumber instantiates a fresh step-def object per scenario by default.
+
+Step-def classes per directory:
+
+| Directory | Classes (sample) |
+| --- | --- |
+| `stepdef/common/` | `BatchApiStepDef`, `BusinessDateStepDef`, `BusinessStepConfigurationStepDef`, `ClientStepDef`, `CurrencyStepDef`, `EventStepDef`, `GlobalConfigurationStepDef`, `JournalEntriesStepDef`, `OfficeStepDef`, `SchedulerStepDef`, `UserStepDef`, `WorkingCapitalLoanCobStepDef` |
+| `stepdef/loan/` | `ChargeStepDef`, `InlineCOBStepDef`, `LoanCOBStepDef`, `LoanCapitalizedIncomeStepDef`, `LoanChargeAdjustmentStepDef`, `LoanChargeBackStepDef`, `LoanChargeStepDef`, `LoanDelinquencyStepDef`, `LoanInterestPauseStepDef`, `LoanOriginationStepDef`, `LoanOverrideFieldsStepDef`, `LoanReAgingStepDef`, `LoanReAmortizationStepDef`, `LoanRepaymentStepDef`, `LoanReprocessStepDef`, `LoanRescheduleStepDef`, `LoanStepDef`, plus seven `WorkingCapital*StepDef` classes |
+| `stepdef/saving/` | `SavingsAccountStepDef` |
+| `stepdef/datatable/` | DataTables-feature step definitions |
+| `stepdef/reporting/` | Reporting-feature step definitions |
+| `stepdef/assetexternalization/` | Investor / external asset owner step definitions |
+| `stepdef/hook/` | `InitializingHook`, `MessagingHook`, `TestContextLifecycleHook`, `TestRailLifecycleHook` — Cucumber `@Before` / `@After` hooks |
+
+### initializer/ — lifecycle bootstrapping
+
+Cucumber + Spring + JUnit Platform Suite needs three layers of initialization:
+
+| File | Lifecycle | Job |
+| --- | --- | --- |
+| `initializer/suite/FineractSuiteInitializerStep` | Once when the JUnit suite starts | Set up Allure, register TestRail listener, bring the Spring context online |
+| `initializer/global/FineractGlobalInitializerStep` | Once per Cucumber JVM | Wait for Fineract to be healthy, log in, cache the admin auth token |
+| `initializer/scenario/FineractScenarioInitializerStep` | Per scenario | Reset `TestContext`, randomize names, prepare event-assertion stores |
+
+### messaging/ — external event assertions
+
+Scenarios can assert that Fineract published the right external business events (Kafka or ActiveMQ). The `messaging/` package contains:
+
+* `EventMessage` / `EmptyEventMessage` — Avro-decoded event envelope.
+* `EventAssertion` — fluent assertion API: `await().event("LoanDisbursalBusinessEvent").assertThat(...)`.
+* `store/` — in-memory ring buffer where the JMS / Kafka consumer drops every event seen during the scenario.
+* `config/` — broker config (URL, queue/topic name) bound from properties.
+
+This is essential for the loan COB / external-event scenarios in `0_COB.feature` and the asset externalization feature files.
+
+### factory/ — typed request builders
+
+The factories build typed request bodies for the generated `fineract-client` SDK:
+
+| Factory | Builds |
+| --- | --- |
+| `ClientRequestFactory` | `PostClientsRequest`, `PutClientsClientIdRequest` |
+| `LoanRequestFactory` | `PostLoansRequest`, `PostLoansLoanIdRequest`, `PostLoansLoanIdTransactionsRequest` |
+| `LoanProductsRequestFactory` | `PostLoanProductsRequest`, `PutLoanProductsProductIdRequest` |
+| `LoanChargeRequestFactory` | `PostLoansLoanIdChargesRequest` |
+| `GLAccountRequestFactory` | `PostGLAccountsRequest` |
+| `SavingsAccountRequestFactory` | Savings account request bodies |
+| `SavingsProductRequestFactory` | Savings product request bodies |
+| `WorkingCapitalLoanRequestFactory`, `WorkingCapitalRequestFactory` | Working-capital loan flows |
+
+### support/TestContext — the scenario state bag
+
+```text
+support/
+├── TestContext.java          # ConcurrentHashMap keyed by TestContextKey
+├── TestContextKey.java       # Enum: LOAN_RESPONSE, CLIENT_RESPONSE, ...
+├── EnumResolver.java
+├── PropertiesCondition.java
+├── PropertiesFactory.java
+└── loader/                   # Property loader strategies
+```
+
+A typical step-def stores the result of a REST call:
+
+```java
+testContext().set(TestContextKey.LOAN_CREATE_RESPONSE, response);
+```
+
+A later step reads it:
+
+```java
+PostLoansResponse response = testContext().get(TestContextKey.LOAN_CREATE_RESPONSE);
+```
+
+### testrail/ — external test-management linkage
+
+Every scenario in the runner is tagged with a `@TestRailId:Cnnnn` tag. The `testrail/` package contains the TestRail REST client and a Cucumber lifecycle hook (`TestRailLifecycleHook`) that posts pass/fail back into TestRail at the end of every scenario.
+
+## fineract-e2e-tests-runner
+
+The runner module is intentionally tiny. It depends on `fineract-e2e-tests-core` (specifically `sourceSets.test.output` — re-using the step definitions), provides a `TestRunner.java` entry point, and ships every `.feature` file.
+
+### build.gradle
+
+[`fineract-e2e-tests-runner/build.gradle`](https://github.com/apache/fineract/blob/develop/fineract-e2e-tests-runner/build.gradle):
+
+```groovy fineract-e2e-tests-runner/build.gradle
+plugins {
+    id 'se.thinkcode.cucumber-runner' version '0.0.11'
+    id 'io.qameta.allure' version '3.0.2'
+}
+
+apply plugin: 'java'
+apply plugin: 'eclipse'
+
+dependencies {
+    testImplementation(project(':fineract-avro-schemas'))
+    testImplementation(project(':fineract-client'))
+    testImplementation(project(':fineract-client-feign'))
+    testImplementation(project(':fineract-e2e-tests-core').sourceSets.test.output)
+
+    testImplementation 'org.springframework:spring-context'
+    implementation 'org.springframework:spring-test'
+    testImplementation 'org.springframework:spring-jms'
+
+    testImplementation 'io.cucumber:cucumber-java:7.20.1'
+    testImplementation 'io.cucumber:cucumber-junit:7.20.1'
+    testImplementation 'io.cucumber:cucumber-spring:7.20.1'
+    testImplementation 'io.cucumber:cucumber-junit-platform-engine:7.20.1'
+    testImplementation 'io.qameta.allure:allure-cucumber7-jvm:2.29.1'
+    testImplementation 'org.junit.platform:junit-platform-suite:1.11.4'
+    testImplementation 'org.junit.platform:junit-platform-console:1.11.4'
+    // ... activemq-client, avro, awaitility, classgraph, postgresql, mariadb-java-client
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+    systemProperty("cucumber.junit-platform.naming-strategy", "long")
+}
+
+tasks.named('cucumber').get().finalizedBy 'allureReport'
+tasks.named('cucumber').get().dependsOn 'spotlessCheck'
+
+cucumber {
+    if (project.hasProperty("cucumber.features")) {
+        featurePath = project.getProperty("cucumber.features")
+    } else {
+        featurePath = "src/test/resources/features"
+    }
+
+    tags = 'not @Skip'
+    if (project.hasProperty("cucumber.tags")) {
+        tags = [project.getProperty("cucumber.tags")]
+    }
+
+    if (project.hasProperty("cucumber.name")) {
+        name = project.getProperty("cucumber.name")
+    }
+
+    plugin = ['pretty', 'io.qameta.allure.cucumber7jvm.AllureCucumber7Jvm']
+}
+
+allure {
+    version = '2.17.3'
+}
+```
+
+Three properties tune execution:
+
+| Property | Default | Use |
+| --- | --- | --- |
+| `-Pcucumber.features=<path>` | `src/test/resources/features` | Run only a specific subset (e.g. a sharded subdirectory) |
+| `-Pcucumber.tags=<expr>` | `not @Skip` | Cucumber tag expression — `@Smoke`, `not @Skip and @LoanFeature`, etc. |
+| `-Pcucumber.name=<regex>` | none | Match scenario name regex |
+
+### TestRunner — the JUnit Platform Suite
+
+```java fineract-e2e-tests-runner/.../TestRunner.java
+@Suite
+@IncludeEngines("cucumber")
+@SelectPackages("org.apache.fineract.test")
+@SelectDirectories("src/test/resources/features")
+@ExcludeTags("Skip")
+@ConfigurationParameter(key = PLUGIN_PROPERTY_NAME, value = "pretty")
+@ConfigurationParameter(key = GLUE_PROPERTY_NAME,
+    value = "org.apache.fineract.test.stepdef, org.apache.fineract.test.stepdef.common, "
+          + "org.apache.fineract.test.stepdef.hook, org.apache.fineract.test.stepdef.loan, "
+          + "org.apache.fineract.test.stepdef.saving, org.apache.fineract.test.config")
+public class TestRunner {}
+```
+
+* `@SelectDirectories("src/test/resources/features")` — point Cucumber at the feature files in this module.
+* `@SelectPackages("org.apache.fineract.test")` — discover annotations.
+* `@ConfigurationParameter(GLUE_PROPERTY_NAME, ...)` — comma-separated list of Cucumber glue packages. Note that all the packages live in `fineract-e2e-tests-core`; this runner re-uses them via the `sourceSets.test.output` dependency.
+
+### initializer/ in the runner
+
+The runner has its own `initializer/` directory mirroring the core module — it contains the concrete subclasses that JUnit Platform Suite picks up via classpath scanning. Same three-tier `global` / `scenario` / `suite` split.
+
+## Feature files
+
+The 90 `.feature` files cover every supported product and lifecycle:
+
+| Category | Files |
+| --- | --- |
+| Configuration / setup | `0_COB.feature`, `BusinessDate.feature`, `Client.feature`, `Configuration.feature`, `Currency.feature`, `Datatables.feature` |
+| Batch & inline COB | `BatchApi.feature`, `InlineCOB.feature` |
+| Loan core | `Loan-Part1.feature` … `Loan-Part4.feature`, `LoanProduct.feature`, `LoanOrigination.feature`, `LoanOverrideFileds.feature` |
+| EMI / amortization | `EMICalculation-Part1.feature` … `EMICalculation-Part4.feature` |
+| Loan accrual | `LoanAccrualActivity-Part1.feature`, `LoanAccrualActivity-Part2.feature`, `LoanAccrualTransaction.feature` |
+| Charges | `LoanCharge*.feature` (8 files), `LoanChargesCumulativeLoan.feature`, `LoanChargesDisbursement.feature`, `LoanChargesInstallmentFee.feature`, `LoanChargesProgressiveLoan.feature`, `LoanChargesTrancheDisbursement.feature` |
+| Repayment | `LoanRepayment-Part1.feature` … `LoanRepayment-Part4.feature`, `LoanRepaymentSchedule.feature`, `LoanInterestPaymentWaiver.feature`, `LoanPayoutRefund.feature`, `LoanMerchantIssuedRefund.feature` |
+| Delinquency | `LoanDelinquency-Part1.feature`, `LoanDelinquency-Part2.feature` |
+| Reschedule / re-age / re-amortize | `LoanReschedule.feature`, `LoanReAging*.feature` (8 files), `LoanReAmortization*.feature` (4 files) |
+| Specialized loan features | `LoanInterestPause.feature`, `LoanInterestRateChange.feature`, `LoanDownPayment-Part1.feature`, `LoanDownPayment-Part2.feature`, `LoanCapitalizedIncome-Part1.feature`, `LoanCapitalizedIncome-Part2.feature`, `LoanBuyDownFees.feature`, `LoanCBR.feature`, `LoanContractTermination.feature`, `LoanDelayedScheduleCaptures-Part1.feature`, `LoanDelayedScheduleCaptures-Part2.feature`, `LoanMigration.feature`, `LoanUpdateApprovedAmount.feature`, `LoanUpdateAvailableDisbursementAmount.feature`, `LoanWriteOff.feature` |
+| Asset externalization | `AssetExternalization-Part1.feature`, `AssetExternalization-Part2.feature` |
+| Reporting | `Reporting.feature` |
+| Savings | `SavingsAccount.feature` |
+| Working capital | `WorkingCapital_COB.feature` plus 13 `WorkingCapital*.feature` for amortization, breach, delinquency, reschedule, loan product, repayment, etc. |
+
+### A typical scenario
+
+```gherkin fineract-e2e-tests-runner/src/test/resources/features/0_COB.feature
+@COBFeature
+Feature: COBFeature
+
+  @TestRailId:C2501
+  Scenario: As an admin I would like to see that last closed business date got updated after COB catch up job finished
+    When Admin sets the business date to "01 January 2022"
+    When Admin creates a client with random data
+    When Admin creates a new default Loan with date: "01 January 2022"
+    And Admin successfully approves the loan on "01 January 2022" with "1000" amount and expected disbursement date on "01 January 2022"
+    When Admin successfully disburse the loan on "01 January 2022" with "1000" EUR transaction amount
+    Then Admin checks that last closed business date of loan is "null"
+    When Admin sets the business date to "02 January 2022"
+    When Admin runs COB job
+    Then Admin checks that last closed business date of loan is "01 January 2022"
+    ...
+```
+
+Three things to notice:
+
+1. **`@TestRailId:C2501`** — picked up by `TestRailLifecycleHook` and posted back to TestRail after the run.
+2. **`@COBFeature` and (in other files) `@Smoke`, `@single`, `@multi`** — tag expressions that let CI run a subset.
+3. **Steps are operator-level English**, but each one resolves to a method in one of the `stepdef/` classes — `Admin sets the business date to "..."` → `BusinessDateStepDef`, `Admin successfully disburse the loan on "..." with "..." EUR transaction amount` → `LoanStepDef`.
+
+## Running
+
+The runner requires an externally running Fineract instance reachable from `fineract-test.api.base-url`.
+
+<Tabs>
+<Tab title="Local Fineract">
+```bash
+# Terminal 1
+./gradlew :fineract-provider:devRun
+
+# Terminal 2
+./gradlew :fineract-e2e-tests-runner:cucumber
+```
+Runs all 90 features. Allure report in `build/reports/allure-report/`.
+</Tab>
+<Tab title="Tag filter">
+```bash
+./gradlew :fineract-e2e-tests-runner:cucumber \
+    -Pcucumber.tags='@Smoke and @LoanFeature'
+```
+</Tab>
+<Tab title="Feature subset">
+```bash
+./gradlew :fineract-e2e-tests-runner:cucumber \
+    -Pcucumber.features=src/test/resources/features/Loan-Part1.feature
+```
+</Tab>
+<Tab title="Sharded CI">
+```bash
+./scripts/split-features.sh 10 3   # shard 3 of 10
+./gradlew :fineract-e2e-tests-runner:cucumber \
+    -Pcucumber.features=$(cat /tmp/features-shard-3.txt)
+```
+The script writes one features-list-per-shard so a 10-way matrix in GitHub Actions runs roughly 9 features per runner.
+</Tab>
+</Tabs>
+
+## Allure reporting
+
+The `io.qameta.allure` plugin produces a static HTML report at `fineract-e2e-tests-runner/build/reports/allure-report/index.html`. Allure 2.17.3 + `allure-cucumber7-jvm` 2.29.1 give per-step screenshots (where attached), durations, parameter tables, and tag-based filtering.
+
+## Where to next
+
+* [Integration Tests](/build/integration-tests) — the layer below this one.
+* [2FA & OAuth2 Tests](/build/twofactor-and-oauth2-tests) — sister suites for security flag toggles.
+* [Testing Strategy](/build/testing-strategy) — the full pyramid context.
+* [Gradle Build](/build/gradle-build) — Cucumber plugin pinning.
+* [Custom Modules](/build/custom-modules) — Cucumber inside custom-module starters mirrors this pattern.
+* [Jobs & Scheduler](/infrastructure/jobs-and-scheduler) — what `Admin runs COB job` actually does on the server.
+* [Request Lifecycle](/flows/request-lifecycle) — what every step's HTTP call traverses.

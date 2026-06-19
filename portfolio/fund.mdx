@@ -1,0 +1,109 @@
+---
+title: "Fund"
+description: "The small Fund catalog used to tag the source of capital backing each loan. Entity, repository, FundsApiResource and the two handlers."
+---
+
+`Fund` is the simplest entity in the entire portfolio package — two columns plus auditing — but it
+is conceptually important: every loan can be tagged with the *source of capital* it was disbursed
+from (a donor, a tranche, a refinance facility). Reports then aggregate loan principal by fund to
+support donor compliance and treasury planning.
+
+## Entity
+
+```java
+// fineract-core/.../portfolio/fund/domain/Fund.java
+@Entity
+@Table(name = "m_fund",
+    uniqueConstraints = {
+        @UniqueConstraint(columnNames = { "name" },        name = "fund_name_org"),
+        @UniqueConstraint(columnNames = { "external_id" }, name = "fund_externalid_org")
+    })
+public class Fund extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "name")
+    private String name;
+
+    @Column(name = "external_id", length = 100)
+    private String externalId;
+}
+```
+
+`Loan.fund_id` is the foreign key from the loan side; there is no per-fund balance kept in this
+table — the balance is derived from `SUM(m_loan.principal_amount)` filtered on `fund_id`.
+
+## REST resource
+
+### `FundsApiResource` — `/v1/funds`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`  | `` | List all funds |
+| `POST` | `` | Create a fund |
+| `GET`  | `/{fundId}` | Retrieve one |
+| `PUT`  | `/{fundId}` | Update name / external id |
+
+There is no `DELETE` — funds are referenced by loans and disabling/renaming is the idiom.
+
+```java
+// fineract-provider/.../portfolio/fund/api/FundsApiResource.java
+@Path("/v1/funds")
+@Component
+@Tag(name = "Funds",
+     description = "A Fund is associated with loans through which the loan can be tracked.")
+public class FundsApiResource {
+    // …
+}
+```
+
+## Service layer
+
+| Service | Role |
+| ------- | ---- |
+| `FundReadPlatformService` / `Impl` | List + single-row lookup using `JdbcTemplate` |
+| `FundWritePlatformService` / `Impl` | Create + update with `FundRepository` |
+
+### Handlers
+
+| Handler | Action |
+| ------- | ------ |
+| `CreateFundCommandHandler` | `POST /v1/funds` |
+| `UpdateFundCommandHandler` | `PUT /v1/funds/{id}` |
+
+Both follow the standard
+[command bus](/command/command-core) pattern. The `CommandWrapperBuilder` verbs are `createFund()`
+and `updateFund(fundId)`.
+
+## Request shape
+
+`FundRequest` (under `data/`):
+
+```java
+public record FundRequest(String name, String externalId) {}
+```
+
+## Usage downstream
+
+```mermaid
+graph LR
+    F[Fund] -->|fund_id FK| L[Loan]
+    L --> LP[LoanProduct]
+    L -.->|aggregate in reports| RP[Donor reports]
+```
+
+`Loan.fund` is set at loan-application time (via `LoansApiResource` create) and is
+immutable for the loan's lifetime by default — the fund cannot be changed once the loan is
+disbursed.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Loan application" icon="hand-holding-dollar" href="/loans/loan-application-and-approval">
+    `fundId` is one of the optional fields on the create-loan payload.
+  </Card>
+  <Card title="Loan domain model" icon="cube" href="/loans/loan-domain-model">
+    Shows `Loan.fund` FK and how it surfaces in `LoanAccountData`.
+  </Card>
+  <Card title="Offices" icon="building" href="/organisation/offices">
+    Funds are global — they are not scoped to an office hierarchy.
+  </Card>
+</CardGroup>

@@ -1,0 +1,244 @@
+---
+title: "Address, FieldConfiguration & family members"
+description: "The standalone Address entity and FieldConfiguration that drives dynamic form rendering, plus ClientFamilyMembers — three small but high-impact pieces of the client onboarding surface."
+---
+
+This page covers three closely-related models the client onboarding UI talks to but that live
+*outside* the main `Client` table:
+
+- **`Address`** — a standalone postal address row reused via `ClientAddress` (and potentially other
+  joins in the future).
+- **`FieldConfiguration`** — per-entity per-field enable/disable + regex configuration used to
+  drive *which fields the form actually shows and how it validates them*.
+- **`ClientFamilyMembers`** — the dependants of a client, used for KYC / dependant insurance flows.
+
+```mermaid
+graph TB
+    C[Client] --> CA[ClientAddress<br/>m_client_address]
+    CA --> A[Address<br/>m_address]
+    CA --> CV1[CodeValue<br/>addressType]
+    C --> FAM[ClientFamilyMembers<br/>m_family_members]
+    FAM --> CV2[CodeValue<br/>relationship]
+    FAM --> CV3[CodeValue<br/>marital_status]
+    FAM --> CV4[CodeValue<br/>gender]
+    FAM --> CV5[CodeValue<br/>profession]
+
+    FC[FieldConfiguration<br/>m_field_configuration] -.->|drives| CA
+    FC -.->|drives| FAM
+    FC -.->|drives| C
+```
+
+## `Address`
+
+```java
+// fineract-provider/.../portfolio/address/domain/Address.java
+@Entity
+@Table(name = "m_address")
+public class Address extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "street")           private String street;
+    @Column(name = "address_line_1")   private String addressLine1;
+    @Column(name = "address_line_2")   private String addressLine2;
+    @Column(name = "address_line_3")   private String addressLine3;
+    @Column(name = "town_village")     private String townVillage;
+    @Column(name = "city")             private String city;
+    @Column(name = "county_district")  private String countyDistrict;
+    @Column(name = "postal_code")      private String postalCode;
+    @Column(name = "latitude")         private BigDecimal latitude;
+    @Column(name = "longitude")        private BigDecimal longitude;
+    @Column(name = "created_by")       private Long createdBy;
+    @Column(name = "created_on")       private LocalDate createdOn;
+    @Column(name = "updated_by")       private Long updatedBy;
+    @Column(name = "updated_on")       private LocalDate updatedOn;
+    // + state_province_id, country_id  (FK to m_code_value)
+}
+```
+
+The `m_address` row is **shared** — there is no client-id on it; the link is the `m_client_address`
+join row, which adds the `addressTypeId` (home / work / mailing / …) and `is_active` flag. This is
+deliberate: when a family lives at one address, you create one `Address` and N `ClientAddress`
+rows pointing at it.
+
+### `ClientAddress` recap
+
+```java
+@Entity
+@Table(name = "m_client_address")
+public class ClientAddress extends AbstractPersistableCustom<Long> {
+    @ManyToOne private Client client;
+    @ManyToOne private Address address;
+    @ManyToOne private CodeValue addressType;
+    private boolean isActive;
+}
+```
+
+## `FieldConfiguration` — dynamic forms
+
+```java
+// fineract-provider/.../portfolio/address/domain/FieldConfiguration.java
+@Entity
+@Table(name = "m_field_configuration")
+public class FieldConfiguration extends AbstractPersistableCustom<Long> {
+    private String entity;            // "Address", "ClientFamilyMembers", "Client", …
+    private String table;             // physical table name
+    private String field;             // physical column name
+    private boolean isEnabled;        // show on UI?
+    // + validation_regex, is_mandatory  (columns)
+}
+```
+
+Rows in `m_field_configuration` are read at form-render time by the UI; a deployment can flip on
+"postal_code" or enforce a "phone_number must match `^\+91[0-9]{10}$`" without code changes. The
+schema is *deployment configuration*, not customer data.
+
+## REST resources
+
+### `ClientAddressApiResource` — `/v1/client/{clientid}/addresses`
+
+Same resource referenced from the [client page](/portfolio/client#clientaddressapiresource-v1clientclientid-addresses):
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`  | `/addresses/template` | Allowed address-type code values |
+| `POST` | `/{clientid}/addresses` | Create address |
+| `GET`  | `/{clientid}/addresses` | List addresses |
+| `PUT`  | `/{clientid}/addresses` | Update address |
+
+The endpoint internally creates the `Address` row first, then the `ClientAddress` join row.
+
+### `EntityFieldConfigurationApiResource` — `/v1/fieldconfiguration/{entity}`
+
+```java
+// fineract-provider/.../portfolio/address/api/EntityFieldConfigurationApiResource.java
+@Path("/v1/fieldconfiguration/{entity}")
+@Tag(name = "Entity Field Configuration",
+     description = "Entity Field configuration API is a generic and extensible …")
+public class EntityFieldConfigurationApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "Address";
+
+    @GET
+    public List<FieldConfigurationData> getAddresses(
+            @PathParam("entity") final String entityname) {
+        this.context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+        return this.readPlatformServicefld.retrieveFieldConfiguration(entityname);
+    }
+}
+```
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET` | `/{entity}` | Returns every `FieldConfiguration` row for that entity name |
+
+Example: `GET /v1/fieldconfiguration/Address` returns the field config that drives the address
+form on the client UI.
+
+`FieldConfigurationData` carries `{id, entity, table, field, isEnabled, regex, isMandatory}`.
+
+### `ClientFamilyMembersApiResource` — `/v1/clients/{clientId}/familymembers`
+
+Repeated here for completeness — also covered on the [client page](/portfolio/client#clientfamilymembersapiresource-v1clientsclientid-familymembers):
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `` | List members |
+| `GET`    | `/template` | Code-value option lists (relationship, marital status, gender, profession) |
+| `GET`    | `/{familyMemberId}` | Retrieve one |
+| `POST`   | `` | Add member |
+| `PUT`    | `/{familyMemberId}` | Update |
+| `DELETE` | `/{familyMemberId}` | Remove |
+
+## `ClientFamilyMembers` — full shape
+
+```java
+// fineract-provider/.../portfolio/client/domain/ClientFamilyMembers.java
+@Entity
+@Table(name = "m_family_members")
+public class ClientFamilyMembers extends AbstractPersistableCustom<Long> {
+    @ManyToOne @JoinColumn(name = "client_id")            private Client client;
+    @Column(name = "firstname")                            private String firstName;
+    @Column(name = "middlename")                           private String middleName;
+    @Column(name = "lastname")                             private String lastName;
+    @Column(name = "qualification")                        private String qualification;
+    @Column(name = "mobile_number")                        private String mobileNumber;
+    @Column(name = "age")                                  private Long age;
+    @Column(name = "is_dependent")                         private Boolean isDependent;
+    @ManyToOne @JoinColumn(name = "relationship_cv_id")    private CodeValue relationship;
+    @ManyToOne @JoinColumn(name = "marital_status_cv_id")  private CodeValue maritalStatus;
+    @ManyToOne @JoinColumn(name = "gender_cv_id")          private CodeValue gender;
+    @ManyToOne @JoinColumn(name = "profession_cv_id")      private CodeValue profession;
+    @Column(name = "date_of_birth")                        private LocalDate dateOfBirth;
+}
+```
+
+The four `*_cv_id` columns all point at `m_code_value` rows — the actual relationship / marital
+status / gender / profession dropdown values are deployment-configured under those code names.
+
+### Handlers
+
+| Handler | Action |
+| ------- | ------ |
+| `AddClientFamilyMemberCommandHandler` | `POST` |
+| `UpdateClientFamilyMemberCommandHandler` | `PUT` |
+| `DeleteClientFamilyMemberCommandHandler` | `DELETE` |
+
+## Filter
+
+`portfolio.address.filter.ClientAddressSearchParam` is the request-param marker used by the
+client search to allow filtering by address fields — e.g. "list clients in postal_code 110001".
+
+## Service layer
+
+| Service | Role |
+| ------- | ---- |
+| `AddressReadPlatformService` / `Impl` | Per-client address lookup (joined to `m_address`) |
+| `AddressWritePlatformService` / `Impl` | Create / update both the `Address` and the `ClientAddress` join row |
+| `FieldConfigurationReadPlatformService` / `Impl` | Returns `FieldConfigurationData` for an entity |
+| `ClientFamilyMembersReadPlatformService` / `Impl` | Family-member listings |
+| `ClientFamilyMembersWritePlatformService` / `Impl` | CRUD invoked by the three handlers |
+
+## Form-driven onboarding — end-to-end
+
+```mermaid
+sequenceDiagram
+    participant UI
+    participant FC as EntityFieldConfigurationApiResource
+    participant CA as ClientAddressApiResource
+    participant FAM as ClientFamilyMembersApiResource
+    participant CL as ClientsApiResource
+
+    UI->>FC: GET /v1/fieldconfiguration/Address
+    FC-->>UI: [{field:"postal_code", isEnabled:true, regex:"^[0-9]{6}$"}, …]
+
+    UI->>CL: POST /v1/clients {name:"Petra", officeId:1}
+    CL-->>UI: clientId=7
+
+    UI->>CA: POST /v1/client/7/addresses {street, postalCode, addressTypeId}
+    CA-->>UI: addressId, clientAddressId
+
+    UI->>FAM: GET /v1/clients/7/familymembers/template
+    FAM-->>UI: relationship+gender+profession code values
+
+    UI->>FAM: POST /v1/clients/7/familymembers {firstName, relationshipId, dateOfBirth, isDependent}
+    FAM-->>UI: familyMemberId
+
+    UI->>CL: POST /v1/clients/7?command=activate
+    CL-->>UI: status=ACTIVE
+```
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Client aggregate" icon="user" href="/portfolio/client">
+    The owner of `ClientAddress` and `ClientFamilyMembers`.
+  </Card>
+  <Card title="Code values" icon="tags" href="/organisation/offices">
+    Source of the dropdown options (`relationship_cv_id`, …).
+  </Card>
+  <Card title="Search" icon="magnifying-glass" href="/portfolio/search">
+    `ClientAddressSearchParam` is consumed by the v1 search.
+  </Card>
+  <Card title="Users & roles" icon="user-shield" href="/useradmin/users-and-roles">
+    Permission strings (`CREATE_ADDRESS`, `READ_FAMILYMEMBERS`, …).
+  </Card>
+</CardGroup>

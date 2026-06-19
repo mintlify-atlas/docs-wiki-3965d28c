@@ -1,0 +1,827 @@
+{
+  "projectType": "api-service",
+  "projectName": "Apache Fineract",
+  "projectDescription": "A multi-module Spring Boot core banking platform providing client/group management, loans, savings, accounting, and reporting via a REST API.",
+  "theme": "maple",
+  "primaryColor": "#c35696",
+  "lightColor": "#1d5e8b",
+  "darkColor": "#faf6fa",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Overview",
+            "pages": [
+              "index",
+              "overview/architecture",
+              "overview/repository-layout",
+              "overview/module-graph",
+              "overview/tech-stack",
+              "overview/runtime-and-entry-points"
+            ]
+          },
+          {
+            "group": "Build, Test & Deployment",
+            "pages": [
+              "build/gradle-build",
+              "build/docker-and-compose",
+              "build/kubernetes",
+              "build/custom-modules",
+              "build/testing-strategy",
+              "build/integration-tests",
+              "build/e2e-tests",
+              "build/twofactor-and-oauth2-tests"
+            ]
+          },
+          {
+            "group": "Core Infrastructure (fineract-core)",
+            "pages": [
+              "core/overview",
+              "core/boot-and-spring-config",
+              "core/multi-tenancy",
+              "core/jpa-and-persistence",
+              "core/serialization-and-json",
+              "core/api-platform-jersey",
+              "core/exception-handling",
+              "core/auditing",
+              "core/messaging-and-events",
+              "core/cache-and-metrics",
+              "core/diagnostics-and-debug",
+              "core/utilities"
+            ]
+          },
+          {
+            "group": "Security (fineract-security)",
+            "pages": [
+              "security/overview",
+              "security/basic-and-oauth2",
+              "security/two-factor-auth",
+              "security/filters-and-cors",
+              "security/users-roles-permissions",
+              "security/password-preferences",
+              "security/security-api",
+              "security/encryption-and-keystore"
+            ]
+          },
+          {
+            "group": "Command Bus (fineract-command*)",
+            "pages": [
+              "command/overview",
+              "command/command-core",
+              "command/jdbc-backend",
+              "command/async-execution",
+              "command/disruptor-pipeline",
+              "command/audit-trail",
+              "command/maker-checker",
+              "command/handlers-and-annotations"
+            ]
+          },
+          {
+            "group": "Close of Business (fineract-cob)",
+            "pages": [
+              "cob/overview",
+              "cob/business-steps",
+              "cob/loan-cob-pipeline",
+              "cob/savings-cob-pipeline",
+              "cob/working-capital-loan-cob",
+              "cob/inline-cob",
+              "cob/catch-up-and-locking",
+              "cob/business-date-and-conditions"
+            ]
+          },
+          {
+            "group": "Accounting (fineract-accounting)",
+            "pages": [
+              "accounting/overview",
+              "accounting/gl-accounts",
+              "accounting/journal-entries",
+              "accounting/closures",
+              "accounting/accrual-accounting",
+              "accounting/financial-activity-accounts",
+              "accounting/product-to-account-mapping",
+              "accounting/provisioning",
+              "accounting/accounting-rules"
+            ]
+          },
+          {
+            "group": "Loans (fineract-loan)",
+            "pages": [
+              "loans/overview",
+              "loans/loan-domain-model",
+              "loans/loan-products",
+              "loans/loan-lifecycle-and-state-machine",
+              "loans/loan-application-and-approval",
+              "loans/disbursement",
+              "loans/repayment-schedule",
+              "loans/transactions-and-processors",
+              "loans/charges-and-fees",
+              "loans/collateral-and-guarantors",
+              "loans/interest-recalculation",
+              "loans/delinquency-and-arrears",
+              "loans/reschedule-and-modifications",
+              "loans/glim-group-loans",
+              "loans/loan-jobs-and-cob",
+              "loans/loan-api"
+            ]
+          },
+          {
+            "group": "Progressive Loan (fineract-progressive-loan)",
+            "pages": [
+              "progressive-loan/overview",
+              "progressive-loan/schedule-generator",
+              "progressive-loan/transaction-processor",
+              "progressive-loan/embeddable-generator"
+            ]
+          },
+          {
+            "group": "Working Capital Loan (fineract-working-capital-loan)",
+            "pages": [
+              "wcl/overview",
+              "wcl/domain-and-amortization",
+              "wcl/breach-and-delinquency",
+              "wcl/cob-business-steps",
+              "wcl/api"
+            ]
+          },
+          {
+            "group": "Loan Origination (fineract-loan-origination)",
+            "pages": [
+              "origination/overview",
+              "origination/domain-and-data",
+              "origination/handlers-and-services",
+              "origination/api"
+            ]
+          },
+          {
+            "group": "Savings & Deposits (fineract-savings)",
+            "pages": [
+              "savings/overview",
+              "savings/savings-account-domain",
+              "savings/savings-products",
+              "savings/fixed-deposit",
+              "savings/recurring-deposit",
+              "savings/interest-rate-charts",
+              "savings/savings-transactions",
+              "savings/savings-cob-and-jobs",
+              "savings/savings-api"
+            ]
+          },
+          {
+            "group": "Investor (fineract-investor)",
+            "pages": [
+              "investor/overview",
+              "investor/external-asset-owners",
+              "investor/loan-attributes-and-enricher",
+              "investor/investor-cob-and-accounting",
+              "investor/search-and-internal-api"
+            ]
+          },
+          {
+            "group": "Charges, Tax & Rates",
+            "pages": [
+              "charges/overview",
+              "charges/charge-domain",
+              "charges/charge-api",
+              "tax/overview",
+              "tax/tax-component-and-group",
+              "rates/overview",
+              "rates/floating-rates"
+            ]
+          },
+          {
+            "group": "Branch & Organisation (fineract-branch + organisation)",
+            "pages": [
+              "branch/overview",
+              "branch/teller-and-cashier",
+              "organisation/offices",
+              "organisation/staff",
+              "organisation/holidays-and-workingdays",
+              "organisation/monetary-currencies",
+              "organisation/provisioning"
+            ]
+          },
+          {
+            "group": "Documents (fineract-document)",
+            "pages": [
+              "documents/overview",
+              "documents/document-management",
+              "documents/content-store-and-s3"
+            ]
+          },
+          {
+            "group": "Reports (fineract-report + fineract-mix)",
+            "pages": [
+              "reports/overview",
+              "reports/runreports-and-providers",
+              "reports/report-mailing-job",
+              "reports/mix-xbrl-taxonomy"
+            ]
+          },
+          {
+            "group": "Validation (fineract-validation)",
+            "pages": [
+              "validation/overview",
+              "validation/constraints"
+            ]
+          },
+          {
+            "group": "Portfolio Subsystems (fineract-provider/portfolio)",
+            "pages": [
+              "portfolio/overview",
+              "portfolio/client",
+              "portfolio/group-and-center",
+              "portfolio/account-transfers-and-standing-instructions",
+              "portfolio/account-details",
+              "portfolio/calendar-and-meetings",
+              "portfolio/collateral-management",
+              "portfolio/collection-sheet",
+              "portfolio/fund",
+              "portfolio/note",
+              "portfolio/products-and-product-mix",
+              "portfolio/search",
+              "portfolio/share-products-and-accounts",
+              "portfolio/repayment-with-postdated-checks",
+              "portfolio/address-and-family-members"
+            ]
+          },
+          {
+            "group": "Infrastructure Services (fineract-provider/infrastructure)",
+            "pages": [
+              "infrastructure/overview",
+              "infrastructure/account-number-format",
+              "infrastructure/bulk-import",
+              "infrastructure/campaigns-sms-and-email",
+              "infrastructure/codes-and-code-values",
+              "infrastructure/global-configuration",
+              "infrastructure/credit-bureau",
+              "infrastructure/data-queries-and-datatables",
+              "infrastructure/entity-access-and-checks",
+              "infrastructure/external-events",
+              "infrastructure/gcm-push",
+              "infrastructure/hooks",
+              "infrastructure/instance-mode",
+              "infrastructure/jobs-and-scheduler",
+              "infrastructure/report-mailing-job",
+              "infrastructure/s3-content",
+              "infrastructure/sms",
+              "infrastructure/spring-batch",
+              "infrastructure/survey-and-spm"
+            ]
+          },
+          {
+            "group": "Notifications (fineract-provider/notification)",
+            "pages": [
+              "notifications/overview",
+              "notifications/event-and-listener",
+              "notifications/notification-api"
+            ]
+          },
+          {
+            "group": "Batch & Ad-hoc Queries",
+            "pages": [
+              "batch/overview",
+              "batch/batch-api-and-commands",
+              "batch/handlers",
+              "adhocquery/overview",
+              "adhocquery/handlers-and-jobs"
+            ]
+          },
+          {
+            "group": "Interoperation (Mojaloop)",
+            "pages": [
+              "interop/overview",
+              "interop/domain-and-data",
+              "interop/handlers-and-api"
+            ]
+          },
+          {
+            "group": "User Administration",
+            "pages": [
+              "useradmin/overview",
+              "useradmin/users-and-roles",
+              "useradmin/permissions",
+              "useradmin/password-preferences"
+            ]
+          },
+          {
+            "group": "SPM (Social Performance Management)",
+            "pages": [
+              "spm/overview",
+              "spm/surveys-and-scorecards",
+              "spm/likelihood-and-poverty-line"
+            ]
+          },
+          {
+            "group": "Database (fineract-db)",
+            "pages": [
+              "db/overview",
+              "db/liquibase-changelogs",
+              "db/tenant-and-tenant-store",
+              "db/legacy-schema"
+            ]
+          },
+          {
+            "group": "Avro Event Schemas (fineract-avro-schemas)",
+            "pages": [
+              "avro/overview",
+              "avro/loan-events",
+              "avro/savings-and-deposit-events",
+              "avro/client-group-office-events",
+              "avro/payment-document-share-events",
+              "avro/working-capital-loan-events"
+            ]
+          },
+          {
+            "group": "External Event Producers",
+            "pages": [
+              "events/overview",
+              "events/jms-producer",
+              "events/kafka-producer",
+              "events/business-event-model"
+            ]
+          },
+          {
+            "group": "Clients (Java SDK)",
+            "pages": [
+              "client/fineract-client",
+              "client/fineract-client-feign"
+            ]
+          },
+          {
+            "group": "WAR & Custom Distributions",
+            "pages": [
+              "war/fineract-war",
+              "war/custom-modules-acme",
+              "war/custom-docker"
+            ]
+          },
+          {
+            "group": "Documentation Module (fineract-doc)",
+            "pages": [
+              "fineract-doc/overview",
+              "fineract-doc/antora-modules"
+            ]
+          },
+          {
+            "group": "Key Flows",
+            "pages": [
+              "flows/request-lifecycle",
+              "flows/command-execution",
+              "flows/loan-disbursal-flow",
+              "flows/loan-repayment-flow",
+              "flows/savings-deposit-flow",
+              "flows/cob-job-flow",
+              "flows/external-event-publishing",
+              "flows/multi-tenant-routing",
+              "flows/authentication-flow"
+            ]
+          },
+          {
+            "group": "Configuration & Environment",
+            "pages": [
+              "config/application-properties",
+              "config/environment-variables",
+              "config/global-configuration-flags",
+              "config/external-services",
+              "config/feature-toggles"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "API Overview",
+            "pages": [
+              "api/overview",
+              "api/conventions-and-pagination",
+              "api/authentication-endpoints",
+              "api/error-model"
+            ]
+          },
+          {
+            "group": "Clients, Groups & Centers",
+            "pages": [
+              "api/clients",
+              "api/client-identifiers-and-addresses",
+              "api/client-charges-and-transactions",
+              "api/client-collateral-management",
+              "api/groups",
+              "api/centers",
+              "api/meetings-and-calendars"
+            ]
+          },
+          {
+            "group": "Loans",
+            "pages": [
+              "api/loans",
+              "api/loan-products",
+              "api/loan-products-details",
+              "api/loan-transactions",
+              "api/loan-charges",
+              "api/loan-disbursement-detail",
+              "api/loan-collateral-management",
+              "api/loan-interest-pause",
+              "api/loan-capitalized-income",
+              "api/loan-buy-down-fee",
+              "api/bulk-loans",
+              "api/loan-schedule",
+              "api/reschedule-loans",
+              "api/guarantors",
+              "api/loan-account-lock",
+              "api/loan-cob-catchup",
+              "api/delinquency",
+              "api/loans-pointintime",
+              "api/loan-originators"
+            ]
+          },
+          {
+            "group": "Working Capital Loans",
+            "pages": [
+              "api/working-capital-loan",
+              "api/working-capital-loan-product",
+              "api/working-capital-loan-transactions",
+              "api/working-capital-loan-amortization-schedule",
+              "api/working-capital-loan-breach-schedule",
+              "api/working-capital-loan-delinquency",
+              "api/working-capital-loan-cob-catchup"
+            ]
+          },
+          {
+            "group": "Savings & Deposits",
+            "pages": [
+              "api/savings-accounts",
+              "api/savings-products",
+              "api/savings-account-charges",
+              "api/savings-account-transactions",
+              "api/fixed-deposit-accounts",
+              "api/fixed-deposit-products",
+              "api/fixed-deposit-transactions",
+              "api/recurring-deposit-accounts",
+              "api/recurring-deposit-products",
+              "api/recurring-deposit-transactions",
+              "api/interest-rate-charts",
+              "api/deposit-onhold-fund-transactions"
+            ]
+          },
+          {
+            "group": "Shares",
+            "pages": [
+              "api/share-products",
+              "api/share-dividend"
+            ]
+          },
+          {
+            "group": "Accounting",
+            "pages": [
+              "api/gl-accounts",
+              "api/gl-closures",
+              "api/journal-entries",
+              "api/accrual-accounting",
+              "api/financial-activity-accounts",
+              "api/accounting-rule",
+              "api/provisioning-category",
+              "api/provisioning-criteria",
+              "api/provisioning-entries"
+            ]
+          },
+          {
+            "group": "Account Transfers & SI",
+            "pages": [
+              "api/account-transfers",
+              "api/standing-instruction",
+              "api/standing-instruction-history"
+            ]
+          },
+          {
+            "group": "Charges, Tax & Rates",
+            "pages": [
+              "api/charges",
+              "api/tax-component",
+              "api/tax-group",
+              "api/rates",
+              "api/floating-rates"
+            ]
+          },
+          {
+            "group": "Organisation",
+            "pages": [
+              "api/offices",
+              "api/office-transactions",
+              "api/staff",
+              "api/holidays",
+              "api/working-days",
+              "api/currencies",
+              "api/funds",
+              "api/payment-types",
+              "api/tellers",
+              "api/cashier",
+              "api/teller-journal"
+            ]
+          },
+          {
+            "group": "Documents & Notes",
+            "pages": [
+              "api/documents",
+              "api/images",
+              "api/notes"
+            ]
+          },
+          {
+            "group": "Reports",
+            "pages": [
+              "api/reports",
+              "api/runreports",
+              "api/report-mailing-job",
+              "api/report-mailing-history",
+              "api/mix-report",
+              "api/mix-taxonomy",
+              "api/mix-taxonomy-mapping"
+            ]
+          },
+          {
+            "group": "Configuration",
+            "pages": [
+              "api/global-configuration",
+              "api/external-services-config",
+              "api/external-event-config",
+              "api/instance-mode",
+              "api/cache",
+              "api/codes-and-code-values",
+              "api/business-date",
+              "api/business-step-config",
+              "api/account-number-formats",
+              "api/entity-datatable-checks",
+              "api/entity-field-config",
+              "api/fineract-entity"
+            ]
+          },
+          {
+            "group": "Data Tables & Search",
+            "pages": [
+              "api/datatables",
+              "api/search",
+              "api/client-search-v2"
+            ]
+          },
+          {
+            "group": "Credit Bureau",
+            "pages": [
+              "api/credit-bureau-configuration",
+              "api/credit-bureau-integration"
+            ]
+          },
+          {
+            "group": "Campaigns, SMS & Email",
+            "pages": [
+              "api/sms",
+              "api/sms-campaign",
+              "api/email",
+              "api/email-campaign",
+              "api/email-configuration"
+            ]
+          },
+          {
+            "group": "Hooks & Templates",
+            "pages": [
+              "api/hooks",
+              "api/templates"
+            ]
+          },
+          {
+            "group": "Jobs & Scheduler",
+            "pages": [
+              "api/scheduler",
+              "api/scheduler-jobs",
+              "api/inline-jobs"
+            ]
+          },
+          {
+            "group": "Maker-Checker & Audit",
+            "pages": [
+              "api/makercheckers",
+              "api/audits"
+            ]
+          },
+          {
+            "group": "Users, Roles & Permissions",
+            "pages": [
+              "api/users",
+              "api/user-details",
+              "api/roles",
+              "api/permissions",
+              "api/password-preferences",
+              "api/two-factor",
+              "api/two-factor-configuration"
+            ]
+          },
+          {
+            "group": "Investor",
+            "pages": [
+              "api/external-asset-owners",
+              "api/external-asset-owner-attributes"
+            ]
+          },
+          {
+            "group": "Interoperation",
+            "pages": [
+              "api/interop"
+            ]
+          },
+          {
+            "group": "SPM",
+            "pages": [
+              "api/spm",
+              "api/survey",
+              "api/scorecard",
+              "api/likelihood",
+              "api/poverty-line",
+              "api/lookup-table"
+            ]
+          },
+          {
+            "group": "Internal & Misc",
+            "pages": [
+              "api/batch",
+              "api/bulk-import",
+              "api/collection-sheet",
+              "api/repayment-with-postdated-checks",
+              "api/echo-headers",
+              "api/internal-cob",
+              "api/internal-client-information",
+              "api/internal-loan-information",
+              "api/internal-savings-account-information",
+              "api/internal-loan-account-lock",
+              "api/internal-external-events",
+              "api/internal-configurations",
+              "api/internal-progressive-loan",
+              "api/internal-working-capital-loan",
+              "api/notifications"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Data Models",
+        "groups": [
+          {
+            "group": "Client & Group Domain",
+            "pages": [
+              "models/client-entities",
+              "models/group-and-center-entities",
+              "models/calendar-and-meeting-entities",
+              "models/address-and-family-entities"
+            ]
+          },
+          {
+            "group": "Loan Domain",
+            "pages": [
+              "models/loan-entities",
+              "models/loan-product-entities",
+              "models/loan-schedule-entities",
+              "models/loan-transaction-entities",
+              "models/loan-charge-entities",
+              "models/collateral-entities",
+              "models/guarantor-entities",
+              "models/reschedule-entities",
+              "models/progressive-loan-entities",
+              "models/working-capital-loan-entities",
+              "models/loan-origination-entities"
+            ]
+          },
+          {
+            "group": "Savings & Deposit Domain",
+            "pages": [
+              "models/savings-account-entities",
+              "models/savings-product-entities",
+              "models/fixed-deposit-entities",
+              "models/recurring-deposit-entities",
+              "models/interest-rate-chart-entities"
+            ]
+          },
+          {
+            "group": "Accounting Domain",
+            "pages": [
+              "models/gl-account-entities",
+              "models/journal-entry-entities",
+              "models/closure-entities",
+              "models/accrual-entities",
+              "models/product-mapping-entities",
+              "models/provisioning-entities"
+            ]
+          },
+          {
+            "group": "Organisation & Branch",
+            "pages": [
+              "models/office-and-staff-entities",
+              "models/teller-cashier-entities",
+              "models/currency-and-holiday-entities"
+            ]
+          },
+          {
+            "group": "Infrastructure Domain",
+            "pages": [
+              "models/code-and-codevalue-entities",
+              "models/configuration-entities",
+              "models/datatable-entities",
+              "models/document-entities",
+              "models/job-and-scheduler-entities",
+              "models/hook-entities",
+              "models/sms-and-campaign-entities",
+              "models/audit-and-maker-checker-entities",
+              "models/external-event-entities"
+            ]
+          },
+          {
+            "group": "Security & Users",
+            "pages": [
+              "models/user-role-permission-entities",
+              "models/two-factor-entities"
+            ]
+          },
+          {
+            "group": "Charges, Tax & Rates",
+            "pages": [
+              "models/charge-entities",
+              "models/tax-entities",
+              "models/floating-rate-entities"
+            ]
+          },
+          {
+            "group": "Other Domains",
+            "pages": [
+              "models/share-entities",
+              "models/investor-entities",
+              "models/interop-entities",
+              "models/spm-entities",
+              "models/mix-taxonomy-entities"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "fineract-core (boot, JPA, multi-tenant, serialization, Jersey, exception handling, auditing, messaging)",
+    "fineract-security (basic auth, OAuth2, 2FA, CORS, filters, users/roles/permissions)",
+    "fineract-command and command-jdbc/async/audit/disruptor/test (command bus and dispatch)",
+    "fineract-cob (close-of-business batch pipeline, business steps, locking, catch-up)",
+    "fineract-accounting (GL accounts, journal entries, closures, accrual, provisioning, product mapping, financial activity)",
+    "fineract-loan (loan domain, lifecycle, schedule, transactions, charges, collateral, guarantors, delinquency, reschedule, GLIM)",
+    "fineract-progressive-loan + embeddable schedule generator",
+    "fineract-working-capital-loan (amortization, breach schedule, delinquency, CoB steps)",
+    "fineract-loan-origination",
+    "fineract-savings (savings accounts and products)",
+    "fineract-investor (external asset owners, securitization)",
+    "fineract-charge / fineract-tax / fineract-rates (floating rates)",
+    "fineract-branch + organisation (teller, cashier, office, staff, holidays, working days, currencies, provisioning)",
+    "fineract-document + content store + S3",
+    "fineract-report + fineract-mix (XBRL taxonomy + reports)",
+    "fineract-validation (custom constraints)",
+    "fineract-provider portfolio (client, group/center, account-transfers, calendar/meeting, collection sheet, fund, note, products/product-mix, search, shares, postdated checks, address/family)",
+    "fineract-provider infrastructure (account number format, bulk import, campaigns, codes, configuration, credit bureau, datatables/dataqueries, entity access, external events, GCM, hooks, instance mode, jobs/scheduler, report mailing job, S3, SMS, spring-batch, survey)",
+    "fineract-provider notification + event-and-listener",
+    "fineract-provider batch and adhocquery",
+    "fineract-provider interoperation (Mojaloop)",
+    "fineract-provider useradministration and SPM (surveys, scorecards)",
+    "fineract-db (Liquibase changelogs, tenant/tenant-store DBs, legacy schema)",
+    "fineract-avro-schemas (external event Avro types)",
+    "External event producers: JMS (ActiveMQ) and Kafka",
+    "fineract-client (generated Java SDK) and fineract-client-feign",
+    "fineract-war (legacy WAR distribution)",
+    "fineract-doc (Antora documentation modules)",
+    "integration-tests, twofactor-tests, oauth2-tests, fineract-e2e-tests-core/runner (Cucumber/Gherkin)",
+    "custom/ (custom modules, acme example, custom Docker)",
+    "Gradle multi-module build, Spring Boot 3, Liquibase, Hibernate/EclipseLink JPA, Jersey JAX-RS, Spring Batch, Spring Security/OAuth2",
+    "Docker Compose stacks (PostgreSQL, MySQL/MariaDB, Kafka, ActiveMQ, web-app, community-app)",
+    "Kubernetes deployment manifests"
+  ],
+  "publicApiSurface": [
+    "org.apache.fineract.ServerApplication (Spring Boot main)",
+    "FineractWebApplicationConfiguration and FineractLiquibaseOnlyApplicationConfiguration",
+    "/api/v1 JAX-RS resources under org.apache.fineract.**.api.*ApiResource",
+    "LoansApiResource, LoanTransactionsApiResource, LoanProductsApiResource, LoanChargesApiResource, LoanScheduleApiResource, RescheduleLoansApiResource, BulkLoansApiResource, GuarantorsApiResource",
+    "SavingsAccountsApiResource, SavingsProductsApiResource, FixedDepositAccountsApiResource, RecurringDepositAccountsApiResource, InterestRateChartsApiResource",
+    "ClientsApiResource, GroupsApiResource, CentersApiResource, MeetingsApiResource, CalendarsApiResource, CollectionSheetApiResource",
+    "JournalEntriesApiResource, GLAccountsApiResource, GLClosuresApiResource, AccrualAccountingApiResource, FinancialActivityAccountsApiResource, ProvisioningEntriesApiResource",
+    "AuthenticationApiResource, UsersApiResource, RolesApiResource, PermissionsApiResource, TwoFactorApiResource",
+    "BatchApiResource, MakercheckersApiResource, AuditsApiResource, SchedulerJobApiResource, InlineJobApiResource",
+    "GlobalConfigurationApiResource, ExternalServicesConfigurationApiResource, ExternalEventConfigurationApiResource, CodesApiResource, CodeValuesApiResource",
+    "ChargesApiResource, TaxComponentApiResource, TaxGroupApiResource, RateApiResource, FloatingRatesApiResource",
+    "OfficesApiResource, StaffApiResource, HolidaysApiResource, WorkingDaysApiResource, CurrenciesApiResource, FundsApiResource, PaymentTypeApiResource, TellerApiResource, CashierApiResource",
+    "DocumentApiResource, ImagesApiResource, NotesApiResource, ReportsApiResource, RunreportsApiResource, MixReportApiResource",
+    "DatatablesApiResource, SearchApiResource, EntityDatatableChecksApiResource, BulkImportApiResource",
+    "ExternalAssetOwnersApiResource, ExternalAssetOwnerLoanProductAttributesApiResource",
+    "InteropApiResource, SpmApiResource, SurveyApiResource, ScorecardApiResource",
+    "WorkingCapitalLoanApiResource, WorkingCapitalLoanProductApiResource, WorkingCapitalLoanTransactionsApiResource, WorkingCapitalLoanAmortizationScheduleApiResource",
+    "Internal* resources: InternalCOBApiResource, InternalLoanInformationApiResource, InternalClientInformationApiResource, InternalConfigurationsApiResource, InternalExternalEventsApiResource",
+    "Spring Batch CoB jobs (LoanCOBManagerConfiguration, LoanCOBWorkerConfiguration, business steps via COBBusinessStepService)",
+    "External event producers under infrastructure/event/external/producer (JMS, Kafka)",
+    "Fineract Java SDK (fineract-client) and OpenFeign client (fineract-client-feign)",
+    "Liquibase master changelog db.changelog-master.xml (tenant, tenant-store)",
+    "Avro schemas under fineract-avro-schemas/src/main/avro/"
+  ]
+}

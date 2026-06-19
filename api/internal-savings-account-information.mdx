@@ -1,0 +1,57 @@
+---
+title: "Internal savings account information — Savings ids by status"
+sidebarTitle: "Internal savings information"
+description: "Apache Fineract /v1/internal/savingsaccounts — TEST-PROFILE-ONLY endpoint to list savings account ids by status."
+---
+
+<Warning>
+`@Profile(FineractProfiles.TEST)` only. Logs `Internal savings account services mode is
+enabled` / `DO NOT USE THIS IN PRODUCTION!`. Used by integration tests that need to
+enumerate savings accounts in a particular lifecycle state.
+</Warning>
+
+```mermaid
+sequenceDiagram
+    participant Test
+    participant API as InternalSavingsAccountInformationApiResource
+    participant Repo as SavingsAccountRepository
+    Test->>API: GET /v1/internal/savingsaccounts/status/300
+    API->>Repo: findSavingsAccountIdsByStatusId(300)
+    API-->>Test: [ ids... ]
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/savings/api/InternalSavingsAccountInformationApiResource.java` | fineract-provider |
+
+Class: `org.apache.fineract.portfolio.savings.api.InternalSavingsAccountInformationApiResource`,
+`@Path("/v1/internal/savingsaccounts")`, `@Profile(FineractProfiles.TEST)`.
+
+## Endpoint
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/internal/savingsaccounts/status/{statusId}` | `getSavingsAccountsByStatus` | List of savings account ids |
+
+## Example
+
+```
+GET /v1/internal/savingsaccounts/status/300
+```
+
+```json
+[22, 23, 25, 27, 31]
+```
+
+`statusId` follows `SavingsAccountStatusType` — 100 SUBMITTED AND PENDING APPROVAL,
+200 APPROVED, 300 ACTIVE, 400 WITHDRAWN BY APPLICANT, 500 REJECTED, 600 CLOSED, 700
+PRE-MATURE CLOSED, 800 TRANSFER IN PROGRESS, 900 TRANSFER ON HOLD.
+
+## See also
+
+- [Savings accounts API](/api/savings-accounts)
+- [Internal loan information API](/api/internal-loan-information)
+- [Internal client information API](/api/internal-client-information)
+- [Savings COB pipeline](/cob/savings-cob-pipeline)

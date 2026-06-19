@@ -1,0 +1,231 @@
+---
+title: "Charges API"
+sidebarTitle: "Charges"
+description: "ChargesApiResource — CRUD for charge / fee / penalty definitions reusable across loan, savings, client and share products at /v1/charges."
+---
+
+`ChargesApiResource` (`fineract-charge/.../portfolio/charge/api/ChargesApiResource.java`) maintains the **charge catalogue** (`m_charge`). Every loan / savings / client / share product attaches one or more of these charges to actually move money — see [Loans → Charges & fees](/loans/charges-and-fees) and [Savings overview](/savings/overview) for the per-account endpoints that consume the definitions defined here.
+
+```java
+@Path("/v1/charges")
+@Component
+@Tag(name = "Charges", description = """
+        Its typical for MFIs to add extra costs for their financial products. These are typically Fees or Penalties.
+        A Charge on fineract platform is what we use to model both Fees and Penalties.
+        At present we support defining charges for use with Client accounts and both loan and saving products.""")
+@RequiredArgsConstructor
+public class ChargesApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "CHARGE";
+```
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as ChargesApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateChargeCommandHandler
+    participant Repo as ChargeRepository
+
+    Client->>API: POST /v1/charges {name, chargeAppliesTo, chargeTimeType, ...}
+    API->>API: (no read check on POST; bus enforces CREATE_CHARGE)
+    API->>CB: createCharge().withJson(...)
+    CB-->>API: CommandWrapper(CREATE_CHARGE)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>Repo: save(new Charge(...))
+    H-->>Bus: CommandProcessingResult(resourceId=1)
+    API-->>Client: 200 OK { "resourceId": 1 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-charge/.../portfolio/charge/api/ChargesApiResource.java` | JAX-RS resource. |
+| `fineract-charge/.../portfolio/charge/api/ChargesApiConstants.java` | Allowed JSON parameter names. |
+| `fineract-charge/.../portfolio/charge/api/ChargesApiResourceSwagger.java` | Schemas with examples. |
+| `fineract-charge/.../portfolio/charge/request/ChargeRequest.java` | DTO bound from JSON. |
+| `fineract-charge/.../portfolio/charge/service/ChargeReadPlatformService.java` | JDBC reader. |
+| `fineract-charge/.../portfolio/charge/domain/Charge.java` | JPA entity. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/charges` | `retrieveAllCharges` | `READ_CHARGE` | List every charge (active and disabled). |
+| `GET` | `/v1/charges/{chargeId}` | `retrieveOneCharge` | `READ_CHARGE` | `?template=true` merges dropdowns. |
+| `GET` | `/v1/charges/template` | `retrieveTemplateCharge` | `READ_CHARGE` | Allowed-value lists for the create form. |
+| `POST` | `/v1/charges` | `createCharge` | `CREATE_CHARGE` | |
+| `PUT` | `/v1/charges/{chargeId}` | `updateCharge` | `UPDATE_CHARGE` | |
+| `DELETE` | `/v1/charges/{chargeId}` | `deleteCharge` | `DELETE_CHARGE` | Soft-delete (`is_deleted = true`). |
+
+## `GET /v1/charges`
+
+```java
+public List<ChargeData> retrieveAllCharges() {
+    context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+    return readPlatformService.retrieveAllCharges();
+}
+```
+
+### Response
+
+```json
+[
+  {
+    "id": 1,
+    "name": "Loan Service fee",
+    "active": true,
+    "penalty": false,
+    "currency": { "code": "USD", "name": "US Dollar", "decimalPlaces": 2, "displaySymbol": "$" },
+    "amount": 230.56,
+    "chargeTimeType":      { "id": 1, "code": "chargeTimeType.disbursement", "value": "Disbursement" },
+    "chargeAppliesTo":     { "id": 1, "code": "chargeAppliesTo.loan",        "value": "Loan" },
+    "chargeCalculationType": { "id": 1, "code": "chargeCalculationType.flat", "value": "Flat" },
+    "chargePaymentMode":   { "id": 1, "code": "chargepaymentmode.accounttransfer", "value": "Account Transfer" },
+    "taxGroup": { "id": 1, "name": "tax" }
+  }
+]
+```
+
+## `GET /v1/charges/{chargeId}`
+
+Same shape as a list element. `?template=true` re-merges every dropdown so a UI can render an edit form in one call.
+
+## `GET /v1/charges/template`
+
+Empty `ChargeData` populated only with dropdown lists: `loanChargeCalculationTypeOptions`, `loanChargeTimeTypeOptions`, `savingsChargeCalculationTypeOptions`, `savingsChargeTimeTypeOptions`, `clientChargeCalculationTypeOptions`, `clientChargeTimeTypeOptions`, `shareChargeCalculationTypeOptions`, `shareChargeTimeTypeOptions`, `chargeAppliesToOptions`, `chargePaymetModeOptions`, `incomeOrLiabilityAccountOptions`, `taxGroupOptions`, `currencyOptions`.
+
+## `POST /v1/charges`
+
+```java
+@RequestBody(required = true, content = @Content(schema = @Schema(implementation = ChargeRequest.class)))
+public CommandProcessingResult createCharge(@Parameter(hidden = true) ChargeRequest chargeRequest) {
+    final CommandWrapper commandRequest = new CommandWrapperBuilder().createCharge()
+            .withJson(toApiJsonSerializer.serialize(chargeRequest)).build();
+    return commandsSourceWritePlatformService.logCommandSource(commandRequest);
+}
+```
+
+### Request body
+
+```json
+{
+  "name": "Loan Service fee",
+  "chargeAppliesTo": 1,
+  "currencyCode": "USD",
+  "locale": "en",
+  "amount": 230.56,
+  "chargeTimeType": 1,
+  "chargeCalculationType": 1,
+  "chargePaymentMode": 1,
+  "active": true,
+  "monthDayFormat": "dd MMMM",
+  "penalty": false,
+  "minCap": 23.43,
+  "maxCap": 45.56,
+  "taxGroupId": 1,
+  "incomeAccountId": 1
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `name` | string | yes | Unique. |
+| `chargeAppliesTo` | int | yes | 1=Loan, 2=Savings, 3=Client, 4=Share, 5=Savings Deposit, 6=Recurring Deposit. |
+| `chargeTimeType` | int | yes | Lookup depends on `chargeAppliesTo` — disbursement, repayment, monthly fee, etc. |
+| `chargeCalculationType` | int | yes | 1=Flat, 2=% Amount, 3=% Amount+Interest, 4=% Interest, 5=% Disbursement, 6=% Overdue. |
+| `chargePaymentMode` | int | yes | 0=Regular, 1=Account Transfer. |
+| `amount` | BigDecimal | yes | |
+| `currencyCode` | string | yes | Matches a row in `m_organisation_currency`. |
+| `locale` | string | yes | |
+| `active` | bool | no | Defaults to true. |
+| `penalty` | bool | no | True marks the row as a penalty (separate accounting head). |
+| `minCap` / `maxCap` | BigDecimal | no | Bounds for percentage charges. |
+| `monthDayFormat` | string | conditional | When the time type expects a month/day. |
+| `taxGroupId` | long | no | Apply the tax group on top of the charge. |
+| `incomeAccountId` | long | conditional | When the loan/savings product has accounting enabled. |
+
+### Response
+
+```json
+{ "resourceId": 1 }
+```
+
+## `PUT /v1/charges/{chargeId}`
+
+### Request body (subset)
+
+```json
+{
+  "name": "Loan service fee(changed)",
+  "currencyCode": "USD",
+  "locale": "en",
+  "amount": 230.56,
+  "active": true,
+  "penalty": false,
+  "monthDayFormat": "dd MMMM",
+  "feeOnMonthDay": "01 March",
+  "feeInterval": 1,
+  "feeFrequency": 1,
+  "minCap": 10.0,
+  "maxCap": 120.0,
+  "taxGroupId": 1
+}
+```
+
+`chargeAppliesTo` and `chargeTimeType` cannot be changed once products reference the charge — the validator rejects with `error.msg.charge.appliesto.update.not.supported`.
+
+### Response
+
+```json
+{
+  "resourceId": 1,
+  "changes": { "name": "Loan service fee(changed)" }
+}
+```
+
+## `DELETE /v1/charges/{chargeId}`
+
+```json
+{ "resourceId": 1 }
+```
+
+Soft-delete only — the row stays in `m_charge` with `is_deleted = true` so historical loan / savings transactions still join. A deleted charge cannot be reattached without an UPDATE that clears the flag.
+
+## How charges plug into other surfaces
+
+`ChargeRequest` is referenced from several product surfaces:
+
+| Surface | Field | Doc |
+| --- | --- | --- |
+| Loan product | `charges[]` of `ChargeRequest` ids | [Loan products](/loans/loan-products) |
+| Savings product | `charges[]` ids | [Savings overview](/savings/overview) |
+| Share product | `chargesSelected[]` ids | [Share products API](/api/share-products) |
+| Client account | direct charge attach via `/v1/clients/{id}/charges` | [Client charges](/api/client-charges-and-transactions) |
+
+Removing a charge that is still referenced from any product is refused.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.charge.name.cannot.be.blank` | Missing name. |
+| 400 | `error.msg.charge.amount.cannot.be.negative` | `amount < 0`. |
+| 400 | `error.msg.charge.maxCap.less.than.minCap` | `maxCap < minCap`. |
+| 400 | `error.msg.charge.income.account.required` | Product has accounting enabled and `incomeAccountId` missing. |
+| 400 | `error.msg.charge.appliesto.update.not.supported` | Attempting to repurpose a referenced charge. |
+| 403 | `error.msg.no.permission` | Missing `*_CHARGE`. |
+| 404 | `error.msg.charge.id.invalid` | Unknown id. |
+| 409 | `error.msg.charge.duplicate.name` | Name collision. |
+| 409 | `error.msg.charge.cannot.delete.charge.referenced.by.products` | Active reference from a product. |
+
+## See also
+
+- [Charges → Charge API](/charges/charge-api) for the long-form domain reference.
+- [Charges → Charge domain](/charges/charge-domain) for the `Charge` entity and enums.
+- [Tax component API](/api/tax-component) and [tax group API](/api/tax-group) for `taxGroupId`.
+- [GL accounts API](/api/gl-accounts) for `incomeAccountId`.
+- [Payment types API](/api/payment-types) for the per-transaction payment mode dropdown.

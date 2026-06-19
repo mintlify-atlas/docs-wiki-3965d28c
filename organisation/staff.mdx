@@ -1,0 +1,190 @@
+---
+title: "Staff"
+description: "The Staff entity — the people who work at offices, act as loan officers, get assigned as cashiers and own client portfolios."
+---
+
+`Staff` is the people-side of the organisation tree. Every staff member belongs to exactly one office. Some of them are flagged as **loan officers** and can be the assigned signatory on a loan; others are managers, cashiers, or back-office. The same row may also act as the *parent* of another staff row, giving Fineract a lightweight reporting hierarchy independent of the office tree.
+
+## The `Staff` entity
+
+```java
+// org.apache.fineract.organisation.staff.domain.Staff
+@Getter @Setter
+@Entity
+@Table(name = "m_staff", uniqueConstraints = {
+        @UniqueConstraint(columnNames = { "display_name" }, name = "display_name"),
+        @UniqueConstraint(columnNames = { "external_id"  }, name = "external_id_UNIQUE"),
+        @UniqueConstraint(columnNames = { "mobile_no"    }, name = "mobile_no_UNIQUE") })
+public class Staff extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "firstname",    length = 50)                          private String  firstname;
+    @Column(name = "lastname",     length = 50)                          private String  lastname;
+    @Column(name = "display_name", length = 100)                         private String  displayName;
+    @Column(name = "mobile_no",    length = 50, nullable = false, unique = true) private String mobileNo;
+    @Column(name = "external_id",  length = 100, unique = true)          private String  externalId;
+    @Column(name = "email_address",length = 50,  unique = true)          private String  emailAddress;
+
+    @ManyToOne
+    @JoinColumn(name = "office_id", nullable = false)                    private Office  office;
+
+    @Column(name = "is_loan_officer",          nullable = false)         private boolean loanOfficer;
+    @Column(name = "organisational_role_enum")                           private Integer organisationalRoleType;
+    @Column(name = "is_active",                nullable = false)         private boolean active;
+    @Column(name = "joining_date")                                       private LocalDate joiningDate;
+
+    @ManyToOne
+    @JoinColumn(name = "organisational_role_parent_staff_id")            private Staff   organisationalRoleParentStaff;
+
+    @Column(name = "image_id")                                           private Long    imageId;
+}
+```
+
+### Column tour
+
+| Column | Notes |
+| --- | --- |
+| `firstname`, `lastname` | Raw names. |
+| `display_name` | Auto-generated `"lastname, firstname"` (max 100 chars), unique. |
+| `mobile_no` | **Required and unique** — this is the practical "natural key" for staff. |
+| `external_id`, `email_address` | Optional and unique. |
+| `office_id` | The office the person works at — drives visibility via the office hierarchy. |
+| `is_loan_officer` | When `true`, the staff member can be picked as the `loan_officer_id` on a loan. |
+| `organisational_role_enum` | A small enum (Manager, Branch Head, etc.) used by reporting. |
+| `is_active` | Soft-deactivation flag — inactive staff don't appear in selectors but their historical assignments stay intact. |
+| `joining_date` | Used by validators to refuse assignments before that date. |
+| `organisational_role_parent_staff_id` | Self-referential FK building a reporting tree independent of the office tree. |
+| `image_id` | FK into `m_image` (see [Documents → Document management](/documents/document-management)). |
+
+A few **deprecated** convenience accessors are still present on the class:
+
+```java
+@Deprecated(forRemoval = true)
+public boolean isNotLoanOfficer() { return !isLoanOfficer(); }
+
+@Deprecated(forRemoval = true)
+public boolean isNotActive()      { return !isActive(); }
+```
+
+Newer code should call `!isLoanOfficer()` / `!isActive()` directly. The comment in the source notes the methods were "mistakenly included in an API serialization".
+
+## REST surface — `StaffApiResource`
+
+```java
+@Path("/v1/staff")
+@Component
+@Tag(name = "Staff")
+public class StaffApiResource { ... }
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET`  | `/v1/staff?officeId={id}` | List all staff, optionally filtered by office. |
+| `GET`  | `/v1/staff/{staffId}` | Read one staff. |
+| `GET`  | `/v1/staff/downloadtemplate?officeId={id}` | Download an Excel bulk-import template. |
+| `POST` | `/v1/staff` | Create a staff member — typed body `StaffCreateRequest`, response `StaffCreateResponse`. |
+| `PUT`  | `/v1/staff/{staffId}` | Update — typed body `StaffUpdateRequest`. |
+| `POST` | `/v1/staff/uploadtemplate` | Upload a populated bulk-import template. |
+
+The resource takes the modern typed-request approach (not just `String apiRequestBodyAsJson`) for create/update:
+
+```java
+@POST
+public StaffCreateResponse createStaff(@RequestBody(required = true) @Valid StaffCreateRequest request) { ... }
+
+@PUT
+@Path("{staffId}")
+public StaffUpdateResponse updateStaff(@PathParam("staffId") final Long staffId,
+        @RequestBody(required = true) @Valid StaffUpdateRequest request) { ... }
+```
+
+Note: there is **no `DELETE`**. Staff are deactivated via `is_active = false`, not removed. That's because virtually every loan, savings account, client and group can reference a staff member as its officer or assigned signatory; hard-deletion would leave dangling rows.
+
+## How staff plug into the rest of the system
+
+```mermaid
+graph LR
+  Staff[Staff<br/>m_staff]
+  Office[Office<br/>m_office]
+  Loan[Loan<br/>loan_officer_id]
+  Sav[SavingsAccount<br/>field_officer_id]
+  Client[Client<br/>staff_id]
+  Group[Group<br/>staff_id]
+  Cashier[Cashier<br/>staff_id]
+  AppUser[AppUser<br/>staff_id]
+  Image[Image<br/>m_image]
+
+  Staff -- office_id --> Office
+  Staff -- organisational_role_parent_staff_id --> Staff
+  Staff -- image_id --> Image
+
+  Loan   -- loan_officer_id --> Staff
+  Sav    -- field_officer_id --> Staff
+  Client -- staff_id --> Staff
+  Group  -- staff_id --> Staff
+  Cashier -- staff_id --> Staff
+  AppUser -- staff_id --> Staff
+```
+
+Two relationships are particularly worth knowing:
+
+- **`AppUser.staff_id`** — the bridge between the people-table (`m_staff`) and the login-table (`m_appuser`). Not every staff member has a login; not every login is a staff member (system users, integration accounts). The link is created at the `AppUser` end. See [Security → Users, roles, permissions](/security/users-roles-permissions).
+
+- **`Loan.loan_officer_id` and `SavingsAccount.field_officer_id`** — only staff with `is_loan_officer = true` may be assigned. This is enforced in the loan and savings write services, not by a DB constraint.
+
+## Loan-officer reassignment
+
+There is a separate concept — *loan officer reassignment* — used when a loan officer leaves or moves portfolios. It batch-updates the `loan_officer_id` on many loans in one transaction, and writes audit rows so the historical assignment is preserved. That logic lives in `fineract-portfolio` / `fineract-loan`, not in `fineract-organisation`; `Staff` itself only provides the inactive/active flag and the "is loan officer" boolean.
+
+Two endpoints make the loan-officer concept usable in practice:
+
+- `GET /v1/staff?staffInOfficeHierarchy=true&officeId={id}&loanOfficersOnly=true` — restricted listing that returns only staff with `is_loan_officer = true` who can be assigned at a given office, taking into account the caller's own `hierarchy`.
+- `POST /v1/loans/{loanId}?command=assignLoanOfficer` — issued from the loan API, validated against the staff list above.
+
+The validators ensure that:
+
+1. The staff member belongs to the same office hierarchy as the loan's client.
+2. They were active (`is_active = true`) at the assignment date.
+3. They were loan officers (`is_loan_officer = true`) at the assignment date.
+
+## Read services and JDBC mappers
+
+The `mapper/` and `service/` sub-packages contain the read side. The interesting bits:
+
+- **`StaffReadPlatformService`** has overloads for "all in office", "all in hierarchy", "loan officers only", and "all in hierarchy that have an active client portfolio" — the last is the slowest because it joins against `m_client.staff_id`.
+- The default implementation uses `JdbcTemplate` + a `StaffMapper` `RowMapper` because the use-case is read-heavy and the row layout almost never changes.
+- The `adapter/` sub-package wraps these read services in a stable interface consumed by `fineract-loan`, so that the loan module doesn't need to take a hard dependency on the organisation module.
+
+## Soft-delete and history
+
+`is_active = false` is the soft-delete flag. There is **no** hard delete endpoint. Once a staff row exists, every loan, savings account, client, group and cashier-allocation that references it stays valid forever — the row is required to render historical reports. Re-using a name is fine: `display_name` is unique only across active rows in practice (the unique constraint at the DB level is global, so re-using a name does require renaming the inactive incumbent first).
+
+## Validation and the `validation` package
+
+The staff module ships a small `validation/` package that hosts request validators used by the `StaffApiResource` create/update endpoints. They check things like:
+
+- `joiningDate` is not before the office's `openingDate`.
+- `mobileNo` is unique and well-formed.
+- `loanOfficer` cannot be flipped from `true` to `false` while the staff member is still the officer-of-record on active loans.
+
+## Image attachment
+
+`Staff.image_id` is a soft reference into `m_image`. Uploading a staff photo goes through the [Images API](/documents/document-management) — `POST /v1/staff/{id}/images` — which writes a binary into the content store and stores its location on a new `Image` row. The Staff write service then patches `image_id`.
+
+The same column appears on `Client` and `Group`. The image lifecycle is shared and described in [Documents → Document management](/documents/document-management).
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Offices" href="/organisation/offices" icon="building">
+    The office tree that staff are anchored to.
+  </Card>
+  <Card title="Teller and Cashier" href="/branch/teller-and-cashier" icon="cash-register">
+    Where staff become cashiers.
+  </Card>
+  <Card title="Document management" href="/documents/document-management" icon="image">
+    Where the staff photo lives.
+  </Card>
+  <Card title="Users, roles, permissions" href="/security/users-roles-permissions" icon="lock">
+    How `AppUser.staff_id` ties logins to staff.
+  </Card>
+</CardGroup>

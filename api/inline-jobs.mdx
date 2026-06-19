@@ -1,0 +1,113 @@
+---
+title: "Inline Jobs API"
+sidebarTitle: "Inline Jobs"
+description: "InlineJobApiResource — execute a named COB job synchronously, on the calling thread, over an explicit list of loan ids, at /v1/jobs/{jobName}/inline."
+---
+
+`InlineJobApiResource` (`fineract-provider/.../infrastructure/jobs/api/InlineJobApiResource.java`) is the **synchronous** entry point to Fineract's job catalogue. Where `POST /v1/jobs/{id}?command=executeJob` enqueues a Quartz trigger and returns `202`, the inline endpoint **runs the job in-process** against the loan ids you pass and returns the loan ids it actually processed.
+
+```java
+@Path("/v1/jobs")
+@Component
+@Tag(name = "Inline Job", description = "")
+@RequiredArgsConstructor
+public class InlineJobApiResource {
+
+    private final PortfolioCommandSourceWritePlatformService commandWritePlatformService;
+    private final DefaultToApiJsonSerializer<LoanIdsResponseDTO> serializer;
+
+    @POST
+    @Path("{jobName}/inline")
+    @Consumes({ MediaType.APPLICATION_JSON })
+    @Produces({ MediaType.APPLICATION_JSON })
+    @Operation(summary = "Starts an inline Job")
+    public String executeInlineJob(@PathParam("jobName") final String jobName,
+            final String jsonRequestBody) {
+
+        final CommandWrapper commandRequest = new CommandWrapperBuilder().executeInlineJob(jobName).withJson(jsonRequestBody).build();
+        CommandProcessingResult result = commandWritePlatformService.logCommandSource(commandRequest);
+        return serializer.serialize(result);
+    }
+}
+```
+
+Primary use case: **catch-up a single loan that missed COB**, for example after a back-dated repayment, without waiting for the next scheduled run and without forcing the whole portfolio through COB.
+
+```mermaid
+sequenceDiagram
+    participant Op as Operator
+    participant API as InlineJobApiResource
+    participant CMD as PortfolioCommandSourceWritePlatformService
+    participant H as InlineLoanCOBExecutorService
+    participant Loan as Loan COB pipeline
+
+    Op->>API: POST /v1/jobs/LOAN_COB/inline { loanIds:[17,18] }
+    API->>CMD: logCommandSource(EXECUTE_INLINE_JOB)
+    CMD->>H: handle(jobName, loanIds)
+    H->>Loan: run all business steps for loan 17
+    H->>Loan: run all business steps for loan 18
+    Loan-->>H: done
+    H-->>CMD: { loanIds:[17,18] }
+    CMD-->>API: CommandProcessingResult
+    API-->>Op: { "loanIds":[17,18] }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../jobs/api/InlineJobApiResource.java` | JAX-RS resource. |
+| `.../jobs/api/InlineJobResourceSwagger.java` | Schemas — `InlineJobRequest { loanIds: [Long] }`, `InlineJobResponse { loanIds: [Long] }`. |
+| `.../cob/data/LoanIdsResponseDTO.java` | `{ loanIds }`. |
+| `.../cob/service/InlineLoanCOBExecutorService.java` | The actual executor invoked by the `EXECUTE_INLINE_JOB` handler. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| `POST` | `/v1/jobs/{jobName}/inline` | `executeInlineJob` | Body: `{ loanIds: [Long] }`. |
+
+## Known `jobName` values
+
+| Name | Effect |
+| --- | --- |
+| `LOAN_COB` | Run the full COB pipeline (see [Business Step Configuration](/api/business-step-config) for the configured steps) for the listed loans against the current business date. |
+| `LOAN_DELINQUENCY_CLASSIFICATION` | Re-evaluate the delinquency tag for the listed loans only. |
+| Any `@JobName` bean | Anything registered by `JobName` enum is callable here; out of the box COB and delinquency are the supported targets. |
+
+Pass any other name and the request returns `400 error.msg.inline.job.not.found`.
+
+## `POST /v1/jobs/{jobName}/inline`
+
+### Request body
+
+```json
+{ "loanIds": [ 17, 18, 42 ] }
+```
+
+The validator limits the list to a configurable maximum (typically 1000) — exceed it and you get `400 Request body item size validation error`.
+
+### Response
+
+```json
+{ "loanIds": [ 17, 18, 42 ] }
+```
+
+The list echoes the ids that were actually processed. Loans that the executor skipped (already at the latest business date, locked, etc.) are **omitted**.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.inline.job.not.found` | Unknown `jobName`. |
+| 400 | `error.msg.inline.job.loanIds.empty` | Empty list. |
+| 400 | `error.msg.inline.job.loanIds.too.many` | Over the configured cap. |
+| 409 | `error.msg.loan.cob.locked` | One of the loans is locked by a concurrent COB run. |
+
+## See also
+
+- [Scheduler Jobs API](/api/scheduler-jobs) — async / cron-scheduled execution.
+- [Business Step Configuration API](/api/business-step-config) — the steps the inline runner executes for `LOAN_COB`.
+- [COB → Business date & conditions](/cob/business-date-and-conditions) — what "current business date" means.
+- [Loan COB catch-up API](/api/loan-cob-catchup) — sibling: tells the engine to advance a loan's COB by N days.
+- [Maker-Checker](/command/maker-checker) — `EXECUTE_INLINE_JOB` flows through the command source.

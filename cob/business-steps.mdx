@@ -1,0 +1,334 @@
+---
+title: "Business steps"
+description: "The COBBusinessStep SPI, the registry that materialises step ordering, the configuration REST resource, and every built‑in step."
+---
+
+A **business step** is the unit of work that CoB applies to one account. The contract is dead simple: take an entity in, return an entity out. The complexity sits outside — in the registry that finds the right beans, the table that orders them, and the REST resource that lets operators rearrange them at runtime.
+
+## The `COBBusinessStep` interface
+
+`fineract-cob/src/main/java/org/apache/fineract/cob/COBBusinessStep.java`:
+
+```java
+public interface COBBusinessStep<T extends AbstractPersistableCustom<Long>> {
+
+    T execute(T input);
+
+    String getEnumStyledName();
+
+    String getHumanReadableName();
+}
+```
+
+Three methods, three responsibilities:
+
+| Method                 | Purpose                                                                                              |
+| ---------------------- | ---------------------------------------------------------------------------------------------------- |
+| `execute(T input)`     | Apply the day‑end logic and return the (possibly mutated) entity.                                    |
+| `getEnumStyledName()`  | Stable upper‑snake identifier persisted in `m_batch_business_steps.step_name`.                       |
+| `getHumanReadableName()` | Human label returned by `GET /v1/jobs/{jobName}/available-steps` for UI rendering.                 |
+
+Each product extends this with a product‑specific sub‑interface so the registry can locate beans by type:
+
+```java
+// fineract-loan
+public interface LoanCOBBusinessStep extends COBBusinessStep<Loan> {}
+
+// fineract-savings
+public interface SavingsCOBBusinessStep extends COBBusinessStep<SavingsAccount> {}
+
+// fineract-working-capital-loan
+public interface WorkingCapitalLoanCOBBusinessStep extends COBBusinessStep<WorkingCapitalLoan> {}
+```
+
+Any Spring `@Component` that implements one of these sub‑interfaces is automatically discoverable.
+
+## The `COBBusinessStepService` registry
+
+`COBBusinessStepService` (interface + `COBBusinessStepServiceImpl`) bridges three things: the Spring application context (which has all the bean instances), the `m_batch_business_steps` table (which has the order numbers), and the per‑partition execution context.
+
+```java
+public interface COBBusinessStepService {
+    <T extends COBBusinessStep<S>, S extends AbstractPersistableCustom<Long>> S run(
+            TreeMap<Long, String> executionMap, S item);
+
+    @NonNull
+    <T extends COBBusinessStep<S>, S extends AbstractPersistableCustom<Long>> Set<BusinessStepNameAndOrder>
+        getCOBBusinessSteps(Class<T> businessStepClass, String cobJobName);
+}
+```
+
+### Discovery (`getCOBBusinessSteps`)
+
+The partitioner asks the registry "for job `LOAN_CLOSE_OF_BUSINESS`, what `LoanCOBBusinessStep` beans are configured?". The implementation:
+
+1. Loads every `BatchBusinessStep` row whose `job_name` matches.
+2. Calls `beanFactory.getBeanNamesForType(LoanCOBBusinessStep.class)` to find candidate beans.
+3. Matches each bean's `getEnumStyledName()` against the table's `step_name` and, when found, wraps it as `BusinessStepNameAndOrder(beanName, stepOrder)`.
+
+Beans not present in the table are silently dropped — adding a new `@Component` does not enrol it until an operator inserts a configuration row for it.
+
+### Execution (`run`)
+
+```java
+boolean bulkEventEnabled = configurationDomainService.isCOBBulkEventEnabled();
+try {
+    if (bulkEventEnabled) {
+        businessEventNotifierService.startExternalEventRecording();
+    }
+    for (String businessStep : executionMap.values()) {
+        try {
+            ThreadLocalContextUtil.setActionContext(ActionContext.COB);
+            COBBusinessStep<S> businessStepBean = (COBBusinessStep<S>) applicationContext.getBean(businessStep);
+            item = reloaderService.reload(item);
+            item = businessStepBean.execute(item);
+        } catch (Exception e) {
+            throw new BusinessStepException("Error happened during business step execution", e);
+        } finally {
+            ThreadLocalContextUtil.setActionContext(ActionContext.COB);
+        }
+    }
+    if (bulkEventEnabled) {
+        businessEventNotifierService.stopExternalEventRecording();
+    }
+} catch (Exception e) {
+    if (bulkEventEnabled) {
+        businessEventNotifierService.resetEventRecording();
+    }
+    throw e;
+}
+```
+
+Note the three guarantees:
+
+- **Reload before each step.** `reloaderService.reload(item)` re‑reads the entity so a previous step's flushed mutations are visible. The reloader is product‑specific (`LoanReloadService` for loans).
+- **Action context pinning.** `ActionContext.COB` is re‑set in the `finally` block so a buggy step can't leak a different context to the next.
+- **All‑or‑nothing event recording.** With bulk events on, partial chains never reach external listeners — `resetEventRecording()` discards the buffer on exception.
+
+The `executionMap` is a `TreeMap<Long, String>`: keys are step orders, values are Spring bean names. `getBusinessStepMap(Set<BusinessStepNameAndOrder>)` does the conversion:
+
+```java
+public static TreeMap<Long, String> getBusinessStepMap(Set<BusinessStepNameAndOrder> businessSteps) {
+    Map<Long, String> businessStepMap = businessSteps.stream()
+            .collect(Collectors.toMap(BusinessStepNameAndOrder::getStepOrder,
+                                      BusinessStepNameAndOrder::getStepName));
+    return new TreeMap<>(businessStepMap);
+}
+```
+
+## How a step shows up in the chain
+
+```mermaid
+flowchart LR
+    A[Operator] -->|"PUT /v1/jobs/LOAN_COB/steps"| Api[ConfigureBusinessStepApiResource]
+    Api -->|command| Handler[BusinessStepConfigUpdateHandler]
+    Handler -->|UPDATE| Tbl[(m_batch_business_steps)]
+    Sched[Scheduler] --> Mgr[Job manager]
+    Mgr --> Part[LoanCOBPartitioner]
+    Part -->|getCOBBusinessSteps| Reg[COBBusinessStepService]
+    Reg --> Tbl
+    Reg --> Ctx[ExecutionContext.put 'businessSteps']
+    Ctx --> Proc[LoanItemProcessor]
+    Proc -->|run executionMap| Reg
+    Reg -->|execute| Bean[(COBBusinessStep @Component)]
+```
+
+## Configuring step order — `ConfigureBusinessStepApiResource`
+
+The REST resource at `/v1/jobs` exposes three operations:
+
+| Verb | Path                            | Purpose                                                            |
+| ---- | ------------------------------- | ------------------------------------------------------------------ |
+| GET  | `/v1/jobs/names`                | List configured business‑job names.                                |
+| GET  | `/v1/jobs/{jobName}/steps`      | Return the currently ordered steps for a job.                      |
+| PUT  | `/v1/jobs/{jobName}/steps`      | Replace the ordering. Issued through `CommandWrapperBuilder.updateBusinessStepConfig`. |
+| GET  | `/v1/jobs/{jobName}/available-steps` | List every bean that *could* be enrolled, regardless of current configuration. |
+
+Updates go through the command‑sourcing pipeline (`PortfolioCommandSourceWritePlatformService.logCommandSource`), so the change is audited and applied transactionally by `BusinessStepConfigUpdateHandler`. The schema:
+
+```sql
+m_batch_business_steps (
+    id          bigint primary key,
+    job_name    varchar,    -- e.g. 'LOAN_CLOSE_OF_BUSINESS'
+    step_name   varchar,    -- enum-styled name, e.g. 'APPLY_CHARGE_TO_OVERDUE_LOANS'
+    step_order  bigint
+)
+```
+
+A typical PUT body:
+
+```json
+{
+  "businessSteps": [
+    { "stepName": "APPLY_CHARGE_TO_OVERDUE_LOANS", "order": 10 },
+    { "stepName": "LOAN_DELINQUENCY_CLASSIFICATION", "order": 20 },
+    { "stepName": "UPDATE_LOAN_ARREARS_AGING",      "order": 30 }
+  ]
+}
+```
+
+After the command commits, the very next CoB run picks up the new ordering — the partitioner re‑reads the table each time it fires.
+
+## Step categories
+
+`BusinessStepCategory` is the discriminator that maps a category name to a `COBBusinessStep` sub‑interface. Today there is only one category for the open‑source distribution:
+
+```java
+public enum BusinessStepCategory {
+    LOAN("LOAN");
+    // ...
+}
+```
+
+`LoanBusinessStepCategoryServiceImpl` resolves it:
+
+```java
+private static final Map<BusinessStepCategory, Class<? extends COBBusinessStep>> businessSteps =
+        Map.of(BusinessStepCategory.LOAN, LoanCOBBusinessStep.class);
+```
+
+The category is used by the available‑steps endpoint so the UI knows which beans to surface for which job. Extensions (savings, working‑capital‑loan) add their own categories by registering additional `BusinessStepCategoryService` implementations.
+
+## Every built‑in business step
+
+### Loan steps (`fineract-provider/src/main/java/org/apache/fineract/cob/loan/`)
+
+All implement `LoanCOBBusinessStep` (i.e. `COBBusinessStep<Loan>`).
+
+| Class                                       | `getEnumStyledName`            | `getHumanReadableName`                            | What it does                                                                                  |
+| ------------------------------------------- | ------------------------------ | ------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `ApplyChargeToOverdueLoansBusinessStep`     | `APPLY_CHARGE_TO_OVERDUE_LOANS` | Apply charge to overdue loans                     | Calls `LoanReadPlatformService.retrieveAllOverdueInstallmentsForLoan` and applies overdue charges via `LoanChargeWritePlatformService.applyOverdueChargesForLoan`. |
+| `CheckLoanRepaymentDueBusinessStep`         | `CHECK_LOAN_REPAYMENT_DUE`     | Check loan repayment due                          | Fires the "repayment due tomorrow" business event for upcoming installments.                  |
+| `CheckLoanRepaymentOverdueBusinessStep`     | `CHECK_LOAN_REPAYMENT_OVERDUE` | Check loan repayment overdue                      | Fires the overdue‑installment event when an installment passed its due date today.            |
+| `CheckDueInstallmentsBusinessStep`          | `CHECK_DUE_INSTALLMENTS`       | Check Due Installments                            | Walks installments whose due date equals `COB_DATE` and raises the "due today" event.         |
+| `UpdateLoanArrearsAgingBusinessStep`        | `UPDATE_LOAN_ARREARS_AGING`    | Update loan arrears aging                         | Recomputes the loan's `m_loan_arrears_aging` row.                                             |
+| `SetLoanDelinquencyTagsBusinessStep`        | `LOAN_DELINQUENCY_CLASSIFICATION` | Loan Delinquency Classification                 | Re‑evaluates which `m_delinquency_range` / `m_delinquency_bucket` the loan currently sits in and updates the loan's delinquency tags. |
+| `AddPeriodicAccrualEntriesBusinessStep`     | `ADD_PERIODIC_ACCRUAL_ENTRIES` | Add periodic accrual entries                      | Posts accrual journal entries up to `COB_DATE` for products with periodic accrual.            |
+| `AccrualActivityPostingBusinessStep`        | `ACCRUAL_ACTIVITY_POSTING`     | Accrual Activity Posting on Installment Due Date  | Posts the "accrual activity" loan transaction so accrued interest/fees/penalties become visible on the installment due date. |
+| `LoanInterestRecalculationCOBBusinessStep`  | `LOAN_INTEREST_RECALCULATION`  | Loan Interest Recalculation                       | Triggers interest recalculation for loans configured with daily compounding / recalculation strategies. |
+| `BuyDownFeeAmortizationBusinessStep`        | `BUY_DOWN_FEE_AMORTIZATION`    | Buy Down Fee amortization                         | Amortizes buy‑down fees over the loan term per the configured strategy.                        |
+| `CapitalizedIncomeAmortizationBusinessStep` | `CAPITALIZED_INCOME_AMORTIZATION` | Capitalized income amortization                | Amortizes capitalized income recognised at disbursal across the loan schedule.                |
+
+#### Typical ordering
+
+The default order matters because some steps depend on others having completed. A sensible — and common — ordering is:
+
+```mermaid
+flowchart LR
+    A["APPLY_CHARGE_TO_OVERDUE_LOANS<br/>10"] --> B["CHECK_LOAN_REPAYMENT_DUE<br/>20"]
+    B --> C["CHECK_LOAN_REPAYMENT_OVERDUE<br/>30"]
+    C --> D["CHECK_DUE_INSTALLMENTS<br/>40"]
+    D --> E["UPDATE_LOAN_ARREARS_AGING<br/>50"]
+    E --> F["LOAN_DELINQUENCY_CLASSIFICATION<br/>60"]
+    F --> G["ADD_PERIODIC_ACCRUAL_ENTRIES<br/>70"]
+    G --> H["ACCRUAL_ACTIVITY_POSTING<br/>80"]
+    H --> I["LOAN_INTEREST_RECALCULATION<br/>90"]
+    I --> J["BUY_DOWN_FEE_AMORTIZATION<br/>100"]
+    J --> K["CAPITALIZED_INCOME_AMORTIZATION<br/>110"]
+```
+
+The reasoning:
+
+1. Overdue charges are applied first so subsequent delinquency calculations see the new charge.
+2. The "due / overdue" checks emit events that downstream automation (notifications, payment runs) keys off — they should fire before any state change that might hide the condition.
+3. Arrears aging and delinquency tagging need today's overdue picture.
+4. Accruals and interest recalculation come after delinquency so accrual stop dates honour the latest delinquency state.
+5. Fee/income amortizations run last because they read from the freshly‑accrued numbers.
+
+### Savings steps (`fineract-savings/src/main/java/org/apache/fineract/cob/savings/`)
+
+| Class                       | Role                                                                                  |
+| --------------------------- | ------------------------------------------------------------------------------------- |
+| `SavingsCOBBusinessStep`    | Marker sub‑interface `extends COBBusinessStep<SavingsAccount>` — the extension point. |
+| `SavingsCOBConstant`        | Job names: `SAVINGS_COB` / `SAVINGS_CLOSE_OF_BUSINESS` / `INLINE_SAVINGS_COB`.        |
+| `SavingsLockingService` / `SavingsAccountLock` / `SavingsAccountLockRepository` | Locking plumbing for savings accounts (`m_savings_account_locks`). |
+| `SavingsAccountsStayedLockedBusinessEvent` / `SavingsAccountsStayedLockedData` | The stayed‑locked event payload for savings. |
+| `RetrieveSavingsIdService` / `RetrieveSavingsIdServiceImpl` | The partition lookup service (selects savings IDs by `last_closed_business_date`). |
+
+<Info>
+The open‑source distribution **ships no built‑in `SavingsCOBBusinessStep` implementations** — the savings CoB is an extension point. Provide a Spring `@Component` that implements `SavingsCOBBusinessStep`, register a `m_batch_business_steps` row with `job_name='SAVINGS_CLOSE_OF_BUSINESS'`, and it joins the chain.
+</Info>
+
+### Working‑capital loan steps (`fineract-working-capital-loan/.../cob/workingcapitalloan/businessstep/`)
+
+All implement `WorkingCapitalLoanCOBBusinessStep` (i.e. `COBBusinessStep<WorkingCapitalLoan>`). Detailed walk in [Working‑capital loan CoB](/cob/working-capital-loan-cob).
+
+| Class                                              | `getEnumStyledName`              | `getHumanReadableName`                                |
+| -------------------------------------------------- | -------------------------------- | ----------------------------------------------------- |
+| `BreachScheduleBusinessStep`                       | `WC_BREACH_SCHEDULE`             | WC Breach Schedule                                    |
+| `DelinquencyRangeScheduleBusinessStep`             | `WC_DELINQUENCY_RANGE_SCHEDULE`  | WC Delinquency Range Schedule                         |
+| `WorkingCapitalLoanDelinquencyClassificationBusinessStep` | `WC_LOAN_DELINQUENCY_CLASSIFICATION` | Working Capital Loan Delinquency Classification Business Step |
+| `DummyBusinessStep`                                | `DUMMY_BUSINESS_STEP`            | Dummy Business Step                                   |
+
+## Writing your own business step
+
+A new loan business step is roughly twenty lines:
+
+```java
+@Component
+@RequiredArgsConstructor
+public class MyCustomLoanStep implements LoanCOBBusinessStep {
+
+    private final SomeService someService;
+
+    @Override
+    public Loan execute(Loan loan) {
+        someService.doSomethingFor(loan.getId());
+        return loan;
+    }
+
+    @Override public String getEnumStyledName()   { return "MY_CUSTOM_STEP"; }
+    @Override public String getHumanReadableName() { return "My custom step"; }
+}
+```
+
+Then either insert the configuration row directly:
+
+```sql
+INSERT INTO m_batch_business_steps (job_name, step_name, step_order)
+VALUES ('LOAN_CLOSE_OF_BUSINESS', 'MY_CUSTOM_STEP', 35);
+```
+
+…or use the REST API:
+
+```bash
+curl -X PUT "$BASE/v1/jobs/LOAN_COB/steps" \
+  -H 'Content-Type: application/json' \
+  -d '{"businessSteps":[
+        {"stepName":"APPLY_CHARGE_TO_OVERDUE_LOANS","order":10},
+        {"stepName":"MY_CUSTOM_STEP","order":35},
+        ...
+      ]}'
+```
+
+<Warning>
+The bean must mutate the entity it is given and return it — the framework persists the returned instance via the chunk's `LoanItemWriter`. Don't load and save your own copies inside `execute(...)`; the writer will then attempt to update a stale snapshot and you'll get an optimistic‑lock failure.
+</Warning>
+
+## Failure semantics
+
+If a step throws:
+
+```java
+catch (Exception e) {
+    throw new BusinessStepException("Error happened during business step execution", e);
+}
+```
+
+`BusinessStepException` is a `RuntimeException` thrown to the chunk processor. Combined with `LoanCOBWorkerConfiguration`:
+
+```java
+.faultTolerant()
+.retry(Exception.class)
+.retryLimit(propertyService.getRetryLimit(LoanCOBConstant.JOB_NAME))
+.skip(Exception.class)
+.skipLimit(propertyService.getChunkSize(LoanCOBConstant.JOB_NAME) + 1)
+```
+
+…the chunk retries up to `retryLimit`, then skips. Skipped accounts keep their `m_loan_account_locks` row with `error` and `stacktrace` populated; the next morning's `StayedLockedLoansTasklet` surfaces them as `LoanAccountsStayedLockedBusinessEvent`.
+
+## See also
+
+- [Loan CoB pipeline](/cob/loan-cob-pipeline) — where these steps are wired.
+- [Catch‑up and locking](/cob/catch-up-and-locking) — what happens when a step fails and how operators recover.
+- [Loans overview](/loans/overview) · [Loan jobs and CoB](/loans/loan-jobs-and-cob).

@@ -1,0 +1,130 @@
+---
+title: "Two-factor authentication — OTP request and validation"
+sidebarTitle: "Two-factor"
+description: "Apache Fineract /v1/twofactor — list OTP delivery methods, request a one-time password, exchange it for a TFA access token, and invalidate tokens."
+---
+
+When the tenant property `fineract.security.2fa.enabled` is `true`, the security filter
+chain requires every authenticated request to carry a TFA access token in addition to
+Basic / OAuth2 credentials. This API is how clients **acquire** that TFA token.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as TwoFactorApiResource
+    participant Svc as TwoFactorService
+    participant Mail as SMTP / SMS gateway
+    Client->>API: GET /v1/twofactor (Authorization: Basic ...)
+    API-->>Client: [{ name: "email", target: "u***@example.com" }]
+    Client->>API: POST /v1/twofactor?deliveryMethod=email
+    API->>Svc: createNewOTPToken(user, "email", false)
+    Svc->>Mail: send OTP
+    API-->>Client: { tokenLiveTimeInSec: 300, deliveryMethod: { name: "email" } }
+    Client->>API: POST /v1/twofactor/validate?token=482910
+    API-->>Client: { token: "TFA-...", validFrom, validTo }
+    Note over Client: Send token via Fineract-Platform-TFA-Token header
+    Client->>API: POST /v1/twofactor/invalidate { token: "TFA-..." }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-security/.../security/api/TwoFactorApiResource.java` | fineract-security |
+| `fineract-security/.../security/api/TwoFactorConfigurationApiResource.java` | fineract-security |
+| `fineract-security/.../security/service/TwoFactorService.java` | fineract-security |
+| `fineract-security/.../security/data/OTPDeliveryMethod.java` | fineract-security |
+| `fineract-security/.../security/data/AccessTokenData.java` | fineract-security |
+
+Class: `org.apache.fineract.infrastructure.security.api.TwoFactorApiResource`,
+`@Path("/v1/twofactor")`, conditional on `fineract.security.2fa.enabled=true`.
+
+## Endpoint map
+
+| Method | Path | Operation | Auth | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/twofactor` | `getOTPDeliveryMethods` | Basic / OAuth | Returns enabled methods for the user |
+| POST | `/v1/twofactor?deliveryMethod=...` | `requestToken` | Basic / OAuth | Sends OTP via `email` or `sms` |
+| POST | `/v1/twofactor/validate?token=...` | `validate` | Basic / OAuth | Exchanges OTP for TFA token |
+| POST | `/v1/twofactor/invalidate` | `updateConfiguration` (invalidate) | Basic + TFA | Body: `{ "token": "..." }` |
+
+## List delivery methods
+
+```
+GET /v1/twofactor
+```
+
+```json
+[
+  { "name": "email", "target": "ad***@example.com" },
+  { "name": "sms",   "target": "+44 ****1234" }
+]
+```
+
+Only methods enabled in [two-factor configuration](/api/two-factor-configuration) and
+backed by a verified contact appear here.
+
+## Request an OTP
+
+```
+POST /v1/twofactor?deliveryMethod=email&extendedToken=false
+```
+
+| Query | Default | Notes |
+| --- | --- | --- |
+| `deliveryMethod` | — | Must match a name from the list above |
+| `extendedToken` | `false` | If `true`, issues a longer-lived TFA token after validate |
+
+Response (`OTPMetadata`):
+
+```json
+{
+  "deliveryMethod": { "name": "email", "target": "ad***@example.com" },
+  "tokenLiveTimeInSec": 300,
+  "extendedAccessToken": false
+}
+```
+
+The actual OTP is delivered via the configured channel; **the API never returns it**.
+
+## Validate OTP → exchange for access token
+
+```
+POST /v1/twofactor/validate?token=482910
+```
+
+Response (`AccessTokenData`):
+
+```json
+{
+  "token": "TFA-9c4f3e1d-...",
+  "validFrom": "2024-04-12T09:00:00Z",
+  "validTo":   "2024-04-12T09:30:00Z"
+}
+```
+
+Send the returned token on every subsequent request:
+
+```
+Fineract-Platform-TFA-Token: TFA-9c4f3e1d-...
+```
+
+## Invalidate
+
+```
+POST /v1/twofactor/invalidate
+Content-Type: application/json
+
+{ "token": "TFA-9c4f3e1d-..." }
+```
+
+Drives the `INVALIDATE` command on `TWOFACTOR_ACCESS_TOKEN` — the token row is marked
+invalid and any future request bearing it is rejected by `TwoFactorAuthenticationFilter`.
+
+## See also
+
+- [Two-factor configuration](/api/two-factor-configuration) — channel SMTP/SMS settings
+- [Two-factor authentication (deep dive)](/security/two-factor-auth)
+- [Filters and CORS](/security/filters-and-cors)
+- [Authentication endpoints](/api/authentication-endpoints) — Basic & OAuth2 sign-in

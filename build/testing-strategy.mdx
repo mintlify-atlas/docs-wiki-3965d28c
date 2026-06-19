@@ -1,0 +1,267 @@
+---
+title: "Testing Strategy"
+sidebarTitle: "Test Strategy"
+description: "How Fineract layers JUnit 5 unit tests, in-module Cucumber, the integration-tests suite, the fineract-e2e-tests Cucumber harness, and the specialized twofactor-tests / oauth2-tests modules into a coherent pyramid."
+---
+
+Apache Fineract uses four distinct test layers, each owned by a different Gradle sub-project, each targeting a different abstraction. Understanding which test type lives where is the difference between adding tests in five minutes and spending an afternoon hunting for the right module.
+
+This page maps the pyramid: unit tests inside every Java module, BDD scenarios runnable as part of `gradle :fineract-provider:check`, REST integration tests against a real WAR running in Tomcat, end-to-end Gherkin scenarios driving a live Fineract instance, and two specialized integration suites that boot Fineract with security feature flags flipped.
+
+## The pyramid
+
+```mermaid
+flowchart TB
+    subgraph L4[Specialized integration suites]
+        TF[twofactor-tests<br/>2FA flag on]
+        OA[oauth2-tests<br/>OAuth2 flag on]
+    end
+    subgraph L3[End-to-end Cucumber]
+        E2E[fineract-e2e-tests-runner<br/>~90 .feature files, 20 MB]
+        E2EC[fineract-e2e-tests-core<br/>~26 step-def classes]
+    end
+    subgraph L2[Integration tests]
+        IT[integration-tests<br/>~292 IntegrationTest classes<br/>RestAssured + Feign]
+    end
+    subgraph L1[Unit + module Cucumber]
+        UT[Module src/test/java<br/>JUnit 5, Mockito, AssertJ]
+        PC[fineract-provider<br/>Cucumber feature files]
+    end
+
+    L1 --> L2 --> L3 --> L4
+```
+
+| Layer | Speed | Spring context | Fineract started? | Where it lives |
+| --- | --- | --- | --- | --- |
+| JUnit 5 unit | seconds | none (Mockito) | no | every `<module>/src/test/java` |
+| `fineract-provider` Cucumber | tens of seconds | partial | no | `fineract-provider/src/test/resources/features/` |
+| `integration-tests` | minutes | full | yes (Tomcat + Cargo) | `integration-tests/src/test/java` |
+| `fineract-e2e-tests-runner` | minutes-hours | none (HTTP client) | yes (external) | `fineract-e2e-tests-runner/src/test/resources/features/` |
+| `twofactor-tests` / `oauth2-tests` | minutes | full | yes (Tomcat + Cargo with flag) | each module's `src/test/java` |
+
+## Layer 1: JUnit 5 unit tests
+
+Every Java module under [Gradle Build](/build/gradle-build#statically-declared-sub-projects) has a `src/test/java` tree containing JUnit 5 unit tests. The root [`build.gradle`](https://github.com/apache/fineract/blob/develop/build.gradle) pins the test dependencies once for every project (lines 706-722):
+
+```groovy build.gradle (root)
+testImplementation 'org.mockito:mockito-junit-jupiter'
+testImplementation 'org.junit.jupiter:junit-jupiter-api'
+testImplementation 'org.junit.jupiter:junit-jupiter-engine'
+testImplementation 'org.junit.jupiter:junit-jupiter-params'
+// ...
+
+test {
+    useJUnitPlatform()
+}
+```
+
+The repo holds roughly **559 unit test classes** across the tree, dominated by `fineract-provider` (~165 classes) and the loan / savings / accounting domain modules. Typical patterns:
+
+* **Pure unit tests** in domain modules — `fineract-loan/src/test/java` exercises `Loan`, `LoanCharge`, `LoanInstallmentCharge`, and `LoanRepaymentScheduleInstallment` math with Mockito stubs.
+* **Slice tests** in `fineract-provider` — small Spring contexts that load only one service plus its mocks.
+* **Pure JPA tests** — modules with a `persistence.xml` (see [Gradle Build](/build/gradle-build#static-eclipselink-weaving)) get statically woven and can run repository tests against an in-memory H2 instance.
+
+Every module that has tests gets JaCoCo coverage automatically via `apply plugin: 'jacoco'` (root build.gradle line 438). Reports land at `<module>/build/reports/jacoco/`.
+
+<Tip>
+To run only one module's unit tests fast: `./gradlew :fineract-loan:test --tests "*ChargeTest"`. The dependency graph means transitive modules still compile.
+</Tip>
+
+## Layer 1.5: in-module Cucumber inside fineract-provider
+
+`fineract-provider` ships a Cucumber suite that runs as part of `check`. It is wired into the build by:
+
+```groovy fineract-provider/build.gradle
+apply plugin: 'se.thinkcode.cucumber-runner'
+
+check.dependsOn('cucumber')
+
+cucumber {
+    tags = 'not @ignore'
+    main = 'io.cucumber.core.cli.Main'
+    shorten = 'argfile'
+    plugin = [
+        'pretty',
+        'html:build/reports/cucumber/report.html',
+        'json:build/reports/cucumber/report.json',
+        'junit:build/reports/cucumber/report.xml'
+    ]
+}
+```
+
+The `.feature` files live under [`fineract-provider/src/test/resources/features/`](https://github.com/apache/fineract/tree/develop/fineract-provider/src/test/resources/features) grouped by package:
+
+| Directory | Coverage |
+| --- | --- |
+| `features/accounting/` | `accounting.common.feature` — chart-of-accounts validation |
+| `features/batch/` | `batch.builder.feature` — Batch API request assembly |
+| `features/cob/` | `cob.feature`, `cob.initialisation.step.feature`, loan COB reader/processor/writer/applylock feature files |
+| `features/commands/` | `commands.provider.feature`, `commands.service.feature` — command-bus dispatch |
+| `features/infrastructure/` | `infrastructure.classpath.feature`, `infrastructure.core.feature`, `infrastructure.security.utils.feature`, `infrastructure.security.utils.sqlvalidator.feature`, `infrastructure.springbatch.feature`, `infrastructure.sqlbuilder.feature` — foundational concerns |
+| `features/mix/` | `mix.report.feature` — MIX market report compilation |
+| `features/portfolio/` | `loanproduct.validation.feature` |
+| `features/template/` | `template.service.feature` |
+
+These scenarios use real classes but no live HTTP — they verify in-process behavior of services like `SQLBuilder`, `SQLInjectionPreventionValidator`, and the COB Spring Batch step graph. The result is BDD-style coverage of business logic without the slowness of booting JAX-RS + Tomcat.
+
+A second pool of in-module Cucumber tests lives inside the [acme custom modules](/build/custom-modules) — `custom/acme/loan/starter/src/test/resources/features/cob.feature` and `custom/acme/note/starter/src/test/resources/features/note.feature`. They serve as templates for downstream forks adding their own Cucumber scenarios.
+
+## Layer 2: integration-tests
+
+The [`integration-tests`](https://github.com/apache/fineract/tree/develop/integration-tests) sub-project boots a real WAR inside an embedded Tomcat (via the `com.bmuschko.cargo` Gradle plugin) and exercises Fineract through its REST API. The full walkthrough is on [Integration Tests](/build/integration-tests).
+
+Key numbers: **~292 `*Test.java` classes**, all under `org.apache.fineract.integrationtests`, organized by domain (`accounting`, `bulkimport`, `client`, `cob`, `common`, ...). They hit the actuator first to wait for readiness, then run RestAssured (legacy) or Feign-client (new) requests. The build wires:
+
+```groovy integration-tests/build.gradle
+tasks.named('test').configure {
+    if (!project.hasProperty('cargoDisabled')) {
+        dependsOn cargoStartLocal, waitForFineract
+        finalizedBy cargoStopLocal
+    }
+}
+```
+
+So `./gradlew :integration-tests:test` downloads Tomcat 10 if needed, builds `fineract-provider.war` via `:fineract-war`, deploys it under `/fineract-provider`, polls `https://localhost:8443/fineract-provider/actuator/health` until ready, then runs the JUnit 5 suite.
+
+Three database flavors are toggled by `-PdbType=postgresql`, `-PdbType=mysql`, or the default MariaDB.
+
+## Layer 3: fineract-e2e-tests-runner
+
+The end-to-end suite is a pair of Cucumber sub-projects — [`fineract-e2e-tests-core`](https://github.com/apache/fineract/tree/develop/fineract-e2e-tests-core) (step definitions, fixtures, helpers) and [`fineract-e2e-tests-runner`](https://github.com/apache/fineract/tree/develop/fineract-e2e-tests-runner) (the `.feature` files + JUnit Platform suite entry point). Full walkthrough: [E2E Tests](/build/e2e-tests).
+
+Key numbers:
+
+* **~90 `.feature` files** under `fineract-e2e-tests-runner/src/test/resources/features/` — about **20 MB** of Gherkin.
+* **~26 step-definition classes** in `fineract-e2e-tests-core/src/test/java/org/apache/fineract/test/stepdef/loan/` (plus parallel `saving/`, `common/`, `hook/`, `datatable/`, `reporting/`, `assetexternalization/` directories).
+* Driven by `org.apache.fineract.test.TestRunner` — a `@Suite` class with `@IncludeEngines("cucumber")`.
+
+The runner does *not* boot Fineract itself — it expects a live instance at `https://localhost:8443/fineract-provider/`. The supplied [`scripts/split-features.sh`](https://github.com/apache/fineract/blob/develop/scripts/split-features.sh) shards features for parallel CI execution.
+
+## Layer 4: specialized security suites
+
+Two sub-projects mirror `integration-tests` but boot Fineract with different security feature flags. Full walkthrough: [2FA & OAuth2 Tests](/build/twofactor-and-oauth2-tests).
+
+### twofactor-tests
+
+[`twofactor-tests/build.gradle`](https://github.com/apache/fineract/blob/develop/twofactor-tests/build.gradle) sets these JVM args on the Cargo-launched Tomcat:
+
+```text
+-Dfineract.security.basicauth.enabled=true
+-Dfineract.security.oauth2.enabled=false
+-Dfineract.security.2fa.enabled=true
+```
+
+It depends on `com.icegreen:greenmail` for an in-memory SMTP server to receive 2FA emails. Only one test class — `TwoFactorAuthenticationTest` — exercises the complete second-factor flow end-to-end against the running instance.
+
+### oauth2-tests
+
+[`oauth2-tests/build.gradle`](https://github.com/apache/fineract/blob/develop/oauth2-tests/build.gradle) sets:
+
+```text
+-Dfineract.security.basicauth.enabled=false
+-Dfineract.security.oauth2.enabled=true
+-Dfineract.security.2fa.enabled=false
+```
+
+`OAuth2AuthenticationTest` uses Selenium with the Chrome driver to drive an OAuth2 authorization-code flow through a local HTTP server callback.
+
+## Choosing where to add a test
+
+<CardGroup cols={2}>
+<Card title="Domain logic with no Spring" icon="cube">
+JUnit 5 in the domain module's `src/test/java`.
+
+Example: a new fee calculation should land in `fineract-charge/src/test/java/...`.
+</Card>
+
+<Card title="Service that needs a few Spring beans" icon="layer-group">
+Cucumber feature inside `fineract-provider/src/test/resources/features/`.
+
+Example: a SQL builder or class-path scanning behavior.
+</Card>
+
+<Card title="REST API contract change" icon="network-wired">
+JUnit 5 test in `integration-tests/src/test/java/org/apache/fineract/integrationtests/`.
+
+Example: new field on `POST /loans/{id}/transactions`.
+</Card>
+
+<Card title="Cross-feature business scenario" icon="route">
+Cucumber `.feature` in `fineract-e2e-tests-runner/src/test/resources/features/`.
+
+Example: full COB-with-charge-off lifecycle for a loan product.
+</Card>
+
+<Card title="Security flag interaction" icon="lock">
+Add to `twofactor-tests` or `oauth2-tests`.
+
+Both use Cargo + Tomcat with the appropriate flag turned on.
+</Card>
+
+<Card title="Custom plugin scenario" icon="puzzle-piece">
+Cucumber feature inside your `custom/<co>/<cat>/starter/src/test/resources/features/` directory.
+
+The acme example modules show the pattern.
+</Card>
+</CardGroup>
+
+## Running the whole pyramid
+
+<Tabs>
+<Tab title="Unit only">
+```bash
+./gradlew test
+```
+Runs `src/test/java` JUnit 5 tests across every module. Fast — typically 5-10 minutes on a developer laptop.
+</Tab>
+<Tab title="Unit + module Cucumber">
+```bash
+./gradlew check
+```
+Adds Spotless, Checkstyle, SpotBugs, Modernizer, the `fineract-provider` Cucumber pool, JaCoCo report, license check. This is what CI runs.
+</Tab>
+<Tab title="Integration tests">
+```bash
+./gradlew :integration-tests:test
+```
+Downloads Tomcat 10 on first run, builds the WAR, boots it on 8443, runs all 292 `*Test` classes.
+</Tab>
+<Tab title="E2E">
+```bash
+# Terminal 1
+./gradlew :fineract-provider:bootRun
+
+# Terminal 2
+./gradlew :fineract-e2e-tests-runner:cucumber
+```
+The runner expects an external instance. Use `scripts/split-features.sh` for parallel sharding.
+</Tab>
+<Tab title="Security">
+```bash
+./gradlew :twofactor-tests:test
+./gradlew :oauth2-tests:test
+```
+Each boots its own Tomcat with the corresponding flag set.
+</Tab>
+</Tabs>
+
+## CI shards
+
+Look at `scripts/`:
+
+| Script | Use |
+| --- | --- |
+| [`scripts/split-tests.sh`](https://github.com/apache/fineract/blob/develop/scripts/split-tests.sh) | Splits the integration-tests classes into N buckets for matrix builds. |
+| [`scripts/split-features.sh`](https://github.com/apache/fineract/blob/develop/scripts/split-features.sh) | Splits `fineract-e2e-tests-runner` feature files into N buckets. |
+| [`scripts/jpa-scanner-grouped.sh`](https://github.com/apache/fineract/blob/develop/scripts/jpa-scanner-grouped.sh) | Inventories `@Entity` classes per module — used when adjusting static-weaving boundaries. |
+
+The CI YAML files (`.github/workflows/*`) call these to fan out per-bucket Gradle invocations across runners.
+
+## Where to next
+
+* [Integration Tests](/build/integration-tests) — the `integration-tests` module in depth.
+* [E2E Tests](/build/e2e-tests) — `fineract-e2e-tests-core` / `fineract-e2e-tests-runner` walkthrough.
+* [2FA & OAuth2 Tests](/build/twofactor-and-oauth2-tests) — security flag suites.
+* [Gradle Build](/build/gradle-build) — `useJUnitPlatform`, Errorprone, and other test plumbing.
+* [Architecture](/overview/architecture) — the production code under test.
+* [Request Lifecycle](/flows/request-lifecycle) — what every integration / e2e test ultimately exercises.

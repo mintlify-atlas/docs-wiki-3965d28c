@@ -1,0 +1,81 @@
+---
+title: "Cashier Journals — cross-teller cash journal feed"
+sidebarTitle: "Teller Journal"
+description: "Read-only journal view listing all teller cash-movement entries across offices and cashiers within a date range, for daily reconciliation."
+---
+
+`/v1/cashiersjournal` is the **top-level read-only feed** of teller-journal rows — one record per cash movement (allocation, settlement, customer-facing teller transaction) across every teller in the organisation. It is the source for end-of-day cash-handling reports and for branch-level reconciliation against the general ledger. Unlike `/v1/tellers/{tellerId}/journals`, which is scoped to a single teller, this endpoint accepts arbitrary combinations of `officeId`, `tellerId`, `cashierId` and a `dateRange` to retrieve journals for the whole institution at once.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Recon
+    participant API as /v1/cashiersjournal
+    participant Read as TellerManagementReadPlatformService
+    Recon->>API: GET /v1/cashiersjournal?officeId=1&dateRange=20240110-20240110
+    API->>Read: getJournals(1, null, null, 2024-01-10, 2024-01-10)
+    Read-->>API: Collection<TellerJournalData>
+    API-->>Recon: 200 [ TellerJournalData ]
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/api/TellerJournalApiResource.java` | `fineract-branch` |
+| `TellerManagementReadPlatformService#getJournals` | `organisation.teller.service` |
+| `DateRange#fromString` | `organisation.teller.util` (parses `YYYYMMDD-YYYYMMDD`) |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/cashiersjournal` | List Cashier Journals (`retrieveAllCashierJournals`) | `TELLERJOURNAL_READ` | Filters: `officeId, tellerId, cashierId, dateRange`. |
+
+### Query parameters
+
+| Name | Type | Notes |
+|------|------|-------|
+| `officeId` | `Long` | Optional. |
+| `tellerId` | `Long` | Optional. |
+| `cashierId` | `Long` | Optional. |
+| `dateRange` | `String` | Two `YYYYMMDD` dates joined by `-`, e.g. `20240101-20240131`. Parsed by `DateRange.fromString`. |
+
+### GET /v1/cashiersjournal
+
+```json
+[
+  {
+    "id": 1201,
+    "officeId": 1,
+    "officeName": "Head Office",
+    "tellerId": 12,
+    "tellerName": "Main Branch Counter A",
+    "cashierId": 55,
+    "cashierName": "Jane Doe",
+    "txnType": { "id": 101, "value": "Inward Cash" },
+    "txnAmount": 5000.00,
+    "currencyCode": "USD",
+    "txnDate": "2024-01-10",
+    "txnNote": "Opening float",
+    "entityType": "loan",
+    "entityId": null,
+    "entityTransactionType": null
+  }
+]
+```
+
+`txnType` enum values (from `CashierTxnType`): `101 INWARD_CASH_TXN`, `102 OUTWARD_CASH_TXN`, `103 ALLOCATE_CASH_TXN`, `104 SETTLE_CASH_TXN`, `105 PAY_CASH_TXN`.
+
+## Errors
+
+- **400** — malformed `dateRange` (must match `YYYYMMDD-YYYYMMDD`).
+- **403** — `TELLERJOURNAL_READ` permission missing.
+
+## Related
+
+- [Tellers](/api/tellers) — also exposes per-teller journals at `/v1/tellers/{tellerId}/journals`.
+- [Cashiers directory](/api/cashier)
+- [Journal entries](/api/journal-entries) — GL postings driven by these cash movements.
+- [`TellerJournalData`](/models/teller)

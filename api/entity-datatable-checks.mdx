@@ -1,0 +1,146 @@
+---
+title: "Entity Datatable Checks API"
+sidebarTitle: "Entity Datatable Checks"
+description: "EntityDatatableChecksApiResource — bind a datatable to an entity lifecycle event (e.g. require a KYC datatable row before a client can be activated) at /v1/entityDatatableChecks."
+---
+
+`EntityDatatableChecksApiResource` (`fineract-provider/.../infrastructure/dataqueries/api/EntityDatatableChecksApiResource.java`) configures **lifecycle gates** that block business actions until the operator has filled in a custom datatable. Typical uses: require KYC fields before a client can be ACTIVATED, require a collateral datatable before a loan can be APPROVED, require a beneficial-owner datatable before a savings account can be opened.
+
+```java
+@Path("/v1/entityDatatableChecks")
+@RequiredArgsConstructor
+@Component
+@Tag(name = "Entity Data Table", description = "This defines Entity-Datatable Check.")
+public class EntityDatatableChecksApiResource {
+
+    private final EntityDatatableChecksReadService readEntityDatatableChecksService;
+    private final ToApiJsonSerializer<GenericResultsetData> toApiJsonSerializer;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+```
+
+Each check row binds **(entity, status, datatable\[, productId])**. The entity is one of the values in `EntityTables` (`m_client`, `m_loan`, `m_savings_account`, …); the status is one of `StatusEnum` (`CREATE=100`, `APPROVE=200`, `ACTIVATE=300`, `WITHDRAWN=400`, `REJECTED=500`, `CLOSE=600`, `WRITE_OFF=601`, `DISBURSE=800`, …); the datatable is the registered datatable name. The runtime evaluator runs **before** the business command and raises `400` if the check fails.
+
+```mermaid
+sequenceDiagram
+    participant U as Operator
+    participant API as ClientsApiResource
+    participant Eval as EntityDatatableChecks evaluator
+    participant DT as datatable (e.g. ext_client_kyc)
+    participant H as ClientActivateHandler
+
+    U->>API: POST /v1/clients/42?command=activate
+    API->>Eval: checksFor(CLIENT, ACTIVATE, productId?)
+    Eval->>DT: SELECT * FROM ext_client_kyc WHERE client_id=42
+    alt no row found
+        Eval-->>API: throw EntityDatatableCheckMissing
+        API-->>U: 400 error.msg.entity.datatable.check.failed
+    else row present
+        Eval-->>API: ok
+        API->>H: handle(ActivateClient)
+        H-->>U: 200 OK
+    end
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../dataqueries/api/EntityDatatableChecksApiResource.java` | JAX-RS resource. |
+| `.../dataqueries/api/EntityDatatableChecksApiResourceSwagger.java` | Schemas. |
+| `.../dataqueries/data/EntityDataTableChecksData.java` | List item. |
+| `.../dataqueries/data/EntityDataTableChecksTemplateData.java` | Pickers. |
+| `.../dataqueries/data/EntityTables.java` | `CLIENT`, `GROUP`, `CENTER`, `OFFICE`, `LOAN_PRODUCT`, `LOAN`, `SAVINGS_PRODUCT`, `SAVINGS`, `SAVINGS_TRANSACTION`, … |
+| `.../dataqueries/data/StatusEnum.java` | `CREATE=100`, `APPROVE=200`, `ACTIVATE=300`, `WITHDRAWN=400`, `REJECTED=500`, `CLOSE=600`, `WRITE_OFF=601`, `RESCHEDULE=602`, `OVERPAY=700`, `DISBURSE=800`. |
+| `.../dataqueries/service/EntityDatatableChecksReadService.java` | JDBC reader / evaluator. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/v1/entityDatatableChecks` | `retrieveAll` | Paged; filters `status`, `entity`, `productId`. |
+| `GET` | `/v1/entityDatatableChecks/template` | `getTemplate` | Pickers for entity / status / datatables. |
+| `POST` | `/v1/entityDatatableChecks` | `createEntityDatatableCheck` | Register a check. |
+| `DELETE` | `/v1/entityDatatableChecks/{id}` | `deleteDatatable` | Remove a check. |
+
+## `GET /v1/entityDatatableChecks`
+
+Paged. Query params: `status` (int), `entity` (`m_client`, `m_loan`, …), `productId`, `offset` (default 0), `limit` (default 200; pass `0` or `-1` to disable pagination).
+
+```json
+{
+  "totalFilteredRecords": 2,
+  "pageItems": [
+    {
+      "id": 1,
+      "entity": "m_client",
+      "status": { "id": 300, "code": "statusEnum.activate", "value": "Activate" },
+      "datatableName": "ext_client_kyc",
+      "systemDefined": false,
+      "order": 1
+    },
+    {
+      "id": 2,
+      "entity": "m_loan",
+      "status": { "id": 200, "code": "statusEnum.approve", "value": "Approve" },
+      "datatableName": "ext_loan_collateral",
+      "productId": 7,
+      "productName": "Microloan",
+      "systemDefined": false,
+      "order": 1
+    }
+  ]
+}
+```
+
+## `GET /v1/entityDatatableChecks/template`
+
+```json
+{
+  "entities": [ "m_client", "m_group", "m_loan", "m_savings_account" ],
+  "statusClient":  [ { "id": 100, "code": "statusEnum.create", "value": "Create" }, { "id": 300, "code": "statusEnum.activate", "value": "Activate" }, { "id": 600, "code": "statusEnum.close", "value": "Close" } ],
+  "statusLoan":    [ { "id": 100, "code": "statusEnum.create", "value": "Create" }, { "id": 200, "code": "statusEnum.approve", "value": "Approve" }, { "id": 800, "code": "statusEnum.disburse", "value": "Disburse" }, { "id": 400, "code": "statusEnum.withdraw", "value": "Withdraw" }, { "id": 500, "code": "statusEnum.reject", "value": "Reject" }, { "id": 601, "code": "statusEnum.write off", "value": "Write off" } ],
+  "statusGroup":   [ … ],
+  "statusSavings": [ … ],
+  "datatables":    [ { "applicationTableName": "m_client", "registeredTableName": "ext_client_kyc" } ]
+}
+```
+
+## `POST /v1/entityDatatableChecks`
+
+Mandatory: `entity`, `status`, `datatableName`. Optional: `productId` (when set, the check only fires for that product).
+
+```json
+{
+  "entity": "m_client",
+  "status": 300,
+  "datatableName": "ext_client_kyc"
+}
+```
+
+### Response
+
+```json
+{ "resourceId": 1 }
+```
+
+## `DELETE /v1/entityDatatableChecks/{id}`
+
+```json
+{ "resourceId": 1 }
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.entity.datatable.check.failed` | The check is enforced and the datatable row is missing — raised by the **business command**, not by this resource. |
+| 400 | `validation.msg.entityDatatableChecks.entity.not.in.list` | `entity` not in `EntityTables`. |
+| 400 | `validation.msg.entityDatatableChecks.status.not.in.list` | `status` not in `StatusEnum`. |
+| 404 | `error.msg.entityDatatableCheck.not.found` | Unknown id. |
+| 409 | `error.msg.entityDatatableCheck.entity.status.datatable.duplicate` | Same (entity, status, datatable, productId) tuple already exists. |
+
+## See also
+
+- [Datatables API](/api/datatables) — defines the datatables that this resource gates.
+- [Clients API](/api/clients), [Loans API](/api/loans), [Savings Accounts API](/api/savings-accounts) — the lifecycle commands that get blocked.
+- [Maker-Checker](/command/maker-checker) — write operations on this resource flow through the command source.

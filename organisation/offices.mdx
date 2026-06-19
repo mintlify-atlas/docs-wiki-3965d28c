@@ -1,0 +1,275 @@
+---
+title: "Offices"
+description: "The Office hierarchy — m_office — and the OfficeTransaction model that records inter-office cash movements."
+---
+
+`Office` is the root of Fineract's organisational tree. **Everything that has money or people attached to it — clients, groups, loans, savings accounts, staff, tellers — points at exactly one office.** Offices form a tree (one parent, many children), and the path from the root is cached on every row in a `hierarchy` column so visibility filters can be expressed as a single `LIKE` predicate.
+
+This page covers the `Office` entity, the hierarchy-cache mechanism, and the secondary `OfficeTransaction` entity used for direct money transfers between offices.
+
+## The `Office` entity
+
+```java
+// org.apache.fineract.organisation.office.domain.Office
+@Entity
+@Table(name = "m_office", uniqueConstraints = {
+        @UniqueConstraint(columnNames = { "name" },        name = "name_org"),
+        @UniqueConstraint(columnNames = { "external_id" }, name = "externalid_org") })
+public class Office extends AbstractPersistableCustom<Long> implements Serializable {
+
+    @OneToMany(fetch = FetchType.LAZY)
+    @JoinColumn(name = "parent_id")
+    private List<Office> children = new ArrayList<>();
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "parent_id")
+    private Office parent;
+
+    @Column(name = "name",          nullable = false, length = 100) private String name;
+    @Column(name = "hierarchy",     length = 50)                    private String hierarchy;
+    @Column(name = "opening_date",  nullable = false)               private LocalDate openingDate;
+    @Column(name = "external_id",   length = 100, unique = true)    private ExternalId externalId;
+}
+```
+
+| Column | Purpose |
+| --- | --- |
+| `name` | Globally unique display name. |
+| `parent_id` | Self-referential FK; null only for the head office. |
+| `hierarchy` | Pre-computed materialised path — see below. |
+| `opening_date` | The earliest date business may be transacted for this office. |
+| `external_id` | Optional unique external reference (`ExternalId`-wrapped). |
+
+Two things are unusual:
+
+1. **`parent_id` is mapped twice** — once as the `@ManyToOne parent` and once as the `@OneToMany List<Office> children` on the same column. JPA tolerates this; Fineract relies on it so that loading an office gives you both your siblings (via the parent) and your descendants (via the children).
+2. **Children form an `ArrayList`, not a set** — order is preserved as inserted.
+
+## The hierarchy cache
+
+Rather than recursing the tree at query time, Fineract maintains a **materialised path** in the `hierarchy` column. The format is `.id1.id2.id3.` — a dot-delimited list of office ids, with a leading and trailing dot. The root office's hierarchy is just `.`.
+
+```java
+public void generateHierarchy() {
+    if (this.parent != null) {
+        this.hierarchy = this.parent.hierarchyOf(getId());
+    } else {
+        this.hierarchy = ".";
+    }
+}
+
+private String hierarchyOf(final Long id) {
+    return this.hierarchy + id.toString() + ".";
+}
+```
+
+So for a head office with id `1` and a branch with id `4` whose parent is `1`:
+
+| Office | `hierarchy` |
+| --- | --- |
+| Head Office (id=1, parent=null) | `.` |
+| Region (id=2, parent=1) | `.1.` |
+| Branch (id=4, parent=2) | `.1.2.` |
+| Sub-branch (id=7, parent=4) | `.1.2.4.` |
+
+Visibility queries — "give me everything under office X" — become a single SQL predicate:
+
+```sql
+WHERE m_office.hierarchy LIKE CONCAT(:rootHierarchy, '%')
+```
+
+That predicate is built once and slotted into the read services for clients, loans, savings, etc. It is the entire reason every business object has an `office_id`.
+
+`generateHierarchy()` is called whenever an office is created or its parent changes. Re-parenting an existing office requires recomputing the hierarchy of every descendant too, which the office write service does in a single transaction.
+
+### Re-parenting rules
+
+```java
+public void update(final Office newParent) {
+    if (this.parent == null) {
+        throw new RootOfficeParentCannotBeUpdated();
+    }
+    if (identifiedBy(newParent.getId())) {
+        throw new CannotUpdateOfficeWithParentOfficeSameAsSelf(getId(), newParent.getId());
+    }
+    this.parent = newParent;
+    generateHierarchy();
+}
+```
+
+Two invariants are enforced at the entity level:
+
+- The **head office cannot be re-parented** — `RootOfficeParentCannotBeUpdated`.
+- An office **cannot be its own parent** — `CannotUpdateOfficeWithParentOfficeSameAsSelf`.
+
+Cycles deeper than length 1 are blocked by `doesNotHaveAnOfficeInHierarchyWithId(...)` which walks the current subtree before accepting a new parent.
+
+```java
+public boolean doesNotHaveAnOfficeInHierarchyWithId(final Long officeId) {
+    return !hasAnOfficeInHierarchyWithId(officeId);
+}
+
+private boolean hasAnOfficeInHierarchyWithId(final Long officeId) {
+    if (identifiedBy(officeId)) { return true; }
+    for (final Office child : this.children) {
+        if (child.hasAnOfficeInHierarchyWithId(officeId)) { return true; }
+    }
+    return false;
+}
+```
+
+That call has to be made by the write service before invoking `update(newParent)` — the entity itself does not block descendant→ancestor cycles, only the trivial self-cycle.
+
+## Creating an office
+
+```java
+public static Office headOffice(final String name, final LocalDate openingDate, final ExternalId externalId) {
+    return new Office(null, name, openingDate, externalId);
+}
+
+public static Office fromJson(final Office parentOffice, final JsonCommand command) {
+    final String name        = command.stringValueOfParameterNamed("name");
+    final LocalDate openingDate = command.localDateValueOfParameterNamed("openingDate");
+    final String externalId  = command.stringValueOfParameterNamed("externalId");
+    return new Office(parentOffice, name, openingDate, ExternalIdFactory.produce(externalId));
+}
+```
+
+The head office is a one-time bootstrap (`headOffice(...)`); subsequent offices come through the normal command pipeline via `fromJson(...)`. Notice that the parent reference is *required* — and the constructor also adds the new office to its parent's `children` list, so both sides of the relationship stay in sync without a flush.
+
+## REST surface
+
+### `OfficesApiResource` — `/v1/offices`
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET`  | `/v1/offices`                  | List all offices the caller can see (filtered by their own `hierarchy`). |
+| `GET`  | `/v1/offices/template`         | Empty-form template used by UIs to populate dropdowns. |
+| `POST` | `/v1/offices`                  | Create a new office. |
+| `GET`  | `/v1/offices/{officeId}`       | Read one office by numeric id. |
+| `GET`  | `/v1/offices/external-id/{externalId}` | Read by external id. |
+| `PUT`  | `/v1/offices/{officeId}`       | Update a single office (name, parent, opening date, external id). |
+| `PUT`  | `/v1/offices/external-id/{externalId}` | Same, by external id. |
+| `GET`  | `/v1/offices/downloadtemplate` | Download a bulk-import Excel template. |
+| `POST` | `/v1/offices/uploadtemplate`   | Upload a populated Excel template for bulk import. |
+
+The resource is declared as:
+
+```java
+@Path("/v1/offices")
+@Component
+@Tag(name = "Offices", description = "Offices are used to model an MFIs structure ...")
+public class OfficesApiResource { ... }
+```
+
+There is no `DELETE` endpoint — offices are never deleted, only re-parented and renamed, because too many other rows reference them via `office_id`. That is a design choice; if you need to retire an office you typically rename it and move all its dependents to a different parent.
+
+### `OfficeTransactionsApiResource` — `/v1/officetransactions`
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET`    | `/v1/officetransactions`                | List all inter-office transfers. |
+| `GET`    | `/v1/officetransactions/template`       | Empty-form template (currencies, offices). |
+| `POST`   | `/v1/officetransactions`                | Record a new transfer. |
+| `DELETE` | `/v1/officetransactions/{transactionId}`| Hard-delete a transfer row. |
+
+## `OfficeTransaction` — inter-office movement
+
+`OfficeTransaction` is a small standalone entity used to *book* a direct movement of money between two offices in the organisation. It is unrelated to the loan, savings, share or teller transaction flows — those have their own tables.
+
+```java
+// org.apache.fineract.organisation.office.domain.OfficeTransaction
+@Entity
+@Table(name = "m_office_transaction")
+public class OfficeTransaction extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "from_office_id")     private Office from;
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "to_office_id")       private Office to;
+
+    @Column(name = "transaction_date",   nullable = false) private LocalDate transactionDate;
+    @Embedded                                              private MonetaryCurrency currency;
+    @Column(name = "transaction_amount", scale = 6, precision = 19, nullable = false)
+                                                           private BigDecimal transactionAmount;
+    @Column(name = "description", length = 100)            private String description;
+}
+```
+
+A couple of properties worth noting:
+
+- **The currency is embedded** (`@Embedded MonetaryCurrency`) — the same value-object you see embedded in loan and savings transactions. See [Monetary currencies](/organisation/monetary-currencies).
+- **The pair `from`/`to` can both be null** in the SQL schema — the use case is "office X received money from outside" (only `to` set) or "office X sent money outside the institution" (only `from` set). The validation rule is enforced upstream by the write service, not at the entity level.
+
+```java
+public static OfficeTransaction fromJson(final Office fromOffice, final Office toOffice, final Money amount,
+        final JsonCommand command) {
+    final LocalDate transactionLocalDate = command.localDateValueOfParameterNamed("transactionDate");
+    final String description = command.stringValueOfParameterNamed("description");
+    return new OfficeTransaction(fromOffice, toOffice, transactionLocalDate, amount, description);
+}
+```
+
+Each row is created by the `transferMoneyFrom` endpoint, which builds a `JsonCommand`, resolves both office ids, materialises a `Money` value-object (amount + currency) and stores the row. Deletion is a hard delete via `DELETE /v1/officetransactions/{id}` — there is no soft-delete flag.
+
+## How offices interact with the rest of the system
+
+```mermaid
+graph TB
+  Office[Office<br/>m_office]
+  Staff[Staff<br/>m_staff]
+  Client[Client<br/>m_client]
+  Group[Group<br/>m_group]
+  Loan[Loan<br/>m_loan]
+  Sav[SavingsAccount<br/>m_savings_account]
+  Teller[Teller<br/>m_tellers]
+  Holiday[Holiday<br/>m_holiday]
+  OT[OfficeTransaction<br/>m_office_transaction]
+
+  Office -- parent_id --> Office
+  Staff  -- office_id --> Office
+  Client -- office_id --> Office
+  Group  -- office_id --> Office
+  Loan   -- via Client.office_id --> Office
+  Sav    -- via Client.office_id --> Office
+  Teller -- office_id --> Office
+  Holiday -- via m_holiday_office --> Office
+  OT     -- from_office_id, to_office_id --> Office
+```
+
+Practically that means almost every read query in Fineract has a `m_office.hierarchy LIKE ...` clause appended. The clause is built from the caller's `AppUser.office.hierarchy` and prevents lateral access to other branches — this is the data-side half of the role-based authorisation described in [Security → Users, roles, permissions](/security/users-roles-permissions).
+
+## Multi-tenancy interaction
+
+Offices live entirely inside the tenant schema — each tenant has its own root office and its own tree. There is **no** "global office" concept that crosses tenants. The `m_tenants` table on the platform side stores the tenant metadata; everything else (offices included) lives in the per-tenant schema. See [Core → Multi-tenancy](/core/multi-tenancy).
+
+## Common pitfalls
+
+<Warning>
+**Always call `generateHierarchy()` after mutating `parent`.** If you patch `parent_id` via raw SQL the cached `hierarchy` will drift and all visibility filters silently break. Use the entity's `update(Office newParent)` method, which calls `generateHierarchy()` for you, and then walk the descendants to update theirs too.
+</Warning>
+
+<Warning>
+**Don't rely on `Office.equals` for tree comparisons.** `AbstractPersistableCustom` uses the persistent id, which is `null` for unsaved instances. Two unflushed offices both compare equal to each other.
+</Warning>
+
+<Note>
+The `OneToMany` mapping for `children` doesn't enforce `cascade = REMOVE` — deleting an office with children would fail on the foreign-key constraint anyway, which is exactly the desired behaviour.
+</Note>
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Offices API reference" href="/api/offices" icon="building">
+    The OpenAPI specification for `/v1/offices` and `/v1/officetransactions`.
+  </Card>
+  <Card title="Staff" href="/organisation/staff" icon="user">
+    Who works at each office.
+  </Card>
+  <Card title="Holidays and working days" href="/organisation/holidays-and-workingdays" icon="calendar">
+    Per-office calendar exceptions.
+  </Card>
+  <Card title="Multi-tenancy" href="/core/multi-tenancy" icon="layer-group">
+    How tenants own their own office tree.
+  </Card>
+</CardGroup>

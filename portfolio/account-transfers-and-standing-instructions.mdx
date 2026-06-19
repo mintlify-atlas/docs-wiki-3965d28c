@@ -1,0 +1,248 @@
+---
+title: "Account transfers & standing instructions"
+description: "AccountTransferDetails, AccountTransferTransaction and AccountTransferStandingInstruction — one-off transfers, the COB job that executes recurring transfers, and the three REST resources that drive them."
+---
+
+The `org.apache.fineract.portfolio.account` package owns every **inter-account** money movement
+that is **not** a regular loan/savings transaction:
+
+- a one-off `accounttransfer` (savings→savings, savings→loan, loan→savings, charge payment),
+- a refund-by-transfer (closed/overpaid loan → another savings account),
+- a `standinginstruction` (a recurring or due-driven scheduled transfer), executed by a nightly
+  tasklet,
+- and the `standinginstructionrunhistory` (one row per execution attempt for auditing).
+
+All four are powered by the same `AccountTransferDetails` row, which acts as the "blueprint" — a
+one-off transfer creates one details row + one transaction; a standing instruction creates one
+details row + many transactions over its lifetime.
+
+## Domain map
+
+```mermaid
+graph TB
+    ATD[AccountTransferDetails<br/>m_account_transfer_details]
+    ATT[AccountTransferTransaction<br/>m_account_transfer_transaction]
+    SI[AccountTransferStandingInstruction<br/>m_account_transfer_standing_instructions]
+    SIH[StandingInstructionRunHistory<br/>m_account_transfer_standing_instructions_history]
+    AA[AccountAssociations<br/>m_portfolio_account_associations]
+
+    ATD -->|1:N| ATT
+    ATD -->|1:1| SI
+    SI  -->|1:N| SIH
+    ATD -->|from/to savings/loan FK| SA[SavingsAccount]
+    ATD -->|to/from| L[Loan]
+    AA  -->|loan_account_id / linked_savings_account_id| SA
+```
+
+## Entities
+
+### `AccountTransferDetails`
+
+```java
+// fineract-provider/.../portfolio/account/domain/AccountTransferDetails.java
+@Entity
+@Table(name = "m_account_transfer_details")
+public class AccountTransferDetails extends AbstractPersistableCustom<Long> {
+    @ManyToOne private Office  fromOffice;
+    @ManyToOne private Office  toOffice;
+    @ManyToOne private Client  fromClient;
+    @ManyToOne private Client  toClient;
+    @ManyToOne private SavingsAccount fromSavingsAccount;
+    @ManyToOne private SavingsAccount toSavingsAccount;
+    @ManyToOne private Loan    fromLoanAccount;
+    @ManyToOne private Loan    toLoanAccount;
+
+    @Column(name = "transfer_type") private Integer transferType;   // AccountTransferType
+}
+```
+
+The `transferType` column is the `AccountTransferType` enum:
+
+| Code | Name | When used |
+| ---- | ---- | --------- |
+| `1` | `ACCOUNT_TRANSFER` | plain savings ↔ savings / cross-account |
+| `2` | `LOAN_REPAYMENT` | savings → loan repayment |
+| `3` | `CHARGE_PAYMENT` | savings → charge on a savings/loan account |
+| `4` | `INTEREST_TRANSFER` | savings interest sweep |
+| `5` | `LOAN_DOWN_PAYMENT` | savings → loan down-payment installment |
+
+### `AccountTransferTransaction`
+
+```java
+@Entity
+@Table(name = "m_account_transfer_transaction")
+public class AccountTransferTransaction extends AbstractPersistableCustom<Long> {
+    @ManyToOne private AccountTransferDetails accountTransferDetails;
+    @ManyToOne private LoanTransaction        fromLoanTransaction;
+    @ManyToOne private LoanTransaction        toLoanTransaction;
+    @ManyToOne private SavingsAccountTransaction fromSavingsTransaction;
+    @ManyToOne private SavingsAccountTransaction toSavingsTransaction;
+
+    @Column(name = "is_reversed", nullable = false) private boolean reversed;
+    @Column(name = "transaction_date")              private LocalDate transactionDate;
+    @Column(name = "amount", scale = 6, precision = 19, nullable = false)
+    private BigDecimal amount;
+    @Column(name = "description", length = 100)     private String description;
+}
+```
+
+The transaction holds **both sides** of the leg — `fromSavingsTransaction` + `toLoanTransaction`,
+say, for a loan repayment from a savings account. Reversing one side via the savings/loan write
+service marks `is_reversed=true` here too.
+
+### `AccountTransferStandingInstruction`
+
+```java
+@Entity
+@Table(name = "m_account_transfer_standing_instructions", uniqueConstraints = { … })
+public class AccountTransferStandingInstruction extends AbstractPersistableCustom<Long> {
+    @ManyToOne private AccountTransferDetails accountTransferDetails;
+
+    @Column(name = "name")                 private String name;
+    @Column(name = "priority")             private Integer priority;        // StandingInstructionPriority
+    @Column(name = "instruction_type")     private Integer instructionType; // StandingInstructionType
+    @Column(name = "status")               private Integer status;          // StandingInstructionStatus
+    @Column(name = "amount")               private BigDecimal amount;
+    @Column(name = "valid_from")           private LocalDate validFrom;
+    @Column(name = "valid_till")           private LocalDate validTill;
+    @Column(name = "recurrence_type")      private Integer recurrenceType;  // AccountTransferRecurrenceType
+    @Column(name = "recurrence_frequency") private Integer recurrenceFrequency;
+    @Column(name = "recurrence_interval")  private Integer recurrenceInterval;
+    @Column(name = "recurrence_on_day")    private Integer recurrenceOnDay;
+    @Column(name = "recurrence_on_month")  private Integer recurrenceOnMonth;
+    @Column(name = "last_run_date")        private LocalDate latsRunDate;
+}
+```
+
+Supporting enums:
+
+| Enum | Values |
+| ---- | ------ |
+| `StandingInstructionStatus` | `ACTIVE(1)`, `DISABLED(2)`, `DELETED(3)`, `INVALID` |
+| `StandingInstructionType`   | `FIXED(1)`, `DUES(2)` — pay a *fixed amount* or pay *what's due that day* |
+| `StandingInstructionPriority` | `URGENT(1)`, `HIGH(2)`, `MEDIUM(3)`, `LOW(4)` |
+| `AccountTransferRecurrenceType` | `PERIODIC(1)` — every N freq; `AS_PER_DUES(2)` — driven by loan installment dates |
+
+### `AccountAssociations`
+
+```java
+@Entity
+@Table(name = "m_portfolio_account_associations")
+public class AccountAssociations { … }
+```
+
+`AccountAssociationType` distinguishes:
+
+| Code | Type |
+| ---- | ---- |
+| `1` | `LINKED_ACCOUNT_ASSOCIATION` (linked savings for a loan) |
+| `2` | `GUARANTOR_ACCOUNT_ASSOCIATION` |
+
+## REST resources
+
+### `AccountTransfersApiResource` — `/v1/accounttransfers`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`  | `/template` | Source/destination metadata (clients, accounts) |
+| `POST` | `` | Create a one-off transfer |
+| `GET`  | `` | Page through transfers, filter by `accountDetailId` |
+| `GET`  | `/{transferId}` | Retrieve one |
+| `GET`  | `/templateRefundByTransfer` | Template for a refund of an overpaid loan |
+| `POST` | `/refundByTransfer` | Execute a refund (loan→savings) |
+
+Handlers: `CreateAccountTransferCommandHandler`, `RefundByTransferCommandHandler`.
+
+### `StandingInstructionApiResource` — `/v1/standinginstructions`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `/template` | Source/destination metadata + frequency code values |
+| `POST`   | `` | Create instruction |
+| `PUT`    | `/{standingInstructionId}` | Update (also used to set `status=DISABLED`) |
+| `GET`    | `` | Page through instructions, filter by `?clientId=`, `?fromAccountType=` |
+| `GET`    | `/{standingInstructionId}` | Retrieve one |
+| `DELETE` | (via `PUT` with status change) | Soft-delete sets `status=3` |
+
+Handlers: `CreateStandingInstructionCommandHandler`,
+`UpdateStandingInstructionCommandHandler`, `DeleteStandingInstructionCommandHandler`.
+
+### `StandingInstructionHistoryApiResource` — `/v1/standinginstructionrunhistory`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET` | `` | Paged history of every standing-instruction execution |
+
+The history row carries the execution date, the resolved amount, and a status ("processed",
+"failed: insufficient funds", …) — useful for treasury reconciliation.
+
+## Execution: the nightly job
+
+The "actually move money" half of standing instructions lives in
+`portfolio.account.jobs.executestandinginstructions.ExecuteStandingInstructionsTasklet`. The Spring
+Batch job is registered through `ExecuteStandingInstructionsConfig` and is scheduled by the
+generic [job-scheduler](/loans/loan-jobs-and-cob#job-vs-business-step):
+
+```mermaid
+sequenceDiagram
+    participant SCH as Scheduler
+    participant T as ExecuteStandingInstructionsTasklet
+    participant SI as StandingInstructionRepository
+    participant W as AccountTransfersWritePlatformService
+    participant HIS as StandingInstructionRunHistoryRepository
+
+    SCH->>T: execute()
+    T->>SI: findAllDueForExecution(asOf)
+    loop each AccountTransferStandingInstruction
+        T->>W: transferFunds(siDetails)
+        alt success
+            W-->>T: AccountTransferTransaction
+            T->>HIS: save(SUCCESS, amount, txnId)
+        else failure (insufficient funds, expired)
+            T->>HIS: save(FAILED, errorLog)
+        end
+        T->>SI: set latsRunDate = asOf
+    end
+```
+
+`DUES`-type instructions consult the loan repayment schedule for the day's outstanding amount;
+`FIXED` instructions pay the configured `amount`. `PERIODIC` instructions advance their `last_run_date`
+by `recurrenceFrequency` * `recurrenceInterval`; `AS_PER_DUES` ones use the next installment date.
+
+## Write services
+
+`AccountTransfersWritePlatformService` (impl: `AccountTransfersWritePlatformServiceImpl`) is the
+single entry point for both ad-hoc transfers and the tasklet:
+
+- `transferFunds(AccountTransferDTO)` — savings→savings, savings→loan, loan→savings.
+- `refundByTransfer(JsonCommand)` — refund of an overpaid/closed loan.
+- `reverseTransfer(transferId)` — flips `is_reversed` on both sides.
+
+The DTO carries the resolved `fromAccountType`, `toAccountType`, the source/destination ids and
+the amount; the impl validates currency match, both-account-active, and (for savings → loan)
+that the loan is in an `ACTIVE` or `OVERPAID` state.
+
+## Assemblers
+
+| Class | Role |
+| ----- | ---- |
+| `AccountTransferDetailAssembler` | Builds the blueprint row from the JSON payload |
+| `AccountTransferAssembler` | Builds the per-leg transaction wrappers |
+| `StandingInstructionAssembler` | Translates the instruction payload into the persistent entity |
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Savings transactions" icon="piggy-bank" href="/savings/savings-transactions">
+    The withdrawal/deposit/repayment legs that a transfer creates.
+  </Card>
+  <Card title="Loan transactions" icon="hand-holding-dollar" href="/loans/transactions-and-processors">
+    The loan repayment / charge-payment / down-payment legs.
+  </Card>
+  <Card title="Loan jobs & CoB" icon="clock" href="/loans/loan-jobs-and-cob">
+    Where the standing-instruction tasklet sits in the nightly pipeline.
+  </Card>
+  <Card title="Collection sheet" icon="table-cells" href="/portfolio/collection-sheet">
+    Bulk equivalent that posts many savings→loan transfers in one go.
+  </Card>
+</CardGroup>

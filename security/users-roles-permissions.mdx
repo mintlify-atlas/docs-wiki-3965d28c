@@ -1,0 +1,461 @@
+---
+title: "Users, Roles and Permissions Data Model"
+sidebarTitle: "Users & Roles"
+description: "The AppUser / Role / Permission graph that backs every authorization decision, with permission code conventions and the PermissionApiResource catalogue."
+---
+
+Authorization in Fineract reduces to a single question: does the authenticated `AppUser` carry the right `Permission` (via its `Role`s) for the resource being accessed? The model lives under `fineract-core/.../useradministration/domain/` and is consumed by the security filters in `fineract-security/`. This page walks the three entities, the `SQL` relationships, the permission code format and the JAX‑RS resources that manage them.
+
+## Entity overview
+
+```mermaid
+erDiagram
+    M_APPUSER ||--o{ M_APPUSER_ROLE : has
+    M_ROLE ||--o{ M_APPUSER_ROLE : grants
+    M_ROLE ||--o{ M_ROLE_PERMISSION : owns
+    M_PERMISSION ||--o{ M_ROLE_PERMISSION : assignedVia
+    M_APPUSER {
+      bigint id PK
+      string username UK
+      string password
+      string email
+      bigint office_id FK
+      bigint staff_id FK
+      bool enabled
+      bool nonlocked
+      bool nonexpired_credentials
+      bool firsttime_login_remaining
+      bool password_never_expires
+      bool password_reset_required
+      int failed_login_attempts
+      bool is_login_retries_enabled
+      date last_time_password_updated
+    }
+    M_ROLE {
+      bigint id PK
+      string name UK
+      string description
+      bool is_disabled
+    }
+    M_PERMISSION {
+      bigint id PK
+      string grouping
+      string code UK
+      string entity_name
+      string action_name
+      bool can_maker_checker
+    }
+```
+
+The Spring beans that turn a database row into a `UserDetails` are in `fineract-security`:
+
+- `TenantAwareJpaPlatformUserDetailsService.loadUserByUsername` reads from `m_appuser` (only `deleted=false` AND `enabled=true`).
+- `SpringSecurityPlatformSecurityContext.authenticatedUser()` pulls the current `AppUser` out of `SecurityContextHolder` and enforces password renewal.
+
+## `AppUser` entity
+
+Definition (excerpt):
+
+```java AppUser.java
+@Entity
+@Table(name = "m_appuser", uniqueConstraints = @UniqueConstraint(columnNames = { "username" }, name = "username_org"))
+public class AppUser extends AbstractPersistableCustom<Long> implements PlatformUser {
+
+    @Column(name = "email", nullable = false, length = 100)
+    private String email;
+
+    @Column(name = "username", nullable = false, length = 100)
+    private String username;
+
+    @Column(name = "firstname", nullable = false, length = 100)
+    private String firstname;
+
+    @Column(name = "lastname", nullable = false, length = 100)
+    private String lastname;
+
+    @Column(name = "password", nullable = false)
+    private String password;
+
+    @Column(name = "nonexpired", nullable = false)
+    private boolean accountNonExpired;
+
+    @Column(name = "nonlocked", nullable = false)
+    private boolean accountNonLocked;
+
+    @Column(name = "failed_login_attempts", nullable = false)
+    private int failedLoginAttempts;
+
+    @Column(name = "is_login_retries_enabled", nullable = false)
+    private boolean loginRetryLimitEnabled;
+
+    @Column(name = "nonexpired_credentials", nullable = false)
+    private boolean credentialsNonExpired;
+
+    @Column(name = "enabled", nullable = false)
+    private boolean enabled;
+
+    @Column(name = "firsttime_login_remaining", nullable = false)
+    private boolean firstTimeLoginRemaining;
+
+    @Column(name = "is_deleted", nullable = false)
+    private boolean deleted;
+
+    @ManyToOne @JoinColumn(name = "office_id", nullable = false)
+    private Office office;
+
+    @ManyToOne @JoinColumn(name = "staff_id", nullable = true)
+    private Staff staff;
+
+    @ManyToMany(fetch = FetchType.EAGER)
+    @JoinTable(name = "m_appuser_role", joinColumns = @JoinColumn(name = "appuser_id"),
+               inverseJoinColumns = @JoinColumn(name = "role_id"))
+    private Set<Role> roles;
+
+    @Column(name = "last_time_password_updated")
+    private LocalDate lastTimePasswordUpdated;
+
+    @Column(name = "password_never_expires", nullable = false)
+    private boolean passwordNeverExpires;
+
+    @Column(name = "cannot_change_password", nullable = true)
+    private Boolean cannotChangePassword;
+
+    @Column(name = "password_reset_required", nullable = false)
+    private boolean passwordResetRequired;
+}
+```
+
+It implements Spring's `UserDetails` via the `PlatformUser` interface (defined in `fineract-security/.../security/domain/PlatformUser.java`). The interface exposes the boolean flags so the `DaoAuthenticationProvider` and `PlatformUserDetailsChecker` can enforce account state.
+
+### Authority flattening
+
+The `getAuthorities()` override flattens every permission from every role into `SimpleGrantedAuthority` objects:
+
+```java AppUser.java
+@Override
+public Collection<GrantedAuthority> getAuthorities() {
+    return populateGrantedAuthorities();
+}
+
+private List<GrantedAuthority> populateGrantedAuthorities() {
+    final List<GrantedAuthority> grantedAuthorities = new ArrayList<>();
+    for (final Role role : this.roles) {
+        final Collection<Permission> permissions = role.getPermissions();
+        for (final Permission permission : permissions) {
+            grantedAuthorities.add(new SimpleGrantedAuthority(permission.getCode()));
+        }
+    }
+    return grantedAuthorities;
+}
+```
+
+This is the bridge between Fineract's domain language ("permission code") and Spring's `hasAuthority(...)` matchers used by `SecurityConfig`. Every entry in the authority list is a permission code such as `READ_CLIENT` or `ALL_FUNCTIONS`.
+
+### Permission check helpers
+
+`AppUser` provides convenience methods that resources call directly:
+
+| Method | Behaviour |
+| --- | --- |
+| `hasSpecificPermissionTo(code)` | True if any role on the user grants that exact code |
+| `hasAnyPermission(String... codes)` | True if any role grants any of those codes |
+| `hasNotPermissionForAnyOf(String...)` | True if **none** of the codes are granted |
+| `validateHasPermissionTo(function)` | Throws `NoAuthorizationException` if neither `ALL_FUNCTIONS` nor `function` is granted |
+| `validateHasReadPermission(resource)` | Shorthand for `validateHasPermission("READ", resource)` |
+| `validateHasCreatePermission(resource)` | Shorthand for `validateHasPermission("CREATE", resource)` |
+| `validateHasUpdatePermission(resource)` | Shorthand for `validateHasPermission("UPDATE", resource)` |
+| `validateHasDeletePermission(resource)` | Shorthand for `validateHasPermission("DELETE", resource)` |
+| `canApproveLoanInPast()` | `hasNotPermissionForAnyOf("ALL_FUNCTIONS", "APPROVEINPAST_LOAN")` |
+
+The validation core is short and important:
+
+```java AppUser.java
+private void validateHasPermission(final String prefix, final String resourceType) {
+    final String authorizationMessage = "User has no authority to " + prefix + " " + resourceType.toLowerCase(Locale.ROOT) + "s";
+    final String matchPermission = prefix + "_" + resourceType.toUpperCase(Locale.ROOT);
+
+    if (!hasNotPermissionForAnyOf("ALL_FUNCTIONS", "ALL_FUNCTIONS_READ", matchPermission)) {
+        return;
+    }
+    throw new NoAuthorizationException(authorizationMessage);
+}
+```
+
+Notice that the `ALL_FUNCTIONS` and `ALL_FUNCTIONS_READ` super-permissions short-circuit every read check, and `ALL_FUNCTIONS` covers every write check. This is how the `mifos` super-user role in the default database is built — it carries those two codes and nothing else.
+
+### Login retry bookkeeping
+
+`AppUser` keeps `failed_login_attempts` and `is_login_retries_enabled`. The `LoginAttemptEventListener` in `fineract-provider/.../security/service/` listens to Spring's `AbstractAuthenticationFailureEvent` / `AuthenticationSuccessEvent` and:
+
+- On failure with `ConfigurationDomainService.isMaxLoginRetriesEnabled() == true` and `maxRetries > 0`, increments `failedLoginAttempts` and locks the account (`accountNonLocked = false`) once the threshold is reached.
+- On success, resets the counter to zero.
+
+The listener evicts the `users` / `usersByUsername` caches each time so the next authentication sees the updated state.
+
+## `Role` entity
+
+```java Role.java
+@Entity
+@Table(name = "m_role", uniqueConstraints = { @UniqueConstraint(columnNames = { "name" }, name = "unq_name") })
+public class Role extends AbstractPersistableCustom<Long> implements Serializable {
+
+    @Column(name = "name", unique = true, nullable = false, length = 100)
+    private String name;
+
+    @Column(name = "description", nullable = false, length = 500)
+    private String description;
+
+    @Column(name = "is_disabled", nullable = false)
+    private Boolean disabled;
+
+    @ManyToMany(fetch = FetchType.EAGER)
+    @JoinTable(name = "m_role_permission", joinColumns = @JoinColumn(name = "role_id"),
+               inverseJoinColumns = @JoinColumn(name = "permission_id"))
+    private Set<Permission> permissions = new HashSet<>();
+}
+```
+
+A role's permission set can be edited as a delta via `updatePermission(permission, isSelected)`:
+
+```java Role.java
+public boolean updatePermission(final Permission permission, final boolean isSelected) {
+    boolean changed;
+    if (isSelected) { changed = addPermission(permission); }
+    else            { changed = removePermission(permission); }
+    return changed;
+}
+```
+
+`Role.hasPermissionTo(code)` linearly scans the set:
+
+```java Role.java
+public boolean hasPermissionTo(final String permissionCode) {
+    for (final Permission permission : this.permissions) {
+        if (permission.hasCode(permissionCode)) return true;
+    }
+    return false;
+}
+```
+
+Because `permissions` is `FetchType.EAGER` and roles on a user are also eagerly loaded, a single `loadUserByUsername` query (with two joins) populates the entire authority graph — that's what makes the `usersByUsername` Spring cache so effective.
+
+## `Permission` entity
+
+```java Permission.java
+@Entity
+@Table(name = "m_permission")
+public class Permission extends AbstractPersistableCustom<Long> implements Serializable {
+
+    @Column(name = "grouping", nullable = false, length = 45)
+    private String grouping;
+
+    @Column(name = "code", nullable = false, length = 100)
+    private String code;
+
+    @Column(name = "entity_name", nullable = true, length = 100)
+    private String entityName;
+
+    @Column(name = "action_name", nullable = true, length = 100)
+    private String actionName;
+
+    @Column(name = "can_maker_checker", nullable = false)
+    private boolean canMakerChecker;
+
+    public Permission(final String grouping, final String entityName, final String actionName) {
+        this.grouping = grouping;
+        this.entityName = entityName;
+        this.actionName = actionName;
+        this.code = actionName + "_" + entityName;
+        this.canMakerChecker = false;
+    }
+}
+```
+
+### Code format
+
+Every permission code follows the deterministic format **`<ACTION>_<ENTITY>`**, e.g. `READ_CLIENT`, `CREATE_LOAN`, `UPDATE_DOCUMENT`, `DELETE_GROUPNOTE`. The Permission constructor enforces it (`this.code = actionName + "_" + entityName;`).
+
+There are a handful of special, non-format codes that act as super-authorities:
+
+| Code | Meaning |
+| --- | --- |
+| `ALL_FUNCTIONS` | Bypass for every action |
+| `ALL_FUNCTIONS_READ` | Bypass for every read |
+| `ALL_FUNCTIONS_WRITE` | Bypass for every write |
+| `REPORTING_SUPER_USER` | Bypass for every report |
+| `BYPASS_TWOFACTOR` | Skip 2FA challenge |
+| `BYPASS_LOAN_WRITE_PROTECTION` | Skip in-past loan write checks |
+| `CHECKER_<entity>_<action>` | Used by the maker-checker framework |
+
+`SecurityConfig` references the first three constants extensively:
+
+```java SecurityConfig.java
+private static final String ALL_FUNCTIONS = "ALL_FUNCTIONS";
+private static final String ALL_FUNCTIONS_READ = "ALL_FUNCTIONS_READ";
+private static final String ALL_FUNCTIONS_WRITE = "ALL_FUNCTIONS_WRITE";
+```
+
+…and every URL matcher allows them as alternatives to the entity-specific code:
+
+```java SecurityConfig.java
+.requestMatchers(API_MATCHER.matcher(HttpMethod.GET, "/api/*/clients/*/notes"))
+    .hasAnyAuthority(ALL_FUNCTIONS, ALL_FUNCTIONS_READ, "READ_CLIENTNOTE")
+```
+
+### Maker-checker flag
+
+The `can_maker_checker` column gates the [maker-checker](/command/maker-checker) workflow per permission. When `true`, write actions performed by a user without the corresponding `CHECKER_*` permission must be approved by a checker. The `PermissionsApiResource` PUT endpoint flips this flag for individual permissions:
+
+```java Permission.java
+public boolean enableMakerChecker(final boolean canMakerChecker) {
+    final boolean isUpdatedValueSame = this.canMakerChecker == canMakerChecker;
+    this.canMakerChecker = canMakerChecker;
+    return !isUpdatedValueSame;
+}
+```
+
+## REST resources
+
+The three resources live under `fineract-provider/.../useradministration/api/` and all carry the standard `@Path("/v1/...")` annotation.
+
+### `/v1/users` — `UsersApiResource`
+
+| Method | Path | Handler | Permission |
+| --- | --- | --- | --- |
+| `GET` | `/v1/users` | `retrieveAll` | `READ_USER` |
+| `GET` | `/v1/users/{userId}` | `retrieveOne` | `READ_USER` |
+| `GET` | `/v1/users/template` | `template` | `CREATE_USER` |
+| `POST` | `/v1/users` | `create` | `CREATE_USER` (via `CommandWrapperBuilder.createUser()`) |
+| `PUT` | `/v1/users/{userId}` | `update` | `UPDATE_USER` |
+| `POST` | `/v1/users/{userId}/pwd` | `changePassword` | n/a (self-serve) |
+| `DELETE` | `/v1/users/{userId}` | `delete` | `DELETE_USER` |
+| `GET` | `/v1/users/downloadtemplate` | export | n/a |
+| `POST` | `/v1/users/uploadtemplate` | bulk import | n/a |
+
+### `/v1/roles` — `RolesApiResource`
+
+| Method | Path | Handler | Permission |
+| --- | --- | --- | --- |
+| `GET` | `/v1/roles` | `retrieveAllRoles` | `READ_ROLE` |
+| `POST` | `/v1/roles` | `createRole` | `CREATE_ROLE` |
+| `GET` | `/v1/roles/{roleId}` | `retrieveRole` | `READ_ROLE` |
+| `POST` | `/v1/roles/{roleId}?command=enable\|disable` | `actionsOnRoles` | `ENABLE_ROLE` / `DISABLE_ROLE` |
+| `PUT` | `/v1/roles/{roleId}` | `updateRole` | `UPDATE_ROLE` |
+| `GET` | `/v1/roles/{roleId}/permissions` | `retrieveRolePermissions` | `READ_ROLE` |
+| `PUT` | `/v1/roles/{roleId}/permissions` | `updateRolePermissions` | `PERMISSIONS_ROLE` |
+| `DELETE` | `/v1/roles/{roleId}` | `deleteRole` | `DELETE_ROLE` |
+
+The response shape for `RoleData` (declared at the top of `RolesApiResource`) is:
+
+```java RolesApiResource.java
+public static final String ID = "id";
+public static final String NAME = "name";
+public static final String DESCRIPTION = "description";
+public static final String AVAILABLE_PERMISSIONS = "availablePermissions";
+public static final String SELECTED_PERMISSIONS = "selectedPermissions";
+public static final String PERMISSION_USAGE_DATA = "permissionUsageData";
+public static final String DISABLE = "disable";
+public static final String ENABLE = "enable";
+```
+
+### `/v1/permissions` — `PermissionsApiResource`
+
+```java PermissionsApiResource.java
+@Path("/v1/permissions")
+public class PermissionsApiResource {
+    private static final Set<String> RESPONSE_DATA_PARAMETERS = new HashSet<>(
+            Arrays.asList("grouping", "code", "entityName", "actionName", "selected", "isMakerChecker"));
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "PERMISSION";
+```
+
+| Method | Path | Handler | Description |
+| --- | --- | --- | --- |
+| `GET` | `/v1/permissions` | `retrieveAllPermissions` | All permissions. `?makerCheckerable=true` filters to those with `can_maker_checker` switched on |
+| `PUT` | `/v1/permissions` | `updatePermissionsDetails` | Enable / disable maker-checker per permission |
+
+The `selected` flag in the response is overloaded:
+
+- For the default `?makerCheckerable=false` view it is `true` for *every* row (meaning "this permission exists").
+- For `?makerCheckerable=true` it equals the `can_maker_checker` column — letting UIs render checkboxes for the maker-checker matrix.
+
+## End-to-end authorization decision
+
+<Steps>
+  <Step title="URL matcher (SecurityConfig)">
+    `auth.requestMatchers(GET, "/api/*/clients/*/notes").hasAnyAuthority(ALL_FUNCTIONS, ALL_FUNCTIONS_READ, "READ_CLIENTNOTE")` runs in the filter chain before the resource method is even located.
+  </Step>
+  <Step title="Method-level validation">
+    The JAX‑RS handler typically calls `this.context.authenticatedUser().validateHasReadPermission("CLIENTNOTE")`. This duplication is intentional — if you accidentally widen a URL matcher, the method check still protects.
+  </Step>
+  <Step title="Maker-checker gate">
+    When `can_maker_checker` is true on the matched permission, the `CommandSourceWritePlatformService` parks the change in `m_portfolio_command_source` and waits for a user with `CHECKER_<entity>_<action>` to approve.
+  </Step>
+  <Step title="Domain-level guards">
+    Domain entities throw `NoAuthorizationException` from helpers like `AppUser.canApproveLoanInPast()` for business-rule combinations the URL/method layers cannot express.
+  </Step>
+</Steps>
+
+## Common operational tasks
+
+<Tabs>
+  <Tab title="Create a role">
+    ```http
+    POST /fineract-provider/api/v1/roles
+    Authorization: Basic <base64>
+    Fineract-Platform-TenantId: default
+    Content-Type: application/json
+
+    {
+      "name": "Loan Officer",
+      "description": "Read clients, originate and disburse loans"
+    }
+    ```
+  </Tab>
+  <Tab title="Assign permissions">
+    ```http
+    PUT /fineract-provider/api/v1/roles/3/permissions
+    Content-Type: application/json
+
+    {
+      "permissions": {
+        "READ_CLIENT": true,
+        "READ_LOAN":   true,
+        "CREATE_LOAN": true,
+        "DISBURSE_LOAN": true
+      }
+    }
+    ```
+  </Tab>
+  <Tab title="Toggle maker-checker">
+    ```http
+    PUT /fineract-provider/api/v1/permissions
+    Content-Type: application/json
+
+    {
+      "permissions": {
+        "DISBURSE_LOAN": true,
+        "REPAY_LOAN":    true
+      }
+    }
+    ```
+  </Tab>
+  <Tab title="Attach role to user">
+    ```http
+    PUT /fineract-provider/api/v1/users/12
+    Content-Type: application/json
+
+    { "roles": [1, 3] }
+    ```
+  </Tab>
+</Tabs>
+
+## Related pages
+
+<CardGroup cols={3}>
+  <Card title="Users & Roles deep dive" icon="user-shield" href="/useradmin/users-and-roles">Full UI / admin workflow.</Card>
+  <Card title="Maker-Checker" icon="user-check" href="/command/maker-checker">How `can_maker_checker` integrates with command processing.</Card>
+  <Card title="Password preferences" icon="key-skeleton" href="/security/password-preferences">Validation policies that constrain new passwords.</Card>
+  <Card title="Basic & OAuth2" icon="key" href="/security/basic-and-oauth2">Where authorities are loaded into the request.</Card>
+  <Card title="Security API" icon="square-terminal" href="/security/security-api">Full endpoint catalogue including `permissions` / `roles` / `users`.</Card>
+  <Card title="Auth Flow" icon="diagram-project" href="/flows/authentication-flow">Request → authority lifecycle.</Card>
+</CardGroup>

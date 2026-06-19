@@ -1,0 +1,439 @@
+---
+title: "Hooks framework — Web, SMS Bridge, Elastic Search delivery"
+sidebarTitle: "Hooks"
+description: "Hook, HookTemplate and HookConfiguration entities plus the HookProcessorProvider pipeline delivering command outcomes to Web, SMS Bridge and Elastic Search endpoints."
+---
+
+`infrastructure/hooks/` is Fineract's outbound integration framework. Every successful command processed by [`SynchronousCommandProcessingService`](/command/command-core) publishes a Spring `HookEvent` whose payload is the JSON command result. `FineractHookListener` consumes that event, looks up the hooks registered for the `(entityName, actionName)` pair, and dispatches each one through a typed `HookProcessor` — currently `WebHookProcessor` (generic HTTP POST), `TwilioHookProcessor` (SMS Bridge — Twilio), `MessageGatewayHookProcessor` (Apache Fineract CN message-gateway), and `ElasticSearchHookProcessor`.
+
+A hook is a row in `m_hook` plus a set of `m_hook_configuration` key/value rows and a set of `m_hookresource` event registrations. The `HookTemplate` enumerated in `m_hook_templates` describes the *shape* of the configuration that the matching processor expects.
+
+## File inventory
+
+```
+infrastructure/hooks/
+├── api/
+│   ├── HookApiConstants.java                 template-name constants + field constants
+│   ├── HookApiResource.java                  /v1/hooks (CRUD)
+│   └── HookApiResourceSwagger.java
+├── data/
+│   ├── HookData.java                         response DTO
+│   ├── HookTemplateData.java
+│   ├── Event.java, Entity.java               event-template tree
+│   ├── EventResultSetExtractor.java
+│   ├── Field.java, Schema.java, Grouping.java
+├── domain/
+│   ├── Hook.java                             m_hook
+│   ├── HookConfiguration.java                m_hook_configuration
+│   ├── HookResource.java                     m_hookresource (event subscription rows)
+│   ├── HookTemplate.java                     m_hook_templates
+│   ├── Schema.java                           m_hook_schema (template field definitions)
+│   ├── HookRepository / HookConfigurationRepository / HookTemplateRepository
+├── exception/{HookNotFoundException, HookTemplateNotFoundException}
+├── handler/{Create,Update,Delete}HookCommandHandler.java
+├── listener/
+│   ├── HookListener.java                     ApplicationListener<HookEvent>
+│   └── FineractHookListener.java             default impl — fans out to processors
+├── processor/
+│   ├── HookProcessor.java                    SPI (process(hook, payload, entity, action, ctx))
+│   ├── HookProcessorProvider.java            template-name → bean dispatcher
+│   ├── WebHookProcessor.java                 template "Web"
+│   ├── TwilioHookProcessor.java              template "SMS Bridge"
+│   ├── MessageGatewayHookProcessor.java      template "Message Gateway"
+│   ├── ElasticSearchHookProcessor.java       template "Elastic Search"
+│   ├── WebHookService.java                   Retrofit interface (.send*Request)
+│   ├── ProcessorHelper.java                  Retrofit + OkHttp factory
+│   └── data/SmsProviderData.java
+└── serialization/HookCommandFromApiJsonDeserializer.java
+```
+
+The `HookEvent`/`HookEventSource` model itself lives in `fineract-core` (`org.apache.fineract.infrastructure.hooks.event`), because the command pipeline must be able to publish hook events without depending on the provider module.
+
+## Domain model
+
+### `Hook`
+
+```java
+// hooks/domain/Hook.java
+@Entity
+@Table(name = "m_hook")
+public final class Hook extends AbstractAuditableCustom {
+
+    @Column(name = "name", nullable = false, length = 100)
+    private String name;
+
+    @Column(name = "is_active", nullable = false)
+    private Boolean isActive;
+
+    @OneToMany(cascade = ALL, mappedBy = "hook", orphanRemoval = true, fetch = EAGER)
+    private Set<HookResource> events = new HashSet<>();
+
+    @OneToMany(cascade = ALL, mappedBy = "hook", orphanRemoval = true, fetch = EAGER)
+    private Set<HookConfiguration> config = new HashSet<>();
+
+    @ManyToOne(optional = true)
+    @JoinColumn(name = "template_id", referencedColumnName = "id", nullable = false)
+    private HookTemplate template;
+
+    @ManyToOne(optional = true)
+    @JoinColumn(name = "ugd_template_id", referencedColumnName = "id", nullable = true)
+    private Template ugdTemplate;
+    // ...
+}
+```
+
+- `template` selects the processor (`Web`, `SMS Bridge`, `Message Gateway`, `Elastic Search`).
+- `events` is the set of `(entityName, actionName)` pairs the hook subscribes to (e.g. `LOAN`/`APPROVE`). The `FineractHookListener` queries by these pairs.
+- `config` is the per-instance configuration (URL, API key, content type, SMS provider id, …).
+- `ugdTemplate` is an optional User-Generated Document template — when set, `TwilioHookProcessor` runs the JSON payload through the [Mustache template merge](/portfolio/templates) before sending.
+
+### `HookConfiguration`
+
+```java
+// hooks/domain/HookConfiguration.java
+@Entity
+@Table(name = "m_hook_configuration")
+public class HookConfiguration extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "hook_id", referencedColumnName = "id", nullable = false)
+    private Hook hook;
+
+    @Column(name = "field_type", nullable = false, length = 20)
+    private String fieldType;
+
+    @Column(name = "field_name", nullable = false, length = 100)
+    private String fieldName;
+
+    @Column(name = "field_value", nullable = false, length = 100)
+    private String fieldValue;
+    // ...
+}
+```
+
+Field names are constants defined in `HookApiConstants`:
+
+| Template | Required fields |
+|---|---|
+| `Web` | `Payload URL`, `Content Type` (`json` or `form`) |
+| `Elastic Search` | `Payload URL`, `Content Type` |
+| `SMS Bridge` | `SMS Provider`, `SMS Provider Account Id`, `SMS Provider Token`, `Phone Number`, `Api Key` (auto-provisioned) |
+| `Message Gateway` | `Payload URL` + tenant-scoped credentials |
+
+### `HookTemplate` and `Schema`
+
+```java
+// hooks/domain/HookTemplate.java
+@Entity
+@Table(name = "m_hook_templates")
+public final class HookTemplate extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "name", nullable = false, length = 100)
+    private String name;
+
+    @OneToMany(cascade = ALL, mappedBy = "template", orphanRemoval = true, fetch = EAGER)
+    private Set<Schema> fields = new HashSet<>();
+    // ...
+}
+```
+
+`Schema` rows in `m_hook_schema` describe each declared field on a template (`name`, `field_type`, `placeholder`, `optional`). Templates are **seeded** by the bootstrap reference data Liquibase changelog — operators do not create them at runtime.
+
+### `HookResource` (event subscriptions)
+
+`HookResource` is a row of `m_hookresource(hook_id, entity_name, action_name)`. Subscription happens at hook creation via the `events` array in `POST /v1/hooks`:
+
+```json
+{
+  "name": "Web",
+  "displayName": "loan-approval-webhook",
+  "isActive": true,
+  "events": [{ "entityName": "LOAN", "actionName": "APPROVE" }],
+  "config": {
+    "Payload URL": "https://example.com/hooks/loan",
+    "Content Type": "json"
+  }
+}
+```
+
+## REST API — `HookApiResource`
+
+```java
+// hooks/api/HookApiResource.java
+@Path("/v1/hooks")
+@Tag(name = "Hooks", description = "Hooks are a mechanism to trigger custom code on the occurence of events. ")
+public class HookApiResource {
+    // ...
+}
+```
+
+| Verb | Path | Operation | Permission |
+|---|---|---|---|
+| `GET` | `/v1/hooks` | `retrieveHooks` | `READ_HOOK` |
+| `GET` | `/v1/hooks/template` | `retrieveNewHookDetails` — returns templates + their schemas + the catalogue of entity/action pairs from `EventResultSetExtractor` | `READ_HOOK` |
+| `GET` | `/v1/hooks/{hookId}` | `retrieveHook` | `READ_HOOK` |
+| `POST` | `/v1/hooks` | `createHook` — routes to `CreateHookCommandHandler` | `CREATE_HOOK` |
+| `PUT` | `/v1/hooks/{hookId}` | `updateHook` — `UpdateHookCommandHandler` | `UPDATE_HOOK` |
+| `DELETE` | `/v1/hooks/{hookId}` | `deleteHook` — `DeleteHookCommandHandler` | `DELETE_HOOK` |
+
+The `HOOK_RESOURCE_NAME = "HOOK"` constant feeds `PlatformSecurityContext.validateHasReadPermission(...)`. All mutating operations go through the [command bus](/command/handlers-and-annotations) so that `MakerChecker` and audit are honoured.
+
+## The processor pipeline
+
+```mermaid
+sequenceDiagram
+    participant Cmd as SynchronousCommandProcessingService
+    participant App as ApplicationContext (Spring)
+    participant Listener as FineractHookListener
+    participant Read as HookReadPlatformService
+    participant Provider as HookProcessorProvider
+    participant P as HookProcessor (Web/SMS/Elastic/MG)
+    participant Target as External endpoint
+
+    Cmd->>Cmd: command success → build JSON result
+    Cmd->>App: publishEvent(HookEvent(source, payload, appUser, ctx))
+    App->>Listener: onApplicationEvent(HookEvent)
+    Listener->>Listener: ThreadLocalContextUtil.init(ctx)
+    Listener->>Read: retrieveHooksByEvent(entity, action)
+    Read-->>Listener: List<Hook>
+    loop per Hook
+        Listener->>Provider: getProcessor(hook) — by template name
+        Provider-->>Listener: HookProcessor bean
+        Listener->>P: process(hook, payload, entity, action, ctx)
+        P->>Target: HTTPS request via Retrofit/OkHttp
+    end
+    Listener->>Listener: ThreadLocalContextUtil.reset()
+```
+
+### Event publication
+
+The command service serialises the result map (`commandId`, request map, response map, `timestamp`) to JSON and constructs a `HookEvent`:
+
+```java
+// commands/service/SynchronousCommandProcessingService.java
+final HookEvent applicationEvent = new HookEvent(hookEventSource, serializedResult, appUser,
+        ThreadLocalContextUtil.getContext());
+applicationContext.publishEvent(applicationEvent);
+```
+
+This is the **same hook event** that `HookListener` extends `ApplicationListener<HookEvent>` for.
+
+### `FineractHookListener`
+
+```java
+// hooks/listener/FineractHookListener.java
+@Service
+public class FineractHookListener implements HookListener {
+
+    private final HookProcessorProvider hookProcessorProvider;
+    private final HookReadPlatformService hookReadPlatformService;
+
+    @Override
+    public void onApplicationEvent(final HookEvent event) {
+        try {
+            ThreadLocalContextUtil.init(event.getContext());
+            final HookEventSource hookEventSource = (HookEventSource) event.getSource();
+            final List<Hook> hooks = hookReadPlatformService.retrieveHooksByEvent(
+                    hookEventSource.getEntityName(), hookEventSource.getActionName());
+            for (final Hook hook : hooks) {
+                final HookProcessor processor = hookProcessorProvider.getProcessor(hook);
+                try {
+                    processor.process(hook, event.getPayload(), hookEventSource.getEntityName(),
+                            hookEventSource.getActionName(), event.getContext());
+                } catch (Throwable e) {
+                    log.error("Hook {} failed in HookProcessor {} ... ", hook.getId(), ...);
+                }
+            }
+        } finally {
+            ThreadLocalContextUtil.reset();
+        }
+    }
+}
+```
+
+Notes:
+
+- The listener is **synchronous** — it runs in the calling thread after the command has been committed. A slow hook target blocks the command response. Asynchronous fan-out (Kafka/JMS) is provided by [external events](/infrastructure/external-events) instead.
+- Failures are swallowed and logged. Hook errors do **not** roll the command back.
+- `ThreadLocalContextUtil.init(event.getContext())` restores tenant + auth context inside the listener so processors can read tenant-scoped configuration.
+
+### `HookProcessorProvider`
+
+```java
+// hooks/processor/HookProcessorProvider.java
+public HookProcessor getProcessor(final Hook hook) {
+    HookProcessor processor;
+    final String templateName = hook.getTemplate().getName();
+    if (templateName.equalsIgnoreCase(smsTemplateName)) {
+        processor = applicationContext.getBean("twilioHookProcessor", TwilioHookProcessor.class);
+    } else if (templateName.equals(webTemplateName)) {
+        processor = applicationContext.getBean("webHookProcessor", WebHookProcessor.class);
+    } else if (templateName.equals(elasticSearchTemplateName)) {
+        processor = applicationContext.getBean("elasticSearchHookProcessor", ElasticSearchHookProcessor.class);
+    } else if (templateName.equals(httpSMSTemplateName)) {
+        processor = applicationContext.getBean("messageGatewayHookProcessor", MessageGatewayHookProcessor.class);
+    } else {
+        processor = null;
+    }
+    return processor;
+}
+```
+
+Template-name constants from `HookApiConstants`:
+
+```java
+public static final String webTemplateName = "Web";
+public static final String elasticSearchTemplateName = "Elastic Search";
+public static final String httpSMSTemplateName = "Message Gateway";
+public static final String smsTemplateName = "SMS Bridge";
+```
+
+If the template name doesn't match any of these, `getProcessor` returns `null` and `FineractHookListener` will throw `NullPointerException` (caught and logged). Custom modules can add new processors by registering a new `HookTemplate` row and overriding `HookProcessorProvider`.
+
+## Processors
+
+### `WebHookProcessor` (template `Web`)
+
+```java
+// hooks/processor/WebHookProcessor.java
+@Service
+public class WebHookProcessor implements HookProcessor {
+
+    private final ProcessorHelper processorHelper;
+
+    @Override
+    public void process(final Hook hook, final String payload, final String entityName,
+            final String actionName, final FineractContext context) {
+        // ... extract Payload URL + Content Type from hook.getConfig()
+        sendRequest(url, contentType, payload, entityName, actionName, context);
+    }
+
+    private void sendRequest(final String url, final String contentType, final String payload,
+            final String entityName, final String actionName, final FineractContext context) {
+        final String fineractEndpointUrl = System.getProperty("baseUrl");
+        final WebHookService service = processorHelper.createWebHookService(url);
+        final Callback callback = processorHelper.createCallback(url);
+
+        if (contentType.equalsIgnoreCase("json") || contentType.contains("json")) {
+            final JsonObject json = JsonParser.parseString(payload).getAsJsonObject();
+            service.sendJsonRequest(entityName, actionName,
+                    context.getTenantContext().getTenantIdentifier(), fineractEndpointUrl, json)
+                    .enqueue(callback);
+        } else {
+            Map<String, String> map = new Gson().fromJson(payload, new HashMap<String,String>().getClass());
+            service.sendFormRequest(entityName, actionName,
+                    context.getTenantContext().getTenantIdentifier(), fineractEndpointUrl, map)
+                    .enqueue(callback);
+        }
+    }
+}
+```
+
+Headers added by the Retrofit interface:
+
+| Header | Source |
+|---|---|
+| `X-Fineract-Entity` | `HookEventSource.entityName` |
+| `X-Fineract-Action` | `HookEventSource.actionName` |
+| `Fineract-Platform-TenantId` | `FineractContext.tenant.tenantIdentifier` |
+| `X-Fineract-Endpoint` | `System.getProperty("baseUrl")` — the originating Fineract base URL |
+
+Delivery is asynchronous: `Call.enqueue(callback)` returns immediately; the `Callback` from `ProcessorHelper.createCallback` just logs the response/failure.
+
+### `ElasticSearchHookProcessor` (template `Elastic Search`)
+
+Structurally identical to `WebHookProcessor` but conceptually targeted at Elasticsearch/OpenSearch `_doc` endpoints. The same JSON/form switch and Retrofit transport apply.
+
+### `TwilioHookProcessor` (template `SMS Bridge`)
+
+This processor brokers a connection through the **Mifos SMS Bridge** microservice (the project formerly called "smsBridge"). On first use it auto-provisions an API key against the bridge:
+
+```java
+// hooks/processor/TwilioHookProcessor.java
+String apiKey = this.hookConfigurationRepository.findOneByHookIdAndFieldName(hook.getId(), apiKeyName);
+if (apiKey == null) {
+    smsProviderData.setUrl(null);
+    smsProviderData.setEndpoint(System.getProperty("baseUrl"));
+    smsProviderData.setTenantId(context.getTenantContext().getTenantIdentifier());
+    smsProviderData.setMifosToken(context.getAuthTokenContext());
+    apiKey = service.sendSmsBridgeConfigRequest(smsProviderData).execute().body();
+    final HookConfiguration apiKeyEntry = HookConfiguration.createNew(hook, "string", apiKeyName, apiKey);
+    this.hookConfigurationRepository.save(apiKeyEntry);
+}
+```
+
+After bootstrap, every payload is POSTed to the bridge's `/configuration` URL with `X-Fineract-API-Key`. When a `ugdTemplate` is attached, the JSON command result is fed through `TemplateMergeService.compile(...)` to produce a free-text SMS body, and the resulting `{mobileNo, message}` JSON is sent instead of the raw command payload.
+
+### `MessageGatewayHookProcessor` (template `Message Gateway`)
+
+The Fineract CN (next-gen) variant. Sends the payload to a configurable `Payload URL`; tenant + endpoint are forwarded via the standard headers above.
+
+## `WebHookService` and `ProcessorHelper`
+
+```java
+// hooks/processor/WebHookService.java
+public interface WebHookService {
+
+    String ENTITY_HEADER = "X-Fineract-Entity";
+    String ACTION_HEADER = "X-Fineract-Action";
+    String TENANT_HEADER = "Fineract-Platform-TenantId";
+    String ENDPOINT_HEADER = "X-Fineract-Endpoint";
+    String API_KEY_HEADER  = "X-Fineract-API-Key";
+
+    @GET(".")
+    Call<Void> sendEmptyRequest();
+
+    @POST(".")
+    Call<Void> sendJsonRequest(@Header(ENTITY_HEADER) String entityHeader,
+            @Header(ACTION_HEADER) String actionHeader,
+            @Header(TENANT_HEADER) String tenantHeader,
+            @Header(ENDPOINT_HEADER) String endpointHeader,
+            @Body JsonObject result);
+
+    @FormUrlEncoded
+    @POST(".")
+    Call<Void> sendFormRequest(@Header(ENTITY_HEADER) String entityHeader, ...);
+
+    @POST(".")
+    Call<Void> sendSmsBridgeRequest(@Header(ENTITY_HEADER) String entityHeader,
+            @Header(ACTION_HEADER) String actionHeader,
+            @Header(TENANT_HEADER) String tenantHeader,
+            @Header(API_KEY_HEADER) String apiKeyHeader, @Body JsonObject result);
+
+    @POST("/configuration")
+    Call<String> sendSmsBridgeConfigRequest(@Body SmsProviderData config);
+}
+```
+
+`ProcessorHelper` builds the underlying OkHttp client. It contains an `insecureX509TrustManager` block that disables TLS verification — the same insecure-by-default option exposed by `FineractClient.Builder.insecure()`. Production deployments must override this to use the JVM's default trust store.
+
+## On Apache Kafka
+
+The hooks framework itself is **HTTP-only**. There is no built-in Kafka producer or consumer in `infrastructure/hooks/`. If you need a Kafka transport for command results, two options exist in the codebase:
+
+1. **External events** ([external-events](/infrastructure/external-events)) — the durable outbox + Kafka/JMS producer pipeline. Events are typed (Avro) rather than raw JSON, and they fire on **`BusinessEvent`** signals, not on every command result.
+2. **A `Web` hook pointed at Kafka REST Proxy / Confluent's REST Proxy** — the hook payload (raw command JSON) is POSTed as a single Kafka record.
+
+For event taxonomy and the publishing side, see [Messaging & events](/core/messaging-and-events) and the [Events overview](/events/overview).
+
+## Differences vs external events
+
+| Aspect | Hooks | External events |
+|---|---|---|
+| Fires on | Every successful command (`CommandWrapper` outcome) | Specific `BusinessEvent` signals from domain code |
+| Payload shape | Raw JSON command result (request + response merged) | Typed Avro records |
+| Delivery | Synchronous HTTPS (Retrofit/OkHttp) | Async outbox + Kafka/JMS producer |
+| Durability | None — fire-and-forget | Outbox table `m_external_event` + Spring Batch dispatcher |
+| Retries | No (only inside OkHttp's connection retry) | Tasklet retries with exponential back-off |
+| Per-event filtering | Yes — via `m_hookresource` (entity/action pairs) | Yes — via `m_external_event_configuration` |
+
+Use **hooks** for low-volume webhooks (CRM notifications, SMS bridge, audit-log shipping to Elasticsearch). Use **external events** when downstream consumers need durability or topic-based routing.
+
+## See also
+
+- [Messaging & events](/core/messaging-and-events) — `BusinessEvent`, `BusinessEventNotifierService`.
+- [Events overview](/events/overview) — the full event taxonomy.
+- [External events](/infrastructure/external-events) — durable Kafka/JMS outbox path.
+- [Command bus](/command/handlers-and-annotations) — where `HookEvent` is published.
+- [Audit trail](/command/audit-trail) — the long-term record of every command (hooks are *not* a substitute).
+- [Global configuration](/infrastructure/global-configuration) — `c_external_service_properties` for SMS/email providers used by some processors.

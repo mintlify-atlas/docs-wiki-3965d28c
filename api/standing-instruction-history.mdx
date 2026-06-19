@@ -1,0 +1,183 @@
+---
+title: "Standing Instructions History API"
+sidebarTitle: "Standing instruction history"
+description: "StandingInstructionHistoryApiResource — read-only paged log of every standing-instruction job execution at /v1/standinginstructionrunhistory."
+---
+
+`StandingInstructionHistoryApiResource` (`fineract-provider/.../portfolio/account/api/StandingInstructionHistoryApiResource.java`) is a **read-only** endpoint that surfaces the execution log of the standing-instructions job. Each row records whether a run produced a successful account transfer or failed (and why) for a given instruction on a given date.
+
+```java
+@Path("/v1/standinginstructionrunhistory")
+@Component
+@Tag(name = "Standing Instructions History", description = "The list capability of history can support pagination and sorting.")
+@RequiredArgsConstructor
+public class StandingInstructionHistoryApiResource {
+
+    private final PlatformSecurityContext context;
+    private final StandingInstructionHistoryReadPlatformService standingInstructionHistoryReadPlatformService;
+    private final SqlValidator sqlValidator;
+```
+
+The permission resource is shared with the master endpoint: `STANDING_INSTRUCTION_RESOURCE_NAME = "standinginstruction"`. Callers need `READ_STANDINGINSTRUCTION`.
+
+```mermaid
+sequenceDiagram
+    participant Job as Standing Instructions Job
+    participant SI as Standing instruction
+    participant Hist as m_account_transfer_standing_instructions_history
+    participant Client
+    participant API as StandingInstructionHistoryApiResource
+
+    Note over Job: Each business day
+    Job->>SI: read active rule
+    alt success
+        Job->>Hist: insert {standingInstructionId, status=success, amount, executionDate, transactionId}
+    else failure
+        Job->>Hist: insert {standingInstructionId, status=failed, errorLog}
+    end
+
+    Client->>API: GET /v1/standinginstructionrunhistory?clientId=1
+    API->>Hist: query
+    Hist-->>API: page of rows
+    API-->>Client: 200 OK
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-provider/.../portfolio/account/api/StandingInstructionHistoryApiResource.java` | JAX-RS resource — single `GET`. |
+| `fineract-provider/.../portfolio/account/api/StandingInstructionHistoryApiResourceSwagger.java` | Schema. |
+| `fineract-provider/.../portfolio/account/data/StandingInstructionHistoryData.java` | Row DTO. |
+| `fineract-provider/.../portfolio/account/service/StandingInstructionHistoryReadPlatformService.java` | JDBC reader. |
+| `fineract-provider/.../portfolio/account/domain/StandingInstructionHistory.java` | JPA entity. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/standinginstructionrunhistory` | `retrieveAllStandingInstructionHistory` | `READ_STANDINGINSTRUCTION` | Paged. Many filters. |
+
+This is the only endpoint on the resource.
+
+## `GET /v1/standinginstructionrunhistory`
+
+```java
+@Operation(summary = "Standing Instructions Logged History",
+    operationId = "retrieveAllStandingInstructionHistory",
+    description = "The list capability of history can support pagination and sorting \n\n"
+        + "Example Requests :\n\nstandinginstructionrunhistory\n\n"
+        + "standinginstructionrunhistory?orderBy=name&sortOrder=DESC\n\n"
+        + "standinginstructionrunhistory?offset=10&limit=50")
+@ApiResponse(responseCode = "200", description = "OK", content = @Content(schema = @Schema(implementation = StandingInstructionHistoryApiResourceSwagger.GetStandingInstructionRunHistoryResponse.class)))
+public Page<StandingInstructionHistoryData> retrieveAll(
+        @QueryParam("externalId") final String externalId,
+        @QueryParam("offset") final Integer offset,
+        @QueryParam("limit") final Integer limit,
+        @QueryParam("orderBy") final String orderBy,
+        @QueryParam("sortOrder") final String sortOrder,
+        @QueryParam("transferType") final Integer transferType,
+        @QueryParam("clientName") final String clientName,
+        @QueryParam("clientId") final Long clientId,
+        @QueryParam("fromAccountId") final Long fromAccount,
+        @QueryParam("fromAccountType") final Integer fromAccountType,
+        @QueryParam("locale") final String locale,
+        @QueryParam("dateFormat") final String rawDateFormat,
+        @QueryParam("fromDate") final DateParam fromDateParam,
+        @QueryParam("toDate") final DateParam toDateParam) {
+    this.context.authenticatedUser().validateHasReadPermission(StandingInstructionApiConstants.STANDING_INSTRUCTION_RESOURCE_NAME);
+    ...
+}
+```
+
+### Query parameters
+
+| Name | Type | Notes |
+| --- | --- | --- |
+| `externalId` | string | Filter by the parent instruction's `externalId`. |
+| `offset` | int | Skipped rows. |
+| `limit` | int | Page size. |
+| `orderBy` | string | Whitelisted via `SqlValidator`. |
+| `sortOrder` | `ASC` / `DESC` | |
+| `transferType` | int | `1` = AccountTransfer, `2` = LoanRepayment. |
+| `clientId` / `clientName` | long / string | Filter on the source client. |
+| `fromAccountId` / `fromAccountType` | long / int | Filter on the source account. |
+| `fromDate` / `toDate` | date | `executionDate` range; parsed with `dateFormat`/`locale`. |
+| `dateFormat` / `locale` | string / string | |
+
+### Response
+
+```json
+{
+  "totalFilteredRecords": 2,
+  "pageItems": [
+    {
+      "standingInstructionId": 1,
+      "name": "Monthly rent",
+      "fromClient": { "id": 1, "displayName": "Small shop" },
+      "fromAccount": { "id": 1, "accountNo": "000000001" },
+      "fromAccountType": { "id": 2, "code": "accountType.savings", "value": "SAVINGS" },
+      "toClient": { "id": 1, "displayName": "Landlord" },
+      "toAccount": { "id": 2, "accountNo": "000000002" },
+      "toAccountType": { "id": 2, "code": "accountType.savings", "value": "SAVINGS" },
+      "transferType": { "id": 1, "code": "accountTransferType.accountTransfer", "value": "ACCOUNT_TRANSFER" },
+      "executionDate": [2024, 7, 1],
+      "amount": 1500.00,
+      "status": "success",
+      "errorLog": null
+    },
+    {
+      "standingInstructionId": 1,
+      "name": "Monthly rent",
+      "executionDate": [2024, 8, 1],
+      "amount": null,
+      "status": "failed",
+      "errorLog": "error.msg.savingsaccount.insufficient.account.balance: Insufficient balance"
+    }
+  ]
+}
+```
+
+### Important fields
+
+| Field | Notes |
+| --- | --- |
+| `executionDate` | The business date on which the standing-instructions job ran. |
+| `status` | `success` or `failed`. The job records both outcomes. |
+| `errorLog` | Free-text message from the underlying transfer failure (insufficient funds, missing financial-activity mapping, account closed, …). |
+| `amount` | The amount that *was actually* transferred. Null on failure rows. |
+
+## When rows are written
+
+The `org.apache.fineract.portfolio.account.jobs.executestandinginstructions.ExecuteStandingInstructionsTasklet` runs on the daily scheduler. For each active standing instruction whose recurrence falls on the current business date, it:
+
+1. Loads the parent rule from `m_account_transfer_standing_instructions`.
+2. Calls `AccountTransfersWritePlatformService.create(...)` with the rule's amount.
+3. Inserts one row in `m_account_transfer_standing_instructions_history`:
+   - `status = success`, `amount` set, `transactionId` populated — or
+   - `status = failed`, `errorLog` set, `amount = null`.
+4. The next-due timestamp on the parent rule is advanced regardless of success.
+
+## Date filtering
+
+`fromDate` / `toDate` use the same `DateParam` parser the rest of the API uses. Examples:
+
+```
+GET /v1/standinginstructionrunhistory?dateFormat=dd%20MMMM%20yyyy&locale=en&fromDate=01%20July%202024&toDate=31%20July%202024
+GET /v1/standinginstructionrunhistory?clientId=42&fromAccountType=2&fromAccountId=1
+GET /v1/standinginstructionrunhistory?orderBy=executionDate&sortOrder=DESC&limit=50
+```
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `error.msg.invalid.dateFormat` | `fromDate` / `toDate` cannot be parsed with the supplied `dateFormat`. |
+| 400 | `error.msg.invalid.searchparam` | `orderBy` or `sortOrder` not whitelisted. |
+| 403 | `error.msg.no.permission` | Missing `READ_STANDINGINSTRUCTION`. |
+
+## See also
+
+- [Standing instruction API](/api/standing-instruction) for the parent rule CRUD.
+- [Account transfers API](/api/account-transfers) for the underlying transfer endpoint.
+- [Portfolio → Account transfers & standing instructions](/portfolio/account-transfers-and-standing-instructions) for the domain model.

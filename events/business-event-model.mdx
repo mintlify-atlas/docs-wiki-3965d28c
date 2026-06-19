@@ -1,0 +1,456 @@
+---
+title: "Business event model"
+sidebarTitle: "Business event model"
+description: "The BusinessEvent<T> contract, the AbstractBusinessEvent base, and the full subclass hierarchy under fineract-provider's infrastructure/event/business/domain/ tree — client, deposit, group, loan (charge, product, reaging, reamortization, repayment, transaction), savings, share, working-capital-loan."
+---
+
+`BusinessEvent<T>` is the single abstraction that every domain event in Fineract implements. The hierarchy lives in two places: the **contract** in `fineract-core`, and the **concrete subclasses** in `fineract-provider` (plus `fineract-working-capital-loan` for the WCL events). This page enumerates the tree and shows how each level adds discriminators that the Avro serializer chain ([`/avro/overview`](/avro/overview)) and the [external event producers](/events/overview) rely on.
+
+## The contract — `BusinessEvent<T>`
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/infrastructure/event/business/domain/BusinessEvent.java
+public interface BusinessEvent<T> {
+
+    T get();
+
+    String getType();
+
+    String getCategory();
+
+    Long getAggregateRootId();
+}
+```
+
+Each method has a precise role downstream:
+
+| Method               | Used by                                              | Purpose                                                                                                                          |
+|----------------------|------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------|
+| `get()`              | The matching `BusinessEventSerializer`               | Returns the domain entity (`Loan`, `Client`, `SavingsAccount`, …) the serializer turns into Avro.                              |
+| `getType()`          | `BusinessEventSerializerFactory`, the outbox row     | The class-name-style discriminator (e.g. `LoanCreatedBusinessEvent`). Stored verbatim in `m_external_event.type`.               |
+| `getCategory()`      | The outbox row, `/api/external-event-config`         | The bucket: `Loan`, `Client`, `Savings`, `Share`, …. Stored in `m_external_event.category` and used for bulk enable/disable.   |
+| `getAggregateRootId()` | The Spring Batch drain tasklet, JMS/Kafka producer | The partition key. All events for the same aggregate share this value and are kept in order downstream.                          |
+
+`getType()` is what consumers `switch` on. `getCategory()` is the coarse-grained dial that operators flip in the [`/api/external-event-config`](/api/external-event-config) endpoint. `getAggregateRootId()` is the ordering pivot all the way to the broker.
+
+## The base — `AbstractBusinessEvent<T>`
+
+Almost every concrete event extends an intermediate per-category abstract class which itself extends `AbstractBusinessEvent`:
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/infrastructure/event/business/domain/AbstractBusinessEvent.java
+@RequiredArgsConstructor
+public abstract class AbstractBusinessEvent<T> implements BusinessEvent<T> {
+
+    private final T value;
+
+    @Override
+    public T get() {
+        return value;
+    }
+}
+```
+
+That is the entire base — it just holds the entity reference. Subclasses add `getType()`, `getCategory()`, and `getAggregateRootId()`.
+
+## The shape of a category — `ClientBusinessEvent`
+
+A canonical example. The category-level abstract class pins `getCategory()` and `getAggregateRootId()`:
+
+```java
+// fineract-provider/.../event/business/domain/client/ClientBusinessEvent.java
+public abstract class ClientBusinessEvent extends AbstractBusinessEvent<Client> {
+
+    private static final String CATEGORY = "Client";
+
+    public ClientBusinessEvent(Client value) { super(value); }
+
+    @Override public String getCategory() { return CATEGORY; }
+
+    @Override public Long getAggregateRootId() { return get().getId(); }
+}
+```
+
+Concrete subclasses only have to set `getType()`:
+
+```java
+// ClientCreateBusinessEvent.java
+public class ClientCreateBusinessEvent extends ClientBusinessEvent {
+
+    private static final String TYPE = "ClientCreateBusinessEvent";
+
+    public ClientCreateBusinessEvent(Client value) { super(value); }
+
+    @Override public String getType() { return TYPE; }
+}
+```
+
+So `ClientCreateBusinessEvent` reports:
+
+- `getType()` → `"ClientCreateBusinessEvent"`
+- `getCategory()` → `"Client"`
+- `getAggregateRootId()` → `client.getId()`
+- `get()` → the `Client` JPA entity
+
+Every other event subclass follows the same shape.
+
+## The two outliers
+
+`fineract-core` defines two events that intentionally skip the category abstract:
+
+```java
+// BulkBusinessEvent.java  — wraps a list of inner events for atomic publication
+// NoExternalEvent.java    — sentinel emitted to suppress an event in a flow
+```
+
+`BulkBusinessEvent` is what the loan COB pipeline uses to publish a whole batch of per-loan events atomically; `NoExternalEvent` is a marker that lets a notification path stay symmetric without actually creating an outbox row.
+
+## The whole tree
+
+```mermaid
+classDiagram
+    class `BusinessEvent~T~` {
+        <<interface>>
+        +get() T
+        +getType() String
+        +getCategory() String
+        +getAggregateRootId() Long
+    }
+    class `AbstractBusinessEvent~T~` {
+        <<abstract>>
+        -T value
+        +get() T
+    }
+    class `BulkBusinessEvent`
+    class `NoExternalEvent`
+    class `ClientBusinessEvent` { category="Client" }
+    class `GroupsBusinessEvent` { category="Groups" }
+    class `LoanBusinessEvent` { category="Loan" }
+    class `LoanProductBusinessEvent` { category="LoanProduct" }
+    class `LoanChargeBusinessEvent` { category="Loan" }
+    class `LoanTransactionBusinessEvent` { category="Loan" }
+    class `LoanRepaymentBusinessEvent`
+    class `SavingsAccountBusinessEvent` { category="Savings" }
+    class `SavingsAccountTransactionBusinessEvent` { category="Savings" }
+    class `FixedDepositAccountBusinessEvent` { category="Deposit" }
+    class `RecurringDepositAccountBusinessEvent` { category="Deposit" }
+    class `ShareAccountBusinessEvent` { category="Share" }
+    class `WorkingCapitalLoanTransactionBusinessEvent` { category="WorkingCapitalLoan" }
+    class `JournalEntryBusinessEvent` { category="JournalEntry" }
+    class `DocumentBusinessEvent` { category="Document" }
+    class `DatatableEntryBusinessEvent` { category="Datatable" }
+    `BusinessEvent~T~` <|.. `AbstractBusinessEvent~T~`
+    `BusinessEvent~T~` <|.. `BulkBusinessEvent`
+    `BusinessEvent~T~` <|.. `NoExternalEvent`
+    `AbstractBusinessEvent~T~` <|-- `ClientBusinessEvent`
+    `AbstractBusinessEvent~T~` <|-- `GroupsBusinessEvent`
+    `AbstractBusinessEvent~T~` <|-- `LoanBusinessEvent`
+    `AbstractBusinessEvent~T~` <|-- `LoanProductBusinessEvent`
+    `LoanBusinessEvent` <|-- `LoanChargeBusinessEvent`
+    `LoanBusinessEvent` <|-- `LoanTransactionBusinessEvent`
+    `LoanTransactionBusinessEvent` <|-- `LoanRepaymentBusinessEvent`
+    `AbstractBusinessEvent~T~` <|-- `SavingsAccountBusinessEvent`
+    `SavingsAccountBusinessEvent` <|-- `SavingsAccountTransactionBusinessEvent`
+    `AbstractBusinessEvent~T~` <|-- `FixedDepositAccountBusinessEvent`
+    `AbstractBusinessEvent~T~` <|-- `RecurringDepositAccountBusinessEvent`
+    `AbstractBusinessEvent~T~` <|-- `ShareAccountBusinessEvent`
+    `AbstractBusinessEvent~T~` <|-- `WorkingCapitalLoanTransactionBusinessEvent`
+    `AbstractBusinessEvent~T~` <|-- `JournalEntryBusinessEvent`
+    `AbstractBusinessEvent~T~` <|-- `DocumentBusinessEvent`
+    `AbstractBusinessEvent~T~` <|-- `DatatableEntryBusinessEvent`
+```
+
+## Concrete events by category
+
+The lists below enumerate the concrete events found under `fineract-provider/src/main/java/org/apache/fineract/infrastructure/event/business/domain/` (and the WCL events under `fineract-working-capital-loan`). Each maps to a `BusinessEventSerializer` and ultimately an Avro schema in [`fineract-avro-schemas`](/avro/overview).
+
+### Client (`category = "Client"`, T = `Client`)
+
+| Class                              |
+|------------------------------------|
+| `ClientCreateBusinessEvent`        |
+| `ClientActivateBusinessEvent`      |
+| `ClientRejectBusinessEvent`        |
+
+Abstract base: `ClientBusinessEvent`. Avro mapper at `service/serialization/mapper/client/ClientDataMapper.java`.
+
+### Groups & Centers (`category = "Groups"`)
+
+| Class                              |
+|------------------------------------|
+| `GroupsCreateBusinessEvent`        |
+| `CentersCreateBusinessEvent`       |
+
+Abstract base: `GroupsBusinessEvent`.
+
+### Loan — root events (`category = "Loan"`, T = `Loan`)
+
+The big category. The abstract `LoanBusinessEvent` extends `AbstractBusinessEvent<Loan>`.
+
+| Class                                                  |
+|--------------------------------------------------------|
+| `LoanCreatedBusinessEvent`                             |
+| `LoanApprovedBusinessEvent`                            |
+| `LoanApprovedAmountChangedBusinessEvent`               |
+| `LoanUndoApprovalBusinessEvent`                        |
+| `LoanRejectedBusinessEvent`                            |
+| `LoanWithdrawnByApplicantBusinessEvent`                |
+| `LoanApplicationModifiedBusinessEvent`                 |
+| `LoanDisbursalBusinessEvent`                           |
+| `LoanUndoDisbursalBusinessEvent`                       |
+| `LoanUndoLastDisbursalBusinessEvent`                   |
+| `LoanUpdateDisbursementDataBusinessEvent`              |
+| `LoanCloseBusinessEvent`                               |
+| `LoanCloseAsRescheduleBusinessEvent`                   |
+| `LoanStatusChangedBusinessEvent`                       |
+| `LoanBalanceChangedBusinessEvent`                      |
+| `LoanInterestRecalculationBusinessEvent`               |
+| `LoanRescheduledDueAdjustScheduleBusinessEvent`        |
+| `LoanRescheduledDueCalendarChangeBusinessEvent`        |
+| `LoanRescheduledDueHolidayBusinessEvent`               |
+| `LoanScheduleVariationsAddedBusinessEvent`             |
+| `LoanScheduleVariationsDeletedBusinessEvent`           |
+| `LoanReassignOfficerBusinessEvent`                     |
+| `LoanRemoveOfficerBusinessEvent`                       |
+| `LoanInitiateTransferBusinessEvent`                    |
+| `LoanAcceptTransferBusinessEvent`                      |
+| `LoanRejectTransferBusinessEvent`                      |
+| `LoanWithdrawTransferBusinessEvent`                    |
+| `LoanApplyOverdueChargeBusinessEvent`                  |
+| `LoanChargebackTransactionBusinessEvent`               |
+| `LoanDelinquencyRangeChangeBusinessEvent`              |
+| `LoanAccountDelinquencyPauseChangedBusinessEvent`      |
+| `LoanAccountSnapshotBusinessEvent`                     |
+| `LoanAccountCustomSnapshotBusinessEvent`               |
+
+### Loan charges (`loan/charge/`, category = "Loan")
+
+| Class                                  |
+|----------------------------------------|
+| `LoanAddChargeBusinessEvent`           |
+| `LoanUpdateChargeBusinessEvent`        |
+| `LoanDeleteChargeBusinessEvent`        |
+| `LoanWaiveChargeBusinessEvent`         |
+| `LoanWaiveChargeUndoBusinessEvent`     |
+
+Abstract base: `LoanChargeBusinessEvent`. Mapper at `service/serialization/mapper/loan/LoanChargeDataMapper.java`.
+
+### Loan product (`loan/product/`, category = "LoanProduct")
+
+| Class                              |
+|------------------------------------|
+| `LoanProductCreateBusinessEvent`   |
+
+Abstract base: `LoanProductBusinessEvent` (T = `LoanProduct`).
+
+### Loan re-aging / re-amortization
+
+| Class                                          |
+|------------------------------------------------|
+| `LoanReAgeBusinessEvent`                       |
+| `LoanUndoReAgeBusinessEvent`                   |
+| `LoanReAmortizeBusinessEvent`                  |
+| `LoanUndoReAmortizeBusinessEvent`              |
+| `LoanReAgeTransactionBusinessEvent`            |
+| `LoanUndoReAgeTransactionBusinessEvent`        |
+| `LoanReAmortizeTransactionBusinessEvent`       |
+| `LoanUndoReAmortizeTransactionBusinessEvent`   |
+
+### Loan repayment
+
+| Class                                  |
+|----------------------------------------|
+| `LoanRepaymentBusinessEvent`           |
+| `LoanRepaymentDueBusinessEvent`        |
+| `LoanRepaymentOverdueBusinessEvent`    |
+
+### Loan transactions (`loan/transaction/`)
+
+A large, finely-sliced bucket — most events come in Pre/Post pairs (a Pre event fires inside the same transaction before the database mutation, a Post event after it has committed).
+
+| Pre/Post pair root                        |
+|-------------------------------------------|
+| `LoanAccrualAdjustmentTransactionBusinessEvent`             |
+| `LoanAccrualTransactionCreatedBusinessEvent`                |
+| `LoanBuyDownFeeAdjustmentTransactionCreatedBusinessEvent`   |
+| `LoanBuyDownFeeAmortizationAdjustmentTransactionCreatedBusinessEvent` |
+| `LoanBuyDownFeeAmortizationTransactionCreatedBusinessEvent` |
+| `LoanBuyDownFeeTransactionCreatedBusinessEvent`             |
+| `LoanCapitalizedIncomeAdjustmentTransactionCreatedBusinessEvent` |
+| `LoanCapitalizedIncomeAmortizationAdjustmentTransactionCreatedBusinessEvent` |
+| `LoanCapitalizedIncomeAmortizationTransactionCreatedBusinessEvent` |
+| `LoanCapitalizedIncomeTransactionCreatedBusinessEvent`      |
+| `LoanChargeAdjustmentPreBusinessEvent` / `…PostBusinessEvent` |
+| `LoanChargeOffPreBusinessEvent` / `…PostBusinessEvent`        |
+| `LoanChargePaymentPreBusinessEvent` / `…PostBusinessEvent`    |
+| `LoanChargeRefundBusinessEvent`                             |
+| `LoanCreditBalanceRefundPreBusinessEvent` / `…PostBusinessEvent` |
+| `LoanDisbursalTransactionBusinessEvent`                     |
+| `LoanForeClosurePreBusinessEvent` / `…PostBusinessEvent`     |
+| `LoanRefundPreBusinessEvent` / `…PostBusinessEvent`          |
+| `LoanTransactionAccrualActivityPreBusinessEvent` / `…PostBusinessEvent` |
+| `LoanTransactionContractTerminationPostBusinessEvent` / `LoanUndoContractTerminationBusinessEvent` |
+| `LoanTransactionDownPaymentPreBusinessEvent` / `…PostBusinessEvent` |
+| `LoanTransactionGoodwillCreditPreBusinessEvent` / `…PostBusinessEvent` |
+| `LoanTransactionInterestPaymentWaiverPreBusinessEvent` / `…PostBusinessEvent` |
+| `LoanTransactionInterestRefundPreBusinessEvent` / `…PostBusinessEvent` |
+| `LoanTransactionMakeRepaymentPreBusinessEvent` / `…PostBusinessEvent` |
+| `LoanTransactionMerchantIssuedRefundPreBusinessEvent` / `…PostBusinessEvent` |
+| `LoanTransactionPayoutRefundPreBusinessEvent` / `…PostBusinessEvent` |
+| `LoanTransactionRecoveryPaymentPreBusinessEvent` / `…PostBusinessEvent` |
+| `LoanUndoChargeOffBusinessEvent`                            |
+| `LoanUndoWrittenOffBusinessEvent`                           |
+| `LoanWaiveInterestBusinessEvent`                            |
+| `LoanWrittenOffPreBusinessEvent` / `…PostBusinessEvent`      |
+
+Abstract base: `LoanTransactionBusinessEvent`. Avro mapper at `service/serialization/mapper/loan/LoanTransactionDataMapper.java`.
+
+The auxiliary record `LoanTransactionFlagsData` in this package is a DTO, not an event.
+
+### Savings (`category = "Savings"`)
+
+| Class                                    |
+|------------------------------------------|
+| `SavingsCreateBusinessEvent`             |
+| `SavingsApproveBusinessEvent`            |
+| `SavingsRejectBusinessEvent`             |
+| `SavingsActivateBusinessEvent`           |
+| `SavingsCloseBusinessEvent`              |
+| `SavingsPostInterestBusinessEvent`       |
+
+Abstract base: `SavingsAccountBusinessEvent`.
+
+### Savings transactions (`savings/transaction/`)
+
+| Class                                              |
+|----------------------------------------------------|
+| `SavingsDepositBusinessEvent`                      |
+| `SavingsWithdrawalBusinessEvent`                   |
+| `SavingsAccountForceWithdrawalBusinessEvent`       |
+
+Abstract base: `SavingsAccountTransactionBusinessEvent`.
+
+### Deposit (`category = "Deposit"`)
+
+| Class                                              |
+|----------------------------------------------------|
+| `FixedDepositAccountCreateBusinessEvent`           |
+| `RecurringDepositAccountCreateBusinessEvent`       |
+
+Abstract bases: `FixedDepositAccountBusinessEvent`, `RecurringDepositAccountBusinessEvent`.
+
+### Share (`category = "Share"`)
+
+| Class                                              |
+|----------------------------------------------------|
+| `ShareAccountCreateBusinessEvent`                  |
+| `ShareAccountApproveBusinessEvent`                 |
+| `ShareProductDividentsCreateBusinessEvent`         |
+
+Abstract base: `ShareAccountBusinessEvent`.
+
+### Working capital loan (in `fineract-working-capital-loan`)
+
+| Class                                                              |
+|--------------------------------------------------------------------|
+| `WorkingCapitalLoanDisbursalTransactionBusinessEvent`              |
+| `WorkingCapitalLoanRepaymentTransactionBusinessEvent`              |
+| `WorkingCapitalLoanUndoDisbursalTransactionBusinessEvent`          |
+
+Abstract base: `WorkingCapitalLoanTransactionBusinessEvent`. Mapper at `service/serialization/mapper/workingcapitalloan/WorkingCapitalLoanTransactionDataMapper.java`.
+
+### Other categories
+
+| Category       | Classes                                                                                                 |
+|----------------|--------------------------------------------------------------------------------------------------------|
+| `Document`     | `DocumentCreatedBusinessEvent`, `DocumentDeletedBusinessEvent`                                          |
+| `Datatable`    | `DatatableEntryCreatedBusinessEvent`, `DatatableEntryUpdatedBusinessEvent`, `DatatableEntryDeletedBusinessEvent` (plus `DatatableEntryDetails` DTO) |
+| `JournalEntry` | `LoanJournalEntryCreatedBusinessEvent`                                                                  |
+
+## The mapper/serializer pair
+
+For every concrete event there is a matching serializer in `fineract-provider/.../event/external/service/serialization/serializer/<category>/<EventName>Serializer.java` that:
+
+1. Calls the corresponding `…DataMapper` to turn the JPA entity into an Avro DTO.
+2. Serializes the DTO via Avro's `SpecificDatumWriter` to a `byte[]`.
+
+The `byte[]` is what ends up on disk in `m_external_event.data` and on the broker. The serializer registry — `BusinessEventSerializerFactory` in `fineract-core` — is a `Map<Class<? extends BusinessEvent>, BusinessEventSerializer>` populated by Spring component scanning.
+
+```mermaid
+sequenceDiagram
+    participant Code as Domain code
+    participant Notifier as BusinessEventNotifierService
+    participant Factory as BusinessEventSerializerFactory
+    participant Ser as LoanCreatedBusinessEventSerializer
+    participant Map as LoanAccountDataMapper
+    participant Avro as Avro toByteArray
+    participant DB as m_external_event
+
+    Code->>Notifier: notifyPostBusinessEvent(LoanCreatedBusinessEvent(loan))
+    Notifier->>Factory: serializerFor(event)
+    Factory-->>Notifier: LoanCreatedBusinessEventSerializer
+    Notifier->>Ser: toBytes(event)
+    Ser->>Map: map(loan) → LoanAccountDataV1
+    Ser->>Avro: write(LoanAccountDataV1)
+    Avro-->>Ser: byte[]
+    Ser-->>Notifier: byte[]
+    Notifier->>DB: INSERT type, category, aggregateRootId, byte[]
+```
+
+Adding a new event type is a three-file pull request: a new `…BusinessEvent` subclass, a matching `…BusinessEventSerializer`, and (if the entity isn't already mapped) a `…DataMapper`. See [`/war/custom-modules-acme`](/war/custom-modules-acme#custom-external-event) for a worked example where the ACME custom module ships `AcmeLoanExternalEvent` outside of the Apache tree.
+
+## Emit sites
+
+Events are emitted from domain services via `BusinessEventNotifierService`:
+
+```java
+businessEventNotifierService.notifyPreBusinessEvent(new LoanTransactionMakeRepaymentPreBusinessEvent(transaction));
+// ... domain mutation ...
+businessEventNotifierService.notifyPostBusinessEvent(new LoanTransactionMakeRepaymentPostBusinessEvent(transaction));
+```
+
+`notifyPreBusinessEvent` runs in-process listeners *before* the database commit; `notifyPostBusinessEvent` runs them *after* the commit. The external pipeline only cares about the post-side notification — it is the post-side call that inserts the outbox row inside the request transaction (see [`/core/messaging-and-events`](/core/messaging-and-events) for the in-process listener model and [`/infrastructure/external-events`](/infrastructure/external-events) for the outbox semantics).
+
+## Pre vs Post — why both exist
+
+The Pre/Post pairs you see in the transactions table aren't redundant. They expose two precise hook points in the lifecycle of a transactional write:
+
+| Hook                                       | Use case                                                                                   |
+|--------------------------------------------|--------------------------------------------------------------------------------------------|
+| `notifyPreBusinessEvent(…PreBusinessEvent)`| In-process side effects that must happen inside the same DB transaction (accounting writes, accruals). |
+| `notifyPostBusinessEvent(…PostBusinessEvent)` | Out-of-process notifications, including the external event outbox.                       |
+
+The Pre and Post events typically wrap the same entity (`LoanTransaction`) but have different class names because in-process listeners often register interest in only one phase.
+
+## Adding a new event — the checklist
+
+<Steps>
+  <Step title="Pick a category">
+    If you are adding a loan event, you almost certainly want a subclass of `LoanBusinessEvent` (for loan-level state) or `LoanTransactionBusinessEvent` (for ledger-affecting transactions). For a brand-new domain concept, declare a new category abstract that extends `AbstractBusinessEvent<YourEntity>` and pins `getCategory()` and `getAggregateRootId()`.
+  </Step>
+  <Step title="Add the BusinessEvent subclass">
+    Define `getType()` as a `String` constant matching the class name. The class name is what consumers `switch` on.
+  </Step>
+  <Step title="Add (or extend) the Avro schema">
+    Schemas live in [`fineract-avro-schemas`](/avro/overview). For loan events that reuse `LoanAccountDataV1`, no schema change is needed.
+  </Step>
+  <Step title="Add the serializer">
+    Implement `BusinessEventSerializer` for the new type and register it as a `@Component`. The factory picks it up automatically.
+  </Step>
+  <Step title="Wire the configuration row">
+    The `ExternalEventConfiguration` JPA entity (see [`/infrastructure/external-events`](/infrastructure/external-events) and [`/api/external-event-config`](/api/external-event-config)) needs a seed row for the new type so operators can toggle it.
+  </Step>
+  <Step title="Call notifyPostBusinessEvent at the right place">
+    Almost always after the JPA writes but inside the request transaction. Add a Pre variant if you also need in-process listeners that participate in the transaction.
+  </Step>
+</Steps>
+
+## See also
+
+- [`/events/overview`](/events/overview) — the four-stage pipeline.
+- [`/events/jms-producer`](/events/jms-producer), [`/events/kafka-producer`](/events/kafka-producer) — how the `byte[]` reaches a broker.
+- [`/avro/overview`](/avro/overview) — schema authority for the wire format.
+- [`/infrastructure/external-events`](/infrastructure/external-events) — outbox, Spring Batch jobs, serializer registry.
+- [`/core/messaging-and-events`](/core/messaging-and-events) — the in-process notifier underneath.
+- [`/api/external-event-config`](/api/external-event-config) — toggle per-type publication.
+- [`/war/custom-modules-acme`](/war/custom-modules-acme) — adding a `BusinessEvent` from a custom module.

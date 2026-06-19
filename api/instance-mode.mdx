@@ -1,0 +1,67 @@
+---
+title: "Instance Mode — runtime flip of read, write and batch flags"
+sidebarTitle: "Instance Mode"
+description: "Toggle this Fineract process between read-enabled, write-enabled, batch-manager and batch-worker at runtime. Test-profile only."
+---
+
+<Warning>
+**Test-profile only.** This endpoint is gated by `@Profile(FineractProfiles.TEST)` and logs `"DO NOT USE THIS IN PRODUCTION!"` at startup. Production deployments switch read/write/batch responsibility per process via the `fineract.mode.*` properties at boot; the API is exposed solely to let integration tests flip the flags without restarting the JVM.
+</Warning>
+
+A Fineract process advertises four runtime capabilities — `readEnabled`, `writeEnabled`, `batchManagerEnabled`, `batchWorkerEnabled` — that gate which HTTP endpoints accept traffic and whether the scheduler runs jobs on this node. In production these are set at boot through the `fineract.mode` block of `FineractProperties` and immutable; in the `TEST` profile, this PUT endpoint mutates them at runtime so that a test suite can simulate a write-only node, a read-only replica, a batch-worker etc.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Test
+    participant API as /v1/instance-mode
+    participant Props as FineractProperties
+    Test->>API: PUT { readEnabled:true, writeEnabled:false, batchManagerEnabled:false, batchWorkerEnabled:true }
+    API->>Props: getMode().setReadEnabled(true) ...
+    API-->>Test: 200 OK
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/instancemode/api/InstanceModeApiResource.java` | `fineract-provider` |
+| `InstanceModeApiResourceSwagger.ChangeInstanceModeRequest` | request body |
+| `FineractProperties#mode` — `readEnabled`, `writeEnabled`, `batchManagerEnabled`, `batchWorkerEnabled` | runtime mode store |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| PUT | `/v1/instance-mode` | Changes the Fineract instance mode | none (test profile) | Available only when the `test` Spring profile is active. |
+
+### PUT /v1/instance-mode
+
+```json
+{
+  "readEnabled": true,
+  "writeEnabled": false,
+  "batchManagerEnabled": false,
+  "batchWorkerEnabled": true
+}
+```
+
+Response: `200 OK` (empty body).
+
+| Field | Effect |
+|-------|--------|
+| `readEnabled` | When `false`, GET endpoints respond with mode-not-allowed error. |
+| `writeEnabled` | When `false`, POST/PUT/DELETE endpoints respond with mode-not-allowed error. |
+| `batchManagerEnabled` | This node may dispatch scheduled jobs. |
+| `batchWorkerEnabled` | This node may execute job workers. |
+
+## Errors
+
+- **404** — endpoint not present (profile not `test`).
+- **400** — body fields missing.
+
+## Related
+
+- [Architecture overview](/overview) — read/write/batch split.
+- [Scheduler jobs](/infrastructure/scheduler) — affected by the batch flags.

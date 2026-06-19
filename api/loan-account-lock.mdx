@@ -1,0 +1,103 @@
+---
+title: "Loan account lock — Inspect loans locked by COB"
+sidebarTitle: "Loan account lock"
+description: "Apache Fineract /v1/loans/locked — page through loan accounts the COB job has acquired a lock on for end-of-day processing."
+---
+
+The Close-of-Business (COB) job acquires a row-level lock on each loan account before it
+runs the daily batch (accrual, NPA recalc, delinquency bucketing, charge accrual). The
+**Loan Account Lock** endpoint is a read-only window into that lock table — useful for
+operators investigating *"why is this loan stuck?"* or for monitoring jobs that need to
+know when COB has finished a partition.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Ops as Operator
+    participant API as LoanAccountLockApiResource
+    participant Svc as LoanAccountLockService
+    participant DB as m_loan_account_locks
+    Ops->>API: GET /v1/loans/locked?page=0&limit=50
+    API->>Svc: getLockedLoanAccountByPage(page, limit)
+    Svc->>DB: SELECT loan_id, lock_type, status FROM m_loan_account_locks LIMIT ?, ?
+    DB-->>Ops: 200 OK { page, limit, content[] }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../cob/api/LoanAccountLockApiResource.java` | fineract-provider |
+| `fineract-provider/.../cob/data/LoanAccountLockResponseDTO.java` | fineract-provider |
+| `fineract-provider/.../cob/service/LoanAccountLockService.java` | fineract-provider |
+
+Class: `org.apache.fineract.cob.api.LoanAccountLockApiResource`, `@Path("/v1/loans")`,
+`@Tag(name = "Loan Account Lock")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/loans/locked` | `retrieveLockedAccounts` | (authenticated) | `?page=0&limit=50` |
+
+The resource calls `loanAccountLockService.getLockedLoanAccountByPage(page, limit)`
+directly. It does not consult `PlatformSecurityContext.validateHasReadPermission`, so
+any authenticated tenant user may invoke it.
+
+## List locked accounts
+
+```
+GET /v1/loans/locked?page=0&limit=50
+```
+
+Query parameters (both optional; defaults shown):
+
+| Parameter | Default | Notes |
+| --- | --- | --- |
+| `page` | `0` | Page index (zero-based) |
+| `limit` | `50` | Page size |
+
+Response (`LoanAccountLockResponseDTO`):
+
+```json
+{
+  "page": 0,
+  "limit": 50,
+  "content": [
+    {
+      "loanId": 14,
+      "lockOwner": "INLINE_COB_PROCESSING",
+      "error": null,
+      "stackTrace": null
+    },
+    {
+      "loanId": 22,
+      "lockOwner": "LOAN_COB_CHUNK_PROCESSING",
+      "error": "Lock chunk failed",
+      "stackTrace": "..."
+    }
+  ]
+}
+```
+
+`lockOwner` values come from `LockOwner` and identify *which* COB phase holds the lock
+(`LOAN_COB_PARTITIONING`, `LOAN_COB_CHUNK_PROCESSING`, `INLINE_COB_PROCESSING`).
+`error` and `stackTrace` are populated for soft-lock rows that record a failed COB run —
+they are what the COB Catch Up workflow uses to decide whether a re-run is needed.
+
+## Operational use
+
+- Combine with [`GET /v1/loans/oldest-cob-closed`](/api/loan-cob-catchup) to know whether
+  COB has lagged behind the business date and to find which loans need catch-up.
+- A loan that stays locked across COB runs is a hint that a previous run errored —
+  inspect `error` / `stackTrace` and remediate, then run the catch-up endpoint
+  ([`POST /v1/loans/catch-up`](/api/loan-cob-catchup)).
+- Inline COB processing (acquired on the request thread when a write happens against an
+  un-processed loan) holds locks for very short windows and rarely shows up here.
+
+## See also
+
+- COB job: [/loans/loan-jobs-and-cob](/loans/loan-jobs-and-cob)
+- COB catch-up: [/api/loan-cob-catchup](/api/loan-cob-catchup)
+- COB job flow: [/flows/cob-job-flow](/flows/cob-job-flow)
+- Data model: [/models/loan-entities](/models/loan-entities)

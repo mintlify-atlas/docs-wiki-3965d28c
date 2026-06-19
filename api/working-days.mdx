@@ -1,0 +1,84 @@
+---
+title: "Working Days — schedule weekday repayment behaviour"
+sidebarTitle: "Working Days"
+description: "Define which weekdays are working days and how repayments falling on non-working days are rescheduled, extended or paid early."
+---
+
+The `/v1/workingdays` resource stores **one row per tenant** describing the bank's working week and how scheduled events that land on a non-working day must be handled. The `recurrence` field uses iCalendar RRULE syntax (`FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR`) so that any combination of weekdays — including Saturday-half-day setups — can be expressed. The `repaymentRescheduleType` enumeration decides whether a non-working-day instalment is moved earlier, later, skipped or left in place; `extendTermForDailyRepayments` further controls whether daily loans have their term extended when this happens. The behaviour interacts with `reschedule-future-repayments` and `allow-transactions-on-non-workingday` in [global configuration](/api/global-configuration).
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as /v1/workingdays
+    participant Dispatcher
+    participant Read as WorkingDaysReadPlatformService
+    Admin->>API: GET /v1/workingdays
+    API->>Read: retrieve()
+    Read-->>API: WorkingDaysData
+    Admin->>API: PUT /v1/workingdays { recurrence, repaymentRescheduleType, ... }
+    API->>Dispatcher: dispatch(WorkingDaysUpdateCommand)
+    Dispatcher-->>API: WorkingDaysUpdateResponse
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-provider/src/main/java/org/apache/fineract/organisation/workingdays/api/WorkingDaysApiResource.java` | `fineract-provider` |
+| `WorkingDaysUpdateCommand` / `WorkingDaysData` | `organisation.workingdays.command` / `.data` |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/workingdays` | List Working days | `WORKINGDAYS_READ` | Single row per tenant. |
+| PUT | `/v1/workingdays` | Update a Working Day | `UPDATE_WORKINGDAYS` | Mandatory: `recurrence`, `repaymentRescheduleType`, `extendTermForDailyRepayments`, `locale`. |
+| GET | `/v1/workingdays/template` | Working Days Template | `WORKINGDAYS_READ` | Lookup options for `repaymentRescheduleType`. |
+
+### GET /v1/workingdays
+
+```json
+{
+  "id": 1,
+  "recurrence": "FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR",
+  "repaymentRescheduleType": { "id": 2, "code": "RescheduleType.move.to.next.working.day", "value": "move to next working day" },
+  "extendTermForDailyRepayments": false,
+  "extendTermForRepaymentsOnHolidays": false
+}
+```
+
+### PUT /v1/workingdays
+
+```json
+{
+  "recurrence": "FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR,SA",
+  "repaymentRescheduleType": 2,
+  "extendTermForDailyRepayments": false,
+  "extendTermForRepaymentsOnHolidays": false,
+  "locale": "en"
+}
+```
+
+Response:
+
+```json
+{ "resourceId": 1 }
+```
+
+### GET /v1/workingdays/template
+
+Returns the same `WorkingDaysData` shape with `repaymentRescheduleOptions` filled — values include `mondaytofriday`, `moveToNextWorkingDay`, `moveToNextRepaymentMeetingDay`, `moveToPreviousWorkingDay`.
+
+## Errors
+
+- **400** — invalid `recurrence` RRULE.
+- **400** — `repaymentRescheduleType` not one of the template option ids.
+- **403** — caller lacks the permission.
+
+## Related
+
+- [Holidays](/api/holidays) — holiday list complements the working-week recurrence.
+- [Global configuration](/api/global-configuration) — `allow-transactions-on-non-workingday`, `reschedule-future-repayments` toggles.
+- [`WorkingDaysData`](/models/working-days)

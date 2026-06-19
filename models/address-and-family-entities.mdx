@@ -1,0 +1,133 @@
+---
+title: "Address, ClientAddress, family and field config"
+sidebarTitle: "Addresses & Family"
+description: "Persistent model for postal addresses, client-to-address links, family members and the field-configuration switch table."
+---
+
+The Address module is a Fineract extension that lets each client carry multiple typed addresses
+(home, business, etc.) and a list of family members. It also ships a small "field configuration" switch
+table that the API uses to decide which optional fields are enabled at the tenant level. All four
+entities live in `fineract-provider` under `portfolio/address` and `portfolio/client`.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_client ||--o{ m_client_address : "client_id"
+    m_address ||--o{ m_client_address : "address_id"
+    m_code_value ||--o{ m_client_address : "address_type_id"
+    m_code_value ||--o{ m_address : "state_province_id"
+    m_code_value ||--o{ m_address : "country_id"
+    m_client ||--o{ m_family_members : "client_id"
+    m_code_value ||--o{ m_family_members : "relationship_cv_id"
+    m_code_value ||--o{ m_family_members : "marital_status_cv_id"
+    m_code_value ||--o{ m_family_members : "gender_cv_id"
+    m_code_value ||--o{ m_family_members : "profession_cv_id"
+    m_field_configuration {
+        string entity
+        string table_name
+        string field
+        boolean isEnabled
+    }
+```
+
+## `Address` — `m_address`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/address/domain/Address.java`
+- Extends `AbstractPersistableCustom<Long>`
+- An address is a stand-alone entity shared via `m_client_address` — the same row may be referenced by
+  multiple clients.
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `street` | `street` | `VARCHAR` | YES | |
+| `address_line_1` | `addressLine1` | `VARCHAR` | YES | |
+| `address_line_2` | `addressLine2` | `VARCHAR` | YES | |
+| `address_line_3` | `addressLine3` | `VARCHAR` | YES | |
+| `town_village` | `townVillage` | `VARCHAR` | YES | |
+| `city` | `city` | `VARCHAR` | YES | |
+| `county_district` | `countyDistrict` | `VARCHAR` | YES | |
+| `state_province_id` | `stateProvince` → `CodeValue` | `BIGINT` | YES | Code: `State` |
+| `country_id` | `country` → `CodeValue` | `BIGINT` | YES | Code: `Country` |
+| `postal_code` | `postalCode` | `VARCHAR` | YES | |
+| `latitude` | `latitude` | `DECIMAL` | YES | |
+| `longitude` | `longitude` | `DECIMAL` | YES | |
+| `created_by` | `createdBy` | `VARCHAR` | YES | Captured as plain string, not FK |
+| `created_on` | `createdOn` | `DATE` | YES | |
+| `updated_by` | `updatedBy` | `VARCHAR` | YES | |
+| `updated_on` | `updatedOn` | `DATE` | YES | |
+
+### Collections
+
+| Mapping | Target | Cascade |
+| --- | --- | --- |
+| `@OneToMany(mappedBy="address")` | `Set<ClientAddress>` | ALL |
+
+Note that `Address` predates the standard auditing convention (`AbstractAuditableWithUTCDateTimeCustom`)
+and instead keeps its own `created_by` / `updated_by` plain-string columns.
+
+## `ClientAddress` — `m_client_address`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/domain/ClientAddress.java`
+- The link table between `m_client` and `m_address` with the address type and active flag.
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `client_id` | `client` → `Client` | `BIGINT` | YES | Default join column from `@ManyToOne` (no `@JoinColumn`) |
+| `address_id` | `address` → `Address` | `BIGINT` | YES | Default join column |
+| `address_type_id` | `addressType` → `CodeValue` | `BIGINT` | YES | Code: `ADDRESS_TYPE` |
+| `is_active` | `isActive` | `BOOLEAN` | NO | Active flag — only one row per type per client is usually active |
+
+There is no `@UniqueConstraint` declared at the JPA level; uniqueness of "active address per type" is
+enforced in application logic by `AddressWritePlatformServiceImpl`.
+
+## `ClientFamilyMembers` — `m_family_members`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/domain/ClientFamilyMembers.java`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `client_id` | `client` → `Client` | `BIGINT` | YES | |
+| `firstname` | `firstName` | `VARCHAR` | YES | |
+| `middlename` | `middleName` | `VARCHAR` | YES | |
+| `lastname` | `lastName` | `VARCHAR` | YES | |
+| `qualification` | `qualification` | `VARCHAR` | YES | Education / professional qualification |
+| `mobile_number` | `mobileNumber` | `VARCHAR` | YES | |
+| `age` | `age` | `BIGINT` | YES | |
+| `is_dependent` | `isDependent` | `BOOLEAN` | YES | Whether this member is a financial dependent |
+| `relationship_cv_id` | `relationship` → `CodeValue` | `BIGINT` | YES | Code: `Relationship` |
+| `marital_status_cv_id` | `maritalStatus` → `CodeValue` | `BIGINT` | YES | Code: `Marital Status` |
+| `gender_cv_id` | `gender` → `CodeValue` | `BIGINT` | YES | Code: `Gender` |
+| `profession_cv_id` | `profession` → `CodeValue` | `BIGINT` | YES | Code: `Profession` |
+| `date_of_birth` | `dateOfBirth` | `DATE` | YES | |
+
+A `ClientFamilyMembers` row is not a `Client` row — it is purely descriptive. Family members are not
+billable, not addressable and not auditable as separate aggregates.
+
+## `FieldConfiguration` — `m_field_configuration`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/address/domain/FieldConfiguration.java`
+
+| Column | Java field | Type | Notes |
+| --- | --- | --- | --- |
+| `entity` | `entity` | `VARCHAR` | The portfolio entity (`Address`, `ClientFamilyMembers`, …) |
+| `table` | `table` | `VARCHAR` | Backing table name |
+| `field` | `field` | `VARCHAR` | Java field / JSON property |
+| `is_enabled` | `isEnabled` | `BOOLEAN` | When true the field is shown / required |
+
+The `m_field_configuration` table acts as a feature flag at the field level. The address read service
+filters its API output (and validation rules) according to enabled rows. There are no foreign keys —
+this is a static reference table.
+
+## Indexes and constraints
+
+`Address`, `ClientAddress`, `ClientFamilyMembers` and `FieldConfiguration` do not declare any
+`@UniqueConstraint` or `@Index` annotations. Tenant-level uniqueness for the field configuration table
+(`entity`, `table`, `field` triplet) is implemented in the changelog schema, not in the entity.
+
+## Cross-references
+
+- Owning client: [Client entities](/models/client-entities)
+- CodeValues used (Country, State, Gender, Relationship, …): see `m_code_value` reference data
+- REST API: [Client identifiers & addresses](/api/client-identifiers-and-addresses)
+- Domain narrative: [Client domain](/portfolio/client)

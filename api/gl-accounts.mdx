@@ -1,0 +1,285 @@
+---
+title: "GL Accounts API"
+sidebarTitle: "GL accounts"
+description: "GLAccountsApiResource — chart-of-accounts CRUD, template lookups, running balance enrichment and Excel bulk-import endpoints under /v1/glaccounts."
+---
+
+`GLAccountsApiResource` (`fineract-accounting/.../accounting/glaccount/api/GLAccountsApiResource.java`) is the REST surface for the **chart of accounts**. Every row in `acc_gl_account` is exposed here; portfolio modules cross-link to GL accounts but never expose the table directly.
+
+```java
+@Path("/v1/glaccounts")
+@Component
+@Tag(name = "General Ledger Account")
+@RequiredArgsConstructor
+public class GLAccountsApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSION = "GLACCOUNT";
+
+    private final PlatformSecurityContext context;
+    private final GLAccountReadPlatformService glAccountReadPlatformService;
+    private final DefaultToApiJsonSerializer<GLAccountData> apiJsonSerializerService;
+    private final ApiRequestParameterHelper apiRequestParameterHelper;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    private final AccountingDropdownReadPlatformService dropdownReadPlatformService;
+    private final CodeValueReadPlatformService codeValueReadPlatformService;
+    private final BulkImportWorkbookService bulkImportWorkbookService;
+    private final BulkImportWorkbookPopulatorService bulkImportWorkbookPopulatorService;
+```
+
+Every read calls `context.authenticatedUser().validateHasReadPermission("GLACCOUNT")`. Writes hit the command bus which gates on `CREATE_GLACCOUNT`, `UPDATE_GLACCOUNT` and `DELETE_GLACCOUNT`.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as GLAccountsApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateGLAccountCommandHandler
+    participant Repo as GLAccountRepository
+
+    Client->>API: POST /v1/glaccounts {name, glCode, type, usage…}
+    API->>API: bind JSON to GLAccountCommand
+    API->>CB: createGLAccount().withJson(command)
+    CB-->>API: CommandWrapper(CREATE_GLACCOUNT)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>Repo: save(new GLAccount(...))
+    H-->>Bus: CommandProcessingResult(resourceId=22)
+    Bus-->>API: result
+    API-->>Client: 200 OK { "resourceId": 22 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-accounting/.../accounting/glaccount/api/GLAccountsApiResource.java` | JAX-RS resource. |
+| `fineract-accounting/.../accounting/glaccount/api/GLAccountsApiResourceSwagger.java` | Request / response schemas with `@Schema(example=…)`. |
+| `fineract-accounting/.../accounting/glaccount/command/GLAccountCommand.java` | DTO bound from JSON. |
+| `fineract-core/.../accounting/glaccount/domain/GLAccount.java` | JPA entity. |
+| `fineract-accounting/.../accounting/glaccount/service/GLAccountReadPlatformService.java` | JDBC reader. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/glaccounts/template` | `retrieveNewAccountDetails` | `READ_GLACCOUNT` | Allowed-value lists for create/edit. |
+| `GET` | `/v1/glaccounts` | `retrieveAllAccounts` | `READ_GLACCOUNT` | Filters by type, usage, disabled, parent, tag; running balance opt-in. |
+| `GET` | `/v1/glaccounts/{glAccountId}` | `retreiveAccount` | `READ_GLACCOUNT` | `?template=true` + `?fetchRunningBalance=true`. |
+| `POST` | `/v1/glaccounts` | `createGLAccount` | `CREATE_GLACCOUNT` | JSON body bound to `GLAccountCommand`. |
+| `PUT` | `/v1/glaccounts/{glAccountId}` | `updateGLAccount` | `UPDATE_GLACCOUNT` | Returns a `changes` map. |
+| `DELETE` | `/v1/glaccounts/{glAccountId}` | `deleteGLAccount` | `DELETE_GLACCOUNT` | Hard delete; only allowed when no postings exist. |
+| `GET` | `/v1/glaccounts/downloadtemplate` | n/a | none enforced | Returns an Excel workbook for bulk import. |
+| `POST` | `/v1/glaccounts/uploadtemplate` | n/a | none enforced | Multipart upload of the populated workbook. |
+
+## `GET /v1/glaccounts/template`
+
+```java
+@GET
+@Path("template")
+@Operation(tags = { "General Ledger Account" }, summary = "Retrieve GL Accounts Template",
+    description = "type is optional and integer value from 1 to 5.\n\n1.Assets\n2.Liabilities\n3.Equity\n4.Income\n5.Expenses")
+@ApiResponse(responseCode = "200", content = @Content(schema = @Schema(implementation = GLAccountsApiResourceSwagger.GetGLAccountsTemplateResponse.class)))
+public GLAccountData retrieveNewAccountDetails(@QueryParam("type") final Integer type) { … }
+```
+
+| Query | Type | Notes |
+| --- | --- | --- |
+| `type` | `1`–`5` | Pre-selects classification (asset / liability / equity / income / expense). |
+
+### Response
+
+The template merges allowed-value lists onto an empty `GLAccountData`:
+
+```json
+{
+  "disabled": false,
+  "manualEntriesAllowed": true,
+  "accountTypeOptions": [
+    { "id": 1, "code": "accountType.asset", "value": "ASSET" },
+    { "id": 2, "code": "accountType.liability", "value": "LIABILITY" },
+    { "id": 3, "code": "accountType.equity", "value": "EQUITY" },
+    { "id": 4, "code": "accountType.income", "value": "INCOME" },
+    { "id": 5, "code": "accountType.expense", "value": "EXPENSE" }
+  ],
+  "usageOptions": [
+    { "id": 1, "code": "accountUsage.detail", "value": "DETAIL" },
+    { "id": 2, "code": "accountUsage.header", "value": "HEADER" }
+  ],
+  "assetHeaderAccountOptions": [ /* GLAccountData[] */ ],
+  "liabilityHeaderAccountOptions": [],
+  "equityHeaderAccountOptions": [],
+  "expenseHeaderAccountOptions": [],
+  "allowedAssetsTagOptions": [],
+  "allowedLiabilitiesTagOptions": [],
+  "allowedEquityTagOptions": [],
+  "allowedIncomeTagOptions": [],
+  "allowedExpensesTagOptions": []
+}
+```
+
+## `GET /v1/glaccounts`
+
+```java
+public List<GLAccountData> retrieveAllAccounts(
+        @QueryParam("type") final Integer type,
+        @QueryParam("searchParam") final String searchParam,
+        @QueryParam("usage") final Integer usage,
+        @QueryParam("manualEntriesAllowed") final Boolean manualEntriesAllowed,
+        @QueryParam("disabled") final Boolean disabled,
+        @QueryParam("fetchRunningBalance") final boolean runningBalance) { … }
+```
+
+### Query parameters
+
+| Name | Type | Notes |
+| --- | --- | --- |
+| `type` | int | `1`–`5`. |
+| `searchParam` | string | LIKE filter on `name` and `gl_code`. |
+| `usage` | int | `1` = DETAIL, `2` = HEADER. |
+| `manualEntriesAllowed` | bool | |
+| `disabled` | bool | |
+| `fetchRunningBalance` | bool | If `true`, joins `acc_gl_journal_entry` to compute `organizationRunningBalance`. |
+
+### Response
+
+`Content(array = @ArraySchema(schema = @Schema(implementation = GLAccountsApiResourceSwagger.GetGLAccountsResponse.class)))` — an array of objects shaped like:
+
+```json
+[
+  {
+    "id": 16,
+    "name": "Cash",
+    "parentId": 1,
+    "glCode": "100001",
+    "disabled": false,
+    "manualEntriesAllowed": true,
+    "type": { "id": 1, "code": "accountType.asset", "value": "ASSET" },
+    "usage": { "id": 1, "code": "accountUsage.detail", "value": "DETAIL" },
+    "description": "Desc",
+    "nameDecorated": "....Cash",
+    "tagId": null,
+    "organizationRunningBalance": 118437
+  }
+]
+```
+
+`nameDecorated` prefixes one dot per hierarchy level so a single flat list renders as a tree in UIs.
+
+## `GET /v1/glaccounts/{glAccountId}`
+
+```java
+public GLAccountData retreiveAccount(@PathParam("glAccountId") final Long glAccountId,
+        @Context final UriInfo uriInfo,
+        @QueryParam("fetchRunningBalance") final boolean runningBalance) { … }
+```
+
+`?template=true` merges the same dropdowns as `/template` onto the returned account. `?fields=name,glCode` projects only the named fields (handled by `ApiRequestParameterHelper`).
+
+## `POST /v1/glaccounts`
+
+```java
+@POST
+@RequestBody(content = @Content(schema = @Schema(implementation = GLAccountsApiResourceSwagger.PostGLAccountsRequest.class)))
+public CommandProcessingResult createGLAccount(@Parameter(hidden = true) GLAccountCommand glAccountCommand) { … }
+```
+
+### Request body
+
+```json
+{
+  "name": "Cash at Bangalore",
+  "glCode": "100001",
+  "manualEntriesAllowed": true,
+  "type": 1,
+  "tagId": 10,
+  "parentId": 1,
+  "usage": 1,
+  "description": "Desc"
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `name` | string | yes | Display name. |
+| `glCode` | string | yes | Unique. Used as the business key in reports. |
+| `manualEntriesAllowed` | bool | yes | If `false`, only system journal posts can target the account. |
+| `type` | int | yes | 1=Asset, 2=Liability, 3=Equity, 4=Income, 5=Expense. |
+| `usage` | int | yes | 1=DETAIL, 2=HEADER. |
+| `parentId` | long | no | Must reference a header account. |
+| `tagId` | long | no | Code value from the asset/liability/equity/income/expense tag list. |
+| `description` | string | no | |
+
+### Response
+
+```json
+{ "resourceId": 22 }
+```
+
+## `PUT /v1/glaccounts/{glAccountId}`
+
+```java
+@PUT
+@Path("{glAccountId}")
+@RequestBody(content = @Content(schema = @Schema(implementation = GLAccountsApiResourceSwagger.PutGLAccountsRequest.class)))
+public CommandProcessingResult updateGLAccount(@PathParam("glAccountId") final Long glAccountId,
+        @Parameter(hidden = true) GLAccountCommand accountCommand) { … }
+```
+
+The update body accepts the same fields as create, plus an extra `disabled` flag. A successful response surfaces only the fields that actually changed:
+
+```json
+{
+  "resourceId": 1,
+  "changes": { "name": "Cash at Bangalore" }
+}
+```
+
+## `DELETE /v1/glaccounts/{glAccountId}`
+
+```java
+@DELETE
+@Path("{glAccountId}")
+public CommandProcessingResult deleteGLAccount(@PathParam("glAccountId") final Long glAccountId) { … }
+```
+
+Hard delete. Throws `error.msg.glaccount.cannot.delete` when there is at least one row in `acc_gl_journal_entry` keyed off this account, or when child accounts exist.
+
+```json
+{ "resourceId": 1, "changes": {} }
+```
+
+## Bulk import
+
+```java
+@GET @Path("downloadtemplate") @Produces("application/vnd.ms-excel")
+public Response getGlAccountsTemplate(@QueryParam("dateFormat") final String dateFormat) {
+    return bulkImportWorkbookPopulatorService.getTemplate(GlobalEntityType.CHART_OF_ACCOUNTS.toString(), null, null, dateFormat);
+}
+
+@POST @Path("uploadtemplate") @Consumes(MediaType.MULTIPART_FORM_DATA)
+public Long postGlAccountsTemplate(@FormDataParam("file") InputStream uploadedInputStream,
+        @FormDataParam("file") FormDataContentDisposition fileDetail,
+        @FormDataParam("locale") final String locale,
+        @FormDataParam("dateFormat") final String dateFormat) { … }
+```
+
+The download endpoint returns a pre-filled XLSX workbook (cell schemas + drop-downs). The upload endpoint accepts a `multipart/form-data` body with `file`, `locale` and `dateFormat` parts and returns the `importDocumentId` to poll via the bulk-import status endpoints. Internally the workbook is parsed by the `CHART_OF_ACCOUNTS` `ImportHandler`, which replays each row through `POST /v1/glaccounts`.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.glaccount.name.cannot.be.blank` | Missing `name`. |
+| 400 | `error.msg.glaccount.glcode.duplicate` | `glCode` already exists. |
+| 400 | `error.msg.glaccount.parent.usage.invalid` | `parentId` references a detail account. |
+| 403 | `error.msg.no.permission` | Missing `*_GLACCOUNT`. |
+| 404 | `error.msg.glaccount.id.invalid` | No account with that id. |
+| 409 | `error.msg.glaccount.cannot.delete` | Account has journal entries or children. |
+
+## See also
+
+- [Accounting → GL accounts](/accounting/gl-accounts) for the entity / hierarchy model.
+- [GL closures API](/api/gl-closures) for the period-close gate that blocks deletes.
+- [Journal entries API](/api/journal-entries) for posting against these accounts.
+- [Accounting rule API](/api/accounting-rule) for templated GL postings.

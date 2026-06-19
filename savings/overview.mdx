@@ -1,0 +1,294 @@
+---
+title: "Savings & deposits subsystem overview"
+description: "The fineract-savings module: the SavingsAccount aggregate, fixed and recurring deposits, products, interest-rate charts, transactions and the CoB/jobs that drive them."
+---
+
+The `fineract-savings` module owns the **deposit-side** of the portfolio: regular savings, fixed deposits
+(term deposits, TD), recurring deposits (RD), the product configuration that backs them, the
+interest-rate chart engine (period/amount slabs + incentives), and the close-of-business locking
+infrastructure that protects per-account state during nightly processing.
+
+The bulk of the domain entities, enums, repositories and read services live in `fineract-savings`,
+while concrete write services (assemblers, JPA write services, batch tasklets, REST resources) sit in
+`fineract-provider` under `org.apache.fineract.portfolio.savings`.
+
+## Module map
+
+```mermaid
+graph TB
+    subgraph Products
+      SP[SavingsProduct<br/>discriminator=100]
+      FDP[FixedDepositProduct<br/>discriminator=200]
+      RDP[RecurringDepositProduct<br/>discriminator=300]
+    end
+
+    subgraph Accounts
+      SA[SavingsAccount<br/>discriminator=100]
+      FDA[FixedDepositAccount<br/>discriminator=200]
+      RDA[RecurringDepositAccount<br/>discriminator=300]
+    end
+
+    SP --> SA
+    FDP --> FDA
+    RDP --> RDA
+
+    FDP -.extends.-> SP
+    RDP -.extends.-> SP
+    FDA -.extends.-> SA
+    RDA -.extends.-> SA
+
+    SA --> SAT[SavingsAccountTransaction]
+    SA --> SAC[SavingsAccountCharge]
+    SA --> SAS[SavingsAccountSummary embeddable]
+
+    FDA --> DATP[DepositAccountTermAndPreClosure]
+    FDA --> DAIRC[DepositAccountInterestRateChart]
+    RDA --> DARD[DepositAccountRecurringDetail]
+    RDA --> RDSI[RecurringDepositScheduleInstallment]
+
+    SP --> IRC[InterestRateChart]
+    IRC --> IRCS[InterestRateChartSlab]
+    IRCS --> II[InterestIncentives]
+```
+
+`SavingsAccount` (in `fineract-savings/.../portfolio/savings/domain/SavingsAccount.java`) is the
+JPA single-table aggregate root for **all three** deposit account types — JPA discriminates rows in
+`m_savings_account` by `deposit_type_enum`:
+
+```java
+@Entity
+@Table(name = "m_savings_account", uniqueConstraints = { ... })
+@Inheritance(strategy = InheritanceType.SINGLE_TABLE)
+@DiscriminatorColumn(name = "deposit_type_enum", discriminatorType = DiscriminatorType.INTEGER)
+@DiscriminatorValue("100")
+public class SavingsAccount extends AbstractAuditableWithUTCDateTimeCustom<Long>
+        implements IDepositAccountType {
+```
+
+`FixedDepositAccount` and `RecurringDepositAccount` (in `fineract-provider/.../savings/domain/`)
+extend it with `@DiscriminatorValue("200")` and `@DiscriminatorValue("300")` respectively. Each
+specialisation adds its own `@OneToOne` term / pre-closure / recurring-detail rows and (for FD/RD) a
+**copy** of the product's interest-rate chart pinned to the account.
+
+The same pattern repeats on the product side — `SavingsProduct` (`m_savings_product`) is the parent;
+`FixedDepositProduct` and `RecurringDepositProduct` are inheriting discriminator children.
+
+## Where things live
+
+<CardGroup cols={2}>
+  <Card title="fineract-savings" icon="cube">
+    Domain entities, enums, repositories, read services, the interest-rate chart engine, COB lock
+    types and the `SavingsCOBBusinessStep` contract.
+  </Card>
+  <Card title="fineract-provider" icon="server">
+    Assemblers (`SavingsAccountAssembler`, `DepositAccountAssembler`), JPA write services
+    (`SavingsAccountDomainServiceJpa`, `DepositAccountDomainServiceJpa`), every REST `ApiResource`
+    under `portfolio/savings/api`, and all Spring Batch jobs under `portfolio/savings/jobs`.
+  </Card>
+</CardGroup>
+
+## Lifecycle in one picture
+
+`SavingsAccountStatusType` (in `fineract-core`) defines the global savings/deposit state machine.
+The same statuses apply to fixed and recurring deposits; the deposit variants additionally enter
+`PRE_MATURE_CLOSURE` (700) and `MATURED` (800).
+
+```mermaid
+stateDiagram-v2
+    [*] --> SUBMITTED_AND_PENDING_APPROVAL: applicant submits
+    SUBMITTED_AND_PENDING_APPROVAL --> APPROVED: approve
+    SUBMITTED_AND_PENDING_APPROVAL --> REJECTED: reject
+    SUBMITTED_AND_PENDING_APPROVAL --> WITHDRAWN_BY_APPLICANT: withdraw
+    APPROVED --> ACTIVE: activate
+    APPROVED --> SUBMITTED_AND_PENDING_APPROVAL: undo approval
+    ACTIVE --> TRANSFER_IN_PROGRESS: initiate transfer
+    TRANSFER_IN_PROGRESS --> TRANSFER_ON_HOLD: hold
+    TRANSFER_ON_HOLD --> ACTIVE: approve / reject transfer
+    ACTIVE --> CLOSED: close
+    ACTIVE --> PRE_MATURE_CLOSURE: FD/RD premature close
+    ACTIVE --> MATURED: FD/RD maturity (job)
+    MATURED --> CLOSED: close on maturity
+    PRE_MATURE_CLOSURE --> CLOSED: settled
+```
+
+The numeric values used in the database (100/200/300/303/304/400/500/600/700/800) come straight from
+the enum:
+
+```java
+public enum SavingsAccountStatusType {
+    INVALID(0, "savingsAccountStatusType.invalid"),
+    SUBMITTED_AND_PENDING_APPROVAL(100, ...),
+    APPROVED(200, ...),
+    ACTIVE(300, ...),
+    TRANSFER_IN_PROGRESS(303, ...),
+    TRANSFER_ON_HOLD(304, ...),
+    WITHDRAWN_BY_APPLICANT(400, ...),
+    REJECTED(500, ...),
+    CLOSED(600, ...),
+    PRE_MATURE_CLOSURE(700, ...),
+    MATURED(800, ...);
+}
+```
+
+A separate sub-status (`sub_status_enum` on the row) captures **dormancy** transitions
+(`NONE → INACTIVE → DORMANT → ESCHEAT`) — these are driven by
+`UpdateSavingsDormantAccountsTasklet` (see [Savings CoB and jobs](/savings/savings-cob-and-jobs)).
+
+## Deposit account types
+
+`DepositAccountType` (in `fineract-core`) tags every product and account row and routes API resource
+names:
+
+```java
+public enum DepositAccountType {
+    INVALID(0, "depositAccountType.invalid"),
+    SAVINGS_DEPOSIT(100, "depositAccountType.savingsDeposit"),
+    FIXED_DEPOSIT(200, "depositAccountType.fixedDeposit"),
+    RECURRING_DEPOSIT(300, "depositAccountType.recurringDeposit"),
+    CURRENT_DEPOSIT(400, "depositAccountType.currentDeposit");
+    ...
+    public String resourceName() {
+        return switch (this) {
+            case FIXED_DEPOSIT      -> DepositsApiConstants.FIXED_DEPOSIT_ACCOUNT_RESOURCE_NAME;
+            case RECURRING_DEPOSIT  -> DepositsApiConstants.RECURRING_DEPOSIT_ACCOUNT_RESOURCE_NAME;
+            case SAVINGS_DEPOSIT    -> DepositsApiConstants.SAVINGS_ACCOUNT_RESOURCE_NAME;
+            default                 -> "INVALID";
+        };
+    }
+}
+```
+
+<Tip>
+  All three account types share the same row in `m_savings_account` and the same transaction table
+  `m_savings_account_transaction`. The JPA discriminator alone decides whether a write service is
+  allowed to call FD / RD specific logic such as `calculateMaturityDate()` or `generateSchedule()`.
+</Tip>
+
+## The big picture for a deposit
+
+```mermaid
+sequenceDiagram
+    participant C as Client / UI
+    participant A as SavingsAccountsApiResource
+    participant CMD as CommandSourceWritePlatformService
+    participant WPS as SavingsAccountWritePlatformService
+    participant ASM as SavingsAccountAssembler
+    participant DOM as SavingsAccount aggregate
+    participant DSV as SavingsAccountDomainServiceJpa
+    participant ACC as JournalEntryWritePlatformService
+
+    C->>A: POST /v1/savingsaccounts (apply)
+    A->>CMD: logCommandSource("CREATE", "SAVINGSACCOUNT")
+    CMD->>WPS: handle(command)
+    WPS->>ASM: assembleFrom(jsonCommand)
+    ASM-->>DOM: new SavingsAccount(...)
+    WPS->>DOM: validateNewApplicationState()
+    WPS-->>C: CommandProcessingResult(savingsId)
+
+    Note over C,DOM: Later — approve, activate, deposit, withdraw
+
+    C->>A: POST /v1/savingsaccounts/{id}/transactions?command=deposit
+    A->>CMD: ...
+    CMD->>DSV: handleDeposit(account, ...)
+    DSV->>DOM: deposit(transactionDTO, ...)
+    DSV->>ACC: createJournalEntriesForSavings(...)
+    DSV-->>C: transactionId
+```
+
+## What each page covers
+
+<CardGroup cols={2}>
+  <Card title="Savings account domain" href="/savings/savings-account-domain">
+    The `SavingsAccount` aggregate, status enum, transaction & charge collections,
+    `SavingsAccountAssembler` and `SavingsAccountDomainServiceJpa`.
+  </Card>
+  <Card title="Savings products" href="/savings/savings-products">
+    `SavingsProduct`, charges and chart wiring, `ProductMix` and `SavingsProductsApiResource`.
+  </Card>
+  <Card title="Fixed deposit" href="/savings/fixed-deposit">
+    `FixedDepositAccount`, `DepositAccountTermAndPreClosure`, maturity, pre-mature closure.
+  </Card>
+  <Card title="Recurring deposit" href="/savings/recurring-deposit">
+    `RecurringDepositAccount`, `RecurringDepositScheduleInstallment`, schedule generation.
+  </Card>
+  <Card title="Interest rate charts" href="/savings/interest-rate-charts">
+    `InterestRateChart`, slabs, incentives and how a rate is picked per deposit period.
+  </Card>
+  <Card title="Savings transactions" href="/savings/savings-transactions">
+    `SavingsAccountTransactionType`, deposit / withdraw / interest posting / charge flows.
+  </Card>
+  <Card title="Savings CoB & jobs" href="/savings/savings-cob-and-jobs">
+    `SavingsAccountLock`, `SavingsLockingService`, every Spring Batch job in
+    `portfolio/savings/jobs`.
+  </Card>
+  <Card title="Savings REST API" href="/savings/savings-api">
+    All `ApiResource` classes — method, path and handler — including FD/RD products, charges,
+    on-hold transactions and the internal info endpoint.
+  </Card>
+</CardGroup>
+
+## Cross-subsystem touch points
+
+- **Accounting.** Every credit/debit transaction calls into the
+  `JournalEntryWritePlatformService` so the configured product mapping posts to the right GL
+  accounts. See [Accounting overview](/accounting/overview) and
+  [Product-to-account mapping](/accounting/product-to-account-mapping).
+- **Loans.** Linked savings can be the funding source / disbursement target for a loan, and
+  `DepositAccountOnHoldTransaction` rows hold guarantor funds while a guaranteed loan is active.
+  See [Loans overview](/loans/overview).
+- **Clients / groups.** A savings account is always anchored to a `Client` or `Group` (or a
+  `GroupSavingsIndividualMonitoring` for GSIM). See [Clients](/portfolio/client).
+- **REST surface.** End-user-facing API reference lives at
+  [`/api/savings-accounts`](/api/savings-accounts).
+- **Close-of-business.** The savings COB plug-in is the deposit-side twin of the loan COB pipeline
+  documented under [CoB pipeline](/cob/savings-cob-pipeline).
+
+## Conventions used in these pages
+
+- "Account" means a row in `m_savings_account` of any deposit type, unless we say "FD" or "RD".
+- "Product" means a row in `m_savings_product` of any deposit type.
+- All path-style references are repo-relative and live under `org.apache.fineract.portfolio.savings`
+  unless we say otherwise; the interest-rate chart entities live under
+  `org.apache.fineract.portfolio.interestratechart`.
+- All REST paths assume the platform's default base path; the actual JAX-RS roots start at
+  `/v1/savingsaccounts`, `/v1/savingsproducts`, `/v1/fixeddepositaccounts`,
+  `/v1/recurringdepositaccounts`, `/v1/interestratecharts`, …
+
+## Key tables
+
+The subsystem owns a small but tightly-coupled set of tables. Knowing them helps when reading the
+SQL emitted by the read services and the COB partitioner.
+
+| Table                                       | Owner entity                                                          |
+| ------------------------------------------- | --------------------------------------------------------------------- |
+| `m_savings_product`                         | `SavingsProduct` (and `FixedDepositProduct` / `RecurringDepositProduct` via discriminator). |
+| `m_savings_account`                         | `SavingsAccount` / `FixedDepositAccount` / `RecurringDepositAccount` via discriminator. |
+| `m_savings_account_transaction`             | `SavingsAccountTransaction`.                                          |
+| `m_savings_account_charge`                  | `SavingsAccountCharge`.                                               |
+| `m_savings_product_charge`                  | `SavingsProduct` ↔ `Charge` join.                                     |
+| `m_deposit_account_term_and_preclosure`     | `DepositAccountTermAndPreClosure` (FD / RD).                          |
+| `m_deposit_product_recurring_detail`        | `DepositProductRecurringDetail`.                                      |
+| `m_mandatory_savings_schedule`              | `RecurringDepositScheduleInstallment`.                                |
+| `m_deposit_account_on_hold_transaction`     | `DepositAccountOnHoldTransaction`.                                    |
+| `m_interest_rate_chart`                     | `InterestRateChart`.                                                  |
+| `m_interest_rate_slab`                      | `InterestRateChartSlab`.                                              |
+| `m_interest_incentives`                     | `InterestIncentives`.                                                 |
+| `m_savings_account_locks`                   | `SavingsAccountLock` (CoB).                                           |
+| `m_gsim`                                    | `GroupSavingsIndividualMonitoring` (GSIM parent).                     |
+
+## Reading order
+
+If you are new to the subsystem, the recommended reading order is:
+
+1. **This page** — to set the discriminator-based aggregate model in your head.
+2. [Savings account domain](/savings/savings-account-domain) — to ground every later page in the
+   shape of `SavingsAccount`.
+3. [Savings transactions](/savings/savings-transactions) — to learn the transaction-type catalogue
+   and the deposit/withdraw flow.
+4. [Savings products](/savings/savings-products), then [Fixed deposit](/savings/fixed-deposit) and
+   [Recurring deposit](/savings/recurring-deposit) — products before their specialised accounts.
+5. [Interest rate charts](/savings/interest-rate-charts) — once the FD/RD pages have introduced
+   `getEffectiveInterestRateAsFraction(...)`.
+6. [Savings CoB & jobs](/savings/savings-cob-and-jobs) — to see how the periodic work plugs into
+   the aggregate's operations.
+7. [Savings REST API](/savings/savings-api) — as a reference once the model is clear.

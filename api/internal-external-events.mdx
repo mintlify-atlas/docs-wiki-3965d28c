@@ -1,0 +1,91 @@
+---
+title: "Internal external events — Inspect and wipe the event outbox"
+sidebarTitle: "Internal external events"
+description: "Apache Fineract /v1/internal/externalevents — TEST-PROFILE-ONLY endpoints to query the event outbox by idempotency key / type / category, or wipe it entirely."
+---
+
+<Warning>
+`@Profile(FineractProfiles.TEST)` only. These endpoints poke at the *outbox* used by
+the asynchronous external-events pipeline; tests use them to assert that the right
+events were emitted (or to clear state between tests).
+</Warning>
+
+```mermaid
+sequenceDiagram
+    participant Test
+    participant API as InternalExternalEventsApiResource
+    participant Svc as InternalExternalEventService
+    participant DB as m_external_event
+    Test->>API: GET /v1/internal/externalevents?type=LoanApprovedBusinessEvent
+    API->>Svc: getAllExternalEvents(idempotencyKey, type, category, aggregateRootId)
+    Svc->>DB: SELECT * FROM m_external_event WHERE ...
+    Test->>API: DELETE /v1/internal/externalevents
+    Svc->>DB: TRUNCATE m_external_event
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-core/.../infrastructure/event/external/api/InternalExternalEventsApiResource.java` | fineract-core |
+| `fineract-core/.../infrastructure/event/external/data/ExternalEventResponse.java` | fineract-core |
+| `fineract-core/.../infrastructure/event/external/service/InternalExternalEventService.java` | fineract-core |
+
+Class: `org.apache.fineract.infrastructure.event.external.api.InternalExternalEventsApiResource`,
+`@Path("/v1/internal/externalevents")`, `@Profile(FineractProfiles.TEST)`.
+
+## Endpoint map
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/internal/externalevents` | `getAllExternalEvents` | Filters by `idempotencyKey`, `type`, `category`, `aggregateRootId` |
+| DELETE | `/v1/internal/externalevents` | `deleteAllExternalEvents` | Wipes the outbox |
+
+## List
+
+```
+GET /v1/internal/externalevents?type=LoanApprovedBusinessEvent
+```
+
+```json
+[
+  {
+    "id":              101,
+    "type":            "LoanApprovedBusinessEvent",
+    "category":        "Loan",
+    "schema":          "org.apache.fineract.avro.loan.v1.LoanAccountDataV1",
+    "aggregateRootId": "107",
+    "idempotencyKey":  "f8e0c2ac-...-001",
+    "schemaVersion":   1,
+    "businessDate":    "2024-04-12",
+    "createdAt":       "2024-04-12T09:05:11.000Z",
+    "status":          "SENT",
+    "sentAt":          "2024-04-12T09:05:11.250Z",
+    "data":            "{\"loanId\":107,...}"
+  }
+]
+```
+
+All query parameters are optional and combined with `AND`:
+
+| Param | Notes |
+| --- | --- |
+| `idempotencyKey` | Match by the outbox idempotency key |
+| `type` | Event class simple name |
+| `category` | Domain group — `Loan`, `Client`, `Savings`, etc. |
+| `aggregateRootId` | The id of the entity the event refers to |
+
+## Wipe
+
+```
+DELETE /v1/internal/externalevents
+```
+
+Truncates the outbox. Returns HTTP 200 with empty body.
+
+## See also
+
+- [External events (Avro)](/core/messaging-and-events)
+- [Asynchronous events](/cob/external-events)
+- [Avro schemas](/avro/overview)
+- [Batch API](/api/batch)

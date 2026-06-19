@@ -1,0 +1,638 @@
+---
+title: "Transaction Processor"
+description: "AdvancedPaymentScheduleTransactionProcessor — the re-runnable progressive processor and its Advanced Payment Allocation rules."
+---
+
+`AdvancedPaymentScheduleTransactionProcessor` is the progressive
+counterpart to Fineract's legacy loan repayment processors (see
+[loans/transactions-and-processors](/loans/transactions-and-processors)).
+It is the single largest file in the module — about 4,200 lines in
+`fineract-progressive-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/transactionprocessor/impl/AdvancedPaymentScheduleTransactionProcessor.java` —
+and it implements three big ideas:
+
+1. A **deterministic replay loop** that takes the full list of
+   transactions, charges, and loan-term variations for a loan and
+   re-processes them from scratch in a stable order.
+2. A **persistent `ProgressiveLoanInterestScheduleModel`** — the same
+   model that the [schedule generator](/progressive-loan/schedule-generator)
+   uses — that the processor reads and mutates as each event is replayed.
+3. The **Advanced Payment Allocation** rules — a per-product matrix that
+   says, for each transaction type, what order (and at which installments)
+   principal / interest / fees / penalties should be paid down.
+
+```text
+fineract-progressive-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/transactionprocessor/impl/
+  AdvancedPaymentScheduleTransactionProcessor.java   # the processor
+  ChangeOperation.java                               # sortable wrapper
+  ProgressiveTransactionCtx.java                     # replay context
+```
+
+## Where it plugs in
+
+```mermaid
+flowchart LR
+  TX[New LoanTransaction] --> SVC[LoanTransactionProcessingService]
+  SVC -->|lookup by code| PROC[AdvancedPaymentScheduleTransactionProcessor]
+  PROC -->|reprocessProgressiveLoanTransactions| CTX[ProgressiveTransactionCtx]
+  CTX --> CHGOPS[ChangeOperation list<br/>termVariations + tx + charges]
+  CHGOPS --> LOOP{replay loop}
+  LOOP -->|term variation| TV[changeInterestRate / applyInterestPause / extend / dueDate]
+  LOOP -->|transaction| TR[handleDisbursement / handleRepayment / handleReAge / …]
+  LOOP -->|charge| CH[processSingleCharge]
+  TR --> EMI[EMICalculator → ProgressiveLoanInterestScheduleModel]
+  TV --> EMI
+  PROC -->|emits| DIFF[ChangedTransactionDetail]
+```
+
+The lookup happens through `LoanTransactionProcessingService` — that
+class indexes every `LoanRepaymentScheduleTransactionProcessor` bean by
+its `getCode()`. The advanced processor declares:
+
+```java
+public static final String ADVANCED_PAYMENT_ALLOCATION_STRATEGY      = "advanced-payment-allocation-strategy";
+public static final String ADVANCED_PAYMENT_ALLOCATION_STRATEGY_NAME = "Advanced payment allocation strategy";
+
+@Override public String getCode() { return ADVANCED_PAYMENT_ALLOCATION_STRATEGY; }
+@Override public String getName() { return ADVANCED_PAYMENT_ALLOCATION_STRATEGY_NAME; }
+```
+
+Loan products that want the progressive path set
+`transactionProcessingStrategyCode` to the string above. The processor
+bean itself is only registered when
+`AdvancedPaymentScheduleTransactionProcessorCondition` evaluates to true:
+
+```java
+public class AdvancedPaymentScheduleTransactionProcessorCondition extends PropertiesCondition {
+    @Override
+    protected boolean matches(FineractProperties properties) {
+        return properties.getLoan().getTransactionProcessor().getAdvancedPaymentStrategy().isEnabled();
+    }
+}
+```
+
+## Constructor and the legacy SPI that **doesn't** apply
+
+```java
+public AdvancedPaymentScheduleTransactionProcessor(
+        final EMICalculator emiCalculator,
+        final InterestRefundService interestRefundService,
+        final ExternalIdFactory externalIdFactory,
+        final LoanScheduleComponent loanSchedule,
+        final LoanChargeValidator loanChargeValidator,
+        final LoanBalanceService loanBalanceService,
+        final LoanChargeService loanChargeService,
+        ScheduledDateGenerator scheduledDateGenerator,
+        ConfigurationDomainService configurationDomainService) {
+    super(externalIdFactory, loanChargeValidator, loanBalanceService);
+    …
+}
+```
+
+It extends `AbstractLoanRepaymentScheduleTransactionProcessor` from
+`fineract-loan`. **But the legacy SPI methods are explicitly disabled**
+— they throw `UnsupportedOperationException`:
+
+```java
+@Override
+protected Money handleTransactionThatIsALateRepaymentOfInstallment(...) { throw new UnsupportedOperationException(); }
+
+@Override
+protected Money handleTransactionThatIsPaymentInAdvanceOfInstallment(...) { throw new UnsupportedOperationException(); }
+
+@Override
+protected Money handleTransactionThatIsOnTimePaymentOfInstallment(...) { throw new UnsupportedOperationException(); }
+
+@Override
+protected Money handleRefundTransactionPaymentOfInstallment(...) { throw new UnsupportedOperationException(); }
+
+@Override
+public Money handleRepaymentSchedule(List<LoanTransaction> txs, MonetaryCurrency currency,
+        List<LoanRepaymentScheduleInstallment> installments, Set<LoanCharge> loanCharges) {
+    throw new UnsupportedOperationException();
+}
+```
+
+The reason: progressive loans do not allow per-transaction "drip" processing.
+The only supported entrypoint is the **bulk reprocess** —
+`reprocessProgressiveLoanTransactions(...)` — followed by
+`processLatestTransaction(...)` for incremental updates that still funnel
+through the same replay machinery.
+
+<Warning>
+If you mistakenly attach the advanced strategy as a "fallback" but call
+the legacy `handleRepayment(...)` style methods elsewhere in the
+pipeline, you will hit `UnsupportedOperationException` immediately. The
+`ProgressiveLoanScheduleGenerator.calculatePrepaymentAmount(...)`
+already enforces this invariant explicitly:
+
+```java
+if (!(loanRepaymentScheduleTransactionProcessor instanceof AdvancedPaymentScheduleTransactionProcessor processor)) {
+    throw new IllegalStateException("Expected an AdvancedPaymentScheduleTransactionProcessor");
+}
+```
+</Warning>
+
+## The replay loop — `reprocessProgressiveLoanTransactions`
+
+This is the only sensible entrypoint. Its job: given the loan's current
+installments, charges, and transactions, throw all derived state away
+and rebuild it.
+
+```java
+public Pair<ChangedTransactionDetail, ProgressiveLoanInterestScheduleModel> reprocessProgressiveLoanTransactions(
+        LocalDate disbursementDate, LocalDate targetDate,
+        List<LoanTransaction> loanTransactions,
+        MonetaryCurrency currency,
+        List<LoanRepaymentScheduleInstallment> installments,
+        Set<LoanCharge> charges) {
+
+    final ChangedTransactionDetail changedTransactionDetail = new ChangedTransactionDetail();
+    if (loanTransactions.isEmpty()) return Pair.of(changedTransactionDetail, null);
+
+    if (charges != null) {
+        for (final LoanCharge loanCharge : charges) {
+            if (!loanCharge.isDueAtDisbursement()) loanCharge.resetPaidAmount(currency);
+        }
+    }
+    // Drop derived installments — they will be recreated as needed
+    installments.removeIf(LoanRepaymentScheduleInstallment::isReAged);
+    installments.removeIf(LoanRepaymentScheduleInstallment::isAdditional);
+
+    for (final LoanRepaymentScheduleInstallment currentInstallment : installments) {
+        currentInstallment.resetBalances();
+        currentInstallment.updateObligationsMet(currency, disbursementDate);
+    }
+
+    MoneyHolder overpaymentHolder = new MoneyHolder(Money.zero(currency));
+    final Loan loan = loanTransactions.getFirst().getLoan();
+    List<LoanTermVariationsData> loanTermVariations = loan.getActiveLoanTermVariations().stream()
+            .map(LoanTermVariations::toData)
+            .collect(Collectors.toCollection(ArrayList::new));
+    final Integer installmentAmountInMultiplesOf = loan.getLoanProductRelatedDetail().getInstallmentAmountInMultiplesOf();
+
+    ProgressiveLoanInterestScheduleModel scheduleModel = emiCalculator.generateInstallmentInterestScheduleModel(
+        EMICalculatorDataMapper.toRepaymentScheduleInstallmentDataList(installments),
+        LoanConfigurationDetailsMapper.map(loan), installmentAmountInMultiplesOf,
+        overpaymentHolder.getMoneyObject().getMc());
+
+    List<Long> loanChargeIdProcessed = new ArrayList<>();
+    ProgressiveTransactionCtx ctx = new ProgressiveTransactionCtx(currency, installments, charges, overpaymentHolder,
+        changedTransactionDetail, scheduleModel, Money.zero(currency), loan.getActiveLoanTermVariations(), loanChargeIdProcessed);
+
+    List<ChangeOperation> changeOperations = createSortedChangeList(loanTermVariations, loanTransactions, charges);
+
+    List<LoanTransaction> overpaidTransactions = new ArrayList<>();
+    for (final ChangeOperation changeOperation : changeOperations) {
+        if (changeOperation.isLoanTermVariationsData()) {
+            processLoanTermVariation(changeOperation.getLoanTermVariationsData().get(), ctx);
+        } else if (changeOperation.isTransaction()) {
+            LoanTransaction transaction = changeOperation.getLoanTransaction().get();
+            if (loan.getStatus().isOverpaid() && transaction.isAccrualActivity()) {
+                // late-arriving accrual gets attached to outstanding charges before we replay it
+                …
+            }
+            processSingleTransaction(transaction, ctx);
+            transaction = getProcessedTransaction(changedTransactionDetail, transaction);
+            ctx.getAlreadyProcessedTransactions().add(transaction);
+            if (transaction.isOverPaid() && transaction.isRepaymentLikeType()) {
+                overpaidTransactions.add(transaction);
+            }
+        } else { // it's a charge
+            LoanCharge loanCharge = changeOperation.getLoanCharge().get();
+            if (!loanChargeIdProcessed.contains(loanCharge.getId())) {
+                processSingleCharge(loanCharge, currency, installments, disbursementDate);
+                loanChargeIdProcessed.add(loanCharge.getId());
+            }
+            if (!loanCharge.isFullyPaid() && !overpaidTransactions.isEmpty()) {
+                overpaidTransactions = processOverpaidTransactions(overpaidTransactions, ctx);
+            }
+        }
+    }
+    …
+    return Pair.of(changedTransactionDetail, ctx.getModel());
+}
+```
+
+The end result is a `Pair<ChangedTransactionDetail,
+ProgressiveLoanInterestScheduleModel>`:
+
+- `ChangedTransactionDetail` lists every existing transaction whose
+  computed components (principal/interest/fee/penalty portions) changed
+  in this re-run. Callers use the diff to persist updates instead of
+  rewriting every row.
+- The model is what gets handed to
+  `InterestScheduleModelRepositoryWrapper.writeInterestScheduleModel(loan, model)`
+  to refresh `m_loan_interest_schedule_model`.
+
+## `ChangeOperation` — sorting heterogeneous events together
+
+```java
+@Getter
+public class ChangeOperation implements Comparable<ChangeOperation> {
+
+    private final Optional<LoanTermVariationsData> loanTermVariationsData;
+    private final Optional<LoanCharge> loanCharge;
+    private final Optional<LoanTransaction> loanTransaction;
+
+    public ChangeOperation(LoanCharge loanCharge)            { … }
+    public ChangeOperation(LoanTransaction loanTransaction)  { … }
+    public ChangeOperation(LoanTermVariationsData ltvd)      { … }
+
+    public boolean isLoanTermVariationsData() { return loanTermVariationsData.isPresent(); }
+    public boolean isTransaction()            { return loanTransaction.isPresent(); }
+    public boolean isCharge()                 { return loanCharge.isPresent(); }
+    public boolean isInstallmentFee()         { return loanCharge.map(LoanCharge::isInstalmentFee).orElse(false); }
+
+    private LocalDate getEffectiveDate() { … }
+    private LocalDate getSubmittedOnDate() { … }
+}
+```
+
+The effective-date logic intentionally treats backdated charges (whose
+`dueDate` is before `submittedOnDate`) as if they fired at the due date,
+so re-processing produces stable results even when fees are entered
+late. Installment fees fired before disbursement default to the due
+date; otherwise they fire on submission. Term variations always use
+their `submittedOnDate`. Loan transactions use the `transactionDate`.
+
+`createSortedChangeList(...)` builds the list in a specific group order
+*before* sorting, which fixes ties:
+
+```java
+Stream.of(
+    LoanTermVariationType.INTEREST_RATE_FROM_INSTALLMENT,
+    LoanTermVariationType.INTEREST_PAUSE,
+    LoanTermVariationType.EXTEND_REPAYMENT_PERIOD,
+    LoanTermVariationType.DUE_DATE
+).forEach(key -> { … add ChangeOperation per variation … });
+
+if (charges != null)         changeOperations.addAll(charges.stream().map(ChangeOperation::new).toList());
+if (loanTransactions != null) changeOperations.addAll(loanTransactions.stream().map(ChangeOperation::new).toList());
+
+Collections.sort(changeOperations);
+```
+
+`Collections.sort` is stable — so within the same effective date,
+variations win over charges, which win over transactions; that matches
+the "structural changes first, money movement last" convention.
+
+## `ProgressiveTransactionCtx` — the carry-state
+
+```java
+@Getter
+public class ProgressiveTransactionCtx extends TransactionCtx {
+    private final ProgressiveLoanInterestScheduleModel model;
+    private final List<LoanTransaction> alreadyProcessedTransactions = new ArrayList<>();
+    @Setter private Money sumOfInterestRefundAmount;
+    @Setter private boolean isChargedOff       = false;
+    @Setter private boolean isWrittenOff       = false;
+    @Setter private boolean isContractTerminated = false;
+    @Setter private boolean isPrepayAttempt    = false;
+    private final List<LoanRepaymentScheduleInstallment> skipRepaymentScheduleInstallments = new ArrayList<>();
+    private final List<Long> processedLoanChargeIds;
+    …
+}
+```
+
+It extends `TransactionCtx` (from `fineract-loan`) with the bits the
+progressive replay needs:
+
+- A reference to the **mutable schedule model**.
+- The list of `alreadyProcessedTransactions` so the loop can pass
+  context to `addRepaymentPeriods(...)` and similar EMI calls.
+- A `skipRepaymentScheduleInstallments` list used to mark
+  zero-balance installments that should not match payment-allocation
+  passes (cleared at the start of each horizontal pass).
+- Loan-wide flags (`isChargedOff`, `isWrittenOff`, `isContractTerminated`,
+  `isPrepayAttempt`) that downstream branches check to alter behavior.
+
+## Dispatch by transaction type — `processLatestTransaction`
+
+After `processSingleTransaction(...)` copies the existing transaction
+(to compare components later) and calls `processLatestTransaction(...)`,
+the latter routes by `LoanTransactionType`:
+
+```java
+public ChangedTransactionDetail processLatestTransaction(LoanTransaction loanTransaction, TransactionCtx ctx) {
+    if (ctx instanceof ProgressiveTransactionCtx progressiveTransactionCtx) {
+        if (loanTransaction.isRepaymentLikeType() && loanTransaction.isNotReversed()) {
+            progressiveTransactionCtx.setPrepayAttempt(calculateIsPrepayAttempt(loanTransaction, progressiveTransactionCtx));
+        }
+        recalculateInterestForDate(loanTransaction.getTransactionDate(), progressiveTransactionCtx);
+    }
+    switch (loanTransaction.getTypeOf()) {
+        case DISBURSEMENT             -> handleDisbursement(loanTransaction, ctx);
+        case WRITEOFF                 -> handleWriteOff(loanTransaction, ctx);
+        case REFUND_FOR_ACTIVE_LOAN   -> handleRefund(loanTransaction, ctx);
+        case CHARGEBACK               -> handleChargeback(loanTransaction, ctx);
+        case CREDIT_BALANCE_REFUND    -> handleCreditBalanceRefund(loanTransaction, ctx);
+        case REPAYMENT, MERCHANT_ISSUED_REFUND, PAYOUT_REFUND, GOODWILL_CREDIT, CHARGE_REFUND,
+             CHARGE_ADJUSTMENT, DOWN_PAYMENT, WAIVE_INTEREST, RECOVERY_REPAYMENT, INTEREST_PAYMENT_WAIVER,
+             CAPITALIZED_INCOME_ADJUSTMENT
+                                      -> handleRepayment(loanTransaction, ctx);
+        case INTEREST_REFUND          -> handleInterestRefund(loanTransaction, ctx);
+        case CHARGE_OFF               -> handleChargeOff(loanTransaction, ctx);
+        case CHARGE_PAYMENT           -> handleChargePayment(loanTransaction, ctx);
+        case WAIVE_CHARGES            -> log.debug("WAIVE_CHARGES transaction will not be processed.");
+        case REAMORTIZE               -> handleReAmortization(loanTransaction, ctx);
+        case REAGE                    -> handleReAge(loanTransaction, ctx);
+        case CAPITALIZED_INCOME       -> handleCapitalizedIncome(loanTransaction, ctx);
+        case CONTRACT_TERMINATION     -> handleContractTermination(loanTransaction, ctx);
+        default -> log.warn("Unhandled transaction processing for transaction type: {}", loanTransaction.getTypeOf());
+    }
+    return ctx.getChangedTransactionDetail();
+}
+```
+
+Before each dispatch, `recalculateInterestForDate(...)` rolls the
+EMI model forward to the transaction's date so that any unpaid
+interest has been counted — that's why `processLatestTransaction` is
+safe to call incrementally for "today" transactions as well as during a
+full reprocess.
+
+## Loan-term variations
+
+```java
+private void processLoanTermVariation(final LoanTermVariationsData ltvd, final ProgressiveTransactionCtx ctx) {
+    switch (ltvd.getTermVariationType()) {
+        case INTEREST_PAUSE                   -> handleInterestPause(installments, ltvd, scheduleModel);
+        case INTEREST_RATE_FROM_INSTALLMENT   -> handleChangeInterestRate(installments, ltvd, scheduleModel);
+        case EXTEND_REPAYMENT_PERIOD          -> handleExtraRepaymentPeriod(installments, ltvd, scheduleModel,
+                                                    ctx.getAlreadyProcessedTransactions());
+        case DUE_DATE                         -> handleDueDateChangeOnRepaymentPeriod(installments, ltvd, scheduleModel);
+        default -> throw new IllegalStateException("Unhandled LoanTermVariationType.");
+    }
+}
+```
+
+Each handler calls the matching `EMICalculator` method —
+`changeInterestRate`, `applyInterestPause`, `addRepaymentPeriods` (for
+EXTEND), or `changeDueDate` — and then walks the installment list to
+re-stamp `fromDate`, `dueDate`, `principal`, and `interestCharged` from
+the recomputed `RepaymentPeriod`s (only for installments where
+obligations are not yet met).
+
+A subtle but important behavior of `DUE_DATE`: it re-sequences
+installments after the change, **merges** any `additional` installments
+that fall before the new maturity into the last regular installment
+(`mergeAdditionalInstallmentsBeforeMaturityDate`), and re-numbers the
+list so the schedule stays contiguous.
+
+## Payment allocation — the Advanced Payment Allocation rules
+
+The hottest path in the file: how a single repayment gets sliced across
+buckets and across installments.
+
+```mermaid
+flowchart TD
+  TX[handleRepayment / handleChargeback / …] --> PP[processPeriods]
+  PP -->|product config| PSPT{LoanScheduleProcessingType}
+  PSPT -->|horizontal| PH[processPeriodsHorizontally]
+  PSPT -->|vertical|   PV[processPeriodsVertically]
+  PH --> PAH[processAllocationsHorizontally]
+  PAH --> PA[processPaymentAllocation]
+  PV --> PA
+  PA -->|by AllocationType| BUCKET{PRINCIPAL / INTEREST / FEE / PENALTY}
+```
+
+### Step 1 — Resolve the rule
+
+`getAllocationRule(loanTransaction)` looks up
+`LoanPaymentAllocationRule` for the **transaction type**:
+
+- Each `LoanProductPaymentAllocationRule` carries an ordered
+  `allocationTypes` list of `PaymentAllocationType` values like
+  `PAST_DUE_PENALTY`, `PAST_DUE_FEE`, `PAST_DUE_INTEREST`,
+  `PAST_DUE_PRINCIPAL`, `DUE_PENALTY`, `DUE_FEE`, … and one
+  `FutureInstallmentAllocationRule` (`NEXT_INSTALLMENT`,
+  `LAST_INSTALLMENT`, `NEXT_LAST_INSTALLMENT`, `REAMORTIZATION`).
+- They are parsed by `AdvancedPaymentAllocationsJsonParser`
+  (`loanproduct/domain/`):
+
+  ```java
+  public List<LoanProductPaymentAllocationRule> assembleLoanProductPaymentAllocationRules(
+          final JsonCommand command, String loanTransactionProcessingStrategyCode) {
+      JsonArray paymentAllocations = command.arrayOfParameterNamed("paymentAllocation");
+      …
+      advancedPaymentAllocationsValidator.validate(productPaymentAllocationRules, loanTransactionProcessingStrategyCode);
+      return productPaymentAllocationRules;
+  }
+  ```
+
+  and validated by `AdvancedPaymentAllocationsValidator`.
+
+`LoanScheduleProcessingType` (`HORIZONTAL` vs. `VERTICAL`) decides
+whether the loop iterates one installment at a time across all four
+buckets, or one bucket at a time across all installments.
+
+### Step 2 — Horizontal vs. vertical
+
+```java
+private Money processPeriodsHorizontally(LoanTransaction loanTransaction, TransactionCtx ctx,
+        Money transactionAmountUnprocessed, LoanPaymentAllocationRule rule,
+        List<LoanTransactionToRepaymentScheduleMapping> mappings, Balances balances) {
+    LinkedHashMap<DueType, List<PaymentAllocationType>> map = rule.getAllocationTypes().stream()
+        .collect(Collectors.groupingBy(PaymentAllocationType::getDueType, LinkedHashMap::new,
+                mapping(Function.identity(), toList())));
+    for (var e : map.entrySet()) {
+        transactionAmountUnprocessed = processAllocationsHorizontally(loanTransaction, ctx, transactionAmountUnprocessed,
+            e.getValue(), rule.getFutureInstallmentAllocationRule(), mappings, balances);
+    }
+    return transactionAmountUnprocessed;
+}
+```
+
+Horizontal mode groups the allocation list by `DueType`
+(`PAST_DUE`, `DUE`, `IN_ADVANCE`) and then, **per `DueType`**, walks
+the allocations against:
+
+- the **oldest past-due** installment (if any) for `PAST_DUE`,
+- the **on-date** installment for `DUE`,
+- a set of **in-advance** installments for `IN_ADVANCE`, picked by
+  `FutureInstallmentAllocationRule`:
+  - `NEXT_INSTALLMENT` — first unpaid future installment.
+  - `LAST_INSTALLMENT` — last unpaid future installment.
+  - `NEXT_LAST_INSTALLMENT` — current installment if any, else LAST.
+  - `REAMORTIZATION` — all unpaid future installments combined.
+
+The inner `LoopGuard.runSafeDoWhileLoop(...)` runs until either the
+exit condition is set or there are no more unpaid installments or the
+transaction is exhausted. For interest-bearing progressive loans, the
+allocation delegates to
+`handlingPaymentAllocationForInterestBearingProgressiveLoan(...)`,
+which calls into `EMICalculator.payInterest(...)` / `payPrincipal(...)`
+on the schedule model before touching the installment.
+
+`processPeriodsVertically(...)` (at line 2924) follows the dual
+strategy — fully drain each `AllocationType` across all installments
+before moving to the next.
+
+### Step 3 — `processPaymentAllocation`
+
+Bucket-by-bucket money movement, for non-recalculation paths:
+
+```java
+private Money processPaymentAllocation(PaymentAllocationType paymentAllocationType,
+        LoanRepaymentScheduleInstallment currentInstallment,
+        LoanTransaction loanTransaction, Money transactionAmountUnprocessed,
+        LoanTransactionToRepaymentScheduleMapping mapping,
+        Set<LoanCharge> chargesOfInstallment,
+        Balances balances, LoanRepaymentScheduleInstallment.PaymentAction action) {
+
+    AllocationType allocationType = paymentAllocationType.getAllocationType();
+    MonetaryCurrency currency = loanTransaction.getLoan().getCurrency();
+    Money zero = Money.zero(currency);
+    LocalDate transactionDate = loanTransaction.getTransactionDate();
+    LoanRepaymentScheduleInstallment.PaymentFunction paymentFunction =
+            currentInstallment.getPaymentFunction(allocationType, action);
+    ChargesPaidByFunction chargesPaidByFunction = getChargesPaymentFunction(action);
+    Money portion = paymentFunction.accept(transactionDate, transactionAmountUnprocessed);
+
+    switch (allocationType) {
+        case PENALTY -> {
+            balances.setAggregatedPenaltyChargesPortion(balances.getAggregatedPenaltyChargesPortion().add(portion));
+            addToTransactionMapping(mapping, zero, zero, zero, portion);
+            Set<LoanCharge> penalties = chargesOfInstallment.stream().filter(LoanCharge::isPenaltyCharge).collect(Collectors.toSet());
+            chargesPaidByFunction.accept(loanTransaction, portion, penalties, currentInstallment.getInstallmentNumber());
+        }
+        case FEE -> { … same for fees … }
+        case INTEREST -> {
+            balances.setAggregatedInterestPortion(balances.getAggregatedInterestPortion().add(portion));
+            addToTransactionMapping(mapping, zero, portion, zero, zero);
+        }
+        case PRINCIPAL -> {
+            balances.setAggregatedPrincipalPortion(balances.getAggregatedPrincipalPortion().add(portion));
+            addToTransactionMapping(mapping, portion, zero, zero, zero);
+        }
+    }
+    currentInstallment.checkIfRepaymentPeriodObligationsAreMet(transactionDate, currency);
+    return portion;
+}
+```
+
+`Balances` is a tiny mutable holder of `(principal, interest, fee,
+penalty)` aggregates. Once all allocation passes finish for the
+transaction, `processTransaction(...)` calls
+`loanTransaction.updateComponents(balances.*)` and
+`loanTransaction.updateLoanTransactionToRepaymentScheduleMappings(transactionMappings)`,
+then `handleOverpayment(...)` to credit any unprocessed remainder back
+to the `MoneyHolder` overpayment account.
+
+## Special cases
+
+<AccordionGroup>
+  <Accordion title="Overpaid carry-over" icon="dollar-sign">
+    Repayments that turned out to be overpaid are tracked in a
+    `List<LoanTransaction> overpaidTransactions`. Whenever a later
+    `ChangeOperation` is a `LoanCharge` that is **not fully paid** and
+    overpayments exist, `processOverpaidTransactions(...)` reaches into
+    each overpaid transaction, pulls the overpayment back out, replays
+    `processPeriods(...)` against the new charge, and updates the
+    `ChangedTransactionDetail` so callers see exactly which transactions
+    were re-allocated.
+  </Accordion>
+  <Accordion title="Charge-off and contract termination" icon="ban">
+    `handleChargeOff` / `handleContractTermination` both flip the
+    relevant flag on `ProgressiveTransactionCtx`, may force
+    `handleAccelerateMaturityDate(...)`, compute the missing accrual
+    portion via `getInterestTillChargeOffForPeriod(...)` and
+    `createMissingAccrualTransactionDuringChargeOffIfNeeded(...)`, then
+    snapshot the outstanding components onto the trigger transaction.
+    `LoanChargeOffBehaviour.ZERO_INTEREST` and
+    `LoanChargeOffBehaviour.ACCELERATE_MATURITY` chose between
+    `handleZeroInterestChargeOff` and `handleAccelerateMaturityDate`.
+  </Accordion>
+  <Accordion title="Capitalized income" icon="up-right-from-square">
+    `handleCapitalizedIncome` calls
+    `emiCalculator.addCapitalizedIncome(model, dueDate, amount)`, which
+    increases outstanding balance going forward and re-EMIs the schedule.
+    The supporting domain (`LoanCapitalizedIncomeBalance`,
+    `CapitalizedIncomeBalanceServiceImpl`) tracks the receivable; the
+    handler `AddCapitalizedIncomeCommandHandler` is the CQRS entrypoint.
+  </Accordion>
+  <Accordion title="Re-age and re-amortize" icon="rotate-right">
+    `handleReAge` ultimately calls
+    `emiCalculator.updateModelRepaymentPeriodsDuringReAge(...)` or
+    `emiCalculator.reAgeEqualAmortization(...)` (when fees/penalties need
+    to be amortized equally) — these recompute the affected periods on
+    the saved model. `handleReAmortization` uses
+    `updateModelRepaymentPeriodsDuringReAmortization(...)` or its
+    `*WithEqualInterestSplit` sibling. Both transaction types are
+    progressive-only.
+  </Accordion>
+  <Accordion title="Interest refund" icon="undo">
+    `handleInterestRefund` checks `chargeOffIsInEffect(...)`, branches by
+    `LoanChargeOffBehaviour`, then defers the actual refund computation
+    to `interestRefundService`. The refunded total is accumulated into
+    `ctx.sumOfInterestRefundAmount` so subsequent passes can subtract it.
+  </Accordion>
+  <Accordion title="Disbursement" icon="plus">
+    `handleDisbursement` picks between
+    `handleDisbursementWithEMICalculator` and the no-recalc path based
+    on `shouldUseEmiCalculation(ctx, txDate)`. The recalc path drives
+    `EMICalculator.addDisbursement(model, dueDate, principal)`, which is
+    the same call the schedule generator emits during initial setup —
+    so a mid-life disbursement and an initial one walk the same code.
+  </Accordion>
+</AccordionGroup>
+
+## The Advanced Payment Allocation rule pack
+
+These classes live in `loanproduct/domain/`:
+
+| Class | Purpose |
+| --- | --- |
+| `AdvancedPaymentAllocationsJsonParser` | Reads the `paymentAllocation` array from a JSON command, producing `List<LoanProductPaymentAllocationRule>`. Calls the validator. |
+| `AdvancedPaymentAllocationsValidator` | Enforces a complete allocation matrix per supported transaction type. Refuses to enable the strategy without a full matrix. |
+| `CreditAllocationsJsonParser` | Same idea but for **credit** events (chargeback ordering — `PRINCIPAL`/`INTEREST`/`FEE`/`PENALTY`). |
+| `CreditAllocationsValidator` | Validates credit allocation lists. |
+
+`AdvancedPaymentDataMapper` (in `loanproduct/mapper/`) is a MapStruct
+mapper for the API DTO `AdvancedPaymentData`.
+`LoanProductPaymentAllocationRuleMerger` and
+`LoanProductCreditAllocationRuleMerger` (in `loanproduct/service/`)
+handle in-place updates so that an existing rule set is rationally
+merged with the JSON command's rules instead of being replaced wholesale.
+
+## Calling the processor outside of `reprocessProgressiveLoanTransactions`
+
+Two safe extension points:
+
+- `processLatestTransaction(LoanTransaction, TransactionCtx)` — used
+  during ordinary repayment posting once the loan is already in a
+  consistent state. The dispatch logic above runs and the
+  `ChangedTransactionDetail` is returned for caller-side persistence.
+- `ProgressiveLoanModelProcessingService` /
+  `ProgressiveLoanModelRecalculationService` (in `loanaccount/service/`)
+  — orchestrate reprocess + persist-model in one transactional call;
+  they are the methods you really want to call from business code.
+
+When testing fixtures want to force a reprocess they instead hit
+`v1/internal/loan/progressive/{loanId}/model` (POST) — see
+[/api/internal-progressive-loan](/api/internal-progressive-loan). That
+endpoint regenerates the schedule with reprocessing and saves the
+resulting model, which is exactly what
+`reprocessProgressiveLoanTransactions` produces.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Overview" href="/progressive-loan/overview" icon="circle-info">
+    Strategy switch, module inventory, and the overall flowchart.
+  </Card>
+  <Card title="Schedule generator" href="/progressive-loan/schedule-generator" icon="calendar">
+    The model the processor consumes — generator-side perspective.
+  </Card>
+  <Card title="Embeddable jar" href="/progressive-loan/embeddable-generator" icon="box-archive">
+    Same EMI engine, no processor — schedule-only usage.
+  </Card>
+  <Card title="Legacy processors" href="/loans/transactions-and-processors" icon="diagram-project">
+    How the SPI works in general; this page is its progressive counterpart.
+  </Card>
+  <Card title="Internal API" href="/api/internal-progressive-loan" icon="flask">
+    `v1/internal/loan/progressive/{loanId}/model` for tests.
+  </Card>
+  <Card title="Loans overview" href="/loans/overview" icon="building-columns">
+    Where the processor sits relative to the broader portfolio module.
+  </Card>
+</CardGroup>

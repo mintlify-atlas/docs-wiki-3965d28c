@@ -1,0 +1,295 @@
+---
+title: "Interoperation — Overview"
+description: "Mojaloop-aligned interoperation endpoints: account lookup by identifier, quotes, three-phase transfers (prepare/commit/release), KYC and disburse/repay shortcuts."
+---
+
+The `interoperation` module is Fineract's implementation of the Mojaloop Hub-DFSP interface. It exposes a REST API under `/v1/interoperation` that an external interoperation hub uses to look up customer accounts by secondary identifier (MSISDN, email, IBAN, …), request a transfer quote, and execute a three-phase transfer (prepare → commit → release) against a Fineract savings account.
+
+Fineract acts as the *DFSP* (Digital Financial Service Provider) in this conversation. The hub talks to it; Fineract is the system of record for the underlying savings or loan account.
+
+<CardGroup cols={2}>
+  <Card title="Identifier-based lookup" icon="address-book">
+    `GET /parties/{idType}/{idValue}` resolves an MSISDN or email back to a Fineract savings account.
+  </Card>
+  <Card title="Three-phase transfer" icon="arrow-right-arrow-left">
+    A transfer holds funds (PREPARE), commits them (CREATE), or releases the hold (RELEASE), with idempotency keyed on the transfer code.
+  </Card>
+</CardGroup>
+
+## What is and isn't here
+
+The Fineract interop module is intentionally narrow:
+
+| Concern | In module |
+| --- | --- |
+| Identifier registration on a savings account | ✅ `parties/{idType}/{idValue}[/{sub}]` POST/DELETE |
+| Account lookup by secondary identifier | ✅ same path, GET |
+| Account details, transactions, KYC | ✅ `accounts/{accountId}/...` |
+| Quote calculation (no booking) | ✅ `POST /quotes`, `GET /transactions/.../quotes/...` |
+| Transaction request (recipient pull) | ✅ `POST /requests`, `GET /transactions/.../requests/...` |
+| Prepare / commit / release transfer | ✅ `POST /transfers?action=PREPARE|CREATE|RELEASE` |
+| Disburse loan / loan repayment via interop session | ✅ `POST transactions/{accountId}/disburse|loanrepayment` |
+| Mojaloop FSPIOP HTTP signing, JWS, callbacks, retry | ❌ — done by a separate Connector (e.g. Fineract Payment Hub EE, Mojaloop SDK) |
+| Settlement & reconciliation | ❌ — hub responsibility |
+
+The picture below shows where Fineract sits in a typical Mojaloop deployment:
+
+```mermaid
+flowchart LR
+  Payer[Payer DFSP] <-->|FSPIOP API| Hub[Mojaloop Hub]
+  Hub <-->|FSPIOP API| Conn[Payment Hub Connector<br/>signing, callbacks, retries]
+  Conn <-->|Fineract Interop API<br/>this module| F[Fineract DFSP]
+  F --> SA[(m_savings_account<br/>interop_identifier)]
+```
+
+## Endpoint map
+
+`InteropApiResource` mounts at `/v1/interoperation`. The endpoints group cleanly into four areas — read-only health/account lookups, identifier management, transaction request / quote, and the transfer state machine.
+
+```mermaid
+flowchart TD
+  subgraph Health
+    H1[GET health]
+  end
+  subgraph Account
+    A1[GET accounts/&#123;accountId&#125;]
+    A2[GET accounts/&#123;accountId&#125;/transactions]
+    A3[GET accounts/&#123;accountId&#125;/identifiers]
+    A4[GET accounts/&#123;accountId&#125;/kyc]
+  end
+  subgraph Party
+    P1[GET parties/&#123;idType&#125;/&#123;idValue&#125;]
+    P2[GET parties/&#123;idType&#125;/&#123;idValue&#125;/&#123;subIdOrType&#125;]
+    P3[POST parties/&#123;idType&#125;/&#123;idValue&#125;]
+    P4[POST parties/&#123;idType&#125;/&#123;idValue&#125;/&#123;subIdOrType&#125;]
+    P5[DELETE parties/&#123;idType&#125;/&#123;idValue&#125;]
+    P6[DELETE parties/&#123;idType&#125;/&#123;idValue&#125;/&#123;subIdOrType&#125;]
+  end
+  subgraph TxnReq["Transaction Request & Quote"]
+    R1[POST requests]
+    R2[GET transactions/&#123;txnCode&#125;/requests/&#123;reqCode&#125;]
+    Q1[POST quotes]
+    Q2[GET transactions/&#123;txnCode&#125;/quotes/&#123;quoteCode&#125;]
+  end
+  subgraph TX["Transfer state machine"]
+    T1[POST transfers?action=PREPARE]
+    T2[POST transfers?action=CREATE]
+    T3[POST transfers?action=RELEASE]
+    T4[GET transactions/&#123;txnCode&#125;/transfers/&#123;transferCode&#125;]
+  end
+  subgraph LoanOps
+    L1[POST transactions/&#123;accountId&#125;/disburse]
+    L2[POST transactions/&#123;accountId&#125;/loanrepayment]
+  end
+```
+
+A summary of each:
+
+| Method + Path | Purpose | Backend |
+| --- | --- | --- |
+| `GET /health` | Liveness probe — returns `"OK"` | direct |
+| `GET /accounts/{accountId}` | Account snapshot for hub lookup | `InteropService.getAccountDetails` |
+| `GET /accounts/{accountId}/transactions` | Filtered transaction list (debit/credit, time range) | `InteropService.getAccountTransactions` |
+| `GET /accounts/{accountId}/identifiers` | All secondary identifiers attached to an account | `InteropService.getAccountIdentifiers` |
+| `GET /accounts/{accountId}/kyc` | KYC document bundle | `InteropService.getKyc` |
+| `GET /parties/{idType}/{idValue}[/{sub}]` | Resolve secondary identifier → account | `InteropService.getAccountByIdentifier` |
+| `POST /parties/{idType}/{idValue}[/{sub}]` | Register a secondary identifier on an account (CREATE INTERID command) | command bus → `CreateInteropIdentifierHandler` |
+| `DELETE /parties/{idType}/{idValue}[/{sub}]` | Remove a secondary identifier (DELETE INTERID command) | command bus → `DeleteInteropIdentifierHandler` |
+| `POST /requests` | Transaction request (pull request) | CREATE INTERREQUEST → `CreateInteropRequestHandler` |
+| `GET /transactions/{txnCode}/requests/{requestCode}` | Read back a transaction request | direct |
+| `POST /quotes` | Calculate fees + commission for a proposed transfer | CREATE INTERQUOTE → `CreateInteropQuoteHandler` |
+| `GET /transactions/{txnCode}/quotes/{quoteCode}` | Read back a quote | direct |
+| `POST /transfers?action=PREPARE\|CREATE\|RELEASE` | Three-phase transfer state machine | per-action handler |
+| `GET /transactions/{txnCode}/transfers/{transferCode}` | Read back a transfer | direct |
+| `POST /transactions/{accountId}/disburse` | Disburse loan as a direct call | `InteropService.disburseLoan` |
+| `POST /transactions/{accountId}/loanrepayment` | Loan repayment as a direct call | `InteropService.loanRepayment` |
+
+## The three-phase transfer
+
+Mojaloop transfers use a **prepare → commit → release** pattern with two-phase-commit semantics across DFSPs:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Hub as Mojaloop Hub
+  participant API as InteropApiResource
+  participant CB as Command bus
+  participant SVC as InteropService
+  participant SA as SavingsAccount
+
+  Hub->>API: POST /transfers?action=PREPARE  (InteropTransferRequestData)
+  API->>CB: CREATE wrapper, action=PREPARE
+  CB->>SVC: PrepareInteropTransferHandler.processCommand
+  SVC->>SA: place hold (amountBlocked += amount)
+  SA-->>SVC: ok
+  SVC-->>API: InteropTransferResponseData
+  API-->>Hub: 200
+
+  Note over Hub: success — funds confirmed at other DFSP
+
+  Hub->>API: POST /transfers?action=CREATE  (commit)
+  API->>CB: action=CREATE
+  CB->>SVC: CommitInteropTransferHandler
+  SVC->>SA: drain hold → real withdrawal (or deposit on payee side)
+  SVC-->>API: response
+  API-->>Hub: 200
+
+  Note over Hub: alternative path — abort
+
+  Hub->>API: POST /transfers?action=RELEASE
+  API->>CB: action=RELEASE
+  CB->>SVC: ReleaseInteropTransferHandler
+  SVC->>SA: drop hold (amountBlocked -= amount)
+  SVC-->>API: response
+  API-->>Hub: 200
+```
+
+The `action` query parameter is validated against the enum [`InteropTransferActionType`](https://github.com/apache/fineract/blob/develop/fineract-savings/src/main/java/org/apache/fineract/interoperation/domain/InteropTransferActionType.java):
+
+```java
+public enum InteropTransferActionType {
+    PREPARE,    // hold funds
+    CREATE,     // commit
+    RELEASE;    // drop hold
+}
+```
+
+The resource validates strictly:
+
+```java
+baseDataValidator.reset().parameter("action").value(action).notNull()
+        .isOneOfEnumValues(InteropTransferActionType.class);
+```
+
+`InteropUtil.ACTION_TRANSFER_*` constants map the enum names to command actions used by the `@CommandType` handlers:
+
+```java
+public static final String ACTION_TRANSFER_PREPARE = "PREPARE";
+public static final String ACTION_TRANSFER_COMMIT  = "CREATE";
+public static final String ACTION_TRANSFER_RELEASE = "RELEASE";
+```
+
+## Why route writes through the command bus?
+
+Every state-changing endpoint builds an `InteropWrapperBuilder` and calls `commandsSourceService.logCommandSource(commandRequest)`. This wins three things at once:
+
+<CardGroup cols={3}>
+  <Card title="Audit" icon="clipboard">
+    Every interop action becomes an entry in `m_portfolio_command_source` with originating user, JSON body, and resulting entity id — searchable from the Maker-Checker & Audit API.
+  </Card>
+  <Card title="Idempotency" icon="repeat">
+    The command source machinery supports idempotency keys, useful when a hub retries a `PREPARE` after a timeout.
+  </Card>
+  <Card title="Maker-Checker" icon="user-check">
+    Even though hub-driven calls don't usually go through maker-checker, the same plumbing is available for sensitive operations (e.g. identifier registration in regulated environments).
+  </Card>
+</CardGroup>
+
+Read endpoints (`GET`) call `InteropService` directly and don't touch the command bus.
+
+## Identifier types
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/interoperation/domain/InteropIdentifierType.java
+public enum InteropIdentifierType {
+    MSISDN,          // phone number
+    EMAIL,
+    PERSONAL_ID,     // alias: PERSONALID
+    BUSINESS,
+    DEVICE,
+    ACCOUNT_ID,      // alias: ACCOUNTID
+    IBAN,
+    ALIAS,
+    BBAN;
+}
+```
+
+The alias mechanism lets callers use either `PERSONAL_ID` or `PERSONALID` for the same enum value — same for `ACCOUNT_ID` / `ACCOUNTID`. `resolveName(String)` tries the alias first, then the raw enum name.
+
+A savings account can have *many* identifiers, each `(type, value, sub_value_or_type)` unique. Database constraints in `interop_identifier`:
+
+```
+UNIQUE uk_hathor_identifier_account (account_id, type)
+UNIQUE uk_hathor_identifier_value   (type, a_value, sub_value_or_type)
+```
+
+So each account has at most one identifier of any given type, and each identifier value (within a sub-type) maps to exactly one account.
+
+## Entities
+
+The persistent entity for identifiers lives in `fineract-savings`:
+
+```java
+// fineract-savings/.../interoperation/domain/InteropIdentifier.java
+@Entity
+@Table(name = "interop_identifier", uniqueConstraints = { ... })
+public class InteropIdentifier extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne(optional = false) @JoinColumn(name = "account_id", nullable = false)
+    private SavingsAccount account;
+
+    @Column(name = "type", nullable = false, length = 32) @Enumerated(EnumType.STRING)
+    private InteropIdentifierType type;
+
+    @Column(name = "a_value", nullable = false, length = 128) private String value;
+    @Column(name = "sub_value_or_type", length = 128)         private String subType;
+    @Column(name = "created_by", nullable = false, length = 32) private String createdBy;
+    @Column(name = "created_on", nullable = false)             private LocalDateTime createdOn;
+    @Column(name = "modified_by", length = 32)                 private String modifiedBy;
+    @Column(name = "modified_on")                              private LocalDateTime modifiedOn;
+}
+```
+
+The full domain (quotes, transfers, request) is covered in [Domain & data](/interop/domain-and-data).
+
+## End-to-end example — peer-to-peer transfer
+
+A user with phone number `+260970000001` sends 50 ZMW to phone number `+260970000002`. The hub calls Fineract:
+
+<Steps>
+  <Step title="Resolve payee">
+    `GET /v1/interoperation/parties/MSISDN/260970000002`
+    → `InteropIdentifierAccountResponseData` with the Fineract savings account id, currency, KYC summary
+  </Step>
+  <Step title="Quote">
+    `POST /v1/interoperation/quotes` with the proposed amount, payer/payee identifiers and amount type (`SEND` or `RECEIVE`).
+    → `InteropQuoteResponseData` with `fspFee`, `fspCommission`, the calculated payee amount, and a `quoteCode`.
+  </Step>
+  <Step title="Prepare">
+    `POST /v1/interoperation/transfers?action=PREPARE` with the transfer code and amount.
+    → Hold is placed on the payer account; response includes `state=ACCEPTED` and `transferCode`.
+  </Step>
+  <Step title="Commit">
+    `POST /v1/interoperation/transfers?action=CREATE` with the same transfer code.
+    → Hold becomes a withdrawal; the payee account is credited.
+  </Step>
+  <Step title="(Failure path) Release">
+    If anything goes wrong before commit, `POST /v1/interoperation/transfers?action=RELEASE` drops the hold.
+  </Step>
+</Steps>
+
+## Permissions
+
+The resource calls `context.authenticatedUser().validateHasReadPermission(...)` only on a subset of GETs (transaction request, quote, transfer reads). Write paths rely on the command bus to enforce per-entity permissions:
+
+| Entity name | Permissions |
+| --- | --- |
+| `INTERID` | `READ_INTERID`, `CREATE_INTERID`, `DELETE_INTERID` |
+| `INTERREQUEST` | `READ_INTERREQUEST`, `CREATE_INTERREQUEST` |
+| `INTERQUOTE` | `READ_INTERQUOTE`, `CREATE_INTERQUOTE` |
+| `INTERTRANSFER` | `READ_INTERTRANSFER`, `PREPARE_INTERTRANSFER`, `CREATE_INTERTRANSFER`, `RELEASE_INTERTRANSFER` |
+
+In practice the hub-facing connector authenticates as a service user who holds all `INTER*` permissions and is dedicated to interoperation.
+
+## Configuration & wiring
+
+The starter `InteroperationConfiguration` registers `InteropService` and the JPA repositories. It is loaded unconditionally — there is no feature flag — but the API has no effect until at least one savings account has identifiers registered.
+
+## See also
+
+- [Domain & data](/interop/domain-and-data) — `InteropIdentifier`, `InteropRequestData` family, enums, validators
+- [Handlers & API reference](/interop/handlers-and-api) — endpoint-by-endpoint walkthrough of each handler
+- [Interoperation API (REST)](/api/interop) — request/response schemas
+- [Savings & deposits](/savings/overview) — the account model that interop operates on
+- [Command bus overview](/command/overview) — what `logCommandSource` does
+- [Maker-checker & audit](/api/maker-checker-and-audit) — how interop commands are logged

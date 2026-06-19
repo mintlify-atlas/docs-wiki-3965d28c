@@ -1,0 +1,425 @@
+---
+title: "custom/docker — JIB-based custom container image"
+sidebarTitle: "custom Docker image"
+description: "The custom/docker sub-project: a Jib-built container image (`fineract-custom`) that dynamically bundles every custom/<company>/<category>/<module>, adds the MariaDB / MySQL / PostgreSQL drivers, and runs Fineract as the `nobody` user."
+---
+
+`custom/docker` is the sub-project that turns the entire `custom/` tree into a runnable Docker image. It uses [Jib](https://github.com/GoogleContainerTools/jib) — Google's image builder for the JVM — so the build never shells out to a Docker daemon during compile, and the resulting image is reproducible and layered the way Spring Boot recommends.
+
+The build outputs a single image named `fineract-custom:<version>` (plus `:latest`) that contains:
+
+- The `fineract-provider` fat-JAR and `fineract-core`.
+- **Every** custom module under `custom/<company>/<category>/<module>`, discovered dynamically.
+- JDBC drivers for MariaDB, MySQL, and PostgreSQL.
+- Spring Boot's autoconfigure annotation processor outputs.
+
+This is the recommended way to ship a Fineract deployment with custom extensions — see [`/war/custom-modules-acme`](/war/custom-modules-acme) for the plugin pattern itself, and [`/war/fineract-war`](/war/fineract-war) for the legacy WAR alternative that does **not** bundle custom modules.
+
+## Module layout
+
+```
+custom/docker/
+└── build.gradle        ← the entire sub-project (no Java)
+```
+
+That's it. There is no source code in this module; it is purely a build orchestration target.
+
+## The build script — fully annotated
+
+```groovy
+// custom/docker/build.gradle
+description = 'Fineract Custom Docker Image'
+
+apply plugin: 'java'
+apply plugin: 'com.google.cloud.tools.jib'
+apply from: "${rootDir}/buildSrc/src/main/groovy/org.apache.fineract.dependencies.gradle"
+
+jib {
+    from {
+        image = 'azul/zulu-openjdk-alpine:21'
+        platforms {
+            platform {
+                architecture = System.getProperty("os.arch").equals("aarch64") ? "arm64" : "amd64"
+                os = 'linux'
+            }
+        }
+    }
+
+    to {
+        image = 'fineract-custom'
+        tags = [
+            "${project.version}",
+            'latest'
+        ]
+    }
+
+    container {
+        creationTime = 'USE_CURRENT_TIMESTAMP'
+        mainClass = 'org.apache.fineract.ServerApplication'
+        args = [
+            '-Duser.home=/tmp',
+            '-Dfile.encoding=UTF-8',
+            '-Duser.timezone=UTC',
+            '-Djava.security.egd=file:/dev/./urandom'
+        ]
+        ports = ['8080/tcp', '8443/tcp']
+        labels = [maintainer: 'Aleksandar Vidakovic <aleks@apache.org>']
+        user = 'nobody:nogroup'
+    }
+
+    allowInsecureRegistries = true
+
+    dependencies {
+        implementation project(':fineract-core')
+        implementation project(':fineract-provider')
+        // NOTE: dynamically load all custom modules
+        file("${rootDir}/custom").eachDir { companyDir ->
+            if('build' != companyDir.name && 'docker' != companyDir.name) {
+                file("${rootDir}/custom/${companyDir.name}").eachDir { categoryDir ->
+                    if('build' != categoryDir.name) {
+                        file("${rootDir}/custom/${companyDir.name}/${categoryDir.name}").eachDir { moduleDir ->
+                            if('build' != moduleDir.name) {
+                                implementation project(":custom:${companyDir.name}:${categoryDir.name}:${moduleDir.name}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // NOTE: other custom dependencies
+        implementation 'org.mariadb.jdbc:mariadb-java-client'
+        implementation 'com.mysql:mysql-connector-j'
+        implementation 'org.postgresql:postgresql'
+        annotationProcessor('org.springframework.boot:spring-boot-autoconfigure-processor')
+        annotationProcessor('org.springframework.boot:spring-boot-configuration-processor')
+    }
+
+    pluginExtensions {
+        pluginExtension {
+            implementation = 'com.google.cloud.tools.jib.gradle.extension.layerfilter.JibLayerFilterExtension'
+            configuration {
+                filters {
+                    filter {
+                        glob = '/app/resources/**'
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+The script does five separable things — base image, target image, container metadata, dependency closure, layer filtering. The next sections take them in order.
+
+## Base image — `azul/zulu-openjdk-alpine:21`
+
+```groovy
+from {
+    image = 'azul/zulu-openjdk-alpine:21'
+    platforms {
+        platform {
+            architecture = System.getProperty("os.arch").equals("aarch64") ? "arm64" : "amd64"
+            os = 'linux'
+        }
+    }
+}
+```
+
+Three things to notice:
+
+- **Zulu OpenJDK 21** is the runtime. It's a TCK-certified OpenJDK build with a permissive licence, and Alpine keeps the image around 200 MB before Fineract's layers go in.
+- **Single-platform builds.** The `platforms { platform { architecture = ... }}` block resolves to whichever architecture the build machine reports — `arm64` on Apple Silicon and ARM CI, `amd64` everywhere else. To build a multi-arch manifest, override this block in your CI or use Jib's `jibDockerBuild` followed by `docker buildx imagetools create`.
+- **Java 21.** This is the platform's minimum runtime version. Don't downgrade to 17 or 11 — `fineract-provider` uses Java 21 language features. Java 17 source compatibility on `fineract-client` is a separate concern (see [`/client/fineract-client`](/client/fineract-client)).
+
+## Target image
+
+```groovy
+to {
+    image = 'fineract-custom'
+    tags = [ "${project.version}", 'latest' ]
+}
+allowInsecureRegistries = true
+```
+
+Tagged twice — the explicit `${project.version}` (e.g. `1.10.0-SNAPSHOT`) plus the moving `latest`. `allowInsecureRegistries = true` lets you push to a local registry on plain HTTP for dev (e.g. `localhost:5000`).
+
+To push to a real registry, run:
+
+```sh
+./gradlew :custom:docker:jib \
+    -Djib.to.image=ghcr.io/yourorg/fineract-custom:1.10.0 \
+    -Djib.to.auth.username=$GHCR_USER \
+    -Djib.to.auth.password=$GHCR_TOKEN
+```
+
+To build into the local Docker daemon without pushing:
+
+```sh
+./gradlew :custom:docker:jibDockerBuild
+```
+
+To build a tarball (no daemon, no registry):
+
+```sh
+./gradlew :custom:docker:jibBuildTar
+ls custom/docker/build/jib-image.tar
+```
+
+## Container metadata
+
+```groovy
+container {
+    creationTime = 'USE_CURRENT_TIMESTAMP'
+    mainClass = 'org.apache.fineract.ServerApplication'
+    args = [
+        '-Duser.home=/tmp',
+        '-Dfile.encoding=UTF-8',
+        '-Duser.timezone=UTC',
+        '-Djava.security.egd=file:/dev/./urandom'
+    ]
+    ports = ['8080/tcp', '8443/tcp']
+    labels = [maintainer: 'Aleksandar Vidakovic <aleks@apache.org>']
+    user = 'nobody:nogroup'
+}
+```
+
+| Setting           | Why                                                                                                          |
+|-------------------|--------------------------------------------------------------------------------------------------------------|
+| `mainClass`       | `org.apache.fineract.ServerApplication` — the Spring Boot bootstrap class in `fineract-provider`. See [`/overview/runtime-and-entry-points`](/overview/runtime-and-entry-points). |
+| `args`            | JVM flags passed before the main class. `-Djava.security.egd=file:/dev/./urandom` is the standard cure for slow SecureRandom on containers without `/dev/random` entropy. `user.home=/tmp` is for libraries that write into `~`. |
+| `ports`           | 8080 = HTTP, 8443 = HTTPS. The container *declares* the ports; you still need to publish them in `docker run -p`. |
+| `labels`          | OCI metadata.                                                                                                |
+| `user`            | `nobody:nogroup` — the container never runs as root.                                                         |
+| `creationTime`    | `USE_CURRENT_TIMESTAMP` — set to actual build time. Set to `USE_DEFAULT_BASE_IMAGE_CREATION_TIME` for fully reproducible images. |
+
+## Dependency closure — the dynamic walk
+
+This is the heart of the script:
+
+```groovy
+dependencies {
+    implementation project(':fineract-core')
+    implementation project(':fineract-provider')
+    // NOTE: dynamically load all custom modules
+    file("${rootDir}/custom").eachDir { companyDir ->
+        if('build' != companyDir.name && 'docker' != companyDir.name) {
+            file("${rootDir}/custom/${companyDir.name}").eachDir { categoryDir ->
+                if('build' != categoryDir.name) {
+                    file("${rootDir}/custom/${companyDir.name}/${categoryDir.name}").eachDir { moduleDir ->
+                        if('build' != moduleDir.name) {
+                            implementation project(":custom:${companyDir.name}:${categoryDir.name}:${moduleDir.name}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // NOTE: other custom dependencies
+    implementation 'org.mariadb.jdbc:mariadb-java-client'
+    implementation 'com.mysql:mysql-connector-j'
+    implementation 'org.postgresql:postgresql'
+    annotationProcessor('org.springframework.boot:spring-boot-autoconfigure-processor')
+    annotationProcessor('org.springframework.boot:spring-boot-configuration-processor')
+}
+```
+
+The triple-nested loop is the same `custom -> company -> category -> module` walk that `settings.gradle` runs at configure time (see [`/war/custom-modules-acme`](/war/custom-modules-acme#1-settingsgradle-scan-and-include)). It excludes `build/` directories and the `custom/docker/` directory itself. Everything else is added as an `implementation` dependency — which Jib turns into a classpath JAR inside the image.
+
+```mermaid
+flowchart LR
+    subgraph "Walk"
+        scan["file(${rootDir}/custom).eachDir"]
+    end
+    subgraph "Inputs"
+        acme_ee["custom/acme/event/externalevent"]
+        acme_es["custom/acme/event/starter"]
+        acme_lc["custom/acme/loan/cob"]
+        acme_lj["custom/acme/loan/job"]
+        acme_lp["custom/acme/loan/processor"]
+        acme_ls["custom/acme/loan/starter"]
+        acme_ns["custom/acme/note/service"]
+        acme_nst["custom/acme/note/starter"]
+        yourcorp["custom/yourcorp/..."]
+    end
+    subgraph "Jib dependencies"
+        deps["implementation project(...)"]
+    end
+    subgraph "Other"
+        mariadb["org.mariadb.jdbc:mariadb-java-client"]
+        mysql["com.mysql:mysql-connector-j"]
+        postgres["org.postgresql:postgresql"]
+        ap1["spring-boot-autoconfigure-processor"]
+        ap2["spring-boot-configuration-processor"]
+    end
+    subgraph "Output"
+        image[("fineract-custom:&lt;version&gt;")]
+    end
+    scan --> acme_ee & acme_es & acme_lc & acme_lj & acme_lp & acme_ls & acme_ns & acme_nst & yourcorp
+    acme_ee & acme_es & acme_lc & acme_lj & acme_lp & acme_ls & acme_ns & acme_nst & yourcorp --> deps
+    mariadb & mysql & postgres --> deps
+    ap1 & ap2 -.compile time.-> deps
+    deps --> image
+```
+
+Drop a new `custom/yourcorp/loan/myfeature/` directory and on the next `:custom:docker:jib` it is in the image — no edit to `custom/docker/build.gradle` required.
+
+### JDBC drivers — all three
+
+```groovy
+implementation 'org.mariadb.jdbc:mariadb-java-client'
+implementation 'com.mysql:mysql-connector-j'
+implementation 'org.postgresql:postgresql'
+```
+
+The image carries **all three** drivers. At startup, `FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME` picks which one is used. That trade-off — ~5 MB extra image size — keeps the same image deployable to MariaDB, MySQL, and PostgreSQL backends without rebuilding.
+
+If you only ever ship one database, you can fork this build.gradle and remove the drivers you don't need.
+
+### Spring Boot annotation processors
+
+```groovy
+annotationProcessor('org.springframework.boot:spring-boot-autoconfigure-processor')
+annotationProcessor('org.springframework.boot:spring-boot-configuration-processor')
+```
+
+These don't end up in the image — they run during compile to generate `META-INF/spring/...` metadata so that `@AutoConfiguration` and `@ConfigurationProperties` work in custom modules. They're declared here so a freshly-cloned repository builds the docker module from scratch without depending on per-module annotation processor configuration.
+
+## Layer filtering
+
+```groovy
+pluginExtensions {
+    pluginExtension {
+        implementation = 'com.google.cloud.tools.jib.gradle.extension.layerfilter.JibLayerFilterExtension'
+        configuration {
+            filters {
+                filter {
+                    glob = '/app/resources/**'
+                }
+            }
+        }
+    }
+}
+```
+
+The Jib `JibLayerFilterExtension` is used to *exclude* the `/app/resources/**` path from the resulting image. Spring Boot's default Jib mapping puts every resource onto the resources layer, including the per-module `application.properties` that `fineract-provider` ships. The filter elides them so they don't override your runtime configuration coming in via environment variables.
+
+In practice this means: **set configuration via env vars (or a mounted `application.properties` at `/app/config/`), not by baking values into the image**.
+
+## Layer model
+
+Jib produces a fully reproducible layered image. From bottom to top:
+
+```mermaid
+flowchart TB
+    base["azul/zulu-openjdk-alpine:21 (base layers)"]
+    deps["Layer: dependencies<br/>Spring Boot + Hibernate + JDBC drivers + transitive Apache + ..."]
+    snapshot["Layer: snapshot-dependencies<br/>(any -SNAPSHOT artefacts you depend on)"]
+    resources["Layer: resources<br/>(filtered: empty after JibLayerFilterExtension)"]
+    classes["Layer: classes<br/>fineract-core / fineract-provider / acme-* class files"]
+    base --> deps --> snapshot --> resources --> classes
+```
+
+The benefit: changing a Java file in `fineract-provider` only invalidates the top `classes` layer (~10 MB), not the much heavier `dependencies` layer (~200 MB). Image pulls are fast, image push is fast.
+
+## Running the image
+
+### Quickstart
+
+```sh
+docker run --rm -p 8443:8443 \
+  -e FINERACT_NODE_ID=1 \
+  -e FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME=org.postgresql.Driver \
+  -e FINERACT_HIKARI_JDBC_URL='jdbc:postgresql://postgres:5432/fineract_tenants' \
+  -e FINERACT_HIKARI_USERNAME=fineract \
+  -e FINERACT_HIKARI_PASSWORD=changeme \
+  -e FINERACT_DEFAULT_TENANTDB_HOSTNAME=postgres \
+  -e FINERACT_DEFAULT_TENANTDB_PORT=5432 \
+  -e FINERACT_DEFAULT_TENANTDB_UID=fineract \
+  -e FINERACT_DEFAULT_TENANTDB_PWD=changeme \
+  -e FINERACT_DEFAULT_TENANTDB_IDENTIFIER=default \
+  -e FINERACT_DEFAULT_TENANTDB_NAME=fineract_default \
+  -e FINERACT_DEFAULT_TENANTDB_DESCRIPTION='Default Tenant' \
+  -e FINERACT_DEFAULT_TENANTDB_TIMEZONE=UTC \
+  -e ACME_LOAN_ENABLED=true \
+  -e ACME_NOTE_ENABLED=true \
+  fineract-custom:latest
+```
+
+The two `ACME_*_ENABLED` switches turn on the `@ConditionalOnProperty` gates from the ACME starters — see [`/war/custom-modules-acme`](/war/custom-modules-acme#walkthrough--every-module).
+
+### docker-compose
+
+The repository ships `docker-compose-custom.yml` at the root, wired against `fineract-custom`. That compose file pairs the custom image with PostgreSQL (and optionally Kafka or ActiveMQ for the [external event](/events/overview) producers).
+
+Browse the catalog at [`/build/docker-and-compose`](/build/docker-and-compose).
+
+## Building locally
+
+<Tabs>
+  <Tab title="Into local Docker daemon">
+    ```sh
+    ./gradlew :custom:docker:jibDockerBuild
+    docker images fineract-custom
+    ```
+    Fast, requires Docker daemon, doesn't push.
+  </Tab>
+  <Tab title="Direct push to registry">
+    ```sh
+    ./gradlew :custom:docker:jib \
+      -Djib.to.image=registry.example.com/fineract-custom:1.10.0
+    ```
+    Faster, doesn't require Docker daemon. Credentials via `~/.docker/config.json` or `-Djib.to.auth.*`.
+  </Tab>
+  <Tab title="Tarball">
+    ```sh
+    ./gradlew :custom:docker:jibBuildTar
+    docker load -i custom/docker/build/jib-image.tar
+    ```
+    For air-gapped delivery.
+  </Tab>
+</Tabs>
+
+## What can go wrong
+
+<AccordionGroup>
+  <Accordion title="No custom modules in the image">
+    Your `custom/<company>/<category>/<module>/` path must have all four levels. `custom/foo/build.gradle` is invisible to the walk. Also check that the leaf directory has a `build.gradle` so `settings.gradle` actually includes it as a subproject.
+  </Accordion>
+  <Accordion title="Image runs but custom beans don't load">
+    Confirm the starter module ships `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` listing its `@AutoConfiguration` class. Without that file the JAR is on the classpath but Spring Boot never registers the configuration.
+  </Accordion>
+  <Accordion title="`User nobody not found`">
+    `nobody:nogroup` is the Alpine convention but doesn't exist on all base images. If you change `from.image` to a non-Alpine base, the `container.user` setting may need to change too — `1000:1000` is a portable fallback.
+  </Accordion>
+  <Accordion title="ARM image won't run on AMD64 host (or vice versa)">
+    The `platforms { platform { architecture = ... }}` block produces a single-arch manifest. Use `docker buildx imagetools create` to merge two builds into a multi-arch manifest, or override the architecture explicitly with `-Djib.from.platforms.0.architecture=arm64`.
+  </Accordion>
+  <Accordion title="Configuration baked into image overrides env vars">
+    The layer filter excludes `/app/resources/**`. If you re-enable resources, an `application.properties` in any custom module's `src/main/resources/` will take precedence over env vars at startup. Keep config out of the JARs.
+  </Accordion>
+</AccordionGroup>
+
+## Comparison with the stock Docker build
+
+`fineract-provider` itself also has a Jib build at `docker/Dockerfile` / `docker/jib.gradle`. The difference:
+
+| Aspect                           | `docker/` (stock)                       | `custom/docker/`                                          |
+|----------------------------------|------------------------------------------|-----------------------------------------------------------|
+| Image name                       | `fineract`                               | `fineract-custom`                                         |
+| Includes `custom/*` modules?     | No                                       | **Yes — dynamically**                                     |
+| JDBC drivers                     | MariaDB only (in stock variants)         | MariaDB + MySQL + PostgreSQL                              |
+| Used by `docker-compose*.yml`    | All non-`-custom` compose files          | `docker-compose-custom.yml`                              |
+| Base image                       | Same Zulu Alpine 21                      | Same Zulu Alpine 21                                       |
+
+Use the stock image for vanilla deployments; use the custom image whenever you have anything under `custom/`.
+
+## See also
+
+- [`/war/custom-modules-acme`](/war/custom-modules-acme) — the plugin pattern this image bundles.
+- [`/war/fineract-war`](/war/fineract-war) — the legacy WAR distribution (no custom modules).
+- [`/build/docker-and-compose`](/build/docker-and-compose) — the wider compose-file catalog including `docker-compose-custom.yml`.
+- [`/build/kubernetes`](/build/kubernetes) — running the custom image on K8s.
+- [`/build/custom-modules`](/build/custom-modules) — the build-time companion of the runtime extension model.
+- [`/config/environment-variables`](/config/environment-variables) — the env vars consumed by the running container.
+- [`/overview/runtime-and-entry-points`](/overview/runtime-and-entry-points) — what `ServerApplication.main` does.
+- [`/events/kafka-producer`](/events/kafka-producer) — when you need to add extra JARs (e.g. `aws-msk-iam-auth`), this is where you add them as `implementation` dependencies in this `build.gradle`.

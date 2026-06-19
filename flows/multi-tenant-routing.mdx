@@ -1,0 +1,324 @@
+---
+title: "Multi-tenant Routing"
+description: "How the Fineract-Platform-TenantId header switches the request to the correct tenant DataSource and propagates context everywhere."
+---
+
+Fineract is a **multi-tenant** platform: a single JVM serves many tenants, each backed by its own database schema. The runtime indirection between an HTTP request and the right schema is provided by:
+
+1. **`TenantAwareBasicAuthenticationFilter`** — extracts the `Fineract-Platform-TenantId` header.
+2. **`JdbcTenantDetailsService`** — reads tenant metadata from a shared *tenant store* (the `fineract_tenants` database).
+3. **`ThreadLocalContextUtil`** — stores the resolved tenant on the request thread.
+4. **`RoutingDataSource`** — a Spring `DataSource` that delegates to the per-tenant `DataSource` based on the ThreadLocal.
+
+Once the routing is in place, every JPA repository, every JDBC template, every Liquibase upgrade — all of them automatically target the tenant's schema.
+
+## Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant F as TenantAwareBasicAuthenticationFilter
+    participant DS as AuthTenantDetailsService
+    participant TDS as JdbcTenantDetailsService
+    participant TENANT_DB as fineract_tenants (tenant store)
+    participant TLC as ThreadLocalContextUtil
+    participant J as Jersey resource
+    participant RDS as RoutingDataSource (bean "dataSource")
+    participant RDSF as RoutingDataSourceServiceFactory
+    participant TPS as TomcatJdbcDataSourcePerTenantService
+    participant HDF as HikariDataSourceFactory
+    participant T_DB as Per-tenant DB (e.g. fineract_default)
+
+    C->>F: HTTP request + header Fineract-Platform-TenantId: default
+    F->>F: read header (or ?tenantIdentifier=)
+    F->>DS: loadTenantById("default", isReportRequest)
+    DS->>TDS: @Cacheable("tenantsById") loadTenantById("default")
+    TDS->>TENANT_DB: SELECT identifier, db_host, db_port, db_name, ... FROM tenant_server_connections WHERE identifier='default'
+    TDS-->>DS: FineractPlatformTenant
+    DS-->>F: tenant + connection config
+    F->>TLC: setTenant(tenant)
+    F->>TLC: setBusinessDates(...)
+    F->>TLC: setAuthToken(Basic credentials)
+    F->>J: continue filter chain
+    J->>RDS: @Transactional opens connection on bean "dataSource"
+    RDS->>RDSF: determineDataSourceService()
+    RDSF->>TLC: read current FineractPlatformTenant
+    RDSF->>TPS: retrieveDataSource(tenant) (cache lookup)
+    TPS-->>RDSF: existing or new DataSource
+    alt cache miss
+        TPS->>HDF: create HikariDataSource(jdbcUrl, user, pwd, ...)
+        HDF-->>TPS: DataSource
+    end
+    RDSF-->>RDS: tenant DataSource
+    RDS->>T_DB: connection.getConnection()
+    T_DB-->>RDS: SQL session
+```
+
+## Stage 1 — Header extraction
+
+`fineract-security/.../filter/TenantAwareBasicAuthenticationFilter.java`:
+
+```java
+private static final String TENANT_ID_REQUEST_HEADER = "Fineract-Platform-TenantId";
+private static final boolean EXCEPTION_IF_HEADER_MISSING = true;
+
+protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
+        throws ServletException, IOException {
+    ThreadLocalContextUtil.reset();
+    if ("OPTIONS".equalsIgnoreCase(request.getMethod())) {
+        filterChain.doFilter(request, response);   // CORS preflight bypass
+        return;
+    }
+    if (requestMatcher.matches(request)) {
+        String tenantIdentifier = request.getHeader(TENANT_ID_REQUEST_HEADER);
+        if (org.apache.commons.lang3.StringUtils.isBlank(tenantIdentifier)) {
+            tenantIdentifier = request.getParameter("tenantIdentifier");
+        }
+        if (tenantIdentifier == null && EXCEPTION_IF_HEADER_MISSING) {
+            throw new InvalidTenantIdentifierException("No tenant identifier found: Add request header of '"
+                    + TENANT_ID_REQUEST_HEADER + "' or add the parameter 'tenantIdentifier' to query string of request URL.");
+        }
+
+        String pathInfo = request.getRequestURI();
+        boolean isReportRequest = pathInfo != null && pathInfo.contains("report");
+        final FineractPlatformTenant tenant =
+            basicAuthTenantDetailsService.loadTenantById(tenantIdentifier, isReportRequest);
+        ThreadLocalContextUtil.setTenant(tenant);
+        HashMap<BusinessDateType, LocalDate> businessDates = businessDateReadPlatformService.getBusinessDates();
+        ThreadLocalContextUtil.setBusinessDates(businessDates);
+        String authToken = request.getHeader("Authorization");
+        if (authToken != null && authToken.startsWith("Basic ")) {
+            ThreadLocalContextUtil.setAuthToken(authToken.replaceFirst("Basic ", ""));
+        }
+    }
+    // ... super.doFilterInternal(...) runs Basic auth
+}
+```
+
+Two acceptable inputs:
+
+1. **Header** `Fineract-Platform-TenantId: default` (recommended).
+2. **Query parameter** `?tenantIdentifier=default` (fallback for systems that can't set headers, e.g. file-download links).
+
+If neither is present, the filter throws `InvalidTenantIdentifierException` (HTTP 400 with the documented error code).
+
+Reports get a special flag — `isReportRequest=true` — because they may target a read-only replica.
+
+## Stage 2 — Tenant store lookup
+
+`fineract-core/.../infrastructure/core/service/tenant/JdbcTenantDetailsService.java`:
+
+```java
+@Service("tenantDetailsService")
+public class JdbcTenantDetailsService implements TenantDetailsService {
+
+    @Autowired
+    public JdbcTenantDetailsService(@Qualifier("hikariTenantDataSource") final DataSource dataSource) {
+        this.jdbcTemplate = new JdbcTemplate(dataSource);
+    }
+
+    @Override
+    @Cacheable(value = "tenantsById")
+    public FineractPlatformTenant loadTenantById(final String tenantIdentifier) {
+        if (isBlank(tenantIdentifier)) throw new IllegalArgumentException("tenantIdentifier cannot be blank");
+        try {
+            final TenantMapper rm = new TenantMapper(false);
+            final String sql = "select " + rm.schema() + " where t.identifier = ?";
+            return this.jdbcTemplate.queryForObject(sql, rm, new Object[] { tenantIdentifier });
+        } catch (final EmptyResultDataAccessException e) {
+            throw new InvalidTenantIdentifierException(
+                "The tenant identifier: " + tenantIdentifier + " is not valid.", e);
+        }
+    }
+}
+```
+
+- The `hikariTenantDataSource` bean points to `fineract_tenants` (the shared tenant store).
+- Connection params come from `fineract.tenant.*` properties (host, port, username, password, parameters, timezone, encryption).
+- The query result is cached by Spring's `@Cacheable` (cache name `tenantsById`) — see the `fineract.cache.*` block in [Application properties](/config/application-properties). The first request to a tenant pays the lookup cost; the next thousand hit the cache.
+
+The mapper (`TenantMapper`) loads:
+
+| Column | Field |
+| --- | --- |
+| `identifier` | tenant key (URL-safe) |
+| `name` | display name |
+| `timezone_id` | tenant's IANA timezone |
+| `schema_name` | per-tenant database name |
+| `schema_server` / `schema_server_port` | host:port |
+| `schema_username` / `schema_password` | credentials (decrypted via `DatabasePasswordDecryptor`) |
+| `schema_connection_parameters` | JDBC URL suffix params |
+| `read_only_schema_*` | the optional read-only replica config |
+| `auto_update` | whether to run Liquibase on startup |
+| `pool_initial_size` / `pool_validation_interval` / ... | Hikari overrides |
+
+The encryption alg is set by `fineract.tenant.encrytion` (default `AES/CBC/PKCS5Padding`) and the master password by `fineract.tenant.master-password` / `fineract.database.defaultMasterPassword`.
+
+## Stage 3 — ThreadLocal context
+
+`ThreadLocalContextUtil` (in `fineract-core/.../core/service/`) is the canonical ThreadLocal store. It holds:
+
+- the resolved `FineractPlatformTenant` (with both read/write DataSource configs);
+- the current AppUser (after Basic auth resolves it);
+- the auth token (stored after Basic auth);
+- the per-tenant business dates (`BusinessDateType.BUSINESS_DATE` and `COB_DATE`);
+- the correlation id (when `fineract.correlation.enabled=true`).
+
+`ThreadLocalContextUtil.reset()` is called at the start of every request to prevent leakage across thread reuse in Tomcat's pool. **Every async path that touches DB** (CoB worker, Spring Batch listeners, scheduled jobs, Kafka consumers) must replay the same context — see `ContextAwareTaskDecorator` in `fineract-cob` and `InitialisationTasklet` in CoB workers.
+
+## Stage 4 — `RoutingDataSource`
+
+`fineract-core/.../infrastructure/core/service/database/RoutingDataSource.java`:
+
+```java
+@Service(value = "dataSource")
+@Primary
+public class RoutingDataSource extends AbstractDataSource {
+
+    @Autowired
+    private RoutingDataSourceServiceFactory dataSourceServiceFactory;
+
+    @Override
+    public Connection getConnection() throws SQLException {
+        return determineTargetDataSource().getConnection();
+    }
+
+    public DataSource determineTargetDataSource() {
+        return this.dataSourceServiceFactory.determineDataSourceService().retrieveDataSource();
+    }
+
+    @Override
+    public Connection getConnection(final String username, final String password) throws SQLException {
+        return determineTargetDataSource().getConnection(username, password);
+    }
+}
+```
+
+`@Primary` makes this the default bean named `dataSource`, so Spring autowires it into `EntityManagerFactory`, JPA transaction manager, every `JdbcTemplate` not explicitly qualified, etc.
+
+`RoutingDataSourceServiceFactory.determineDataSourceService()`:
+
+- reads `ThreadLocalContextUtil.getTenant()`;
+- chooses the **read-only replica config** if the current request is a report (or read-only intent) **and** the tenant has read-only host/port configured;
+- delegates to a `RoutingDataSourceService` instance keyed by `(tenantIdentifier, isReadOnly)`.
+
+The actual `DataSource` instances are built by `TomcatJdbcDataSourcePerTenantService` (or the Hikari-backed equivalent via `HikariDataSourceFactory`). They are cached after first use, sized by `fineract.tenant.config.min-pool-size` and `max-pool-size` — when these are `-1` (default), the global Hikari defaults apply.
+
+## Stage 5 — JPA + Liquibase per tenant
+
+The `EntityManagerFactory` autowired by Spring uses the routing data source, so every `@Repository`, every `@PersistenceContext` query lands on the right schema automatically — without the developer ever passing a tenant id.
+
+Liquibase has two changelog masters:
+
+- `db.changelog-master.xml` orchestrates both stores;
+- `tenantsdb-changelog-master.xml` migrates `fineract_tenants`;
+- `tenant/db.changelog-master.xml` migrates **each** tenant schema, with parameters bound to the tenant being upgraded.
+
+The Liquibase parameters are bridged in `application.properties`:
+
+```properties
+spring.liquibase.parameters.fineract.tenant.identifier=${fineract.tenant.identifier}
+spring.liquibase.parameters.fineract.tenant.description=${fineract.tenant.description}
+spring.liquibase.parameters.fineract.tenant.timezone=${fineract.tenant.timezone}
+spring.liquibase.parameters.fineract.tenant.schema-name=${fineract.tenant.name}
+spring.liquibase.parameters.fineract.tenant.host=${fineract.tenant.host}
+spring.liquibase.parameters.fineract.tenant.port=${fineract.tenant.port}
+spring.liquibase.parameters.fineract.tenant.username=${fineract.tenant.username}
+spring.liquibase.parameters.fineract.tenant.password=${fineract.tenant.password}
+spring.liquibase.parameters.fineract.tenant.parameters=${fineract.tenant.parameters}
+spring.liquibase.parameters.fineract.tenant.read-only-host=${fineract.tenant.read-only-host}
+...
+spring.liquibase.parameters.fineract.tenant.rounding-mode=${fineract.tenant.config.rounding-mode}
+```
+
+This block bootstraps the **default tenant** when there is no tenant store row yet. After bootstrap, any additional tenant is created via the [Tenants API](/api/tenants).
+
+The per-tenant upgrade has its own task executor:
+
+```properties
+fineract.task-executor.tenant-upgrade-task-executor-core-pool-size=1
+fineract.task-executor.tenant-upgrade-task-executor-max-pool-size=1
+fineract.task-executor.tenant-upgrade-task-executor-queue-capacity=${FINERACT_TENANT_UPGRADE_TASK_EXECUTOR_QUEUE_CAPACITY:100}
+```
+
+Intentionally single-threaded — Liquibase is not thread-safe (cf. https://github.com/liquibase/liquibase/pull/7227).
+
+## Stage 6 — Cache invalidation
+
+The first call to `loadTenantById(...)` after a config change in the tenant store still returns the cached value. Operators flush via:
+
+- `DELETE /api/v1/caches` (clears all caches; see [Cache & metrics](/core/cache-and-metrics)).
+- Restarting the JVM.
+- Updating the tenant via the Tenants API, which evicts `tenantsById`.
+
+Tenant cache TTL is governed by:
+
+```properties
+fineract.cache.default-template.ttl=1m
+fineract.cache.default-template.maximum-entries=1000
+```
+
+## Stage 7 — Read-only replica routing
+
+When `fineract.tenant.read-only-*` are populated (and the tenant row has the read-only schema columns), the routing factory may pick the replica for:
+
+- Reports (path contains `report` and `isReportRequest=true`).
+- Queries explicitly marked read-only via API hints.
+- Background ETL jobs that opt in.
+
+The replica config is per-tenant — the global properties act as **defaults** for the **default** tenant, but every tenant row can override.
+
+## Properties used by routing
+
+| Property | Default | Use |
+| --- | --- | --- |
+| `fineract.tenant.host` | `localhost` | Default tenant store host |
+| `fineract.tenant.port` | `3306` | Default tenant store port |
+| `fineract.tenant.username` | `root` | Tenant store user |
+| `fineract.tenant.password` | `mysql` | Tenant store password |
+| `fineract.tenant.parameters` | (empty) | Extra JDBC params |
+| `fineract.tenant.timezone` | `Asia/Kolkata` | Default tenant TZ |
+| `fineract.tenant.identifier` | `default` | Bootstrap tenant id |
+| `fineract.tenant.name` | `fineract_default` | Bootstrap schema name |
+| `fineract.tenant.description` | `Default Demo Tenant` | Display |
+| `fineract.tenant.master-password` | `fineract` | AES key for credentials |
+| `fineract.tenant.encrytion` | `AES/CBC/PKCS5Padding` | Cipher |
+| `fineract.tenant.read-only-*` | empty | Read-only replica defaults |
+| `fineract.tenant.config.min-pool-size` | `-1` | Per-tenant Hikari min |
+| `fineract.tenant.config.max-pool-size` | `-1` | Per-tenant Hikari max |
+| `fineract.tenant.config.rounding-mode` | `6` | `MathContext.RoundingMode.HALF_EVEN` |
+| `spring.datasource.hikari.*` | various | Tenant **store** pool (single shared DS) |
+
+See the [Environment variables](/config/environment-variables) page for the matching `FINERACT_*` overrides.
+
+## Failure scenarios
+
+| Symptom | Cause |
+| --- | --- |
+| `InvalidTenantIdentifierException: No tenant identifier found...` | Missing header + missing query param |
+| `InvalidTenantIdentifierException: The tenant identifier: X is not valid.` | Tenant store row not found |
+| `CannotGetJdbcConnectionException` | Tenant store unreachable or per-tenant DB down |
+| `LiquibaseException` on startup | Per-tenant schema upgrade failed; `auto_update` is on |
+| Stale tenant config | Cache TTL — flush via API |
+| Cross-tenant data leak | A custom thread bypassed `ContextAwareTaskDecorator`; tenant ThreadLocal not propagated |
+
+## Async context propagation
+
+For every async path Fineract registers a `TaskDecorator` that captures the parent thread's `FineractContext` and replays it on the worker. Examples:
+
+- `ContextAwareTaskDecorator` (used by COB `ThreadPoolTaskExecutor`).
+- `BusinessEventNotifierServiceImpl.recordedEvents` ThreadLocal also needs propagation, handled by the same decorator.
+- `EventTaskExecutorConfig` injects a decorator for the external-event pool.
+
+The rule: if you spawn a background thread that calls JPA, you **must** restore the tenant context first.
+
+## Related pages
+
+- [Multi-tenancy](/core/multi-tenancy)
+- [JPA & persistence](/core/jpa-and-persistence)
+- [Tenants API](/api/tenants)
+- [Authentication flow](/flows/authentication-flow)
+- [Application properties](/config/application-properties) — `fineract.tenant.*`
+- [Environment variables](/config/environment-variables) — `FINERACT_DEFAULT_TENANTDB_*`
+- [Security overview](/security/overview)

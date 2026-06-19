@@ -1,0 +1,182 @@
+---
+title: "Reschedule loans — Post-disbursal schedule changes with approval workflow"
+sidebarTitle: "Reschedule loans"
+description: "Apache Fineract /v1/rescheduleloans — create, approve, and reject loan reschedule requests with new term, EMI, due-date, or rate."
+---
+
+Once a loan is disbursed, modifying the schedule moves out of the loan-application CRUD
+surface and into the **reschedule-request workflow**. A reschedule request captures the
+intended change (new EMI, new due date, extra terms, rate change, …), goes through a
+maker / checker approval cycle, and on approval becomes a `LoanRescheduleRequest` and a
+matching set of `LoanTermVariation`s on the parent loan.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Maker
+    participant API as RescheduleLoansApiResource
+    participant CmdSvc as PortfolioCommandSourceWritePlatformService
+    participant Engine as LoanRescheduleRequestWritePlatformService
+    Maker->>API: POST /v1/rescheduleloans { loanId, rescheduleFromDate, emi, ... }
+    API->>CmdSvc: createLoanRescheduleRequest
+    CmdSvc-->>Maker: 200 OK { resourceId: requestId, status: Submitted }
+    actor Checker
+    Checker->>API: POST /v1/rescheduleloans/{scheduleId}?command=approve { approvedOnDate }
+    API->>CmdSvc: approveLoanRescheduleRequest
+    CmdSvc->>Engine: applyVariations(loanId)
+    Engine-->>Checker: 200 OK { changes: { approved } }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-loan/.../portfolio/loanaccount/rescheduleloan/api/RescheduleLoansApiResource.java` | fineract-loan |
+| `fineract-loan/.../portfolio/loanaccount/rescheduleloan/api/RescheduleLoansApiResourceSwagger.java` | fineract-loan |
+
+Class: `org.apache.fineract.portfolio.loanaccount.rescheduleloan.api.RescheduleLoansApiResource`,
+`@Path("/v1/rescheduleloans")`, `@Tag(name = "Reschedule Loans")`. Permission resource:
+`RESCHEDULELOAN`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/rescheduleloans/template` | `retrieveTemplate` | `READ_RESCHEDULELOAN` | Drop-down: reschedule reasons |
+| GET | `/v1/rescheduleloans/{scheduleId}` | `readLoanRescheduleRequest` | `READ_RESCHEDULELOAN` | |
+| POST | `/v1/rescheduleloans` | `createLoanRescheduleRequest` | `CREATE_RESCHEDULELOAN` | Submit new reschedule request |
+| POST | `/v1/rescheduleloans/{scheduleId}?command=approve` | `updateLoanRescheduleRequest` | `APPROVE_RESCHEDULELOAN` | |
+| POST | `/v1/rescheduleloans/{scheduleId}?command=reject` | `updateLoanRescheduleRequest` | `REJECT_RESCHEDULELOAN` | |
+| GET | `/v1/rescheduleloans` | search by ext id | `READ_RESCHEDULELOAN` | `?externalId=` etc. |
+
+The handler raises `UnrecognizedQueryParamException("command", command, "approve", "reject")`
+for any other verb.
+
+## Create a reschedule request
+
+```
+POST /v1/rescheduleloans
+```
+
+Body (`PostCreateRescheduleLoansRequest`):
+
+```json
+{
+  "loanId": 1,
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "rescheduleFromDate": "20 September 2024",
+  "endDate": "20 March 2025",
+  "extraTerms": 1,
+  "graceOnInterest": 1,
+  "graceOnPrincipal": 1,
+  "newInterestRate": 1.1,
+  "emi": 100.0,
+  "rescheduleReasonId": 1,
+  "rescheduleReasonComment": "Customer hardship — 30-day pause",
+  "submittedOnDate": "01 September 2024"
+}
+```
+
+Optional fields cover every variation type — `adjustedDueDate` (one-off date change),
+`extraTerms` (extend by N installments), `graceOnInterest` / `graceOnPrincipal`
+(installment-level grace), `newInterestRate` (rate change from `rescheduleFromDate`),
+`emi` (new fixed EMI), `endDate` (resume normal payments). At minimum the request
+must set `loanId`, `rescheduleFromDate`, `submittedOnDate`, and one of the change
+fields.
+
+Response (`PostCreateRescheduleLoansResponse`):
+
+```json
+{
+  "officeId": 1,
+  "clientId": 12,
+  "loanId": 18,
+  "resourceId": 12
+}
+```
+
+## Read a request
+
+```
+GET /v1/rescheduleloans/{scheduleId}
+```
+
+Returns `GetLoanRescheduleRequestResponse` — the request with its status timeline,
+loan reference, reason code, the dated variation, and (once approved) the
+`approvedByUser` / `approvedOnDate` metadata.
+
+```
+GET /v1/rescheduleloans/template
+```
+
+Returns the drop-down payload — `RescheduleReasonsTemplateResponse` listing every code
+value under the `LoanRescheduleReason` code (id, name, active flag).
+
+## Approve / reject
+
+```
+POST /v1/rescheduleloans/{scheduleId}?command=approve
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "approvedOnDate": "20 September 2024"
+}
+```
+
+```
+POST /v1/rescheduleloans/{scheduleId}?command=reject
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "rejectedOnDate": "20 September 2024"
+}
+```
+
+On `approve` the engine applies the bundled `LoanTermVariation`s to the parent loan and
+recomputes its schedule. On `reject` the request status moves to *Rejected* and the
+loan is left untouched.
+
+Response (`PostUpdateRescheduleLoansResponse`):
+
+```json
+{
+  "officeId": 1,
+  "clientId": 12,
+  "loanId": 18,
+  "resourceId": 12,
+  "changes": {
+    "locale": "en",
+    "dateFormat": "dd MMMM yyyy",
+    "approvedOnDate": "20 September 2024",
+    "approvedByUserId": 1
+  }
+}
+```
+
+## Command verbs
+
+| `command` | What it does | Body |
+| --- | --- | --- |
+| `approve` | Approve the request and apply the variations | `approvedOnDate` |
+| `reject` | Reject the request | `rejectedOnDate` |
+
+Any other value raises 400 `error.msg.loan.reschedule.request.unrecognised.command`.
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 400 | `validation.msg.loanReschedule.…` | Field validation |
+| 400 | `error.msg.loan.reschedule.request.unrecognised.command` | Unknown `?command` |
+| 403 | `error.msg.permission.denied` | Missing `*_RESCHEDULELOAN` |
+| 404 | `error.msg.loan.reschedule.request.id.invalid` | Unknown scheduleId |
+| 409 | `error.msg.loan.reschedule.request.is.already.approved` | Double-approve |
+| 409 | `error.msg.loan.reschedule.request.is.already.rejected` | Double-reject |
+
+## See also
+
+- Reschedule subsystem: [/loans/reschedule-and-modifications](/loans/reschedule-and-modifications)
+- Interest pauses (lighter forbearance): [/api/loan-interest-pause](/api/loan-interest-pause)
+- Pre-disbursal variations: [/api/loan-schedule](/api/loan-schedule)
+- Data model: [/models/reschedule-entities](/models/reschedule-entities)

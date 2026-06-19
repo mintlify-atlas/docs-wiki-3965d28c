@@ -1,0 +1,127 @@
+---
+title: "Repayment with post-dated checks — Manage check-backed loan repayments"
+sidebarTitle: "Post-dated checks"
+description: "Apache Fineract /v1/loans/{loanId}/postdatedchecks — list, update or delete post-dated checks attached to a loan repayment schedule."
+---
+
+In markets where loan repayments are collected via **post-dated checks** (PDCs), each
+scheduled installment may carry a check number, bank name and check date that must be
+deposited on the installment due date. This API exposes the PDC entities attached to a
+loan, lets the back office update one when a check bounces, and removes a check when
+it is cancelled.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Ops as Back office
+    participant API as RepaymentWithPostDatedChecksApiResource
+    participant Cmd as Command bus
+    participant DB as m_loan_postdated_check
+    Ops->>API: GET /v1/loans/107/postdatedchecks
+    Ops->>API: PUT /v1/loans/107/postdatedchecks/14?command=bounce
+    API->>Cmd: bouncePostDatedCheck
+    Cmd->>DB: UPDATE status=BOUNCED, capture details
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/repaymentwithpostdatedchecks/api/RepaymentWithPostDatedChecksApiResource.java` | fineract-provider |
+| `fineract-provider/.../portfolio/repaymentwithpostdatedchecks/data/PostDatedChecksData.java` | fineract-provider |
+| `fineract-provider/.../portfolio/repaymentwithpostdatedchecks/domain/PostDatedChecks.java` | fineract-provider |
+
+Class: `org.apache.fineract.portfolio.repaymentwithpostdatedchecks.api.RepaymentWithPostDatedChecksApiResource`,
+`@Path("/v1/loans/{loanId}/postdatedchecks")`,
+`@Tag(name = "repayment with post dated checks")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/loans/{loanId}/postdatedchecks` | `getPostDatedChecks` | All PDCs on the loan |
+| GET | `/v1/loans/{loanId}/postdatedchecks/{installmentId}` | `getPostDatedCheck` | PDC for one installment |
+| PUT | `/v1/loans/{loanId}/postdatedchecks/{postDatedCheckId}?command=bounce\|update` | `updatePostDatedChecks` | Update or mark bounced |
+| DELETE | `/v1/loans/{loanId}/postdatedchecks/{postDatedCheckId}` | `deletePostDatedCheck` | Remove a PDC |
+
+## List checks
+
+```
+GET /v1/loans/107/postdatedchecks
+```
+
+```json
+[
+  {
+    "id": 14,
+    "loanId": 107,
+    "installmentId": 1,
+    "name":      "Ada Lovelace",
+    "amount":    125.00,
+    "bankName":  "First Bank",
+    "accountNo": "100200300",
+    "checkNo":   10001,
+    "status":    "PENDING_ISSUANCE",
+    "repaymentDate": "2024-04-12"
+  },
+  {
+    "id": 15,
+    "loanId": 107,
+    "installmentId": 2,
+    "amount":   125.00,
+    "checkNo":  10002,
+    "status":   "PENDING_ISSUANCE",
+    "repaymentDate": "2024-05-12"
+  }
+]
+```
+
+## Retrieve one
+
+```
+GET /v1/loans/107/postdatedchecks/1
+```
+
+(Path parameter is the **installment id**, not the PDC id.)
+
+## Update
+
+```
+PUT /v1/loans/107/postdatedchecks/14?command=update
+Content-Type: application/json
+
+{
+  "name":      "Ada Lovelace",
+  "amount":    125.00,
+  "bankName":  "First Bank",
+  "accountNo": "100200300",
+  "checkNo":   10001,
+  "locale":    "en"
+}
+```
+
+## Mark bounced
+
+```
+PUT /v1/loans/107/postdatedchecks/14?command=bounce
+Content-Type: application/json
+
+{
+  "bounceReason": "Insufficient funds"
+}
+```
+
+A bounced check leaves the corresponding installment due (and may trigger penalty
+charges depending on product setup).
+
+## Delete
+
+```
+DELETE /v1/loans/107/postdatedchecks/14
+```
+
+## See also
+
+- [Loans](/api/loans) and [Loan schedule](/api/loan-schedule)
+- [Loan transactions](/api/loan-transactions)
+- [Charges](/api/charges) — bounce-check penalties

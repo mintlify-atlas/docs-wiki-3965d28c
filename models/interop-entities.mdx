@@ -1,0 +1,118 @@
+---
+title: "InteropIdentifier"
+sidebarTitle: "Interop"
+description: "Persistent model for Fineract's Mojaloop-style interoperation layer: interop_identifier maps external alias types (MSISDN, EMAIL, IBAN, …) to internal savings accounts."
+---
+
+The *interoperation* (interop) module bridges Fineract savings accounts to external faster-payment
+schemes — most notably **Mojaloop**, which addresses accounts not by account number but by alias
+type (`MSISDN`, `EMAIL`, `IBAN`, `ACCOUNT_ID`, …).
+
+The persistent footprint is intentionally tiny: a single `@Entity`, `InteropIdentifier`, lives in
+`fineract-savings` under `org.apache.fineract.interoperation.domain`. Everything else under
+`fineract-provider/.../interoperation/` (quotes, transfers, KYC, transaction responses) is
+**transient request/response DTOs** — they implement Mojaloop's API contracts in memory and
+delegate side effects to the regular [savings account](/models/savings-account-entities) tables.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_savings_account ||--o{ interop_identifier : "account_id"
+    interop_identifier {
+        bigint id PK
+        bigint account_id FK
+        string type "InteropIdentifierType"
+        string a_value
+        string sub_value_or_type
+        string created_by
+        datetime created_on
+        string modified_by
+        datetime modified_on
+    }
+```
+
+Two uniqueness constraints (defined on the entity) keep the alias namespace clean.
+
+## `InteropIdentifier` — `interop_identifier`
+
+- Source: `fineract-savings/src/main/java/org/apache/fineract/interoperation/domain/InteropIdentifier.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint `uk_hathor_identifier_account` on `(account_id, type)` — one alias per type per account
+- Unique constraint `uk_hathor_identifier_value` on `(type, a_value, sub_value_or_type)` — alias values are globally unique within a type
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `account_id` | `account` → `SavingsAccount` | `BIGINT` | NO | `@ManyToOne(optional=false)` |
+| `type` | `type` | `VARCHAR(32)` (enum stored as STRING) | NO | `InteropIdentifierType` |
+| `a_value` | `value` | `VARCHAR(128)` | NO | The alias itself (phone number, email, IBAN, …) |
+| `sub_value_or_type` | `subType` | `VARCHAR(128)` | YES | Sub-type qualifier (e.g. `OFFICIAL` vs `MOBILE` for an MSISDN) |
+| `created_by` | `createdBy` | `VARCHAR(32)` | NO | Username of caller |
+| `created_on` | `createdOn` | `DATETIME` | NO | Set by `DateUtils.getAuditLocalDateTime()` |
+| `modified_by` | `modifiedBy` | `VARCHAR(32)` | YES | |
+| `modified_on` | `modifiedOn` | `DATETIME` | YES | |
+
+The `equals`/`hashCode` implementation is based on `(type, value, subType)` — i.e. an alias is
+identified by what it *is*, not by its surrogate id.
+
+## `InteropIdentifierType` enum
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/interoperation/domain/InteropIdentifierType.java`
+- Stored on the column via `@Enumerated(STRING)` so values are human-readable in the database
+
+| Name | Alias / wire form | Description |
+| --- | --- | --- |
+| `MSISDN` | `MSISDN` | Mobile phone number |
+| `EMAIL` | `EMAIL` | Email address |
+| `PERSONAL_ID` | `PERSONALID` | National / personal identifier |
+| `BUSINESS` | `BUSINESS` | Business identifier |
+| `DEVICE` | `DEVICE` | Device identifier (e.g. SIM, hardware) |
+| `ACCOUNT_ID` | `ACCOUNTID` | External account number |
+| `IBAN` | `IBAN` | International Bank Account Number |
+| `ALIAS` | `ALIAS` | Free-form alias |
+| `BBAN` | `BBAN` | Basic Bank Account Number |
+
+The enum exposes `resolveName(String)` so callers can pass either the Mojaloop alias
+(`ACCOUNTID`) or the enum name (`ACCOUNT_ID`) and get back the same value. `toStringEnumOptionData()`
+projects to the standard Fineract enum option for UI rendering.
+
+## Transient/in-memory companions (not entities)
+
+The rest of the interop package contains **data classes** that mirror the Mojaloop request/response
+contracts:
+
+- `InteropIdentifierRequestData`, `InteropIdentifierAccountResponseData`,
+  `InteropIdentifiersResponseData` — body classes for `/v1/interoperation/parties/{type}/{value}`.
+- `InteropQuoteRequestData`, `InteropQuoteResponseData` — quote leg.
+- `InteropTransferRequestData`, `InteropTransferResponseData` — transfer leg.
+- `InteropTransactionRequestData`, `InteropTransactionRequestResponseData`,
+  `InteropTransactionsData`, `InteropTransactionData` — POST transaction request / GET transaction
+  status surfaces.
+- `InteropKycData`, `InteropKycResponseData` — KYC lookup.
+- `InteropRefundData`, `InteropTransactionTypeData`, `InteropResponseData`, `InteropRequestData`,
+  `InteropWrapperBuilder` — shared envelope + builder used by `InteropApiResource`.
+
+These types are deserialized per request, validated, and their side effects (account credit /
+debit, hold, release) are written into the **regular** [savings account
+transaction](/models/savings-account-entities) tables — the interop module does not own its own
+transaction table.
+
+## How an alias resolves
+
+1. A caller looks up an account by alias: `GET /v1/interoperation/parties/{type}/{idValue}` or
+   `…/{idValue}/{subIdOrType}`.
+2. The resource queries `interop_identifier WHERE type = ? AND a_value = ? AND (sub_value_or_type = ? OR ? IS NULL)`.
+3. The matched row's `account_id` resolves to a `SavingsAccount`; the response carries the
+   standard savings account number and currency.
+
+Conversely, a payee can be **registered** with `POST /v1/interoperation/parties/{type}/{idValue}` —
+that endpoint inserts a row in `interop_identifier` and the database's unique constraints reject
+duplicates.
+
+## Related pages
+
+- [Interop overview](/interop/overview)
+- [Identifiers & aliases](/interop/identifiers)
+- [Quotes, transfers, transactions](/interop/quotes-transfers)
+- [Savings account entities](/models/savings-account-entities) — the entire interop module is a wrapper around savings accounts
+- [Interop API](/api/interop)

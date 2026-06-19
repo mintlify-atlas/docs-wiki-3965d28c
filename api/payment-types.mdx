@@ -1,0 +1,95 @@
+---
+title: "Payment Types — define cash, cheque, card and wallet labels"
+sidebarTitle: "Payment Types"
+description: "CRUD the catalogue of payment methods (cash, cheque, mobile money, card) referenced by every transaction and payment-detail object."
+---
+
+A **payment type** is the label attached to every money-movement event in Fineract — loan repayments, savings deposits, charge waivers, journal entry payment details — so that downstream reporting can split totals by channel. Each row holds an internal `id` plus a display `name`, an optional `description`, an `isCashPayment` flag (used by teller / cashier logic), a sort `position`, and an optional linkage to a `codeName`/`codeValue` row when the institution wants payment types backed by the central [codes](/api/codes-and-code-values) registry. The `?onlyWithCode=true` query flag on the list endpoint hides payment types that have no `codeValue` linkage — handy when a UI only wants user-defined payment methods.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Teller
+    participant API as /v1/paymenttypes
+    participant Dispatcher
+    Teller->>API: POST /v1/paymenttypes { name:"M-Pesa", isCashPayment:false }
+    API->>Dispatcher: dispatch(PaymentTypeCreateCommand)
+    Dispatcher-->>API: PaymentTypeCreateResponse
+    Teller->>API: GET /v1/paymenttypes?onlyWithCode=true
+    API-->>Teller: [ PaymentTypeData ]
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-core/src/main/java/org/apache/fineract/portfolio/paymenttype/api/PaymentTypeApiResource.java` | `fineract-core` |
+| `PaymentTypeCreateCommand`, `PaymentTypeUpdateCommand`, `PaymentTypeDeleteCommand` | `portfolio.paymenttype.command` |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/paymenttypes` | Retrieve all Payment Types | `PAYMENTTYPE_READ` | `?onlyWithCode=true` filters to typed entries. |
+| GET | `/v1/paymenttypes/{paymentTypeId}` | Retrieve a Payment Type | `PAYMENTTYPE_READ` | |
+| POST | `/v1/paymenttypes` | Create a Payment Type | `CREATE_PAYMENTTYPE` | |
+| PUT | `/v1/paymenttypes/{paymentTypeId}` | Update a Payment Type | `UPDATE_PAYMENTTYPE` | |
+| DELETE | `/v1/paymenttypes/{paymentTypeId}` | Delete a Payment Type (`deleteCodePaymentType`) | `DELETE_PAYMENTTYPE` | |
+
+### GET /v1/paymenttypes
+
+```json
+[
+  { "id": 1, "name": "Cash", "description": "cash payments", "isCashPayment": true, "position": 0 },
+  { "id": 2, "name": "M-Pesa", "description": "mobile money", "isCashPayment": false, "position": 1, "codeName": "PaymentType", "codeValue": "M-Pesa" }
+]
+```
+
+### POST /v1/paymenttypes
+
+```json
+{
+  "name": "M-Pesa",
+  "description": "Mobile money — Safaricom",
+  "isCashPayment": false,
+  "position": 1
+}
+```
+
+Response:
+
+```json
+{ "resourceId": 2 }
+```
+
+### PUT /v1/paymenttypes/{paymentTypeId}
+
+```json
+{ "description": "Mobile money — Safaricom Kenya", "position": 2 }
+```
+
+Response:
+
+```json
+{ "resourceId": 2, "changes": { "description": "Mobile money — Safaricom Kenya", "position": 2 } }
+```
+
+### DELETE /v1/paymenttypes/{paymentTypeId}
+
+```json
+{ "resourceId": 2 }
+```
+
+## Errors
+
+- **400** — payment type referenced by existing transactions cannot be deleted.
+- **403** — caller lacks the relevant permission.
+- **404** — `paymentTypeId` not found.
+
+## Related
+
+- [Codes & Code Values](/api/codes-and-code-values) — `codeName`/`codeValue` linkage.
+- [Tellers](/api/tellers) — cash payment types feed teller cash movements.
+- [Journal entries](/api/journal-entries) — payment details reference a `paymentTypeId`.
+- [`PaymentTypeData`](/models/payment-type)

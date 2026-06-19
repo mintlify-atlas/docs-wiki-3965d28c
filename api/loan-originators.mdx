@@ -1,0 +1,221 @@
+---
+title: "Loan originators — Originator catalog and per-loan attachments"
+sidebarTitle: "Loan originators"
+description: "Apache Fineract /v1/loan-originators and /v1/loans/{loanId}/originators — manage the originator catalog and attach/detach originators on loans submitted-and-pending-approval."
+---
+
+A **loan originator** in Fineract is the partner, broker, or revenue-share counterparty
+that introduced a borrower to the platform. Originators are tracked centrally (the
+catalog under `/v1/loan-originators`) and then attached to specific loans on submission
+(via `originators[]` on the loan-application request, or after the fact via
+`/v1/loans/{loanId}/originators/{originatorId}`). Each originator carries a type
+(broker, branch, agent) and a channel (web, mobile, in-person) sourced from configurable
+code values.
+
+Two JAX-RS resources back this surface:
+
+- **`LoanOriginatorApiResource`** — the originator catalog
+- **`LoanOriginatorsApiResource`** — per-loan attach / detach / list
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Admin
+    participant CatAPI as LoanOriginatorApiResource
+    participant LoanAPI as LoanOriginatorsApiResource
+    participant CmdSvc as PortfolioCommandSourceWritePlatformService
+    Admin->>CatAPI: POST /v1/loan-originators { name, externalId, originatorTypeId }
+    CatAPI->>CmdSvc: createLoanOriginator
+    CmdSvc-->>Admin: 200 OK { resourceId: 1 }
+    Admin->>LoanAPI: POST /v1/loans/14/originators/1
+    LoanAPI->>CmdSvc: attachLoanOriginator(loanId=14, originatorId=1)
+    CmdSvc-->>Admin: 200 OK { LoanOriginatorMappingResponse }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-loan-origination/.../portfolio/loanorigination/api/LoanOriginatorApiResource.java` | fineract-loan-origination |
+| `fineract-loan-origination/.../portfolio/loanorigination/api/LoanOriginatorsApiResource.java` | fineract-loan-origination |
+| `fineract-loan-origination/.../portfolio/loanorigination/api/LoanOriginatorApiResourceSwagger.java` | fineract-loan-origination |
+
+Catalog class: `org.apache.fineract.portfolio.loanorigination.api.LoanOriginatorApiResource`,
+`@Path("/v1/loan-originators")`, `@Tag(name = "Loan Originators")`. Permission resource:
+`LOAN_ORIGINATOR`.
+
+Mapping class: `org.apache.fineract.portfolio.loanorigination.api.LoanOriginatorsApiResource`,
+`@Path("/v1/loans")`, `@Tag(name = "Loan Originators Mapping")`. Permission resource:
+`LOAN_ORIGINATOR` for the mapping operations, `LOAN` for the read operations.
+
+## Endpoint map — catalog
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| POST | `/v1/loan-originators` | `create` | `CREATE_LOAN_ORIGINATOR` | Body = `PostLoanOriginatorsRequest` |
+| GET | `/v1/loan-originators` | `retrieveAll` | `READ_LOAN_ORIGINATOR` | |
+| GET | `/v1/loan-originators/template` | `retrieveLoanOriginatorTemplate` | `READ_LOAN_ORIGINATOR` | Drop-down: statuses, types, channels |
+| GET | `/v1/loan-originators/{originatorId}` | `retrieveOne` | `READ_LOAN_ORIGINATOR` | |
+| GET | `/v1/loan-originators/external-id/{externalId}` | `retrieveByExternalId` | `READ_LOAN_ORIGINATOR` | |
+| PUT | `/v1/loan-originators/{originatorId}` | `update` | `UPDATE_LOAN_ORIGINATOR` | |
+| PUT | `/v1/loan-originators/external-id/{externalId}` | `updateByExternalId` | `UPDATE_LOAN_ORIGINATOR` | |
+| DELETE | `/v1/loan-originators/{originatorId}` | `delete` | `DELETE_LOAN_ORIGINATOR` | Rejected if mapped to loans |
+| DELETE | `/v1/loan-originators/external-id/{externalId}` | `deleteByExternalId` | `DELETE_LOAN_ORIGINATOR` | |
+
+## Endpoint map — per-loan mapping
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/loans/{loanId}/originators` | `retrieveOriginatorsByLoanId` | `READ_LOAN` | |
+| GET | `/v1/loans/external-id/{loanExternalId}/originators` | `retrieveOriginatorsByLoanExternalId` | `READ_LOAN` | |
+| POST | `/v1/loans/{loanId}/originators/{originatorId}` | `attachOriginatorToLoan` | `ATTACH_LOAN_ORIGINATOR` | Loan must be in *Submitted and Pending Approval* |
+| POST | `/v1/loans/{loanId}/originators/external-id/{originatorExternalId}` | by ext id | `ATTACH_LOAN_ORIGINATOR` | |
+| POST | `/v1/loans/external-id/{loanExternalId}/originators/{originatorId}` | by loan ext id | `ATTACH_LOAN_ORIGINATOR` | |
+| POST | `/v1/loans/external-id/{loanExternalId}/originators/external-id/{originatorExternalId}` | both ext ids | `ATTACH_LOAN_ORIGINATOR` | |
+| DELETE | `/v1/loans/{loanId}/originators/{originatorId}` | `detachOriginatorFromLoan` | `DETACH_LOAN_ORIGINATOR` | |
+| DELETE | `/v1/loans/{loanId}/originators/external-id/{originatorExternalId}` | by ext id | `DETACH_LOAN_ORIGINATOR` | |
+| DELETE | `/v1/loans/external-id/{loanExternalId}/originators/{originatorId}` | by loan ext id | `DETACH_LOAN_ORIGINATOR` | |
+| DELETE | `/v1/loans/external-id/{loanExternalId}/originators/external-id/{originatorExternalId}` | both ext ids | `DETACH_LOAN_ORIGINATOR` | |
+
+## Create an originator
+
+```
+POST /v1/loan-originators
+```
+
+Body (`PostLoanOriginatorsRequest`):
+
+```json
+{
+  "externalId": "EXT-001",
+  "name": "Main Branch Originator",
+  "status": "ACTIVE",
+  "originatorTypeId": 1,
+  "channelTypeId": 1
+}
+```
+
+Mandatory field: `name`. `status` defaults to `ACTIVE` when omitted; `originatorTypeId`
+and `channelTypeId` reference code-value ids from the `LoanOriginatorType` and
+`LoanOriginationChannelType` codes — discoverable through
+`GET /v1/loan-originators/template`.
+
+Response (`PostLoanOriginatorsResponse`):
+
+```json
+{ "resourceId": 1 }
+```
+
+## Read an originator
+
+```
+GET /v1/loan-originators/{originatorId}
+```
+
+Response (`LoanOriginatorData` ≈ `GetLoanOriginatorsResponse`):
+
+```json
+{
+  "id": 1,
+  "externalId": "EXT-001",
+  "name": "Main Branch Originator",
+  "status": "ACTIVE",
+  "originatorType": { "id": 1, "name": "Broker" },
+  "channelType": { "id": 1, "name": "Web" }
+}
+```
+
+`GET /v1/loan-originators` returns the full catalog (no paging on the resource — every
+active and inactive originator is listed). `GET /v1/loan-originators/template` returns
+a `GetLoanOriginatorTemplateResponse` with `statusOptions`, `originatorTypeOptions`,
+and `channelTypeOptions` for the new-originator UI.
+
+## Update / delete
+
+```
+PUT /v1/loan-originators/{originatorId}
+{
+  "name": "Updated Name",
+  "status": "INACTIVE",
+  "originatorTypeId": 2,
+  "channelTypeId": 2
+}
+```
+
+`DELETE /v1/loan-originators/{originatorId}` is rejected with 403 when the originator is
+still mapped to any loans — the operator must detach those mappings first (see below).
+
+## Attach an originator to a loan
+
+```
+POST /v1/loans/{loanId}/originators/{originatorId}
+```
+
+There is no request body — both IDs come from the path. The handler validates that:
+
+- the loan exists,
+- the loan is in *Submitted and Pending Approval* status,
+- the originator exists and is `ACTIVE`,
+- no `(loanId, originatorId)` mapping already exists.
+
+Response (`LoanOriginatorMappingResponse`):
+
+```json
+{
+  "loanId": 14,
+  "originatorId": 1
+}
+```
+
+The external-id variants resolve through `LoanReadPlatformService.retrieveLoanIdByExternalId`
+and `LoanOriginatorReadPlatformService.resolveIdByExternalId` and raise
+`LoanNotFoundException` / `LoanOriginatorNotFoundException` on failure.
+
+## Detach an originator
+
+```
+DELETE /v1/loans/{loanId}/originators/{originatorId}
+```
+
+Removes the mapping row. Same response shape as attach.
+
+## Read mappings for a loan
+
+```
+GET /v1/loans/{loanId}/originators
+```
+
+Returns `LoanOriginatorsResponse`:
+
+```json
+{
+  "originators": [
+    {
+      "id": 1,
+      "externalId": "EXT-001",
+      "name": "Main Branch Originator",
+      "originatorType": { "id": 1, "name": "Broker" },
+      "channelType": { "id": 1, "name": "Web" }
+    }
+  ]
+}
+```
+
+The list may be empty.
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 400 | `validation.msg.loanoriginator.…` | Field validation, missing `name` |
+| 403 | `error.msg.loanoriginator.cannot.be.deleted.has.loans` | Delete attempted while mapped |
+| 403 | `error.msg.loanoriginator.not.active` | Attach attempted on an INACTIVE originator |
+| 403 | `error.msg.loan.not.in.submitted.status` | Attach attempted on an approved/disbursed loan |
+| 404 | `error.msg.loanoriginator.not.found` | Unknown originator |
+| 404 | `error.msg.loan.not.found` | Unknown loan |
+
+## See also
+
+- Subsystem reference: [/origination](/origination/overview)
+- Set originators at submission: [/api/loans](/api/loans) (`originators[]` on `PostLoansRequest`)
+- Data model: [/models/loan-origination-entities](/models/loan-origination-entities)

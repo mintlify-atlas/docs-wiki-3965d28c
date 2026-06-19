@@ -1,0 +1,103 @@
+---
+title: "Likelihood — PPI likelihood lookup table"
+sidebarTitle: "Likelihood"
+description: "Apache Fineract /v1/likelihood/{ppiName} — read and update the PPI likelihood-of-poverty lookup tables that map PPI scores to probability bands."
+---
+
+The **Progress out of Poverty Index (PPI)** maps a survey score (0–100) to one of
+several poverty-line bands; the likelihood lookup says *"how likely is this score to
+represent a household below the $1.25/day line"*. Fineract ships those tables seeded
+per-country and lets you update individual rows through this endpoint.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SP as SPM admin
+    participant API as LikelihoodApiResource
+    participant Svc as LikelihoodService
+    participant DB as m_ppi_likelihoods, m_ppi_likelihoods_ppi
+    SP->>API: GET /v1/likelihood/PPI_IN
+    API->>Svc: retrieveAll("PPI_IN")
+    Svc->>DB: SELECT * FROM m_ppi_likelihoods_ppi WHERE ppi_name='PPI_IN'
+    SP->>API: PUT /v1/likelihood/PPI_IN/3 { likelihood: 0.42 }
+    API->>Svc: update(3, payload)
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../infrastructure/survey/api/LikelihoodApiResource.java` | fineract-provider |
+| `fineract-provider/.../infrastructure/survey/data/LikelihoodData.java` | fineract-provider |
+| `fineract-provider/.../infrastructure/survey/service/ReadLikelihoodService.java` | fineract-provider |
+
+Class: `org.apache.fineract.infrastructure.survey.api.LikelihoodApiResource`,
+`@Path("/v1/likelihood")`, `@Tag(name = "Likelihood")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/likelihood/{ppiName}` | `retrieveAll` | All likelihood rows for a PPI |
+| GET | `/v1/likelihood/{ppiName}/{likelihoodId}` | `retrieve` | One row |
+| PUT | `/v1/likelihood/{ppiName}/{likelihoodId}` | `update` | Update a row |
+
+`ppiName` is the survey key as defined in the [SPM surveys API](/api/spm) — for
+example `PPI_IN`, `PPI_KE`, `PPI_NG`.
+
+## List likelihoods
+
+```
+GET /v1/likelihood/PPI_IN
+```
+
+```json
+[
+  { "id": 1, "name": "Below 100% national line",  "likelihood": 0.82, "enabled": true },
+  { "id": 2, "name": "Below $1.25/day PPP",       "likelihood": 0.65, "enabled": true },
+  { "id": 3, "name": "Below $2.50/day PPP",       "likelihood": 0.42, "enabled": true },
+  { "id": 4, "name": "Below $5.00/day PPP",       "likelihood": 0.18, "enabled": false }
+]
+```
+
+## Retrieve one
+
+```
+GET /v1/likelihood/PPI_IN/3
+```
+
+```json
+{ "id": 3, "name": "Below $2.50/day PPP", "likelihood": 0.42, "enabled": true }
+```
+
+## Update
+
+```
+PUT /v1/likelihood/PPI_IN/3
+Content-Type: application/json
+
+{
+  "likelihood": 0.45,
+  "enabled":    true
+}
+```
+
+Response:
+
+```json
+{ "changes": { "likelihood": 0.45 } }
+```
+
+## Notes
+
+- Likelihood rows are tenant-global. Updating one affects every client's PPI
+  evaluation going forward.
+- Disabling a likelihood row (`enabled: false`) removes it from PPI score-to-bucket
+  matching but keeps the historical value for reporting.
+
+## See also
+
+- [SPM surveys API](/api/spm)
+- [Poverty line API](/api/poverty-line)
+- [Scorecards](/api/scorecard)
+- [SPM overview](/spm/overview)

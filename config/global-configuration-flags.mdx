@@ -1,0 +1,248 @@
+---
+title: "Global Configuration Flags"
+description: "The c_configuration / m_configuration table — per-tenant runtime toggles that change platform behaviour without restart."
+---
+
+Fineract stores per-tenant runtime configuration in the **`c_configuration`** table (also referenced as `m_configuration` in legacy code and reports). Each row is a named flag plus a value (`enabled` boolean, plus a numeric or string `value`). The values are read at request time by `ConfigurationDomainService` and most business code branches on the result.
+
+These flags differ from `application.properties` keys:
+
+- **Per-tenant**, not per-JVM.
+- **Mutable at runtime** through the [Global configuration API](/api/global-configuration) without restart.
+- **Seeded by Liquibase** changesets under `fineract-provider/src/main/resources/db/changelog/tenant/parts/`. New flags ship as new `<insert tableName="c_configuration">` blocks.
+
+The defaults below match the seed rows. Use `PUT /api/v1/configurations/{configId}` to flip them, or `GET /api/v1/configurations` to list every row with current value.
+
+## Table shape
+
+| Column | Use |
+| --- | --- |
+| `id` | PK |
+| `name` | the flag's stable code (used by `ConfigurationDomainService.is<Name>()`) |
+| `value` | numeric value (when applicable) |
+| `date_value` | date value (when applicable) |
+| `string_value` | string value (when applicable) |
+| `enabled` | boolean toggle |
+| `is_trap_door` | when true, value cannot be changed (one-way settings) |
+| `description` | human-readable description |
+
+The shipped flags fall into the categories below. The list is derived from changesets `0002_initial_data.xml` through the recent `0155_*`.
+
+## Maker–Checker
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `maker-checker` | toggle | `false` | Global gate for maker-checker — when off, even per-permission `maker_checker_enabled` is bypassed |
+| `enable-same-maker-checker` | toggle | `false` | When on, a user can approve their own queued command |
+
+Used by `PortfolioCommandSourceWritePlatformServiceImpl.validateIsUpdateAllowed()` and `processCommand(...)`. See [Maker–checker](/command/maker-checker).
+
+## Working calendar (holidays, weekends, days of month)
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `reschedule-future-repayments` | toggle | `true` | When holidays are applied, push future repayments forward |
+| `reschedule-repayments-on-holidays` | toggle | `false` | Adjust due dates that fall on a holiday |
+| `allow-transactions-on-holiday` | toggle | `false` | Accept repayments/deposits when holiday-flagged |
+| `allow-transactions-on-non_workingday` | toggle | `false` | Accept transactions on weekend |
+| `skip-repayment-on-first-day-of-month` | toggle | `false` | Skip 1st of month as a possible repayment date |
+| `loan-reschedule-is-first-payday-allowed-on-holiday` | toggle | `false` | Allow first installment on holiday |
+| `next-payment-due-date` | value | (string) | Strategy: `earliest-unpaid-date` or `next-installment` |
+| `earliest-unpaid-date` | string | — | Alternate value of the above flag |
+
+Consumed by `LoanTransactionValidator`, `LoanScheduleGenerator`, and `WorkingDaysReadPlatformService`.
+
+## Penalties & fees
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `penalty-wait-period` | numeric | `2` | Days after due before penalty applies |
+| `grace-on-penalty-posting` | numeric | `0` | Grace days during which penalty isn't posted |
+| `backdate-penalties-enabled` | toggle | `true` | Allow penalties to be backdated when COB catches up |
+| `paymenttype-applicable-for-disbursement-charges` | toggle | `false` | Restrict disbursement charges to matching payment type |
+| `charge-accrual-date` | string | `due-date` | Date used for charge accrual; alternatives: `due-date`, `submitted-date` |
+| `due-date` | string | — | Same flag as `charge-accrual-date` (legacy seed) |
+| `enable-immediate-charge-accrual-post-maturity` | toggle | `false` | After maturity, post charge accruals immediately |
+
+Consumed by `ApplyChargeToOverdueLoansBusinessStep` and `LoanAccrualTransactionBusinessStep` in CoB.
+
+## Loan behaviour
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `days-before-repayment-is-due` | numeric | `1` | Window for "due soon" classification |
+| `days-after-repayment-is-overdue` | numeric | `1` | Window for "overdue" classification |
+| `interest-charged-from-date-same-as-disbursal-date` | toggle | `false` | Force interest start date to disbursal date |
+| `change-emi-if-repaymentdate-same-as-disbursementdate` | toggle | `false` | Recalc EMI when disbursal lands on a repayment date |
+| `is-interest-to-be-recovered-first-when-greater-than-emi` | toggle | `false` | Allocation priority override |
+| `is-principal-compounding-disabled-for-overdue-loans` | toggle | `false` | Disable principal compounding once overdue |
+| `loan-arrears-delinquency-display-data` | toggle | `false` | Expose extra delinquency fields in loan responses |
+| `block-transactions-on-closed-overpaid-loans` | toggle | `false` | Reject new txns on closed-overpaid loans |
+| `enable-auto-generated-external-id` | toggle | `false` | Generate external ids automatically for loans/transactions |
+| `enable-post-reversal-txns-for-reverse-transactions` | toggle | `false` | Auto-post reversal transactions when reversing |
+| `asset-externalization-of-non-active-loans` | toggle | `false` | Allow externalising non-active loans |
+
+## Savings behaviour
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `savings-interest-posting-current-period-end` | toggle | `false` | Post savings interest at current period end vs prior |
+| `allow-backdated-transaction-before-interest-posting` | toggle | `false` | Permit backdated savings transactions |
+| `allow-backdated-transaction-before-interest-posting-date-for-days` | numeric | `0` | Backdate window in days |
+| `fixed-deposit-transfer-interest-next-day-for-period-end-posting` | toggle | `false` | Transfer FD interest on next day at period end |
+| `allow-force-withdrawal-on-savings-account` | toggle | `false` | Permit overdrafts beyond zero |
+| `force-withdrawal-on-savings-account-limit` | numeric | `0` | Negative-balance cap |
+| `account-mapping-for-charge` | toggle | `false` | Allow per-charge GL mapping |
+| `account-mapping-for-payment-type` | toggle | `false` | Allow per-payment-type GL mapping |
+
+Used by `SavingsAccountDomainServiceJpa.handleDeposit/Withdrawal`, see [Savings deposit flow](/flows/savings-deposit-flow).
+
+## Accrual & accounting
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `allow-cash-and-non-cash-accrual` | toggle | `false` | Allow combining cash + accrual on same product |
+| `office-opening-balances-contra-account` | numeric | (GL account id) | Default GL contra |
+| `office-specific-products-enabled` | toggle | `false` | Per-office product visibility |
+| `restrict-products-to-user-office` | toggle | `false` | Per-office product restrictions for users |
+| `sub-rates` | toggle | `false` | Enable interest sub-rates feature |
+| `rounding-mode` | numeric | `6` | `MathContext.RoundingMode` ordinal |
+
+## CoB pipeline
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `enable-cob-bulk-event` | toggle | `false` | Emit a single bulk event per chunk |
+| `enable_automatic_cob_date_adjustment` | toggle | `false` | Auto-advance business date after successful CoB |
+| `enable_business_date` | toggle | `true` | Master switch for business-date feature |
+| `external-event-batch-size` | numeric | (configurable) | Override partition size for external-event drain |
+
+Read by `LoanCOBManagerConfiguration` and the COB worker. See [CoB job flow](/flows/cob-job-flow).
+
+## Payment hub / integrations
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `enable-payment-hub-integration` | toggle | `false` | Forward business events to Payment Hub EE |
+| `enable payment hub integration` | toggle | (legacy, same as above) | older seed; kept for back-compat |
+| `amazon-S3` | toggle | `false` | Use S3 content backend (read by `ContentRepositoryFactory`) |
+| `report-export-s3-folder-name` | string | empty | S3 folder for report exports |
+
+## Account number generation
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `custom-account-number-length` | numeric | `0` | Length of generated account numbers |
+| `random-account-number` | toggle | `false` | Use random instead of sequential |
+
+Consumed by `AccountNumberGenerator` for clients, savings, loans, etc.
+
+## Group lending
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `min-clients-in-group` | numeric | `5` | Minimum members |
+| `max-clients-in-group` | numeric | `5` | Maximum members |
+| `meetings-mandatory-for-jlg-loans` | toggle | `false` | Require group meeting on JLG loans |
+
+## Address feature
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `Enable-Address` | toggle | `false` | Activate the client address sub-model |
+
+## Daily transfer limit
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `daily-tpt-limit` | numeric | `0` | Daily third-party transfer ceiling (0 = no limit) |
+
+## Password & login policy
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `force-password-reset-days` | numeric | `0` | Days until password expires (0 = never) |
+| `force-password-reset-on-first-login` | toggle | `false` | Require change on first login |
+| `password-reuse-check-history-count` | numeric | `0` | Past-N password block (0 = no block) |
+| `max-login-retry-attempts` | numeric | `5` | Login attempts before lockout |
+
+See [Password preferences](/security/password-preferences).
+
+## Data tables / validation
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `constraint_approach_for_datatables` | toggle | `false` | Use FK-based constraints vs trigger |
+
+## Org wide
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `organisation-start-date` | date | (tenant install date) | Earliest valid business date for the org |
+| `financial-year-beginning-month` | numeric | `1` | January / calendar year start |
+
+## Housekeeping / purge jobs
+
+| Flag | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `purge-external-events-older-than-days` | numeric | `30` | Retention for `external_event` SENT rows |
+| `purge-processed-commands-older-than-days` | numeric | `30` | Retention for `m_portfolio_command_source` |
+
+Consumed by `PurgeExternalEventsTasklet` and the matching purge-commands job.
+
+## Reading current values
+
+```bash
+curl -k -u mifos:password \
+  -H "Fineract-Platform-TenantId: default" \
+  https://localhost:8443/fineract-provider/api/v1/configurations
+```
+
+Returns a JSON list with `id`, `name`, `value`, `enabled`, `description`. The `globalConfigurations` array is sorted in canonical order; the `m_configuration` view exposes the same data for SQL reports.
+
+## Updating a value
+
+```bash
+curl -k -u mifos:password \
+  -X PUT \
+  -H "Fineract-Platform-TenantId: default" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":true,"value":3}' \
+  https://localhost:8443/fineract-provider/api/v1/configurations/12
+```
+
+The change goes through the command bus (`UpdateGlobalConfigurationCommandHandler`) — audit, idempotency, maker-checker all apply.
+
+## API resource
+
+Two resources cover the table:
+
+- `GlobalConfigurationApiResource` — generic listing + per-id update (`/configurations/{id}`).
+- The system reads via `ConfigurationDomainService.is<Name>()` / `retrieve<Name>()` helpers (e.g. `isSavingsInterestPostingAtCurrentPeriodEnd()`, `retrieveFinancialYearBeginningMonth()`).
+
+See [Global configuration API](/api/global-configuration).
+
+## Adding new flags
+
+When a feature needs a new flag:
+
+1. Add a new Liquibase changeset under `fineract-provider/src/main/resources/db/changelog/tenant/parts/` (e.g. `0156_add_my_feature_flag.xml`).
+2. Insert into `c_configuration` with a unique `id`, the canonical `name`, default `enabled`, and a `description`.
+3. Add a typed helper to `ConfigurationDomainService` and `ConfigurationDomainServiceJpa` (e.g. `boolean isMyFeatureEnabled()`).
+4. Reference the flag from domain code via the helper — never read the value directly from `c_configuration` in business code.
+5. Document the flag here.
+
+## Cache + concurrency
+
+`ConfigurationDomainService` is cached (`@Cacheable("configByName")`). Updating a flag invalidates the cache so the next request sees the new value within milliseconds. The cache TTL is governed by the global `fineract.cache.default-template.ttl` (default `1m`); for fast roll-out tune lower.
+
+## Cross references
+
+- [Global configuration API](/api/global-configuration)
+- [Maker–checker](/command/maker-checker)
+- [Savings deposit flow](/flows/savings-deposit-flow) — uses `savings-interest-posting-current-period-end`, `allow-backdated-transaction-before-interest-posting`
+- [Loan repayment flow](/flows/loan-repayment-flow) — uses `is-interest-to-be-recovered-first-when-greater-than-emi`, `block-transactions-on-closed-overpaid-loans`
+- [CoB job flow](/flows/cob-job-flow) — uses `enable-cob-bulk-event`, `enable_automatic_cob_date_adjustment`
+- [Password preferences](/security/password-preferences) — uses `force-password-reset-days`, `password-reuse-check-history-count`
+- [Application properties](/config/application-properties) — JVM-wide settings
+- [External services](/config/external-services) — separate config table for SMTP/SMS/Notification

@@ -1,0 +1,129 @@
+---
+title: "TFAccessToken & TwoFactorConfiguration"
+sidebarTitle: "Two-Factor Auth"
+description: "Persistent model for Fineract's optional two-factor authentication: twofactor_access_token stores valid second-factor sessions, twofactor_configuration tenant-wide settings. OTPRequest is a transient DTO, not a table."
+---
+
+When the two-factor authentication feature is turned on, users still authenticate with
+username + password but every subsequent API call must also present a short-lived **access token**
+proving they cleared the second factor (email or SMS OTP). The persistent model is small:
+
+- `twofactor_access_token` — the active second-factor sessions, keyed by `(token, appuser_id)`.
+- `twofactor_configuration` — name/value tenant-wide settings (token lengths, lifetimes, delivery
+  channels, message bodies).
+
+OTP delivery is in-memory: `OTPRequest`, `OTPMetadata` and `OTPDeliveryMethod` under
+`infrastructure/security/data/` are **not entities**, they are short-lived DTOs cached per user
+while the OTP is in flight. There is **no** `TwoFactorRegisteredDevice` table in Fineract core —
+device trust is not modeled persistently.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_appuser ||--o{ twofactor_access_token : "appuser_id"
+    twofactor_configuration {
+        bigint id PK
+        string name UK
+        string value
+    }
+    twofactor_access_token {
+        bigint id PK
+        string token
+        bigint appuser_id FK
+        datetime valid_from
+        datetime valid_to
+        bool enabled
+    }
+```
+
+Both entities live in `fineract-security` under
+`org.apache.fineract.infrastructure.security.domain`.
+
+## `TFAccessToken` — `twofactor_access_token`
+
+- Source: `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/domain/TFAccessToken.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint `token_appuser_UNIQUE` on `(token, appuser_id)`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `token` | `token` | `VARCHAR(32)` | NO | Random opaque string returned to the client |
+| `appuser_id` | `user` → `AppUser` | `BIGINT` | NO | `@ManyToOne` |
+| `valid_from` | `validFrom` | `DATETIME` | NO | Set to `now` on issue |
+| `valid_to` | `validTo` | `DATETIME` | NO | `validFrom + access-token-live-time` (or `…-extended` if remember-me) |
+| `enabled` | `enabled` | `BOOLEAN` | NO | Cleared by explicit invalidate |
+
+`TFAccessToken.create(token, user, tokenLiveTimeInSec)` is the factory used by
+`TwoFactorService`. `isValid()` combines `enabled`, `validFrom <= now < validTo`. The DTO converter
+`toTokenData()` produces the response body `AccessTokenData` returned by
+`POST /v1/twofactor/validate`.
+
+Issuance and invalidation are driven by:
+
+- `POST /v1/twofactor/validate` — checks the OTP and inserts a row.
+- `POST /v1/twofactor/invalidate` — dispatched via `InvalidateTFAccessTokenCommandHandler` and
+  simply flips `enabled = false` for the matching `(token, appuser)`.
+
+The filter `TwoFactorAuthenticationFilter` rejects any request whose `Fineract-Platform-TFA-Token`
+header doesn't resolve to an `isValid()` row.
+
+## `TwoFactorConfiguration` — `twofactor_configuration`
+
+- Source: `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/domain/TwoFactorConfiguration.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraint `name_UNIQUE` on `(name)`
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR(32)` | NO | Setting key — see table below |
+| `value` | `value` | `VARCHAR(1024)` | YES | Raw string; coerced by `getObjectValue()` |
+
+`getObjectValue()` looks at the constants `NUMBER_PARAMETERS` and `BOOLEAN_PARAMETERS` defined in
+`TwoFactorConfigurationConstants` and converts the value to `Integer` or `Boolean` accordingly,
+otherwise returns the string.
+
+### Known names (`TwoFactorConfigurationConstants`)
+
+- Source: `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/constants/TwoFactorConfigurationConstants.java`
+
+| Name | Type | Purpose |
+| --- | --- | --- |
+| `otp-delivery-email-enable` | Boolean | Email is an allowed delivery channel |
+| `otp-delivery-email-subject` | String | Subject template |
+| `otp-delivery-email-body` | String | Body template (`{tokenLiveTimeInSec}`, `{token}` placeholders) |
+| `otp-delivery-sms-enable` | Boolean | SMS is an allowed delivery channel |
+| `otp-delivery-sms-provider` | Integer | FK-ish reference to an SMS provider row (no DB FK) |
+| `otp-delivery-sms-text` | String | SMS body template |
+| `otp-token-live-time` | Integer | Seconds the OTP code itself is valid |
+| `otp-token-length` | Integer | OTP digits |
+| `access-token-live-time` | Integer | Seconds a `TFAccessToken` is valid (regular) |
+| `access-token-live-time-extended` | Integer | Seconds for remember-me-style extended sessions |
+
+The CRUD surface is `TwoFactorConfigurationApiResource` / `UpdateTwoFactorConfigCommandHandler` —
+see [Two-Factor configuration API](/api/two-factor#configuration).
+
+## OTP plumbing (not entities)
+
+The OTP itself never hits the database. When a user POSTs `/v1/twofactor` to request an OTP,
+`TwoFactorService` builds in memory:
+
+- **`OTPRequest`** (`infrastructure/security/data/OTPRequest.java`) — `{ token, OTPMetadata }`,
+  produced by `OTPRequest.create(token, tokenLiveTimeInSec, extendedAccessToken, deliveryMethod)`,
+  `isValid()` checks `requestTime + tokenLiveTimeInSec` against now.
+- **`OTPMetadata`** — `{ requestTime, tokenLiveTimeInSec, extendedAccessToken, deliveryMethod }`.
+- **`OTPDeliveryMethod`** — `{ name, target }` (e.g. `{name: "email", target: "alice@example.com"}`).
+
+These are stored in a per-tenant in-memory cache keyed by `appuser_id`. Once the user posts the
+OTP back to `/v1/twofactor/validate`, the cache entry is discarded and a `TFAccessToken` row is
+written.
+
+There is also no separate **registered device** table — device fingerprint trust is not modeled
+in Fineract core. Extensions that want it must add their own schema.
+
+## Related pages
+
+- [Two-Factor authentication](/security/two-factor) — operator-facing guide
+- [Two-Factor API](/api/two-factor) — REST surface that mutates the tables above
+- [Users, Roles & Permissions](/models/user-role-permission-entities) — every `TFAccessToken` row references an `AppUser`
+- [Audit & Maker-Checker](/models/audit-and-maker-checker-entities) — `UPDATE_TWOFACTOR_CONFIG` commands are logged like any other write

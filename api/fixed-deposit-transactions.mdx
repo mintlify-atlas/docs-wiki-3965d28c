@@ -1,0 +1,98 @@
+---
+title: "Fixed deposit transactions API"
+sidebarTitle: "FD transactions"
+description: "List, deposit, withdraw, undo and modify transactions on Apache Fineract fixed deposit accounts via /v1/fixeddepositaccounts/{id}/transactions."
+---
+
+The fixed deposit transactions sub‑resource at `/v1/fixeddepositaccounts/{fixedDepositAccountId}/transactions` is served by `FixedDepositAccountTransactionsApiResource`. It mirrors the savings transactions shape but supports a tighter command vocabulary: only `deposit` and `withdrawal` for creation, and `undo` / `modify` for adjustment. Interest posting and maturity payouts happen via the FD account command endpoint (`postInterest`, `close`, `prematureClose`) rather than here.
+
+See [FD accounts](/api/fixed-deposit-accounts), [Savings overview / FD](/savings/fixed-deposit), and the entity model in [models/fixed‑deposit‑entities](/models/fixed-deposit-entities).
+
+## Sequence — initial deposit
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as FixedDepositAccountTransactionsApiResource
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant H as DepositFixedDepositAccountCommandHandler
+    Client->>API: POST /v1/fixeddepositaccounts/3/transactions?command=deposit
+    API->>Cmd: depositToFixedDepositAccount(3) + JSON body
+    Cmd->>H: dispatch
+    H-->>Client: { resourceId, savingsId: 3, changes }
+```
+
+## Source
+
+| File | Notes |
+| :--- | :--- |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/FixedDepositAccountTransactionsApiResource.java` | JAX‑RS resource. |
+| `FixedDepositAccountTransactionsApiResourceSwagger.java` | DTOs. |
+| Constants: `DepositsApiConstants.COMMAND_UNDO_TRANSACTION` (`undo`), `COMMAND_ADJUST_TRANSACTION` (`modify`). |
+
+Tag: `Fixed Deposit Account Transactions`. Permission resource name: `FIXEDDEPOSITACCOUNT`.
+
+## Endpoints
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/fixeddepositaccounts/{fixedDepositAccountId}/transactions/template` | `retrieveTemplateFixedDepositAccountTransaction` | `READ_FIXEDDEPOSITACCOUNT` | UI helper. |
+| GET | `/v1/fixeddepositaccounts/{fixedDepositAccountId}/transactions` | `retrieveAllFixedDepositAccountTransactions` | `READ_FIXEDDEPOSITACCOUNT` | List. |
+| GET | `/v1/fixeddepositaccounts/{fixedDepositAccountId}/transactions/{transactionId}` | `retrieveOneFixedDepositAccountTransaction` | `READ_FIXEDDEPOSITACCOUNT` | Single. |
+| POST | `/v1/fixeddepositaccounts/{fixedDepositAccountId}/transactions?command=…` | (create transaction) | varies | `deposit` or `withdrawal`. |
+| POST | `/v1/fixeddepositaccounts/{fixedDepositAccountId}/transactions/{transactionId}?command=…` | `adjustFixedDepositTransaction` | varies | `undo` or `modify`. |
+
+## Create command verbs
+
+| `command` value | CommandWrapperBuilder | Effect |
+| :--- | :--- | :--- |
+| `deposit` | `depositToFixedDepositAccount(accountId)` | Credit the FD account — used for the initial deposit and additional deposits where the product allows them. |
+| `withdrawal` | `withdrawFromFixedDepositAccount(accountId)` | Debit — typically the maturity / closure payout flow, restricted by the account state machine. |
+
+Unknown commands raise `UnrecognizedQueryParamException` with the two accepted values.
+
+## Adjust command verbs
+
+| `command` value | Constant | CommandWrapperBuilder | Effect |
+| :--- | :--- | :--- | :--- |
+| `undo` | `COMMAND_UNDO_TRANSACTION` | `undoFixedDepositAccountTransaction(accountId, transactionId)` | Soft‑delete; recompute balances. |
+| `modify` | `COMMAND_ADJUST_TRANSACTION` | `adjustFixedDepositAccountTransaction(accountId, transactionId)` | Replace amount or date. |
+
+## POST `?command=deposit` body
+
+```json
+{
+  "transactionDate": "01 January 2025",
+  "transactionAmount": 1000,
+  "paymentTypeId": 1,
+  "accountNumber": "acc123",
+  "checkNumber": "che123",
+  "routingCode": "rou123",
+  "receiptNumber": "rec123",
+  "bankNumber": "ban123",
+  "note": "Initial deposit",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+## GET response
+
+`GetFixedDepositTransactionsResponse` per row: `id`, `transactionType` (`id`, `code`, `value`, `deposit`/`withdrawal`/`interestPosting` flags), `accountId`, `accountNo`, `date`, `currency`, `paymentDetailData`, `amount`, `runningBalance`, `reversed`, `submittedOnDate`.
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | Unknown command, validation errors, withdrawal disallowed by FD state. |
+| 401 | Not authenticated. |
+| 403 | Permission missing — `FIXEDDEPOSITACCOUNT`. |
+| 404 | Account or transaction not found. |
+
+## Related
+
+- [FD accounts](/api/fixed-deposit-accounts)
+- [FD products](/api/fixed-deposit-products)
+- [Savings overview / FD](/savings/fixed-deposit)
+- [Entity model](/models/fixed-deposit-entities)

@@ -1,0 +1,191 @@
+---
+title: "Loan charges — Add, waive, pay, and adjust loan charges"
+sidebarTitle: "Loan charges"
+description: "Apache Fineract /v1/loans/{loanId}/charges — manage one-off and instalment-level charges with the waive, pay, and adjustment commands."
+---
+
+`LoanChargesApiResource` manages every charge attached to an individual loan account —
+upfront fees taken at disbursement, periodic fees mapped to instalments, penalty
+charges, plus the operational verbs `pay`, `waive`, `adjustment`, and `deactivateOverdue`.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Officer
+    participant API as LoanChargesApiResource
+    participant CmdSvc as PortfolioCommandSourceWritePlatformService
+    participant Loan as Loan
+    Officer->>API: POST /v1/loans/1/charges { chargeId, amount, dueDate }
+    API->>CmdSvc: addLoanCharge
+    CmdSvc->>Loan: addCharge(chargeId, amount, dueDate)
+    Loan-->>Officer: 200 OK { resourceId: <loanChargeId> }
+    Officer->>API: POST /v1/loans/1/charges/{loanChargeId}?command=pay
+    API->>CmdSvc: payLoanCharge
+    CmdSvc->>Loan: payCharge(loanChargeId, transactionDate, amount)
+    Loan-->>Officer: 200 OK { changes }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/loanaccount/api/LoanChargesApiResource.java` | fineract-provider |
+| `fineract-loan/.../portfolio/loanaccount/api/LoanChargesApiResourceSwagger.java` | fineract-loan |
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.LoanChargesApiResource`,
+`@Path("/v1/loans")`, `@Tag(name = "Loan Charges")`. Command constants are declared at
+the top of the class:
+
+```java
+public static final String COMMAND_PAY = "pay";
+public static final String COMMAND_WAIVE = "waive";
+public static final String COMMAND_ADJUSTMENT = "adjustment";
+public static final String COMMAND_DEACTIVATE_OVERDUE = "deactivateOverdue";
+```
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/loans/{loanId}/charges` | `retrieveAllLoanCharges` | `READ_LOANCHARGE` | |
+| GET | `/v1/loans/{loanId}/charges/template` | `retrieveTemplate` | `READ_LOANCHARGE` | Drop-down data: applicable charges, payment types |
+| GET | `/v1/loans/{loanId}/charges/{loanChargeId}` | `retrieveLoanCharge` | `READ_LOANCHARGE` | |
+| GET | `/v1/loans/{loanId}/charges/external-id/{loanChargeExternalId}` | by ext id | `READ_LOANCHARGE` | |
+| POST | `/v1/loans/{loanId}/charges` | `executeLoanCharge` | `CREATE_LOANCHARGE` | Add a charge |
+| POST | `/v1/loans/{loanId}/charges/{loanChargeId}` | `executeLoanCharge` (verb) | per command | `?command=pay/waive/adjustment/deactivateOverdue` |
+| PUT | `/v1/loans/{loanId}/charges/{loanChargeId}` | `updateLoanCharge` | `UPDATE_LOANCHARGE` | Edit amount / due date — pending charges only |
+| DELETE | `/v1/loans/{loanId}/charges/{loanChargeId}` | `deleteLoanCharge` | `DELETE_LOANCHARGE` | |
+
+Every variant mirrors under `/v1/loans/external-id/{loanExternalId}/charges/…` and
+`…/external-id/{loanChargeExternalId}` for external-id-keyed loans / charges.
+
+## Add a charge
+
+```
+POST /v1/loans/{loanId}/charges
+```
+
+Body (`PostLoansLoanIdChargesRequest`):
+
+```json
+{
+  "chargeId": 2,
+  "locale": "en",
+  "amount": 100.00,
+  "dateFormat": "dd MMMM yyyy",
+  "dueDate": "29 April 2013",
+  "externalId": "786444UUUYYH7"
+}
+```
+
+Response (`PostLoansLoanIdChargesResponse`):
+
+```json
+{
+  "officeId": 1,
+  "clientId": 1,
+  "loanId": 1,
+  "resourceId": 31,
+  "resourceExternalId": "95174ff9-1a75-4d72-a413-6f9b1cb988b7"
+}
+```
+
+The `chargeId` references a charge defined under `/v1/charges`. The validity of the
+charge (loan vs. savings, time-type, calculation-type) is enforced at the loan level.
+
+## Update / delete a pending charge
+
+```
+PUT /v1/loans/{loanId}/charges/{loanChargeId}
+{
+  "dateFormat": "dd MMMM yyyy",
+  "locale": "en",
+  "amount": 60.00,
+  "dueDate": "27 March 2013"
+}
+```
+
+Only loan charges in a pending (unpaid, unwaived) state can be edited.
+
+`DELETE /v1/loans/{loanId}/charges/{loanChargeId}` removes a pending charge.
+
+## Charge commands
+
+```
+POST /v1/loans/{loanId}/charges/{loanChargeId}?command=<verb>
+```
+
+Request body (`PostLoansLoanIdChargesChargeIdRequest`):
+
+```json
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "transactionDate": "19 September 2013",
+  "amount": 100.00,
+  "installmentNumber": 1,
+  "dueDate": "19 September 2013",
+  "paymentTypeId": 3,
+  "accountNumber": "acc123",
+  "checkNumber": "che123",
+  "routingCode": "rou123",
+  "receiptNumber": "rec123",
+  "bankNumber": "ban123",
+  "externalId": "786444UUUYYH7",
+  "note": "An optional note"
+}
+```
+
+### Command verbs
+
+| `command` | Resource | Effect |
+| --- | --- | --- |
+| `pay` | `/v1/loans/{loanId}/charges/{loanChargeId}?command=pay` | Posts a *Pay Charge* transaction. Requires `transactionDate`, `amount`, optional `paymentTypeId`. Permission: `PAY_LOANCHARGE` |
+| `waive` | `…?command=waive` | Waives the charge. Permission: `WAIVE_LOANCHARGE` |
+| `adjustment` | `…?command=adjustment` | Adjusts a previously paid charge. Permission: `ADJUST_LOANCHARGE` |
+| `deactivateOverdue` | `…?command=deactivateOverdue` | Stops further accrual of overdue penalty. Used in conjunction with `OVERDUE_CHARGES`. Permission: `UPDATE_LOANCHARGE` |
+
+Response (`PostLoansLoanIdChargesChargeIdResponse`):
+
+```json
+{
+  "officeId": 1,
+  "clientId": 1,
+  "loanId": 6,
+  "savingsId": 1,
+  "resourceId": 12,
+  "subResourceId": 12,
+  "resourceExternalId": "786444UUUYYH7",
+  "subResourceExternalId": "786444UUUYYH7"
+}
+```
+
+`resourceId` is the loan charge id; `subResourceId` is the transaction id of the
+generated charge transaction (when one is created).
+
+## Read
+
+`GET /v1/loans/{loanId}/charges` lists `GetLoansLoanIdChargesChargeIdResponse` objects:
+charge id, name, amount, amount paid/waived/outstanding, calculation type, time type,
+penalty flag, due date, instalment-level allocations.
+
+`GET /v1/loans/{loanId}/charges/template` returns the dropdown payload — the
+applicable `chargeOptions` (from the charge catalog) and `loanChargeCalculationTypeOptions`
+that the new-charge dialogue needs.
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 400 | `validation.msg.loanCharge.…` | Field validation |
+| 403 | `error.msg.permission.denied` | Caller lacks the matching `*_LOANCHARGE` permission |
+| 404 | `error.msg.loanCharge.id.invalid` | Unknown loanChargeId |
+| 409 | `error.msg.loanCharge.cannot.be.waived.in.this.status` | Already waived/paid |
+| 409 | `error.msg.loanCharge.cannot.be.deleted.in.this.status` | Already settled |
+
+## See also
+
+- Charges-and-fees overview: [/loans/charges-and-fees](/loans/charges-and-fees)
+- Loan transactions (parent surface): [/api/loan-transactions](/api/loan-transactions)
+- Charge catalog: [/charges](/charges)
+- Data model: [/models/loan-charge-entities](/models/loan-charge-entities)

@@ -1,0 +1,432 @@
+---
+title: "Environment Variables"
+description: "Reverse-mapping of every ${ENV:default} placeholder declared in application.properties — the complete deployment surface."
+---
+
+Every Spring property in Fineract that's worth tuning at deploy time is expressed in `application.properties` as `someProperty=${ENV_VAR:default}`. This page is the reverse map: pick the environment variable, see what property it sets and where the value flows.
+
+The list groups env vars by feature area in the same order as [Application properties](/config/application-properties). It covers all 384 variables Fineract declares in `fineract-provider/src/main/resources/application.properties`.
+
+<Note>
+**Naming convention.** Variables follow `FINERACT_<DOMAIN>_<SUBKEY>`. The few non-Fineract vars (`SPRINGDOC_*`, `LOAN_COB_*`, `CONSOLE_LOG_PATTERN`) come from Spring Boot or Spring Batch defaults.
+</Note>
+
+## Node + logging
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_NODE_ID` | `1` | `fineract.node-id` |
+| `FINERACT_LOGGING_JSON_ENABLED` | `false` | `fineract.logging.json.enabled` |
+| `FINERACT_LOGGING_HTTP_CORRELATION_ID_ENABLED` | `false` | `fineract.correlation.enabled` |
+| `FINERACT_LOGGING_HTTP_CORRELATION_ID_HEADER_NAME` | `X-Correlation-ID` | `fineract.correlation.header-name` |
+| `CONSOLE_LOG_PATTERN` | (verbose default) | `logging.pattern.console` (override entire console layout) |
+| `FINERACT_CLIENT_IP_TRACKING_ENABLED` | `false` | `fineract.ip-tracking.enabled` |
+| `FINERACT_IDEMPOTENCY_KEY_HEADER_NAME` | `Idempotency-Key` | `fineract.idempotency-key-header-name` and `fineract.command.idempotency-key-header-name` |
+
+## Security
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_SECURITY_BASICAUTH_ENABLED` | `true` | `fineract.security.basicauth.enabled` |
+| `FINERACT_SECURITY_OAUTH_ENABLED` | `false` | `fineract.security.oauth2.enabled` |
+| `FINERACT_SECURITY_2FA_ENABLED` | `false` | `fineract.security.2fa.enabled` |
+| `FINERACT_SECURITY_HSTS_ENABLED` | `false` | `fineract.security.hsts.enabled` |
+| `FINERACT_SECURITY_CORS_ENABLED` | `true` | `fineract.security.cors.enabled` |
+| `FINERACT_SECURITY_CORS_ALLOWED_ORIGIN_PATTERNS` | `*` | `fineract.security.cors.allowed-origin-patterns` |
+| `FINERACT_SECURITY_CORS_ALLOWED_METHODS` | `*` | `fineract.security.cors.allowed-methods` |
+| `FINERACT_SECURITY_CORS_ALLOWED_HEADERS` | `*` | `fineract.security.cors.allowed-headers` |
+| `FINERACT_SECURITY_CORS_EXPOSED_HEADERS` | `*` | `fineract.security.cors.exposed-headers` |
+| `FINERACT_SECURITY_CORS_ALLOW_CREDENTIALS` | `true` | `fineract.security.cors.allow-credentials` |
+| `FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_ID` | `frontend-client` | OAuth2 client id |
+| `FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_SCOPES` | `read,write` | OAuth2 scopes |
+| `FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_GRANTS` | `authorization_code,refresh_token` | OAuth2 grant types |
+| `FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_REDIRECT` | `http://localhost:3000/callback` | Redirect URI |
+| `FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_CONSENT` | `false` | Consent screen |
+
+## Default tenant store
+
+These configure both the shared `fineract_tenants` Hikari pool **and** the bootstrap row inserted for the default tenant on first start.
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_DEFAULT_TENANTDB_HOSTNAME` | `localhost` | `fineract.tenant.host` |
+| `FINERACT_DEFAULT_TENANTDB_PORT` | `3306` | `fineract.tenant.port` |
+| `FINERACT_DEFAULT_TENANTDB_UID` | `root` | `fineract.tenant.username` |
+| `FINERACT_DEFAULT_TENANTDB_PWD` | `mysql` | `fineract.tenant.password` |
+| `FINERACT_DEFAULT_TENANTDB_CONN_PARAMS` | empty | `fineract.tenant.parameters` |
+| `FINERACT_DEFAULT_TENANTDB_TIMEZONE` | `Asia/Kolkata` | `fineract.tenant.timezone` |
+| `FINERACT_DEFAULT_TENANTDB_IDENTIFIER` | `default` | `fineract.tenant.identifier` |
+| `FINERACT_DEFAULT_TENANTDB_NAME` | `fineract_default` | `fineract.tenant.name` |
+| `FINERACT_DEFAULT_TENANTDB_DESCRIPTION` | `Default Demo Tenant` | `fineract.tenant.description` |
+| `FINERACT_DEFAULT_TENANTDB_MASTER_PASSWORD` | `fineract` | `fineract.tenant.master-password` |
+| `FINERACT_DEFAULT_TENANTDB_ENCRYPTION` | `AES/CBC/PKCS5Padding` | `fineract.tenant.encrytion` |
+| `FINERACT_DEFAULT_TENANTDB_RO_HOSTNAME` | empty | `fineract.tenant.read-only-host` |
+| `FINERACT_DEFAULT_TENANTDB_RO_PORT` | empty | `fineract.tenant.read-only-port` |
+| `FINERACT_DEFAULT_TENANTDB_RO_UID` | empty | `fineract.tenant.read-only-username` |
+| `FINERACT_DEFAULT_TENANTDB_RO_PWD` | empty | `fineract.tenant.read-only-password` |
+| `FINERACT_DEFAULT_TENANTDB_RO_CONN_PARAMS` | empty | `fineract.tenant.read-only-parameters` |
+| `FINERACT_DEFAULT_TENANTDB_RO_NAME` | empty | `fineract.tenant.read-only-name` |
+| `FINERACT_CONFIG_MIN_POOL_SIZE` | `-1` | `fineract.tenant.config.min-pool-size` |
+| `FINERACT_CONFIG_MAX_POOL_SIZE` | `-1` | `fineract.tenant.config.max-pool-size` |
+| `FINERACT_CONFIG_ROUNDING_MODE` | `6` | `fineract.tenant.config.rounding-mode` |
+| `FINERACT_DEFAULT_MASTER_PASSWORD` | `fineract` | `fineract.database.defaultMasterPassword` |
+| `FINERACT_STATEMENT_LOGGING_ENABLED` | `false` | `fineract.jpa.statementLoggingEnabled` |
+| `FINERACT_LIQUIBASE_ENABLED` | `true` | `spring.liquibase.enabled` |
+
+## Instance mode
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_MODE_READ_ENABLED` | `true` | `fineract.mode.read-enabled` |
+| `FINERACT_MODE_WRITE_ENABLED` | `true` | `fineract.mode.write-enabled` |
+| `FINERACT_MODE_BATCH_WORKER_ENABLED` | `true` | `fineract.mode.batch-worker-enabled` |
+| `FINERACT_MODE_BATCH_MANAGER_ENABLED` | `true` | `fineract.mode.batch-manager-enabled` |
+| `FINERACT_QUERY_PARAMETER_SIZE` | `1000` | `fineract.query.in-clause-parameter-size-limit` |
+| `FINERACT_API_REQUEST_BODY_SIZE_LIMIT_INLINE_COB` | `1000` | `fineract.api.body-item-size-limit.inline-loan-cob` |
+
+## Jobs
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_JOB_STUCK_RETRY_THRESHOLD` | `5` | `fineract.job.stuck-retry-threshold` |
+| `FINERACT_JOB_LOAN_COB_ENABLED` | `true` | `fineract.job.loan-cob-enabled` |
+| `FINERACT_JOB_JOURNAL_ENTRY_AGGREGATION_ENABLED` | `true` | toggle |
+| `FINERACT_JOB_JOURNAL_ENTRY_AGGREGATION_EXCLUDE_RECENT_N_DAYS` | `1` | window |
+| `FINERACT_JOB_JOURNAL_ENTRY_AGGREGATION_CHUNK_SIZE` | `2000` | chunk |
+
+### LOAN_COB partitioned job
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `LOAN_COB_CHUNK_SIZE` | `100` | `fineract.partitioned-job.partitioned-job-properties[0].chunk-size` |
+| `LOAN_COB_PARTITION_SIZE` | `100` | `partition-size` |
+| `LOAN_COB_THREAD_POOL_CORE_POOL_SIZE` | `5` | `thread-pool-core-pool-size` |
+| `LOAN_COB_THREAD_POOL_MAX_POOL_SIZE` | `5` | `thread-pool-max-pool-size` |
+| `LOAN_COB_THREAD_POOL_QUEUE_CAPACITY` | `20` | `thread-pool-queue-capacity` |
+| `LOAN_COB_RETRY_LIMIT` | `5` | `retry-limit` |
+| `LOAN_COB_POLL_INTERVAL` | `500` (ms) | `poll-interval` |
+
+### Remote job message handler
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED` | `true` | spring-events transport |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_ENABLED` | `false` | JMS transport |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_QUEUE_NAME` | `JMS-request-queue` | queue name |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_BROKER_URL` | `tcp://127.0.0.1:61616` | broker URL |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_BROKER_USERNAME` | empty | broker user |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_BROKER_PASSWORD` | empty | broker password |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ENABLED` | `false` | Kafka transport |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_AUTO_CREATE` | `true` | auto-create topic |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_NAME` | `job-topic` | topic |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_REPLICAS` | `1` | replicas |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_PARTITIONS` | `10` | partitions |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | bootstrap |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_CONSUMER_GROUPID` | `fineract-consumer-group-id` | group id |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_CONSUMER_EXTRA_PROPERTIES_KEY_VALUE_SEPARATOR` | `=` | KV separator |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_CONSUMER_EXTRA_PROPERTIES_SEPARATOR` | `\|` | item separator |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_CONSUMER_EXTRA_PROPERTIES` | empty | extra consumer config |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_PRODUCER_EXTRA_PROPERTIES*` | similar | extra producer config |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ADMIN_EXTRA_PROPERTIES*` | similar | extra admin config |
+
+## External events (outbox)
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_EXTERNAL_EVENTS_ENABLED` | `false` | `fineract.events.external.enabled` |
+| `FINERACT_EXTERNAL_EVENTS_PARTITION_SIZE` | `5000` | partition size |
+| `FINERACT_EVENT_TASK_EXECUTOR_CORE_POOL_SIZE` | `2` (events) / `10` (JMS producer pool) | thread pool core |
+| `FINERACT_EVENT_TASK_EXECUTOR_MAX_POOL_SIZE` | `25` / `100` | thread pool max |
+| `FINERACT_EVENT_TASK_EXECUTOR_QUEUE_CAPACITY` | `500` | thread pool queue |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_ENABLED` | `false` | JMS producer |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_ASYNC_SEND_ENABLED` | `false` | async send |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_QUEUE_NAME` | empty | queue |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_TOPIC_NAME` | empty | topic |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_URL` | `tcp://127.0.0.1:61616` | broker |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_USERNAME` | empty | |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_PASSWORD` | empty | |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_PRODUCER_COUNT` | `1` | producer count |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_ENABLED` | `false` | Kafka producer |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TIMEOUT_IN_SECONDS` | `10` | ack timeout |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_AUTO_CREATE` | `true` | auto-create |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_NAME` | `external-events` | topic |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_REPLICAS` | `1` | replicas |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_PARTITIONS` | `10` | partitions |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | bootstrap |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_PRODUCER_EXTRA_PROPERTIES_SEPARATOR` | `\|` | item sep |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_PRODUCER_EXTRA_PROPERTIES_KEY_VALUE_SEPARATOR` | `=` | KV sep |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_PRODUCER_EXTRA_PROPERTIES` | `linger.ms=10\|batch.size=16384` | extra producer config |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_ADMIN_EXTRA_PROPERTIES*` | empty | extra admin config |
+
+## Task executors
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_DEFAULT_TASK_EXECUTOR_CORE_POOL_SIZE` | `10` | default executor core |
+| `FINERACT_DEFAULT_TASK_EXECUTOR_MAX_POOL_SIZE` | `100` | default executor max |
+| `FINERACT_TENANT_UPGRADE_TASK_EXECUTOR_QUEUE_CAPACITY` | `100` | tenant-upgrade queue |
+
+## Loan transaction processors
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_CREOCORE_ENABLED` | `true` | creocore strategy |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_EARLY_REPAYMENT_ENABLED` | `true` | early-repayment strategy |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_MIFOS_STANDARD_ENABLED` | `true` | mifos-standard strategy |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_HEAVENSFAMILY_ENABLED` | `true` | heavensfamily strategy |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_INTEREST_PRINCIPAL_PENALTIES_FEES_ENABLED` | `true` | strategy |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_PRINCIPAL_INTEREST_PENALTIES_FEES_ENABLED` | `true` | strategy |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_RBI_INDIA_ENABLED` | `true` | strategy |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_DUE_PENALTY_FEE_INTEREST_PRINCIPAL_IN_ADVANCE_PRINCIPAL_PENALTY_FEE_INTEREST_ENABLED` | `true` | strategy |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_DUE_PENALTY_INTEREST_PRINCIPAL_FEE_IN_ADVANCE_PENALTY_INTEREST_PRINCIPAL_FEE_ENABLED` | `true` | strategy |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_ADVANCED_PAYMENT_STRATEGY_ENABLED` | `true` | advanced-payment strategy |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_ERROR_NOT_FOUND_FAIL` | `true` | fail-fast on missing strategy |
+| `FINERACT_LOAN_STATUS_CHANGE_HISTORY_STATUSES` | `NONE` | statuses to record |
+
+## Content + S3 + reports
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_CONTENT_REGEX_WHITELIST_ENABLED` | `true` | regex whitelist toggle |
+| `FINERACT_CONTENT_REGEX_WHITELIST` | (PDF/DOC/XLS/JPG/PNG list) | regex list |
+| `FINERACT_CONTENT_MIME_WHITELIST_ENABLED` | `true` | MIME whitelist toggle |
+| `FINERACT_CONTENT_MIME_WHITELIST` | (MIME list) | MIME list |
+| `FINERACT_CONTENT_DEFAULT_BUFFER_SIZE` | `8192` | buffer size |
+| `FINERACT_CONTENT_FILESYSTEM_ENABLED` | `true` | filesystem backend |
+| `FINERACT_CONTENT_FILESYSTEM_ROOT_FOLDER` | `${user.home}/.fineract` | root folder |
+| `FINERACT_CONTENT_S3_ENABLED` | `false` | S3 backend |
+| `FINERACT_CONTENT_S3_BUCKET_NAME` | empty | bucket |
+| `FINERACT_CONTENT_S3_ACCESS_KEY` | empty | access key |
+| `FINERACT_CONTENT_S3_SECRET_KEY` | empty | secret key |
+| `FINERACT_CONTENT_S3_REGION` | empty | region |
+| `FINERACT_CONTENT_S3_ENDPOINT` | empty | endpoint (S3-compatible) |
+| `FINERACT_CONTENT_S3_PATH_STYLE_ADDRESSING_ENABLED` | `false` | path-style addressing |
+| `FINERACT_MULTIPART_FILE_SIZE` | `5MB` | per-file upload max |
+| `FINERACT_MULTIPART_REQUEST_SIZE` | `10MB` | per-request upload max |
+| `FINERACT_TEMPLATE_REGEX_WHITELIST_ENABLED` | `true` | template engine whitelist toggle |
+| `FINERACT_TEMPLATE_REGEX_WHITELIST` | empty | template whitelist |
+| `FINERACT_REPORT_EXPORT_S3_BUCKET_NAME` | empty | report export bucket |
+| `FINERACT_REPORT_EXPORT_S3_ENABLED` | `false` | report export S3 |
+
+## Notifications
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_USER_NOTIFICATION_SYSTEM_ENABLED` | `true` | in-app notifications |
+
+## Modules
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_MODULE_INVESTOR_ENABLED` | `true` | investor module beans |
+| `FINERACT_MODULE_LOAN_ORIGINATION_ENABLED` | `true` | loan-origination module beans |
+
+## Diagnostics / sampling
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_SAMPLING_ENABLED` | `false` | sampling diagnostics on |
+| `FINERACT_SAMPLING_RATE` | `1000` | rate |
+| `FINERACT_SAMPLED_CLASSES` | empty | classes to sample |
+| `FINERACT_SAMPLING_RESET_PERIOD_IN_SEC` | `60` | reset period |
+
+## HTTP client
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_INSECURE_HTTP_CLIENT` | `true` | allow self-signed |
+| `FINERACT_CLIENT_CONNECT_TIMEOUT` | `30` | OkHttp connect |
+| `FINERACT_CLIENT_READ_TIMEOUT` | `30` | OkHttp read |
+| `FINERACT_CLIENT_WRITE_TIMEOUT` | `30` | OkHttp write |
+
+## Cache
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| (cache defaults are hard-coded — only template TTLs are tunable via direct property overrides) |
+
+## Server / Tomcat / SSL
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_SERVER_PORT` | `8443` | `server.port` |
+| `FINERACT_SERVER_SERVLET_CONTEXT_PATH` | `/fineract-provider` | context path |
+| `FINERACT_SERVER_COMPRESSION_ENABLED` | `true` | gzip |
+| `FINERACT_TIMEOUT_PER_SHUTDOWN` | `30s` | graceful shutdown timeout |
+| `FINERACT_SERVER_SSL_ENABLED` | `true` | TLS |
+| `FINERACT_SERVER_SSL_KEY_STORE` | `classpath:keystore.jks` | keystore |
+| `FINERACT_SERVER_SSL_KEY_STORE_PASSWORD` | `openmf` | keystore password |
+| `FINERACT_SERVER_SSL_CIPHERS` | commented; e.g. `TLS_RSA_WITH_AES_128_CBC_SHA256` | cipher suite (uncomment to use) |
+| `FINERACT_SERVER_SSL_PROTOCOLS` | commented; e.g. `TLSv1.2` | enabled protocols |
+| `FINERACT_SERVER_TOMCAT_ACCEPT_COUNT` | `100` | accept backlog |
+| `FINERACT_SERVER_TOMCAT_ACCESSLOG_ENABLED` | `false` | access log |
+| `FINERACT_SERVER_TOMCAT_MAX_CONNECTIONS` | `8192` | max connections |
+| `FINERACT_SERVER_TOMCAT_MAX_HTTP_FORM_POST_SIZE` | `2MB` | form post |
+| `FINERACT_SERVER_TOMCAT_MAX_KEEP_ALIVE_REQUESTS` | `100` | keep-alive |
+| `FINERACT_SERVER_TOMCAT_THREADS_MAX` | `200` | max worker threads |
+| `FINERACT_SERVER_TOMCAT_THREADS_MIN_SPARE` | `10` | min spare |
+| `FINERACT_SERVER_TOMCAT_MBEANREGISTRY_ENABLED` | `false` | JMX MBeans |
+
+## Hikari (tenant store DataSource)
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME` | `org.mariadb.jdbc.Driver` | driver class |
+| `FINERACT_HIKARI_JDBC_URL` | `jdbc:mariadb://localhost:3306/fineract_tenants` | JDBC URL |
+| `FINERACT_HIKARI_USERNAME` | `root` | username |
+| `FINERACT_HIKARI_PASSWORD` | `mysql` | password |
+| `FINERACT_HIKARI_MINIMUM_IDLE` | `3` | min idle |
+| `FINERACT_HIKARI_MAXIMUM_POOL_SIZE` | `10` | max pool |
+| `FINERACT_HIKARI_IDLE_TIMEOUT` | `60000` | idle timeout |
+| `FINERACT_HIKARI_CONNECTION_TIMEOUT` | `20000` | connection timeout |
+| `FINERACT_HIKARI_TEST_QUERY` | `SELECT 1` | validation query |
+| `FINERACT_HIKARI_AUTO_COMMIT` | `true` | autocommit |
+| `FINERACT_HIKARI_TRANSACTION_ISOLATION` | `TRANSACTION_REPEATABLE_READ` | isolation |
+| `FINERACT_HIKARI_DS_PROPERTIES_CACHE_PREP_STMTS` | `true` | `dataSourceProperties[cachePrepStmts]` |
+| `FINERACT_HIKARI_DS_PROPERTIES_PREP_STMT_CACHE_SIZE` | `250` | prep stmt cache size |
+| `FINERACT_HIKARI_DS_PROPERTIES_PREP_STMT_CACHE_SQL_LIMIT` | `2048` | prep stmt SQL limit |
+| `FINERACT_HIKARI_DS_PROPERTIES_USE_SERVER_PREP_STMTS` | `true` | server-side prep stmts |
+| `FINERACT_HIKARI_DS_PROPERTIES_USE_LOCAL_SESSION_STATE` | `true` | local session state |
+| `FINERACT_HIKARI_DS_PROPERTIES_REWRITE_BATCHED_STATEMENTS` | `true` | rewrite batched stmts |
+| `FINERACT_HIKARI_DS_PROPERTIES_CACHE_RESULT_SET_METADATA` | `true` | cache result set md |
+| `FINERACT_HIKARI_DS_PROPERTIES_CACHE_SERVER_CONFIGURATION` | `true` | cache server config |
+| `FINERACT_HIKARI_DS_PROPERTIES_ELIDE_SET_AUTO_COMMITS` | `true` | elide setAutoCommit |
+| `FINERACT_HIKARI_DS_PROPERTIES_MAINTAIN_TIME_STATS` | `false` | maintain time stats |
+| `FINERACT_HIKARI_DS_PROPERTIES_LOG_SLOW_QUERIES` | `true` | log slow queries |
+| `FINERACT_HIKARI_DS_PROPERTIES_DUMP_QUERIES_IN_EXCEPTION` | `true` | dump queries on exception |
+
+## springdoc (OpenAPI)
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `SPRINGDOC_API_DOCS_PATH` | `/api-docs` | OpenAPI JSON path |
+| `SPRINGDOC_API_DOCS_ENABLED` | `true` | enable OpenAPI |
+| `SPRINGDOC_SWAGGER_UI_ENABLED` | `true` | enable Swagger UI |
+| `SPRINGDOC_USE_MANAGEMENT_PORT` | `false` | host docs on management port |
+| `SPRINGDOC_SHOW_ACTUATOR` | `false` | include actuator endpoints |
+
+## Actuator / management
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_MANAGEMENT_HEALTH_JMS_ENABLED` | `false` | health JMS |
+| `FINERACT_MANAGEMENT_HEALTH_RATELIMITERS_ENABLED` | `false` | health ratelimiters |
+| `FINERACT_MANAGEMENT_ENDPOINT_WEB_EXPOSURE_INCLUDE` | `health,info,prometheus` | exposed endpoints |
+| `FINERACT_MANAGEMENT_TRACIING_ENABLED` | `false` | Micrometer tracing |
+| `FINERACT_MANAGEMENT_METRICS_TAGS_APPLICATION` | `fineract` | metric tag |
+| `FINERACT_MANAGEMENT_METRICS_DISTRIBUTION_HTTP_SERVER_REQUESTS` | `false` | histogram for HTTP |
+| `FINERACT_MANAGEMENT_OLTP_ENABLED` | `false` | OTLP metrics export |
+| `FINERACT_MANAGEMENT_OLTP_METRICS_EXPORT_URL` | `http://tempo:4318/v1/traces` | OTLP URL |
+| `FINERACT_MANAGEMENT_OLTP_METRICS_EXPORT_AGGREGATION_TEMPORALITY` | `cumulative` | OTLP temporality |
+| `FINERACT_MANAGEMENT_PROMETHEUS_ENABLED` | `false` | Prometheus export |
+| `FINERACT_MANAGEMENT_CLOUDWATCH_ENABLED` | `false` | CloudWatch export |
+| `FINERACT_MANAGEMENT_CLOUDWATCH_NAMESPACE` | `fineract` | CloudWatch namespace |
+| `FINERACT_MANAGEMENT_CLOUDWATCH_STEP` | `1m` | CloudWatch step |
+
+## AWS / Spring Cloud AWS
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_AUTOCONFIGURE_EXCLUDE` | `io.awspring.cloud.autoconfigure.core.AwsAutoConfiguration,io.awspring.cloud.autoconfigure.core.CredentialsProviderAutoConfiguration` | excluded autoconfigs |
+| `FINERACT_AWS_ENDPOINT` | empty | global endpoint |
+| `FINERACT_AWS_REGION_STATIC` | `us-east-1` | region |
+| `FINERACT_AWS_CREDENTIALS_ACCESS_KEY` | empty | AWS access key |
+| `FINERACT_AWS_CREDENTIALS_SECRET_KEY` | empty | AWS secret key |
+| `FINERACT_AWS_CREDENTIALS_INSTANCE_PROFILE` | `false` | use instance profile |
+| `FINERACT_AWS_CREDENTIALS_PROFILE_NAME` | empty | named profile |
+| `FINERACT_AWS_CREDENTIALS_PROFILE_PATH` | empty | profile file path |
+
+## Command bus
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `FINERACT_COMMAND_JDBC_ENABLED` | `true` | JDBC command store |
+| `FINERACT_COMMAND_JDBC_FILE_DEAD_LETTER_QUEUE_ENABLED` | `false` | file DLQ |
+| `FINERACT_COMMAND_JDBC_FILE_DEAD_LETTER_QUEUE_PATH` | `/tmp/fineract/dlq` | DLQ path |
+| `FINERACT_COMMAND_AUDIT_ENABLED` | `true` | audit |
+| `FINERACT_COMMAND_PROCESSORS_AUDIT_PRE` | `true` | pre-audit hook |
+| `FINERACT_COMMAND_PROCESSORS_AUDIT_POST` | `true` | post-audit hook |
+| `FINERACT_COMMAND_PROCESSORS_AUDIT_ERROR` | `true` | error-audit hook |
+| `FINERACT_COMMAND_PROCESSORS_SERVLET_HEADER_PRE` | `true` | servlet header capture |
+| `FINERACT_COMMAND_PROCESSORS_TIMESTAMP_PRE` | `true` | timestamp stamp |
+| `FINERACT_COMMAND_PROCESSORS_USERNAME_PRE` | `true` | username stamp |
+| `FINERACT_COMMAND_ASYNC_ENABLED` *(commented)* | `false` | async pipeline (WIP) |
+| `FINERACT_COMMAND_ASYNC_TIMEOUT` *(commented)* | `3s` | async timeout |
+| `FINERACT_COMMAND_DISRUPTOR_ENABLED` *(commented)* | `false` | LMAX Disruptor pipeline (WIP) |
+| `FINERACT_COMMAND_RING_BUFFER_SIZE` *(commented)* | `1024` | ring buffer |
+| `FINERACT_COMMAND_PRODUCER_TYPE` *(commented)* | `single` | disruptor producer |
+
+## Retry instances
+
+The five-key shape repeats for every instance. Replace `<NAME>` with the underscore-cased instance name (e.g. `EXECUTE_RETRY` for `executeCommand`).
+
+| Variable suffix | Property suffix |
+| --- | --- |
+| `<NAME>_MAX_ATTEMPTS` | `.max-attempts` |
+| `<NAME>_WAIT_DURATION` | `.wait-duration` |
+| `<NAME>_ENABLE_EXPONENTIAL_BACKOFF` | `.enable-exponential-backoff` |
+| `<NAME>_EXPONENTIAL_BACKOFF_MULTIPLIER` | `.exponential-backoff-multiplier` |
+| `<NAME>_EXCEPTIONS` | `.retryExceptions` |
+
+Active instance names you can override:
+
+- `FINERACT_COMMAND_PROCESSING_RETRY_*` → `executeCommand`
+- `FINERACT_COMMAND_STORE_RETRY_*` → `commandStore`
+- `FINERACT_PROCESS_JOB_DETAIL_RETRY_*` → `processJobDetailForExecution`
+- `FINERACT_PROCESS_RECALCULATE_INTEREST_RETRY_*` → `recalculateInterest`
+- `FINERACT_PROCESS_POST_INTEREST_RETRY_*` → `postInterest`
+- `FINERACT_COMMAND_BUSINESS_DATE_UPDATE_RETRY_*` → `commandBusinessDateUpdate`
+- `FINERACT_COMMAND_CACHE_SWITCH_RETRY_*` → `commandCacheSwitch`
+- `FINERACT_COMMAND_CURRENCY_UPDATE_RETRY_*` → `commandCurrencyUpdate`
+- `FINERACT_COMMAND_EXTERNAL_EVENT_CONFIGURATION_UPDATE_RETRY_*` → `commandExternalEventConfigurationUpdate`
+- `FINERACT_COMMAND_DOCUMENT_CREATE_RETRY_*`, `FINERACT_COMMAND_DOCUMENT_UPDATE_RETRY_*`, `FINERACT_COMMAND_DOCUMENT_DELETE_RETRY_*`
+- `FINERACT_COMMAND_IMAGE_CREATE_RETRY_*`, `FINERACT_COMMAND_IMAGE_DELETE_RETRY_*`
+- `FINERACT_COMMAND_INTEREST_RATE_CHART_CREATE_RETRY_*`, `_UPDATE_RETRY_*`, `_DELETE_RETRY_*`
+- `FINERACT_COMMAND_INTEREST_RATE_CHART_SLABS_CREATE_RETRY_*`, `_UPDATE_RETRY_*`, `_DELETE_RETRY_*`
+- `FINERACT_COMMAND_STAFF_CREATE_RETRY_*`, `_UPDATE_RETRY_*`, `_UPLOAD_RETRY_*`
+- `FINERACT_COMMAND_MEETING_CREATE_RETRY_*`, `_UPDATE_RETRY_*`, `_DELETE_RETRY_*`
+- `FINERACT_COMMAND_MEETING_ATTENDANCE_UPDATE_RETRY_*`
+
+The shipped default for every retry is **3 attempts, 1s wait, exponential backoff x2**, retrying on `ConcurrencyFailureException`, `OptimisticLockException` (EclipseLink + JPA), `JpaOptimisticLockingFailureException`. The `executeCommand` instance additionally retries on `IdempotentCommandProcessUnderProcessingException` so duplicate keys can re-poll for the original result.
+
+## Setting variables in deployment
+
+### Docker compose
+
+```yaml
+services:
+  fineract:
+    image: apache/fineract:latest
+    environment:
+      FINERACT_NODE_ID: "1"
+      FINERACT_SECURITY_2FA_ENABLED: "false"
+      FINERACT_HIKARI_JDBC_URL: jdbc:postgresql://db:5432/fineract_tenants
+      FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME: org.postgresql.Driver
+      FINERACT_EXTERNAL_EVENTS_ENABLED: "true"
+      FINERACT_EXTERNAL_EVENTS_KAFKA_ENABLED: "true"
+      FINERACT_EXTERNAL_EVENTS_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+```
+
+### Kubernetes
+
+```yaml
+env:
+  - name: FINERACT_SERVER_PORT
+    value: "8443"
+  - name: FINERACT_HIKARI_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: fineract-db
+        key: password
+```
+
+See [Kubernetes](/build/kubernetes) for the Helm chart example.
+
+## Related pages
+
+- [Application properties](/config/application-properties)
+- [Global configuration flags](/config/global-configuration-flags)
+- [External services](/config/external-services)
+- [Feature toggles](/config/feature-toggles)
+- [Multi-tenant routing](/flows/multi-tenant-routing)
+- [Authentication flow](/flows/authentication-flow)

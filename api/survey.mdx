@@ -1,0 +1,103 @@
+---
+title: "Survey datatables — Register survey datatables to core entities"
+sidebarTitle: "Survey datatables"
+description: "Apache Fineract /v1/survey — list registered survey datatables, fill them in for a client/loan/etc., and register a datatable as a survey."
+---
+
+This is a **separate** surface from [SPM surveys](/api/spm). It builds on Fineract's
+generic *datatables* feature: a survey datatable is an `_x_<name>` table registered
+against a core application table (`m_client`, `m_loan`, …) and populated row-by-row
+through this API. Use it for free-form questionnaires that don't fit the strict
+question/response model of SPM.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SP as Caseworker
+    participant API as SurveyApiResource
+    participant DT as ReadWriteNonCoreDataService
+    participant DB as _x_<name>
+    SP->>API: PUT /v1/survey/register/povertyIndex/m_client
+    API->>DT: register datatable to apptable
+    SP->>API: POST /v1/survey/povertyIndex/14 { ... }
+    DT->>DB: INSERT row keyed by client_id=14
+    SP->>API: GET /v1/survey/povertyIndex/14
+    DT->>DB: SELECT rows WHERE client_id=14
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../infrastructure/survey/api/SurveyApiResource.java` | fineract-provider |
+| `fineract-provider/.../infrastructure/dataqueries/service/ReadWriteNonCoreDataService.java` | fineract-provider |
+
+Class: `org.apache.fineract.infrastructure.survey.api.SurveyApiResource`,
+`@Path("/v1/survey")`, `@Tag(name = "Survey")`.
+
+## Endpoint map
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/survey` | `retrieveSurveys` | Lists registered survey datatables |
+| GET | `/v1/survey/{surveyName}` | `retrieveSurvey` | Survey schema |
+| POST | `/v1/survey/{surveyName}/{apptableId}` | `createDatatableEntry` | Fill the survey for entity `apptableId` |
+| GET | `/v1/survey/{surveyName}/{clientId}` | `getClientSurveyOverview` | All entries for client |
+| GET | `/v1/survey/{surveyName}/{clientId}/{entryId}` | `getSurveyEntry` | One entry |
+| PUT | `/v1/survey/register/{surveyName}/{apptable}` | `register` | Register a datatable as a survey on app table |
+| DELETE | `/v1/survey/{surveyName}/{clientId}/{fulfilledId}` | `deleteDatatableEntries` | Remove fulfilment |
+
+## Register a survey datatable
+
+```
+PUT /v1/survey/register/povertyIndex/m_client
+```
+
+Marks the existing `_x_povertyIndex` datatable as a *survey* against `m_client`. After
+registration, the platform exposes it under `/v1/survey/povertyIndex/{clientId}`.
+
+## Fill the survey
+
+```
+POST /v1/survey/povertyIndex/14
+Content-Type: application/json
+
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "Date": "12 April 2024",
+  "Score": 45,
+  "Notes": "Household has improved water access since last visit"
+}
+```
+
+The platform inserts a row into `_x_povertyIndex` with `client_id=14`.
+
+## Read entries
+
+```
+GET /v1/survey/povertyIndex/14
+```
+
+Returns every fulfilment of the survey for client 14, ordered by fulfilment date.
+
+```
+GET /v1/survey/povertyIndex/14/27
+```
+
+Returns a single fulfilled entry by id.
+
+## Delete entry
+
+```
+DELETE /v1/survey/povertyIndex/14/27
+```
+
+Removes the survey row from `_x_povertyIndex` for client 14, fulfilment id 27.
+
+## See also
+
+- [SPM surveys API](/api/spm) — structured survey definitions
+- [Lookup table API](/api/lookup-table)
+- [Likelihood](/api/likelihood) and [Poverty line](/api/poverty-line)
+- [Datatables overview](/infrastructure/datatables)

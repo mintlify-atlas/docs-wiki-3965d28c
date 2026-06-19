@@ -1,0 +1,133 @@
+---
+title: "Loan buy-down fee — Amortisation reads for buy-down deals"
+sidebarTitle: "Buy-down fee"
+description: "Apache Fineract /v1/loans/{loanId}/buydown-fees — read the buy-down fee amortisation list for a loan and the per-installment allocation for each fee transaction."
+---
+
+A **buy-down fee** is the dealer / merchant premium paid up-front to reduce the
+borrower's effective interest rate on a progressive loan. Fineract books the fee as a
+transaction at disbursement and amortises it over the schedule alongside interest
+recognition. This resource exposes the read side of that amortisation — useful for
+month-end income recognition reports and for the UI rendering each buy-down's allocation.
+
+The *posting* side (creating a buy-down fee or adjustment transaction) lives on
+[`/v1/loans/{loanId}/transactions?command=buyDownFee`](/api/loan-transactions) and
+`?command=buyDownFeeAdjustment`.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Analyst
+    participant API as LoanBuyDownFeeApiResource
+    participant Svc as BuyDownFeeReadPlatformService
+    participant Alloc as LoanAmortizationAllocationService
+    Analyst->>API: GET /v1/loans/1/buydown-fees
+    API->>Svc: retrieveLoanBuyDownFeeAmortizationDetails(1)
+    Svc-->>Analyst: 200 OK [ ...BuyDownFeeAmortizationDetails ]
+    Analyst->>API: GET /v1/loans/1/buydown-fees/{txId}
+    API->>Alloc: retrieveLoanAmortizationAllocationsForBuyDownFeeTransaction(txId, 1)
+    Alloc-->>Analyst: 200 OK { LoanAmortizationAllocationData }
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-progressive-loan/.../portfolio/loanaccount/api/LoanBuyDownFeeApiResource.java` | fineract-progressive-loan |
+| `fineract-progressive-loan/.../portfolio/loanaccount/data/BuyDownFeeAmortizationDetails.java` | fineract-progressive-loan |
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.LoanBuyDownFeeApiResource`,
+`@Path("/v1/loans")`, `@Tag(name = "Loan Buy Down Fee")`. Permission: `READ_LOAN`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/loans/{loanId}/buydown-fees` | `retrieveLoanBuyDownFeeAmortizationDetails` | `READ_LOAN` | List of buy-down postings with amortisation |
+| GET | `/v1/loans/external-id/{loanExternalId}/buydown-fees` | by ext id | `READ_LOAN` | |
+| GET | `/v1/loans/{loanId}/buydown-fees/{loanTransactionId}` | `retrieveBuyDownFeesAllocationData` | `READ_LOAN` | Per-installment allocation for one transaction |
+| GET | `/v1/loans/external-id/{loanExternalId}/buydown-fees/{loanTransactionId}` | by loan ext id | `READ_LOAN` | |
+| GET | `/v1/loans/{loanId}/buydown-fees/external-id/{loanTransactionExternalId}` | by tx ext id | `READ_LOAN` | |
+| GET | `/v1/loans/external-id/{loanExternalId}/buydown-fees/external-id/{loanTransactionExternalId}` | both ext ids | `READ_LOAN` | |
+
+## List buy-down postings
+
+```
+GET /v1/loans/{loanId}/buydown-fees
+```
+
+Returns an array of `BuyDownFeeAmortizationDetails`:
+
+```json
+[
+  {
+    "loanId": 1,
+    "loanExternalId": "95174ff9-1a75-4d72-a413-6f9b1cb988b7",
+    "baseLoanTransactionId": 17,
+    "baseLoanTransactionDate": "2024-04-01",
+    "baseLoanTransactionAmount": 1200.00,
+    "unrecognizedAmount": 900.00,
+    "chargedOffAmount": 0.00,
+    "adjustmentAmount": 0.00,
+    "amortizationMappings": [
+      { "installmentNumber": 1, "amount": 100.00 },
+      { "installmentNumber": 2, "amount": 100.00 }
+    ]
+  }
+]
+```
+
+The fields are declared in the resource as
+`RESPONSE_DATA_PARAMETERS = ["loanId", "loanExternalId", "baseLoanTransactionId",
+"baseLoanTransactionDate", "baseLoanTransactionAmount", "unrecognizedAmount",
+"chargedOffAmount", "adjustmentAmount", "amortizationMappings"]` and are filtered
+through the standard `?fields=` query.
+
+## Per-transaction allocation
+
+```
+GET /v1/loans/{loanId}/buydown-fees/{loanTransactionId}
+GET /v1/loans/1/buydown-fees/1?fields=baseLoanTransaction,unrecognizedAmount
+```
+
+Returns `LoanAmortizationAllocationData` for a single buy-down fee transaction. The
+external-id variants resolve their ids through `LoanReadPlatformService` before
+dispatching:
+
+- `getResolvedLoanId(externalId)` — loan external id → numeric loan id
+- `getResolvedLoanTransactionId(loanTxId, loanTxExternalId)` — transaction lookup
+
+```json
+{
+  "baseLoanTransaction": {
+    "id": 17,
+    "date": "2024-04-01",
+    "amount": 1200.00,
+    "externalId": "buydown-abc"
+  },
+  "unrecognizedAmount": 900.00,
+  "chargedOffAmount": 0.00,
+  "adjustmentAmount": 0.00,
+  "amortizationMappings": [
+    { "installmentNumber": 1, "dueDate": "2024-05-01", "amount": 100.00 },
+    { "installmentNumber": 2, "dueDate": "2024-06-01", "amount": 100.00 }
+  ]
+}
+```
+
+## Errors
+
+| HTTP | Code | Trigger |
+| --- | --- | --- |
+| 403 | `error.msg.permission.denied` | Missing `READ_LOAN` |
+| 404 | `error.msg.loan.id.invalid` | Unknown loan |
+| 404 | `error.msg.loan.transaction.id.invalid` | Unknown transaction or wrong loan |
+| 409 | `error.msg.loan.transaction.not.buy.down.fee` | Transaction is not of buy-down-fee type |
+
+## See also
+
+- Progressive loan overview: [/progressive-loan](/progressive-loan/overview)
+- Post a buy-down fee transaction: [/api/loan-transactions](/api/loan-transactions)
+  (`?command=buyDownFee`)
+- Capitalized income companion: [/api/loan-capitalized-income](/api/loan-capitalized-income)
+- Data model: [/models/progressive-loan-entities](/models/progressive-loan-entities)

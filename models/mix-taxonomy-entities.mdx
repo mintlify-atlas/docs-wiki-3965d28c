@@ -1,0 +1,114 @@
+---
+title: "MixTaxonomy, MixTaxonomyMapping & MixReportXBRLNamespace"
+sidebarTitle: "MIX/XBRL"
+description: "Persistent model for Fineract's Microfinance Information Exchange (MIX) XBRL reporting: mix_taxonomy concept catalog, mix_taxonomy_mapping per-tenant formula bindings, and mix_xbrl_namespace prefix table."
+---
+
+The MIX module produces XBRL reports for the **Microfinance Information Exchange** (now part of
+ATLAS) standard taxonomy. Three tiny tables back it:
+
+- `mix_taxonomy` — the concept catalog (one row per XBRL concept the tenant can report on).
+- `mix_taxonomy_mapping` — per-tenant bindings from a concept to a Fineract formula / SQL fragment
+  that computes its value.
+- `mix_xbrl_namespace` — the prefix/URL pairs that the XBRL document declares in its namespace
+  block.
+
+All three are deliberately modelled as **Spring Data JDBC** entities (not JPA) — they use
+`org.springframework.data.relational.core.mapping.@Table` / `@Column` instead of `jakarta.persistence`,
+because the reporting service treats them as plain reference data and never participates in a JPA
+transaction with them. They all implement `Serializable`, use Lombok `@Getter`/`@Setter`, and have
+no audit columns.
+
+Sources live in `fineract-mix` under `org.apache.fineract.mix.domain`.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    mix_xbrl_namespace ||--o{ mix_taxonomy : "namespace_id"
+    mix_taxonomy ||..o| mix_taxonomy_mapping : "identifier ↔ taxonomy id"
+```
+
+`mix_taxonomy_mapping` is **not** linked by a foreign key — it joins by a string `identifier`
+column. This decouples per-tenant formula bindings from the canonical taxonomy catalog (operators
+can ship a new taxonomy without rewriting tenant mappings).
+
+## `MixReportXBRLNamespace` — `mix_xbrl_namespace`
+
+- Source: `fineract-mix/src/main/java/org/apache/fineract/mix/domain/MixReportXBRLNamespace.java`
+
+Holds the `prefix:url` pairs emitted in the `<xbrl xmlns:…>` block of the report.
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | `@Id` |
+| `prefix` | `prefix` | `VARCHAR` | e.g. `mix-ig`, `xbrli`, `mx-cor` |
+| `url` | `url` | `VARCHAR` | e.g. `http://www.themix.org/int/fr/ifrs/...` |
+
+Rows are typically seeded by a migration shipped with Fineract — operators rarely add new ones,
+but the table is mutable so a tenant can extend the taxonomy with custom namespaces.
+
+## `MixTaxonomy` — `mix_taxonomy`
+
+- Source: `fineract-mix/src/main/java/org/apache/fineract/mix/domain/MixTaxonomy.java`
+
+A single XBRL concept the tenant can report on (e.g. *"Number of active borrowers"*, *"Gross loan
+portfolio"*).
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | `@Id` |
+| `name` | `name` | `VARCHAR` | Human-readable name |
+| `namespace_id` | `namespaceId` | `BIGINT` | FK to `mix_xbrl_namespace.id` (plain `Long`, no `@ManyToOne`) |
+| `dimension` | `dimension` | `VARCHAR` | XBRL dimension qualifier — currency, gender, region etc. |
+| `type` | `type` | `INT` | XBRL data type (monetary, integer, string, decimal, …) |
+| `description` | `description` | `VARCHAR` | Long-form description |
+
+> The source carries a commented-out `need_mapping` boolean column with a `// TODO: this is never
+> used, but creates an error on MySQL (tinyint vs boolean mapping)` note — the schema still
+> contains the column on legacy databases but the entity intentionally does not read or write
+> it.
+
+## `MixTaxonomyMapping` — `mix_taxonomy_mapping`
+
+- Source: `fineract-mix/src/main/java/org/apache/fineract/mix/domain/MixTaxonomyMapping.java`
+
+Binds a taxonomy concept (by string `identifier`) to a per-tenant `config` blob — typically the
+SQL or formula fragment the reporting engine evaluates to produce the concept's value, plus the
+reporting currency.
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `id` | `id` | `BIGINT` | `@Id` |
+| `identifier` | `identifier` | `VARCHAR` | Joins against `mix_taxonomy` by string (e.g. `"OI1"`, `"BS18"`) |
+| `config` | `config` | `TEXT` | JSON / formula fragment, evaluated at report-generation time |
+| `currency` | `currency` | `VARCHAR(3)` | Reporting currency the mapping targets |
+
+Per-tenant mappings live alongside the global catalog — different tenants can map the same
+concept to different SQL expressions (e.g. for IFRS vs local-GAAP differences).
+
+## Repositories
+
+- `MixTaxonomyRepository` (Spring Data JDBC) — CRUD over `mix_taxonomy`
+- `MixTaxonomyMappingRepository` — CRUD over `mix_taxonomy_mapping`
+- `MixReportXBRLNamespaceRepository` — CRUD over `mix_xbrl_namespace`
+
+All three are plain `CrudRepository`-style — there is no command-handler-driven write path, so no
+maker-checker hook applies to these tables.
+
+## How a report is generated
+
+1. The reporting service loads all `MixTaxonomy` concepts for the requested report.
+2. For each concept, it looks up the tenant's `MixTaxonomyMapping` by `identifier`.
+3. The `config` payload (typically an SQL fragment plus aggregation hints) is executed against the
+   live database; the result becomes the value of the XBRL fact.
+4. The XBRL emitter wraps the facts in `<xbrl>` with the namespace declarations sourced from
+   `MixReportXBRLNamespace`.
+
+The output is a standards-compliant XBRL document that can be uploaded to MIX/ATLAS.
+
+## Related pages
+
+- [MIX XBRL reporting](/reports/mix-xbrl-taxonomy)
+- [Reports overview](/reports/overview)
+- [MIX API](/api/mix) — endpoints that read these tables and emit the XBRL document

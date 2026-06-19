@@ -1,0 +1,186 @@
+---
+title: "Users API"
+sidebarTitle: "Users"
+description: "UsersApiResource — CRUD over application users (m_appuser), role assignments, password changes, optional client self-service mapping and Excel bulk import, at /v1/users."
+---
+
+`UsersApiResource` (`fineract-provider/.../useradministration/api/UsersApiResource.java`) administers the `m_appuser` table. A user is `(username, password, office, staff?, roles[])`, with optional **self-service** flags that link the user to a specific list of `m_client` rows.
+
+```java
+@Path("/v1/users")
+@Component
+@Tag(name = "Users", description = "An API capability to support administration of application users.")
+@RequiredArgsConstructor
+public class UsersApiResource { ... }
+```
+
+Writes flow through `CommandWrapperBuilder.createUser() / updateUser(id) / deleteUser(id)` → handlers → `AppUser` JPA persistence. Office and role assignments are validated against the requester's office hierarchy.
+
+```mermaid
+flowchart LR
+    Admin -->|POST /v1/users| API
+    API --> CMD[CommandSource]
+    CMD --> H[CreateUserCommandHandler]
+    H --> AU[(m_appuser)]
+    H --> AUR[(m_appuser_role)]
+    H -->|optional| AUC[(m_selfservice_user_client_mapping)]
+    H -->|optional sendPasswordToEmail| Email[Email API]
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../useradministration/api/UsersApiResource.java` | JAX-RS resource. |
+| `.../useradministration/api/UsersApiResourceSwagger.java` | Schemas. |
+| `.../useradministration/data/AppUserData.java` | `{ id, username, officeId, officeName, firstname, lastname, email, passwordNeverExpires, roles, staff, clients, allowedOffices, availableRoles, selectedRoles }`. |
+| `.../useradministration/domain/AppUser.java` | JPA entity. |
+| `.../useradministration/data/RoleData.java` | Role record. |
+| `.../useradministration/service/AppUserWritePlatformServiceJpaRepositoryImpl.java` | Write logic. |
+| `.../organisation/staff/data/StaffData.java` | When `staffId` is set, `staff` block is included. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Permission |
+| --- | --- | --- | --- |
+| `GET` | `/v1/users` | `retrieveAllUsers` | `READ_USER` |
+| `GET` | `/v1/users/{userId}` | `retrieveOneUser` | `READ_USER` |
+| `GET` | `/v1/users/template` | `retrieveTemplateUser` | `READ_USER` |
+| `POST` | `/v1/users` | `createUser` | `CREATE_USER` |
+| `PUT` | `/v1/users/{userId}` | `updateUser` | `UPDATE_USER` |
+| `POST` | `/v1/users/{userId}/pwd` | `changePasswordUser` | self or `UPDATE_USER` |
+| `DELETE` | `/v1/users/{userId}` | `deleteUser` | `DELETE_USER` |
+| `GET` | `/v1/users/downloadtemplate` | XLSX import skeleton | — |
+| `POST` | `/v1/users/uploadtemplate` | Multipart Excel import | — |
+
+## `GET /v1/users`
+
+```json
+[
+  {
+    "id": 1,
+    "username":  "mifos",
+    "officeId":  1,
+    "officeName":"Head Office",
+    "firstname": "App",
+    "lastname":  "Administrator",
+    "email":     "demomail@mifos.org",
+    "passwordNeverExpires": true,
+    "staff":   null,
+    "selectedRoles": [ { "id": 1, "name": "Super user" } ]
+  }
+]
+```
+
+## `GET /v1/users/template`
+
+```json
+{
+  "allowedOffices": [ { "id": 1, "name": "Head Office", "nameDecorated": "Head Office" } ],
+  "availableRoles": [
+    { "id": 1, "name": "Super user", "description": "This role provides all application permissions." }
+  ],
+  "selectedRoles":  []
+}
+```
+
+`?staffInSelectedOffice=1` re-fetches available staff for that office.
+
+## `POST /v1/users`
+
+```json
+{
+  "username":   "jane",
+  "firstname":  "Jane",
+  "lastname":   "Doe",
+  "email":      "jane@example.com",
+  "officeId":   1,
+  "staffId":    5,
+  "roles":      [ 1, 4 ],
+  "sendPasswordToEmail": true,
+  "passwordNeverExpires": false,
+  "isSelfServiceUser":    false
+}
+```
+
+When `sendPasswordToEmail=true` a random password is generated and emailed via the [Email API](/api/email); when `false` the body must include `password` and `repeatPassword`.
+
+### Response
+
+```json
+{
+  "officeId":  1,
+  "resourceId":42,
+  "changes":   { "roles": [ 1, 4 ] }
+}
+```
+
+## `PUT /v1/users/{userId}`
+
+```json
+{ "officeId": 1, "roles": [ 1 ], "passwordNeverExpires": true }
+```
+
+```json
+{ "resourceId": 42, "changes": { "roles": [ 1 ], "passwordNeverExpires": true } }
+```
+
+## `POST /v1/users/{userId}/pwd`
+
+```json
+{ "password": "newSecret123!", "repeatPassword": "newSecret123!" }
+```
+
+```json
+{ "resourceId": 42, "changes": { "passwordEncoded": "********" } }
+```
+
+## `DELETE /v1/users/{userId}`
+
+```json
+{ "resourceId": 42 }
+```
+
+The handler also cascades to `m_appuser_role` and `m_appuser_previouspassword`. Audit rows referencing the user are kept (the user is logically retired in `m_appuser_history`).
+
+## Self-service users
+
+```json
+{
+  "username":  "client42",
+  "firstname": "Jane",
+  "lastname":  "Doe",
+  "email":     "jane@example.com",
+  "officeId":  1,
+  "roles":     [ 9 ],
+  "isSelfServiceUser": true,
+  "clients":   [ 42 ],
+  "passwordNeverExpires": false,
+  "password": "X9Y!Zabc",
+  "repeatPassword": "X9Y!Zabc"
+}
+```
+
+`clients` is the explicit list of client ids the user is allowed to see; the link is stored in `m_selfservice_user_client_mapping`.
+
+## Bulk import
+
+`GET /v1/users/downloadtemplate?officeId=&staffId=&dateFormat=` returns the XLSX. `POST /v1/users/uploadtemplate` accepts multipart `file` + `locale` + `dateFormat` and returns the `importDocumentId`.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.user.username.cannot.be.blank` | Missing username. |
+| 400 | `error.msg.user.password.mismatch` | `password != repeatPassword`. |
+| 400 | `error.msg.user.password.does.not.match.regexp` | Password policy violation. |
+| 403 | `error.msg.no.permission` | Missing `*_USER`. |
+| 404 | `error.msg.user.id.invalid` | Unknown id. |
+| 409 | `error.msg.user.duplicate.username` | Username collision. |
+
+## See also
+
+- [User administration → Permissions, roles, users](/useradmin/permissions) for the long-form reference.
+- [Authentication endpoints](/api/authentication-endpoints) — username/password and basic-auth issuance.
+- [User Details API](/api/user-details) — `/v1/userdetails` (OAuth) returns the authenticated user's data.
+- [Staff API](/api/staff) — staff records that the `staffId` here points to.

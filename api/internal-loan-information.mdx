@@ -1,0 +1,110 @@
+---
+title: "Internal loan information — Audit fields and test helpers for loans"
+sidebarTitle: "Internal loan information"
+description: "Apache Fineract /v1/internal/loan — TEST-PROFILE-ONLY endpoints exposing loan / loan-transaction audit fields, status-based id lists, and advanced payment allocation rules."
+---
+
+<Warning>
+`@Profile(FineractProfiles.TEST)` only. Logs `DO NOT USE THIS IN PRODUCTION!` on
+startup. These endpoints exist for integration-test assertions and **must** be
+disabled outside of test profiles.
+</Warning>
+
+```mermaid
+sequenceDiagram
+    participant Test
+    participant API as InternalLoanInformationApiResource
+    participant Repo as LoanRepositoryWrapper
+    Test->>API: GET /v1/internal/loan/14/audit
+    API->>Repo: findOneWithNotFoundDetection(14)
+    API-->>Test: { createdBy, createdDate, lastModifiedBy, lastModifiedDate }
+    Test->>API: GET /v1/internal/loan/status/300
+    API->>Repo: findLoanIdsByStatusId(300)
+    API-->>Test: [ ids... ]
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../portfolio/loanaccount/api/InternalLoanInformationApiResource.java` | fineract-provider |
+| `fineract-provider/.../portfolio/loanaccount/data/AdvancedPaymentData.java` | fineract-provider |
+
+Class: `org.apache.fineract.portfolio.loanaccount.api.InternalLoanInformationApiResource`,
+`@Path("/v1/internal/loan")`, `@Profile(FineractProfiles.TEST)`.
+
+## Endpoint map
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/internal/loan/{loanId}/audit` | `getLoanAuditFields` | Loan-level audit |
+| GET | `/v1/internal/loan/{loanId}/transaction/{transactionId}/audit` | `getLoanTransactionAuditFields` | Transaction-level audit |
+| GET | `/v1/internal/loan/status/{statusId}` | `getLoansByStatus` | List of loan ids matching `statusId` |
+| GET | `/v1/internal/loan/{loanId}/advanced-payment-allocation-rules` | `getAdvancedPaymentAllocationRulesOfLoan` | Loan's payment-allocation rules |
+
+## Loan audit
+
+```
+GET /v1/internal/loan/107/audit
+```
+
+```json
+{
+  "createdBy":        1,
+  "createdDate":      "2024-04-01T09:00:00Z",
+  "lastModifiedBy":   3,
+  "lastModifiedDate": "2024-04-12T11:15:00Z"
+}
+```
+
+## Loan transaction audit
+
+```
+GET /v1/internal/loan/107/transaction/421/audit
+```
+
+Returns the same four columns for the `m_loan_transaction` row id `421`.
+
+## Loans by status
+
+```
+GET /v1/internal/loan/status/300
+```
+
+```json
+[101, 102, 103, 107, 122]
+```
+
+`statusId` follows `LoanStatus` codes — 100 SUBMITTED, 200 APPROVED, 300 ACTIVE,
+600 CLOSED OBLIGATIONS MET, 601 WRITE-OFF, 602 RESCHEDULED, 700 OVERPAID.
+
+## Advanced payment allocation rules
+
+```
+GET /v1/internal/loan/107/advanced-payment-allocation-rules
+```
+
+```json
+[
+  {
+    "transactionType": { "code": "DEFAULT", "value": "Default" },
+    "futureInstallmentAllocationRule": "NEXT_INSTALLMENT",
+    "paymentAllocationOrder": [
+      { "paymentAllocationRule": "PAST_DUE_PENALTY",  "order": 1 },
+      { "paymentAllocationRule": "PAST_DUE_FEE",      "order": 2 },
+      { "paymentAllocationRule": "PAST_DUE_PRINCIPAL","order": 3 },
+      { "paymentAllocationRule": "PAST_DUE_INTEREST", "order": 4 }
+    ]
+  }
+]
+```
+
+Mirrors the [`AdvancedPaymentScheduleTransactionProcessor`](/loan/payment-allocation)
+configuration for the loan.
+
+## See also
+
+- [Loans API](/api/loans), [Loan transactions](/api/loan-transactions)
+- [Internal client information API](/api/internal-client-information)
+- [Internal savings account information API](/api/internal-savings-account-information)
+- [Advanced payment allocation](/loan/payment-allocation)

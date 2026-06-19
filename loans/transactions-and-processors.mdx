@@ -1,0 +1,264 @@
+---
+title: "Transactions & processors"
+description: "LoanTransaction, LoanTransactionType, transaction relations, and the strategy-based repayment processors."
+---
+
+Every financial event on a loan — disbursement, repayment, refund, write-off, accrual, charge payment — is
+recorded as a `LoanTransaction` row. The way an incoming repayment is split across principal, interest,
+fees and penalties is decided by a `LoanRepaymentScheduleTransactionProcessor`, which is chosen at the
+product level.
+
+## `LoanTransaction` entity
+
+`fineract-loan/.../loanaccount/domain/LoanTransaction.java`, mapped to `m_loan_transaction`.
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `loan_id` | `loan` | `@ManyToOne` |
+| `office_id` | `office` | Booked at the loan's office |
+| `transaction_type_enum` | `typeOf` | `LoanTransactionType` (see table below) |
+| `transaction_date` | `dateOf` | Business date |
+| `amount` | `amount` | Total transaction amount |
+| `principal_portion_derived` / `interest_portion_derived` / `fee_charges_portion_derived` / `penalty_charges_portion_derived` | the allocation across components |
+| `overpayment_portion_derived` | `overPaymentPortion` |
+| `unrecognized_income_portion` | `unrecognizedIncomePortion` |
+| `outstanding_loan_balance_derived` | `outstandingLoanBalance` | Snapshot at transaction time |
+| `submitted_on_date` | `createdDate` (audited) |
+| `payment_detail_id` | `paymentDetail` | `PaymentDetail` for payment-channel data |
+| `is_reversed` | `reversed` | True when the transaction has been replaced |
+| `manually_adjusted_or_made` | `manuallyAdjustedOrMade` | Manual repayment vs system-generated |
+| `external_id` | `externalId` |
+| `reversal_external_id` / `reversed_on_date` | reversal metadata |
+| `loan_charge_id` (via `LoanChargePaidBy`) | which charges were paid by this transaction |
+
+`@OneToMany` children: `loanChargesPaid` (`Set<LoanChargePaidBy>`),
+`loanTransactionToRepaymentScheduleMappings` (`Set<LoanTransactionToRepaymentScheduleMapping>`),
+`loanTransactionRelations` (`Set<LoanTransactionRelation>`).
+
+## `LoanTransactionType` — full table
+
+```java
+public enum LoanTransactionType {
+    INVALID(0, "loanTransactionType.invalid"),
+    DISBURSEMENT(1, "loanTransactionType.disbursement"),
+    REPAYMENT(2, "loanTransactionType.repayment"),
+    CONTRA(3, "loanTransactionType.contra"),
+    WAIVE_INTEREST(4, "loanTransactionType.waiver"),
+    REPAYMENT_AT_DISBURSEMENT(5, "loanTransactionType.repaymentAtDisbursement"),
+    WRITEOFF(6, "loanTransactionType.writeOff"),
+    MARKED_FOR_RESCHEDULING(7, "loanTransactionType.marked.for.rescheduling"),
+    RECOVERY_REPAYMENT(8, "loanTransactionType.recoveryRepayment"),
+    WAIVE_CHARGES(9, "loanTransactionType.waiveCharges"),
+    ACCRUAL(10, "loanTransactionType.accrual"),
+    INITIATE_TRANSFER(12, "loanTransactionType.initiateTransfer"),
+    APPROVE_TRANSFER(13, "loanTransactionType.approveTransfer"),
+    WITHDRAW_TRANSFER(14, "loanTransactionType.withdrawTransfer"),
+    REJECT_TRANSFER(15, "loanTransactionType.rejectTransfer"),
+    REFUND(16, "loanTransactionType.refund"),
+    CHARGE_PAYMENT(17, "loanTransactionType.chargePayment"),
+    REFUND_FOR_ACTIVE_LOAN(18, "loanTransactionType.refund"),
+    INCOME_POSTING(19, "loanTransactionType.incomePosting"),
+    CREDIT_BALANCE_REFUND(20, "loanTransactionType.creditBalanceRefund"),
+    MERCHANT_ISSUED_REFUND(21, "loanTransactionType.merchantIssuedRefund"),
+    PAYOUT_REFUND(22, "loanTransactionType.payoutRefund"),
+    GOODWILL_CREDIT(23, "loanTransactionType.goodwillCredit"),
+    CHARGE_REFUND(24, "loanTransactionType.chargeRefund"),
+    CHARGEBACK(25, "loanTransactionType.chargeback"),
+    CHARGE_ADJUSTMENT(26, "loanTransactionType.chargeAdjustment"),
+    CHARGE_OFF(27, "loanTransactionType.chargeOff"),
+    DOWN_PAYMENT(28, "loanTransactionType.downPayment"),
+    REAGE(29, "loanTransactionType.reAge"),
+    REAMORTIZE(30, "loanTransactionType.reAmortize"),
+    INTEREST_PAYMENT_WAIVER(31, "loanTransactionType.interestPaymentWaiver"),
+    ACCRUAL_ACTIVITY(32, "loanTransactionType.accrualActivity"),
+    INTEREST_REFUND(33, "loanTransactionType.interestRefund"),
+    ACCRUAL_ADJUSTMENT(34, "loanTransactionType.accrualAdjustment"),
+    CAPITALIZED_INCOME(35, "loanTransactionType.capitalizedIncome"),
+    CAPITALIZED_INCOME_AMORTIZATION(36, "loanTransactionType.capitalizedIncomeAmortization"),
+    CAPITALIZED_INCOME_ADJUSTMENT(37, "loanTransactionType.capitalizedIncomeAdjustment"),
+    CONTRACT_TERMINATION(38, "loanTransactionType.contractTermination"),
+    CAPITALIZED_INCOME_AMORTIZATION_ADJUSTMENT(39, "loanTransactionType.capitalizedIncomeAmortizationAdjustment"),
+    BUY_DOWN_FEE(40, "loanTransactionType.buyDownFee"),
+    BUY_DOWN_FEE_ADJUSTMENT(41, "loanTransactionType.buyDownFeeAdjustment"),
+    BUY_DOWN_FEE_AMORTIZATION(42, "loanTransactionType.buyDownFeeAmortization"),
+    BUY_DOWN_FEE_AMORTIZATION_ADJUSTMENT(43, "loanTransactionType.buyDownFeeAmortizationAdjustment");
+}
+```
+
+| Code | Name | When raised |
+| --- | --- | --- |
+| 1 | `DISBURSEMENT` | On every (re-)disbursement |
+| 2 | `REPAYMENT` | Standard repayment |
+| 3 | `CONTRA` | Reversal placeholder (legacy) |
+| 4 | `WAIVE_INTEREST` | Interest waiver |
+| 5 | `REPAYMENT_AT_DISBURSEMENT` | Charges paid up-front at disbursement |
+| 6 | `WRITEOFF` | Write-off of outstanding |
+| 7 | `MARKED_FOR_RESCHEDULING` | Reschedule decision tag |
+| 8 | `RECOVERY_REPAYMENT` | Post-write-off recovery |
+| 9 | `WAIVE_CHARGES` | Charge waiver |
+| 10 | `ACCRUAL` | Periodic / up-front accrual |
+| 12-15 | `*_TRANSFER` | Inter-office loan transfer events |
+| 16 | `REFUND` | Refund to client |
+| 17 | `CHARGE_PAYMENT` | Direct payment of a charge |
+| 18 | `REFUND_FOR_ACTIVE_LOAN` | Mid-loan refund |
+| 19 | `INCOME_POSTING` | Income posting for amortized fees |
+| 20 | `CREDIT_BALANCE_REFUND` | Refund of overpaid balance |
+| 21 | `MERCHANT_ISSUED_REFUND` | Merchant refund (advanced payment allocation) |
+| 22 | `PAYOUT_REFUND` | Payout refund (advanced payment allocation) |
+| 23 | `GOODWILL_CREDIT` | Discretionary credit |
+| 24 | `CHARGE_REFUND` | Refund of a previously paid charge |
+| 25 | `CHARGEBACK` | Chargeback of a prior repayment |
+| 26 | `CHARGE_ADJUSTMENT` | Adjustment of a charge amount |
+| 27 | `CHARGE_OFF` | Charge-off of the loan |
+| 28 | `DOWN_PAYMENT` | Automatic / manual down-payment |
+| 29 | `REAGE` | Re-age operation |
+| 30 | `REAMORTIZE` | Re-amortize operation |
+| 31 | `INTEREST_PAYMENT_WAIVER` | Interest-payment waiver |
+| 32 | `ACCRUAL_ACTIVITY` | Daily accrual activity posting |
+| 33 | `INTEREST_REFUND` | Interest refund for active loan |
+| 34 | `ACCRUAL_ADJUSTMENT` | Adjustment to prior accrual |
+| 35 | `CAPITALIZED_INCOME` | Capitalized-income posting |
+| 36 | `CAPITALIZED_INCOME_AMORTIZATION` | Amortization of capitalized income |
+| 37 | `CAPITALIZED_INCOME_ADJUSTMENT` | Adjustment to capitalized income |
+| 38 | `CONTRACT_TERMINATION` | Contract termination |
+| 39 | `CAPITALIZED_INCOME_AMORTIZATION_ADJUSTMENT` | Adjustment to capitalized amortization |
+| 40-43 | `BUY_DOWN_FEE*` | Buy-down fee, adjustment, amortization, amortization adjustment |
+
+The enum is persisted via `LoanTransactionTypeConverter`.
+
+## `LoanTransactionRelation`
+
+Links two transactions together — used for chargebacks, charge adjustments, replays and direct
+adjustments. Type values come from `LoanTransactionRelationTypeEnum`:
+
+```java
+public enum LoanTransactionRelationTypeEnum {
+    INVALID(0,  "loanTransactionType.invalid"),
+    CHARGEBACK(1, "loanTransactionRelationType.chargeback"),
+    CHARGE_ADJUSTMENT(2, "loanTransactionRelationType.chargeAdjustment"),
+    REPLAYED(3, "loanTransactionRelationType.replayed"),
+    RELATED(4, "loanTransactionRelationType.related"),
+    ADJUSTMENT(5, "loanTransactionRelationType.adjustment");
+}
+```
+
+The relation row carries `from_loan_transaction_id`, `to_loan_transaction_id`, optional `to_loan_charge_id`
+(used by `CHARGE_ADJUSTMENT` to also point at the charge that produced the relation) and the type enum.
+Repository: `LoanTransactionRelationRepository`.
+
+`LoanTransactionToRepaymentScheduleMapping` is the other relation — each row attaches a portion of the
+transaction to one specific installment, carrying its own principal/interest/fee/penalty split. The
+processor produces these rows.
+
+## Transaction processors
+
+The contract is `LoanRepaymentScheduleTransactionProcessor`:
+
+```java
+public interface LoanRepaymentScheduleTransactionProcessor {
+    String getCode();
+    String getName();
+    boolean accept(String s);
+
+    ChangedTransactionDetail processLatestTransaction(LoanTransaction loanTransaction, TransactionCtx ctx);
+
+    ChangedTransactionDetail handleTransaction(LoanTransaction loanTransaction,
+            MonetaryCurrency currency, List<LoanRepaymentScheduleInstallment> installments,
+            Set<LoanCharge> charges);
+
+    // ... handleRefund, handleChargeOff, handleChargeback, handleWriteOff,
+    // handleRepaymentSchedule, processTransactionsFromDerivedFields, etc.
+}
+```
+
+`AbstractLoanRepaymentScheduleTransactionProcessor` provides shared on-time / in-advance / late helpers.
+Each concrete strategy overrides the **due / in-advance / late ordering** of components.
+
+### Built-in strategies
+
+| Strategy code | Class | Allocation order |
+| --- | --- | --- |
+| `mifos-standard-strategy` | `FineractStyleLoanRepaymentScheduleTransactionProcessor` | Penalties → Fees → Interest → Principal (legacy default) |
+| `heavensfamily-strategy` | `HeavensFamilyLoanRepaymentScheduleTransactionProcessor` | Custom NGO-style allocation |
+| `creocore-strategy` | `CreocoreLoanRepaymentScheduleTransactionProcessor` | Custom Creocore allocation |
+| `rbi-india-strategy` | `RBILoanRepaymentScheduleTransactionProcessor` | RBI (India) order — Penalties / Fees / Interest / Principal w/ accrual rules |
+| `principal-interest-penalties-fees-order-strategy` | `PrincipalInterestPenaltyFeesOrderLoanRepaymentScheduleTransactionProcessor` | Principal → Interest → Penalties → Fees |
+| `interest-principal-penalties-fees-order-strategy` | `InterestPrincipalPenaltyFeesOrderLoanRepaymentScheduleTransactionProcessor` | Interest → Principal → Penalties → Fees |
+| `early-repayment-strategy` | `EarlyPaymentLoanRepaymentScheduleTransactionProcessor` | Bias all overpayment to principal of next-unpaid installment |
+| `due-penalty-fee-interest-principal-in-advance-principal-penalty-fee-interest-strategy` | `DuePenFeeIntPriInAdvancePriPenFeeIntLoanRepaymentScheduleTransactionProcessor` | Long-name strategy: due → penalty/fee/interest/principal; in-advance → principal/penalty/fee/interest |
+| `due-penalty-interest-principal-fee-in-advance-penalty-interest-principal-fee-strategy` | `DuePenIntPriFeeInAdvancePenIntPriFeeLoanRepaymentScheduleTransactionProcessor` | Due → penalty/interest/principal/fee; in-advance → penalty/interest/principal/fee |
+| `advanced-payment-allocation-strategy` | `AdvancedPaymentScheduleTransactionProcessor` (fineract-progressive-loan) | Driven by `LoanProductPaymentAllocationRule`s |
+
+`LoanRepaymentScheduleTransactionProcessorFactory.determineProcessor(code)` looks up the right bean by
+`code`. Every processor implements `accept(String code)` and is registered as a Spring bean — that's how
+new strategies can be added without touching core code.
+
+### Replay model
+
+When a back-dated transaction is added (or an existing one is adjusted), the strategy doesn't try to
+patch existing transactions — it **replays** the schedule. The factory's `reprocess(...)` reverses every
+post-event transaction, clears installment derived fields, and re-applies the transactions in order. The
+result is a `ChangedTransactionDetail` with the (oldTx, newTx) pairs the write service uses to:
+
+1. Mark each old transaction reversed and link it to the new one via a `REPLAYED` `LoanTransactionRelation`.
+2. Save the new transactions.
+3. Re-post journal entries for each new transaction.
+
+The `ReprocessLoanTransactionsServiceImpl` helper centralises this flow and emits
+`LoanTransactionAdjustedBusinessEvent` for every pair.
+
+### `TransactionCtx` and `MoneyHolder`
+
+`TransactionCtx` is a value-object holding the inputs every processor needs (`currency`, installments,
+charges, `MoneyHolder`, overpayment holder, change event sink). `MoneyHolder` wraps the in-flight running
+amount as a mutable `Money` reference — used while walking installments to consume the transaction.
+
+## `LoanTransactionsApiResource`
+
+```
+@Path("/v1/loans")
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/{loanId}/transactions/template` | Template for executing a transaction (drop-downs, allowed types) |
+| GET | `/external-id/{loanExternalId}/transactions/template` | Same, by external id |
+| GET | `/{loanId}/transactions/{transactionId}` | Retrieve one transaction |
+| GET | `/{loanId}/transactions/external-id/{externalTransactionId}` | by external id |
+| GET | `/external-id/{loanExternalId}/transactions/{transactionId}` | |
+| GET | `/external-id/{loanExternalId}/transactions/external-id/{externalTransactionId}` | |
+| GET | `/{loanId}/transactions` | List transactions |
+| POST | `/{loanId}/transactions` | Execute (`command=` repayment, waiveinterest, writeoff, recoverypayment, refundByCash, chargeback, chargeAdjustment, merchantIssuedRefund, payoutRefund, goodwillCredit, downPayment, reAge, reAmortize, creditBalanceRefund, foreclosure, contractTermination, interestPaymentWaiver, interestRefund, capitalizedIncome, buyDownFee, etc.) |
+| POST | `/{loanId}/transactions/{transactionId}` | Adjust a transaction (`?command=undo`) |
+| PUT | `/{loanId}/transactions/{transactionId}` | Undo a waive-charge |
+| GET | `/{loanId}/transactions/reage-preview` | Preview the re-age schedule |
+| GET | `/{loanId}/transactions/reamortize-preview` | Preview the re-amortize schedule |
+
+Each `command=` value maps to a method on `LoanWritePlatformService` —
+`makeLoanRepayment`, `waiveInterestOnLoan`, `writeOff(Long, JsonCommand)`, `chargeback(...)`,
+`makeChargeAdjustment(...)`, `makeRefund(...)`, `creditBalanceRefund(...)`, `foreclosure(...)`, etc.
+
+### Adjustment
+
+`POST /{loanId}/transactions/{transactionId}` with body `{ "transactionAmount": ..., "transactionDate": ... }`
+runs `LoanWritePlatformService.adjustLoanTransaction(...)`. The processor replays, the state machine fires
+`LOAN_ADJUST_TRANSACTION` and the appropriate business event is emitted.
+
+## Repository
+
+`LoanTransactionRepository` (Spring Data JPA) provides:
+
+- `findByLoanId(Long)`
+- `findByExternalId(ExternalId)`
+- `findByLoanIdAndTransactionType(Long, LoanTransactionType)`
+- `getRunningBalanceByLoanId(Long, LocalDate)`
+- Pagination helpers for the transactions API.
+
+## Cross references
+
+- [Lifecycle](/loans/loan-lifecycle-and-state-machine) — events fired per transaction type.
+- [Repayment schedule](/loans/repayment-schedule) — installments the processor consumes.
+- [Charges & fees](/loans/charges-and-fees) — `LoanChargePaidBy` mappings.
+- [Loan repayment flow](/flows/loan-repayment-flow) — the end-to-end repayment sequence.
+- [Progressive loan](/progressive-loan/overview) — advanced payment allocation processor.
+- [Accounting overview](/accounting/overview) — journal entries per transaction type.

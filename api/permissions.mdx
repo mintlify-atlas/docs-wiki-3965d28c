@@ -1,0 +1,101 @@
+---
+title: "Permissions — Catalog and maker-checker toggles"
+sidebarTitle: "Permissions"
+description: "Apache Fineract /v1/permissions — list the platform permission codes and enable maker-checker (4-eyes) for individual write actions."
+---
+
+Fineract's authorization model is **permission-code based**: every command handler is
+guarded by a code such as `CREATE_CLIENT`, `APPROVE_LOAN`, or `DISBURSE_SAVINGSACCOUNT`.
+Permissions are seeded into `m_permission` on first start. This endpoint lets you list
+them and flip the `is_maker_checker` flag — turning a permission into a 4-eyes operation
+that requires a second user to approve.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Admin as Admin
+    participant API as PermissionsApiResource
+    participant Cmd as Command bus
+    participant DB as m_permission
+    Admin->>API: GET /v1/permissions?makerCheckerable=true
+    API->>DB: SELECT * FROM m_permission WHERE is_maker_checker = 1
+    Admin->>API: PUT /v1/permissions { permissions: { APPROVE_LOAN: true } }
+    API->>Cmd: updateMakerCheckerPermissions
+    Cmd->>DB: UPDATE m_permission SET is_maker_checker = ?
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../useradministration/api/PermissionsApiResource.java` | fineract-provider |
+| `fineract-provider/.../useradministration/data/PermissionData.java` | fineract-provider |
+
+Class: `org.apache.fineract.useradministration.api.PermissionsApiResource`,
+`@Path("/v1/permissions")`, `@Tag(name = "Permissions")`. Permission resource name:
+`PERMISSION`.
+
+## Endpoint map
+
+| Method | Path | Operation | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/permissions` | `retrieveAllPermissions` | `READ_PERMISSION` | Optional `?makerCheckerable=true` filter |
+| PUT | `/v1/permissions` | `updateMakerCheckerPermissions` | `PERMISSIONS_ROLE` | Bulk toggle map |
+
+## List permissions
+
+```
+GET /v1/permissions
+```
+
+```json
+[
+  { "grouping": "portfolio", "code": "READ_CLIENT", "entityName": "CLIENT", "actionName": "READ", "selected": false },
+  { "grouping": "portfolio", "code": "CREATE_CLIENT", "entityName": "CLIENT", "actionName": "CREATE", "selected": false },
+  { "grouping": "portfolio_loan", "code": "APPROVE_LOAN", "entityName": "LOAN", "actionName": "APPROVE", "selected": true }
+]
+```
+
+`selected = true` means **maker-checker is enabled** for that permission. Filter the
+list to only those candidates with `?makerCheckerable=true`.
+
+## Enable / disable maker-checker
+
+```
+PUT /v1/permissions
+Content-Type: application/json
+
+{
+  "permissions": {
+    "APPROVE_LOAN": true,
+    "DISBURSE_LOAN": true,
+    "REJECT_LOAN": false
+  }
+}
+```
+
+Each key is a permission code. Setting the value to `true` requires a second user to
+approve any command guarded by that code via the [makerchecker queue](/command/maker-checker).
+Setting it to `false` removes the requirement.
+
+Response is a standard command result:
+
+```json
+{ "changes": { "permissions": { "APPROVE_LOAN": true } } }
+```
+
+## Notes
+
+- Adding new permissions requires a database migration (`m_permission` rows). The API
+  cannot create new codes; it only manages the maker-checker flag.
+- Permissions are global to the tenant — they apply to **every** role that includes
+  the code.
+- Some permissions are intrinsically NOT maker-checker–able (read operations, system
+  jobs). They are excluded from the `?makerCheckerable=true` projection.
+
+## See also
+
+- [Roles API](/api/roles) — bundles of permissions assigned to users
+- [Maker-checker](/command/maker-checker) — how 4-eyes is enforced
+- [Users, roles & permissions](/useradmin/users-roles-permissions)
+- [Security overview](/security/overview)

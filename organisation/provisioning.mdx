@@ -1,0 +1,252 @@
+---
+title: "Provisioning Configuration"
+description: "Categories and criteria — the tenant-level configuration that drives Fineract's loan-loss provisioning. The settings live here; the execution lives in `fineract-accounting`."
+---
+
+Provisioning is split deliberately across two packages:
+
+- **`org.apache.fineract.organisation.provisioning`** (this page) — the **configuration**: what categories exist, what criteria are defined, which loan products opt in. Lives in `fineract-provider`.
+- **`org.apache.fineract.accounting.provisioning`** — the **execution**: the scheduled job that snapshots the loan book, computes the reserve and posts the journal entries. Documented in [Accounting → Loan loss provisioning](/accounting/provisioning).
+
+Same word, two layers. This page is the configuration side.
+
+```mermaid
+graph LR
+  subgraph "organisation/provisioning  (CONFIG)"
+    Cat[ProvisioningCategory<br/>m_provision_category]
+    Crit[ProvisioningCriteria<br/>m_provisioning_criteria]
+    Def[ProvisioningCriteriaDefinition<br/>m_provisioning_criteria_definition]
+    Map[LoanProductProvisionCriteria<br/>m_loanproduct_provisioning_mapping]
+  end
+  subgraph "accounting/provisioning  (RUNTIME)"
+    Entry[ProvisioningEntry<br/>m_provisioning_history]
+    LPE[LoanProductProvisioningEntry<br/>m_loanproduct_provisioning_entry]
+  end
+  LP[LoanProduct]
+  GL[GLAccount]
+
+  Crit --> Def
+  Def --> Cat
+  Def --> GL
+  Crit --> Map
+  Map --> LP
+
+  Entry --> LPE
+  LPE --> LP
+  LPE --> Cat
+```
+
+## `ProvisioningCategory` — the ageing bucket
+
+```java
+// org.apache.fineract.organisation.provisioning.domain.ProvisioningCategory
+@Entity
+@Table(name = "m_provision_category", uniqueConstraints = {
+        @UniqueConstraint(columnNames = { "category_name" }, name = "category_name") })
+public class ProvisioningCategory extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "category_name", nullable = false, unique = true) private String categoryName;
+    @Column(name = "description")                                   private String categoryDescription;
+}
+```
+
+A category is just a name and a description. The actual age bands (`min_age`, `max_age`) live on the **criterion definition** — that way you can name a category once ("Substandard") and let different criteria define the band differently for different loan products.
+
+Typical seed data in production:
+
+| `category_name` | Typical band |
+| --- | --- |
+| Standard | 0–30 days overdue |
+| Watch | 31–60 |
+| Substandard | 61–90 |
+| Doubtful | 91–180 |
+| Loss | 181+ |
+
+The category is the *vocabulary*; the bands are picked by the criteria.
+
+### REST surface — `ProvisioningCategoryApiResource`
+
+```java
+@Path("/v1/provisioningcategory")
+public class ProvisioningCategoryApiResource { ... }
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET`    | `/v1/provisioningcategory`              | List all categories. |
+| `POST`   | `/v1/provisioningcategory`              | Create a category. |
+| `PUT`    | `/v1/provisioningcategory/{categoryId}` | Update name/description. |
+| `DELETE` | `/v1/provisioningcategory/{categoryId}` | Delete (only if no criterion references it). |
+
+## `ProvisioningCriteria` — a named ruleset
+
+```java
+// org.apache.fineract.organisation.provisioning.domain.ProvisioningCriteria
+@Entity
+@Table(name = "m_provisioning_criteria",
+       uniqueConstraints = { @UniqueConstraint(columnNames = { "criteria_name" }, name = "criteria_name") })
+public class ProvisioningCriteria extends AbstractAuditableCustom {
+
+    @Column(name = "criteria_name", nullable = false) private String criteriaName;
+
+    @OneToMany(cascade = CascadeType.ALL, mappedBy = "criteria",
+               orphanRemoval = true, fetch = FetchType.EAGER)
+    Set<ProvisioningCriteriaDefinition> provisioningCriteriaDefinition = new HashSet<>();
+
+    @OneToMany(cascade = CascadeType.ALL, mappedBy = "criteria",
+               orphanRemoval = true, fetch = FetchType.EAGER)
+    Set<LoanProductProvisionCriteria> loanProductMapping = new HashSet<>();
+}
+```
+
+A criterion is a *named bundle* of:
+
+1. A set of **definitions** — one per category, fully populated `(category, min_age, max_age, percentage, liability_account, expense_account)` rows.
+2. A set of **loan-product mappings** — which loan products this criterion applies to.
+
+`CascadeType.ALL` + `orphanRemoval = true` on both collections means that deleting a criterion deletes its definitions and product mappings as a single transaction. Both are `FetchType.EAGER` because a criterion is meaningless without its children — and there are typically only ~5 per criterion.
+
+A criterion extends `AbstractAuditableCustom` (not `AbstractPersistableCustom`), so it carries `createdBy`, `createdDate`, `lastModifiedBy`, `lastModifiedDate` audit columns — useful for tracking who changed the percentages.
+
+## `ProvisioningCriteriaDefinition` — the ageing band
+
+```java
+@Entity
+@Table(name = "m_provisioning_criteria_definition")
+public class ProvisioningCriteriaDefinition extends AbstractPersistableCustom<Long> {
+
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "criteria_id", referencedColumnName = "id", nullable = false)
+    private ProvisioningCriteria criteria;
+
+    @ManyToOne
+    @JoinColumn(name = "category_id", nullable = false)
+    private ProvisioningCategory provisioningCategory;
+
+    @Column(name = "min_age",              nullable = false) private Long       minimumAge;
+    @Column(name = "max_age",              nullable = false) private Long       maximumAge;
+    @Column(name = "provision_percentage", nullable = false) private BigDecimal provisioningPercentage;
+
+    @ManyToOne
+    @JoinColumn(name = "liability_account", nullable = false) private GLAccount liabilityAccount;
+    @ManyToOne
+    @JoinColumn(name = "expense_account",   nullable = false) private GLAccount expenseAccount;
+}
+```
+
+A definition is a row that says **"for this criterion, age band [min_age, max_age] in days, reserve `provision_percentage`% of the outstanding principal, posting an expense to `expense_account` and an offsetting liability to `liability_account`"**.
+
+Two of these together form a balanced GL pair at execution time — see [Accounting → Provisioning](/accounting/provisioning) for the actual journal entry layout.
+
+### The overlap rule
+
+```java
+public boolean isOverlapping(ProvisioningCriteriaDefinition def) { ... }
+```
+
+The `isOverlapping` predicate is called by the validator on save: two definitions for the same criterion *must not* overlap in their age bands. That guarantees every loan falls into exactly one band when the job runs.
+
+## `LoanProductProvisionCriteria` — which products
+
+```java
+@Entity
+@Table(name = "m_loanproduct_provisioning_mapping")
+public class LoanProductProvisionCriteria extends AbstractPersistableCustom<Long> { ... }
+```
+
+A small two-FK row binding a criterion to a loan product. A criterion can apply to many products; a product can be referenced by at most one criterion at a time (enforced upstream by the write service).
+
+## REST surface — `ProvisioningCriteriaApiResource`
+
+```java
+@Path("/v1/provisioningcriteria")
+public class ProvisioningCriteriaApiResource { ... }
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET`    | `/v1/provisioningcriteria/template`    | Empty form: list of categories, list of loan products with no criterion yet, list of GL accounts available for the liability/expense slots. |
+| `GET`    | `/v1/provisioningcriteria/{criteriaId}`| Read one criterion, including its definitions and product mappings. |
+| `GET`    | `/v1/provisioningcriteria`             | List all criteria. |
+| `POST`   | `/v1/provisioningcriteria`             | Create a new criterion. |
+| `PUT`    | `/v1/provisioningcriteria/{criteriaId}`| Update — name, definitions and/or product mappings. |
+| `DELETE` | `/v1/provisioningcriteria/{criteriaId}`| Delete a criterion (cascade-deletes the definitions and mappings). |
+
+The create body is a JSON document carrying the criterion name, an array of `definitions`, and an array of `loanProducts`. The serializer is `ProvisioningCriteriaDefinitionJsonDeserializer` in the `serialization/` sub-package.
+
+## Lifecycle and update semantics
+
+```java
+public Map<String, Object> update(JsonCommand command, List<LoanProduct> loanProducts) {
+    final Map<String, Object> actualChanges = new LinkedHashMap<>(7);
+
+    if (command.isChangeInStringParameterNamed(ProvisioningCriteriaConstants.JSON_CRITERIANAME_PARAM, criteriaName)) {
+        final String valueAsInput = command.stringValueOfParameterNamed(ProvisioningCriteriaConstants.JSON_CRITERIANAME_PARAM);
+        actualChanges.put(ProvisioningCriteriaConstants.JSON_CRITERIANAME_PARAM, valueAsInput);
+        this.criteriaName = valueAsInput;
+    }
+
+    Set<LoanProductProvisionCriteria> temp        = new HashSet<>();
+    Set<LoanProduct>                  productsTemp = new HashSet<>();
+
+    for (LoanProductProvisionCriteria mapping : loanProductMapping) {
+        if (!loanProducts.contains(mapping.getLoanProduct())) {
+            temp.add(mapping);   // mapping no longer matches the new product list → mark for removal
+        }
+        // ...
+    }
+    // ...
+}
+```
+
+The update logic carefully diffs the new `loanProducts` list against the existing mappings — what's already mapped stays put, what's been added gets a fresh row, what's been removed is detached so `orphanRemoval` deletes it. **Definitions are merged the same way** by the write service.
+
+There is **no soft-delete**. A `DELETE` is final, and the cascade fires immediately.
+
+## How config feeds runtime
+
+```mermaid
+sequenceDiagram
+  participant Admin
+  participant CriteriaAPI as /v1/provisioningcriteria
+  participant DB
+  participant Job as Loan-loss provisioning job
+
+  Admin->>CriteriaAPI: POST  (create criterion with definitions + product mappings)
+  CriteriaAPI->>DB: m_provisioning_criteria + _definition + _mapping
+
+  Note over Job: Triggered by scheduler or manual<br/>POST /v1/provisioningentries
+
+  Job->>DB: SELECT loans by (product, age)
+  Job->>DB: lookup criterion definitions
+  Job->>DB: INSERT m_provisioning_history + _entry (one row per product+category)
+  Job->>DB: INSERT acc_gl_journal_entry pairs (expense ↔ liability)
+```
+
+The **configuration** rows in this package are written by admins as part of policy. The **runtime** rows (`ProvisioningEntry`, `LoanProductProvisioningEntry`) are written by the scheduled job and never edited by hand. See [Accounting → Loan loss provisioning](/accounting/provisioning) for the runtime entities.
+
+## "Provisioning" vs other meanings of the word
+
+Two terms in Fineract that aren't this:
+
+- **Tenant provisioning** (in `infrastructure/security` / `m_tenants`) means *setting up a new tenant database* — schema creation, seed data, default users. Unrelated to loan-loss provisioning. See [Core → Multi-tenancy](/core/multi-tenancy).
+- **Self-service user provisioning** is the workflow that creates an `AppUser` row when a client signs up for self-service. Also unrelated. See [Security → Users, roles, permissions](/security/users-roles-permissions).
+
+The naming clash is unfortunate but the codebases never overlap — every reference to a `ProvisioningCategory` or `ProvisioningCriteria` is about reserves, never about tenants or users.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Accounting → Loan loss provisioning" href="/accounting/provisioning" icon="chart-line">
+    The runtime side — how `ProvisioningEntry` rows are computed and posted.
+  </Card>
+  <Card title="GL Accounts" href="/accounting/gl-accounts" icon="book">
+    Where the liability/expense GL accounts live.
+  </Card>
+  <Card title="Loan products" href="/loans/loan-product" icon="hand-holding-dollar">
+    What `LoanProductProvisionCriteria` points at.
+  </Card>
+  <Card title="Multi-tenancy" href="/core/multi-tenancy" icon="layer-group">
+    For the other meaning of "provisioning".
+  </Card>
+</CardGroup>

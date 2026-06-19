@@ -1,0 +1,267 @@
+---
+title: "Savings, Fixed Deposit & Recurring Deposit Avro Schemas"
+sidebarTitle: "Savings & deposit events"
+description: "Every .avsc under savings/v1/, fixeddeposit/v1/ and recurringdeposit/v1/: SavingsAccountDataV1, SavingsAccountTransactionDataV1, FixedDepositAccountDataV1, RecurringDepositAccountDataV1, the status / sub-status / transaction-type enums and the AccountTransfer / stayed-locked payloads."
+---
+
+The deposit side of `fineract-avro-schemas` is split across three folders that all generate
+under `org.apache.fineract.avro.savings.v1` / `fixeddeposit.v1` / `recurringdeposit.v1`. The
+savings model is the largest with **12 records**; fixed-deposit and recurring-deposit add one
+big account-snapshot record each (`FixedDepositAccountDataV1`, `RecurringDepositAccountDataV1`)
+that *extends* the savings shape with the deposit-specific term/interest fields.
+
+This page lists every file, what it carries and which events use it.
+
+## savings/v1/ — 12 records
+
+| `.avsc` file                                       | Record                                          | Fields | Notes                                                                  |
+|----------------------------------------------------|-------------------------------------------------|-------:|------------------------------------------------------------------------|
+| `SavingsAccountDataV1.avsc`                        | `SavingsAccountDataV1`                          | **48** | Whole-account snapshot — payload for `SavingsAccount*BusinessEvent`     |
+| `SavingsAccountChargeDataV1.avsc`                  | `SavingsAccountChargeDataV1`                    | 26     | Charge / fee on a savings account                                       |
+| `SavingsAccountApplicationTimelineDataV1.avsc`     | `SavingsAccountApplicationTimelineDataV1`       | 24     | submit/approve/activate/close audit trail                              |
+| `SavingsAccountTransactionDataV1.avsc`             | `SavingsAccountTransactionDataV1`               | 23     | Payload for every savings-transaction event                            |
+| `SavingsAccountSummaryDataV1.avsc`                 | `SavingsAccountSummaryDataV1`                   | 17     | Aggregated deposits / withdrawals / interest                            |
+| `SavingsAccountTransactionEnumDataV1.avsc`         | `SavingsAccountTransactionEnumDataV1`           | 19     | Transaction-type discriminator + 16 booleans                            |
+| `AccountTransferDataV1.avsc`                       | `AccountTransferDataV1`                         | 14     | Payload for `account-to-account` transfer events                       |
+| `SavingsAccountStatusEnumDataV1.avsc`              | `SavingsAccountStatusEnumDataV1`                | 13     | Status discriminator with 10 booleans                                   |
+| `SavingsAccountSubStatusEnumDataV1.avsc`           | `SavingsAccountSubStatusEnumDataV1`             | 10     | Sub-status with 7 booleans                                              |
+| `SavingsAccountChargesPaidByDataV1.avsc`           | `SavingsAccountChargesPaidByDataV1`             | 3      | `(chargeId, amount, charge)` allocation                                |
+| `SavingsAccountStayedLockedDataV1.avsc`            | `SavingsAccountStayedLockedDataV1`              | 3      | One locked savings account (COB)                                       |
+| `SavingsAccountsStayedLockedDataV1.avsc`           | `SavingsAccountsStayedLockedDataV1`             | 1      | Wrapper around an array of the above                                    |
+
+### `SavingsAccountDataV1` — the account snapshot (48 fields)
+
+```text
+id, accountNo, depositType, externalId,
+groupId, groupName, clientId, clientName,
+savingsProductId, savingsProductName, fieldOfficerId, fieldOfficerName,
+status: SavingsAccountStatusEnumDataV1,
+subStatus: SavingsAccountSubStatusEnumDataV1,
+timeline: SavingsAccountApplicationTimelineDataV1,
+currency: CurrencyDataV1,
+nominalAnnualInterestRate, interestCompoundingPeriodType,
+interestPostingPeriodType, interestCalculationType,
+interestCalculationDaysInYearType,
+minRequiredOpeningBalance, lockinPeriodFrequency, lockinPeriodFrequencyType,
+withdrawalFeeForTransfers,
+allowOverdraft, overdraftLimit,
+withHoldTax, taxGroupData,
+summary: SavingsAccountSummaryDataV1,
+transactions: array<SavingsAccountTransactionDataV1>,
+charges:      array<SavingsAccountChargeDataV1>,
+...
+```
+
+This is the payload for every "broad" savings event (`SavingsApprovedBusinessEvent`,
+`SavingsActivatedBusinessEvent`, `SavingsCreatedBusinessEvent`, …). For transaction-level
+events, the much smaller `SavingsAccountTransactionDataV1` is used instead.
+
+### `SavingsAccountTransactionDataV1` (23 fields)
+
+The payload for `SavingsDepositBusinessEvent`, `SavingsWithdrawalBusinessEvent`,
+`SavingsInterestPostingBusinessEvent`, etc.:
+
+```text
+id, transactionType: SavingsAccountTransactionEnumDataV1,
+accountId, accountNo, date,
+currency: CurrencyDataV1,
+paymentDetailData: PaymentDetailDataV1,
+amount, runningBalance,
+reversed, manuallyReversed, reversalExternalId, reversedOnDate,
+submittedOnDate, externalId,
+transfer: AccountTransferDataV1,
+chargesPaidByData: array<SavingsAccountChargesPaidByDataV1>,
+... (originator, classification, audit columns)
+```
+
+### `SavingsAccountTransactionEnumDataV1` — the transaction type catalogue (19 fields)
+
+`id`, `code`, `value` + 16 booleans the consumer can pattern-match against:
+
+```text
+deposit, dividendPayout, withdrawal,
+interestPosting, feeDeduction, initiateTransfer,
+approveTransfer, withdrawTransfer, rejectTransfer,
+overdraftInterest, writtenoff, overdraftFee,
+withholdTax, escheat, amountHold, amountRelease
+```
+
+### `SavingsAccountStatusEnumDataV1` (13 fields)
+
+`id`, `code`, `value` + 10 booleans:
+
+```text
+submittedAndPendingApproval, approved, rejected,
+withdrawnByApplicant, active, closed,
+prematureClosed, transferInProgress, transferOnHold, matured
+```
+
+### `SavingsAccountSubStatusEnumDataV1` (10 fields)
+
+`id`, `code`, `value` + 7 booleans: `none`, `inactive`, `dormant`, `escheat`, `block`,
+`blockCredit`, `blockDebit`.
+
+### `SavingsAccountChargeDataV1` (26 fields)
+
+Mirrors `LoanChargeDataV1` for the savings side: id, chargeId, accountId, name, charge-time-type,
+amount/percentage, paid/waived/outstanding totals, due date, fee-on-month-day for recurring
+charges, fee-interval, etc.
+
+### `SavingsAccountSummaryDataV1` (17 fields)
+
+`currency`, `totalDeposits`, `totalWithdrawals`, `totalWithdrawalFees`, `totalAnnualFees`,
+`totalInterestEarned`, `totalInterestPosted`, `accountBalance`, `interestNotPosted`,
+`lastInterestCalculationDate`, `totalFeeCharge`, `totalPenaltyCharge`,
+`totalOverdraftInterestDerived`, `totalWithholdTax`, `availableBalance`, `interestPostedTillDate`,
+`prevInterestPostedTillDate`.
+
+### `AccountTransferDataV1` (14 fields)
+
+Payload for `AccountTransferDailyEvent` / `AccountTransfer*BusinessEvent`. Includes both ends of
+the transfer:
+
+```text
+id, reversed, currency: CurrencyDataV1,
+transferAmount, transferDate, transferDescription,
+fromOffice: OfficeDataV1, fromClient: ClientDataV1,
+fromAccountType: EnumOptionDataV1, fromAccount: PortfolioAccountDataV1,
+toOffice: OfficeDataV1, toClient: ClientDataV1,
+toAccountType: EnumOptionDataV1, toAccount: PortfolioAccountDataV1
+```
+
+### `SavingsAccountApplicationTimelineDataV1` (24 fields)
+
+Same shape as the loan timeline — for each transition (`submitted`, `rejected`, `withdrawn`,
+`approved`, `activated`, `closed`) a `<event>OnDate` plus the three actor fields
+(`username`, `firstname`, `lastname`).
+
+### `SavingsAccountChargesPaidByDataV1` (3 fields)
+
+```text
+chargeId, amount, savingsAccountChargeData: SavingsAccountChargeDataV1
+```
+
+Same pattern as `LoanChargePaidByDataV1` — the allocation row that links a transaction back to
+the specific charge it paid against.
+
+### Stayed-locked pair
+
+`SavingsAccountStayedLockedDataV1` and `SavingsAccountsStayedLockedDataV1` — identical pattern to
+the loan-side stayed-locked schemas. Emitted by the savings COB when an account fails to release
+its lock at the end of close-of-business processing. See
+[COB savings pipeline](/cob/savings-cob-pipeline).
+
+## fixeddeposit/v1/ — 1 record
+
+### `FixedDepositAccountDataV1` (49 fields)
+
+A fixed-deposit account is a savings account *plus* the term-deposit configuration. The record
+holds every savings field (status, sub-status, summary, timeline, charges, transactions) and
+appends the deposit-specific block:
+
+```text
+id, accountNo, externalId,
+groupId, groupName, clientId, clientName,
+depositProductId, depositProductName, fieldOfficerId, fieldOfficerName,
+status: SavingsAccountStatusEnumDataV1,
+timeline: SavingsAccountApplicationTimelineDataV1,
+currency: CurrencyDataV1,
+nominalAnnualInterestRate, interestCompoundingPeriodType,
+interestPostingPeriodType, interestCalculationType,
+interestCalculationDaysInYearType,
+summary: SavingsAccountSummaryDataV1,
+charges: array<SavingsAccountChargeDataV1>,
+transactions: array<SavingsAccountTransactionDataV1>,
+
+# Term-deposit specific
+depositPeriod, depositPeriodFrequency,
+depositAmount, maturityAmount, maturityDate,
+expectedFirstDepositOnDate,
+interestPostedTillDate,
+preClosurePenalApplicable, preClosurePenalInterest, preClosurePenalInterestOnType,
+minDepositTerm, maxDepositTerm,
+minDepositTermType, maxDepositTermType,
+inMultiplesOfDepositTerm, inMultiplesOfDepositTermType,
+depositAmountRange: { min, max },
+linkedAccount: PortfolioAccountDataV1,
+transferInterestToLinkedAccount,
+maturityInstructions: EnumOptionDataV1,
+transferToSavingsAccountId,
+...
+```
+
+The maturity-instructions enum drives what happens at term end — roll over (with or without
+interest), transfer to a linked savings, or hold for manual instruction. See
+[Fixed deposits](/savings/fixed-deposits).
+
+## recurringdeposit/v1/ — 1 record
+
+### `RecurringDepositAccountDataV1` (53 fields)
+
+The same shape as `FixedDepositAccountDataV1` plus the recurring-deposit specific fields for the
+scheduled installment plan:
+
+```text
+... (all savings fields) ...
+... (all fixed-deposit term fields) ...
+
+# RD-specific
+mandatoryRecommendedDepositAmount,
+recurringDepositFrequency, recurringDepositFrequencyType,
+isMandatoryDeposit,
+allowWithdrawal,
+adjustAdvanceTowardsFuturePayments,
+expectedFirstDepositOnDate,
+recurringDepositAmount,
+isCalendarInherited,
+totalOverdueAmount, noOfOverdueInstallments
+```
+
+Used by every `RecurringDeposit*BusinessEvent`.
+
+## Where the IDs hide
+
+The savings, fixed-deposit and recurring-deposit `id` fields are all typed `int` — not `long`.
+Look at the schema head of `SavingsAccountDataV1`:
+
+```json
+{
+    "default": null,
+    "name": "id",
+    "type": [ "null", "int" ]
+}
+```
+
+This is a historical decision (loans use `long` but the savings line was added when 2^31 IDs
+seemed plenty). Consumers writing to a stored-data warehouse should cast on read.
+
+## Reuse from the loan / portfolio packages
+
+Embedded references that show up across every record:
+
+```text
+org.apache.fineract.avro.generic.v1.CurrencyDataV1
+org.apache.fineract.avro.generic.v1.EnumOptionDataV1
+org.apache.fineract.avro.generic.v1.CodeValueDataV1
+org.apache.fineract.avro.payment.v1.PaymentDetailDataV1
+org.apache.fineract.avro.portfolio.v1.PortfolioAccountDataV1
+org.apache.fineract.avro.office.v1.OfficeDataV1
+org.apache.fineract.avro.client.v1.ClientDataV1
+```
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Avro overview" icon="circle-info" href="/avro/overview">
+    The envelope and code-generation pipeline.
+  </Card>
+  <Card title="Savings subsystem" icon="piggy-bank" href="/savings/overview">
+    The Java side — `SavingsAccount`, `FixedDepositAccount`, `RecurringDepositAccount`.
+  </Card>
+  <Card title="Events overview" icon="bolt" href="/events/overview">
+    How savings events are routed through `m_external_event`.
+  </Card>
+  <Card title="Client / group / office events" icon="users" href="/avro/client-group-office-events">
+    The matching schemas for the parties referenced by `clientId`/`groupId`/`officeId`.
+  </Card>
+</CardGroup>

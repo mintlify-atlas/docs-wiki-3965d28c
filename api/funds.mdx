@@ -1,0 +1,89 @@
+---
+title: "Funds — source-of-funds tagging for loans"
+sidebarTitle: "Funds"
+description: "CRUD the named funding sources that loans can be tagged against, enabling per-fund profitability and external donor reporting."
+---
+
+A **fund** in Fineract is a named pool of money — typically a donor, refinancing line, or government scheme — that loans can be tagged to via `fundId` on the loan account. The fund itself carries no monetary balance: it is a label used by reporting, accounting linkages and reconciliation. Funds can carry an `externalId` so they map cleanly to general-ledger source codes or to donor-supplied identifiers. The resource is intentionally minimal — `id`, `name`, `externalId` — and is shared by every loan product that opts in via the `fundSource` config in product setup.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as /v1/funds
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    Admin->>API: POST /v1/funds { name, externalId }
+    API->>Cmd: logCommandSource(createFund)
+    Cmd-->>API: CommandProcessingResult
+    API-->>Admin: 200 { resourceId }
+    Admin->>API: GET /v1/funds/{fundId}
+    API-->>Admin: FundData
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/fund/api/FundsApiResource.java` | `fineract-provider` |
+| `FundsApiResourceSwagger` (request/response schemas) | same package |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/funds` | Retrieve Funds | `FUND_READ` | Returns `[ { id, name, externalId } ]`. |
+| POST | `/v1/funds` | Create a Fund | `CREATE_FUND` | Body: `FundRequest`. |
+| GET | `/v1/funds/{fundId}` | Retrieve a Fund | `FUND_READ` | |
+| PUT | `/v1/funds/{fundId}` | Update a Fund | `UPDATE_FUND` | Body: `FundRequest`. |
+
+### GET /v1/funds
+
+```json
+[
+  { "id": 1, "name": "EU Refinancing Line", "externalId": "EU-2024-A" },
+  { "id": 2, "name": "Own Funds", "externalId": "INTERNAL" }
+]
+```
+
+### POST /v1/funds
+
+```json
+{ "name": "EU Refinancing Line", "externalId": "EU-2024-A" }
+```
+
+Response:
+
+```json
+{ "resourceId": 1 }
+```
+
+### GET /v1/funds/{fundId}
+
+```json
+{ "id": 1, "name": "EU Refinancing Line", "externalId": "EU-2024-A" }
+```
+
+### PUT /v1/funds/{fundId}
+
+```json
+{ "name": "EU Refinancing Line 2024", "externalId": "EU-2024-A" }
+```
+
+Response:
+
+```json
+{ "resourceId": 1, "changes": { "name": "EU Refinancing Line 2024" } }
+```
+
+## Errors
+
+- **403** — permission missing (`FUND_READ`, `CREATE_FUND`, `UPDATE_FUND`).
+- **404** — `fundId` not found.
+- **400** — `name` blank or duplicate `externalId`.
+
+## Related
+
+- [Loan products](/loans/products) — `fundSource` config opts loans into fund tagging.
+- [Loan accounts](/loans/accounts) — set `fundId` at disbursement.
+- [`FundData`](/models/fund)

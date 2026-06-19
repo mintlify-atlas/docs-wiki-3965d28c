@@ -1,0 +1,104 @@
+---
+title: "Images — deprecated single-image-per-entity API"
+sidebarTitle: "Images"
+description: "Deprecated single-image-per-entity endpoints for clients and staff. New integrations should use the polymorphic Documents API instead."
+---
+
+<Warning>
+**Deprecated.** The Images resource (`@Deprecated` since the Documents API replaced it) keeps backwards compatibility for the single profile-image-per-entity flow used by older clients. New integrations should use [`/v1/{entityType}/{entityId}/documents`](/api/documents), which supports many files per entity, richer metadata, and the same storage backends. The Images endpoints are kept for `clients` and `staff` only and may be removed in a future release.
+</Warning>
+
+The Images resource attaches **a single image** to a client or staff member — the profile photo. The URL pattern mirrors Documents (`/v1/{entityType}/{entityId}/images`) but only the most recently uploaded image is retained. Two upload variants are exposed for legacy reasons: a `multipart/form-data` POST/PUT (file part) and a raw-body POST/PUT used by older mobile clients that uploaded a Base64-encoded `data:` URI. The GET returns the image bytes inline (default) or resized when `maxWidth` / `maxHeight` query parameters are supplied.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant Mobile
+    participant API as /v1/clients/1/images
+    participant Cmd as ImageCreateCommand
+    participant Repo as ContentRepository
+    Mobile->>API: POST multipart { file=selfie.jpg }
+    API->>Cmd: dispatch
+    Cmd->>Repo: store
+    Cmd-->>API: { resourceId }
+    Mobile->>API: GET /v1/clients/1/images?maxWidth=256
+    API-->>Mobile: image/jpeg bytes (resized)
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-document/src/main/java/org/apache/fineract/infrastructure/documentmanagement/api/ImagesApiResource.java` | `fineract-document` |
+
+## Endpoints
+
+`@Path("/v1/{entityType}/{entityId}/images")` — `entityType` ∈ { `clients`, `staff` }.
+
+| Method | Path | Permission | Notes |
+|--------|------|------------|-------|
+| GET | `/v1/{entityType}/{entityId}/images` | `READ_<entityType>` | Returns image bytes inline. Optional `maxWidth`, `maxHeight`, `output` query params. |
+| POST | `/v1/{entityType}/{entityId}/images` (multipart) | `CREATE_<entityType>IMAGE` | `multipart/form-data` with `file` part. |
+| POST | `/v1/{entityType}/{entityId}/images` (raw) | `CREATE_<entityType>IMAGE` | `text/plain` Base64 data URI body — legacy. |
+| PUT | `/v1/{entityType}/{entityId}/images` (multipart) | `UPDATE_<entityType>IMAGE` | Replace image. |
+| PUT | `/v1/{entityType}/{entityId}/images` (raw) | `UPDATE_<entityType>IMAGE` | Replace image via Base64 body. |
+| DELETE | `/v1/{entityType}/{entityId}/images` | `DELETE_<entityType>IMAGE` | Remove the single image. |
+
+### GET — query parameters
+
+| Param | Description |
+|-------|-------------|
+| `maxWidth` | Resize to this width in pixels, preserving aspect ratio. |
+| `maxHeight` | Resize to this height. If both `maxWidth` and `maxHeight` are given, the image is scaled to fit within the bounding box. |
+| `output` | `inline_octet`, `octet`, `text` — controls Content-Type and disposition. Defaults to inline binary. |
+
+### POST (multipart)
+
+```bash
+curl -u mifos:password \
+  -F "file=@selfie.jpg" \
+  https://localhost/fineract-provider/api/v1/clients/1/images
+```
+
+Response:
+
+```json
+{ "resourceId": 1, "changes": {} }
+```
+
+### POST (raw Base64 data URI body) — legacy
+
+```http
+POST /v1/clients/1/images HTTP/1.1
+Content-Type: text/plain
+
+data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2w...
+```
+
+The body is parsed as a `data:` URI; the MIME type comes from the prefix.
+
+### DELETE
+
+```json
+{ "resourceId": 1 }
+```
+
+## Errors
+
+- **400** — body neither a valid multipart file nor a parseable Base64 data URI.
+- **403** — permission missing.
+- **404** — no image exists for that entity.
+
+## Migration
+
+Move to [Documents](/api/documents):
+
+1. Upload the image as a document — `POST /v1/clients/{id}/documents` with `name=ProfileImage`.
+2. Download via `…/documents/{documentId}/attachment`.
+3. Use the platform's image-resizing CDN or generate thumbnails at upload time, since Documents does not resize on read.
+
+## Related
+
+- [Documents](/api/documents) — replacement API.
+- [Content repository](/documents/content-repository)

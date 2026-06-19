@@ -1,0 +1,232 @@
+---
+title: "Client entities — m_client and friends"
+sidebarTitle: "Clients"
+description: "Persistent model for clients, non-person clients, identifiers, charges, transactions and client-side collateral in the m_client_* tables."
+---
+
+The Fineract `Client` aggregate is the portfolio entry point for every individual or legal-entity
+borrower or depositor. It lives in `fineract-core` because it is referenced by Loans, Savings, Shares,
+Accounting and the COB pipeline. This page documents the eight `@Entity` classes that make up the
+`m_client_*` schema cluster, their columns, foreign keys and status enums.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_office ||--o{ m_client : "office_id"
+    m_client ||--o| m_client_non_person : "client_id"
+    m_client ||--o{ m_client_identifier : "client_id"
+    m_code_value ||--o{ m_client_identifier : "document_type_id"
+    m_client ||--o{ m_client_charge : "client_id"
+    m_charge ||--o{ m_client_charge : "charge_id"
+    m_client ||--o{ m_client_transaction : "client_id"
+    m_payment_detail ||--o{ m_client_transaction : "payment_detail_id"
+    m_client_transaction ||--o{ m_client_charge_paid_by : "client_transaction_id"
+    m_client_charge ||--o{ m_client_charge_paid_by : "client_charge_id"
+    m_client ||--o{ m_client_collateral_management : "client_id"
+    m_collateral_management ||--o{ m_client_collateral_management : "collateral_id"
+    m_group ||--o{ m_group_client : "group_id"
+    m_client ||--o{ m_group_client : "client_id"
+```
+
+## `Client` — `m_client`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/client/domain/Client.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Table-level uniqueness: `account_no`, `mobile_no`, `email_address`, `external_id`
+
+| Column | Java field | Type | Nullable | Constraints / notes |
+| --- | --- | --- | --- | --- |
+| `account_no` | `accountNumber` | `String(20)` | NO | Unique — `account_no_UNIQUE` |
+| `office_id` | `office` → `Office` | `BIGINT` | NO | `@ManyToOne` |
+| `transfer_to_office_id` | `transferToOffice` → `Office` | `BIGINT` | YES | Set during transfer workflow |
+| `image_id` | `imageId` | `BIGINT` | YES | FK to `m_image` |
+| `status_enum` | `status` | `INT` | NO | `ClientStatus.value` |
+| `sub_status` | `subStatus` → `CodeValue` | `BIGINT` | YES | Drives transfer-on-hold state |
+| `activation_date` | `activationDate` | `DATE` | YES | Set when client moves to `ACTIVE` |
+| `office_joining_date` | `officeJoiningDate` | `DATE` | YES | |
+| `firstname` | `firstname` | `VARCHAR(50)` | YES | Required for Person |
+| `middlename` | `middlename` | `VARCHAR(50)` | YES | |
+| `lastname` | `lastname` | `VARCHAR(50)` | YES | Required for Person |
+| `fullname` | `fullname` | `VARCHAR(160)` | YES | Used for legal entities |
+| `display_name` | `displayName` | `VARCHAR(160)` | NO | Derived |
+| `mobile_no` | `mobileNo` | `VARCHAR(50)` | YES | Unique — `mobile_no_UNIQUE` |
+| `email_address` | `emailAddress` | `VARCHAR(50)` | YES | Unique |
+| `is_staff` | `isStaff` | `BOOLEAN` | NO | Flags employees |
+| `external_id` | `externalId` | `VARCHAR(100)` | YES | Unique, wrapped in `ExternalId` VO |
+| `date_of_birth` | `dateOfBirth` | `DATE` | YES | |
+| `gender_cv_id` | `gender` → `CodeValue` | `BIGINT` | YES | Code: `Gender` |
+| `staff_id` | `staff` → `Staff` | `BIGINT` | YES | Loan-officer assignment |
+| `closure_reason_cv_id` | `closureReason` → `CodeValue` | `BIGINT` | YES | Code: `ClientClosureReason` |
+| `closedon_date` | `closureDate` | `DATE` | YES | |
+| `closedon_userid` | `closedBy` → `AppUser` | `BIGINT` | YES | |
+| `reject_reason_cv_id` | `rejectionReason` → `CodeValue` | `BIGINT` | YES | |
+| `rejectedon_date` | `rejectionDate` | `DATE` | YES | |
+| `rejectedon_userid` | `rejectedBy` → `AppUser` | `BIGINT` | YES | |
+| `withdraw_reason_cv_id` | `withdrawalReason` → `CodeValue` | `BIGINT` | YES | |
+| `withdrawn_on_date` | `withdrawalDate` | `DATE` | YES | |
+| `withdraw_on_userid` | `withdrawnBy` → `AppUser` | `BIGINT` | YES | |
+| `reactivated_on_date` | `reactivateDate` | `DATE` | YES | |
+| `reactivated_on_userid` | `reactivatedBy` → `AppUser` | `BIGINT` | YES | |
+| `submittedon_date` | `submittedOnDate` | `DATE` | YES | Always set at creation |
+| `activatedon_userid` | `activatedBy` → `AppUser` | `BIGINT` | YES | |
+| `default_savings_product` | `savingsProductId` | `BIGINT` | YES | Auto-create default savings |
+| `default_savings_account` | `savingsAccountId` | `BIGINT` | YES | |
+| `client_type_cv_id` | `clientType` → `CodeValue` | `BIGINT` | YES | Code: `ClientType` |
+| `client_classification_cv_id` | `clientClassification` → `CodeValue` | `BIGINT` | YES | Code: `ClientClassification` |
+| `legal_form_enum` | `legalForm` | `INT` | YES | `1=PERSON`, `2=ENTITY` |
+| `reopened_on_date` | `reopenedDate` | `DATE` | YES | |
+| `reopened_by_userid` | `reopenedBy` → `AppUser` | `BIGINT` | YES | |
+| `proposed_transfer_date` | `proposedTransferDate` | `DATE` | YES | |
+
+### Collections
+
+| Mapping | Target | Cascade | Fetch |
+| --- | --- | --- | --- |
+| `@ManyToMany` via `m_group_client (client_id, group_id)` | `Set<Group>` | — | LAZY |
+| `@OneToMany(mappedBy="client", orphanRemoval=true)` | `Set<ClientIdentifier>` | ALL | LAZY |
+
+The aggregate is constructed exclusively through `Client.instance(...)` — the protected no-arg constructor
+exists only for JPA. See [Client API](/api/clients) for the command payloads that feed this factory.
+
+## `ClientNonPerson` — `m_client_non_person`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/domain/ClientNonPerson.java`
+- One-to-one extension of `Client` keyed by `client_id` (unique)
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `client_id` | `client` → `Client` | `BIGINT` | NO | Unique FK |
+| `constitution_cv_id` | `constitution` → `CodeValue` | `BIGINT` | NO | Code: `ClientNonPersonConstitution` |
+| `incorp_no` | `incorpNumber` | `VARCHAR(50)` | YES | |
+| `incorp_validity_till` | `incorpValidityTill` | `DATE` | YES | |
+| `main_business_line_cv_id` | `mainBusinessLine` → `CodeValue` | `BIGINT` | YES | Code: `ClientNonPersonMainBusinessLine` |
+| `remarks` | `remarks` | `VARCHAR(150)` | YES | |
+
+Only populated when `Client.legal_form_enum = 2` (ENTITY).
+
+## `ClientStatus` enum
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/client/domain/ClientStatus.java`
+
+| Code | dbValue | Description |
+| --- | --- | --- |
+| `INVALID` | 0 | Reserved sentinel |
+| `PENDING` | 100 | Pending activation |
+| `ACTIVE` | 300 | Fully active |
+| `TRANSFER_IN_PROGRESS` | 303 | Inter-office transfer started |
+| `TRANSFER_ON_HOLD` | 304 | Transfer paused |
+| `CLOSED` | 600 | Closed by user |
+| `REJECTED` | 700 | Rejected before activation |
+| `WITHDRAWN` | 800 | Withdrawn before activation |
+
+`ClientStatus.fromInt(Integer)` is a switch over `dbValue`; arbitrary values fall back to `INVALID`.
+
+## `ClientIdentifier` — `m_client_identifier`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/portfolio/client/domain/ClientIdentifier.java`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `client_id` | `client` → `Client` | `BIGINT` | NO | |
+| `document_type_id` | `documentType` → `CodeValue` | `BIGINT` | NO | Code: `Customer Identifier` |
+| `document_key` | `documentKey` | `VARCHAR(1000)` | YES | The identifier value (e.g. passport no.) |
+| `status` | `status` | `INT` | NO | `ClientIdentifierStatus.value` |
+| `description` | `description` | `VARCHAR(1000)` | YES | |
+| `active` | `active` | `INT` | YES | Mirror flag used by the legacy unique index |
+
+### Unique constraints
+
+| Name | Columns |
+| --- | --- |
+| `unique_identifier_key` | `(document_type_id, document_key)` |
+| `unique_active_client_identifier` | `(client_id, document_key, active)` |
+
+The second constraint, combined with the `active` mirror column, lets a client re-use a document key
+after the previous identifier with that key is soft-deactivated.
+
+## `ClientIdentifierStatus` enum
+
+| Code | dbValue | Description |
+| --- | --- | --- |
+| `INVALID` | 0 | Sentinel |
+| `INACTIVE` | 100 | Soft-disabled |
+| `ACTIVE` | 200 | In use |
+
+## `ClientCharge` — `m_client_charge`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/domain/ClientCharge.java`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `client_id` | `client` → `Client` | `BIGINT` | NO | |
+| `charge_id` | `charge` → `Charge` | `BIGINT` | NO | Template charge |
+| `charge_time_enum` | `chargeTime` | `INT` | NO | Mirrors `ChargeTimeType` |
+| `charge_due_date` | `dueDate` | `DATE` | YES | |
+| `charge_calculation_enum` | `chargeCalculation` | `INT` | YES | Mirrors `ChargeCalculationType` |
+| `amount` | `amount` | `DECIMAL(19,6)` | NO | |
+| `amount_paid_derived` | `amountPaid` | `DECIMAL(19,6)` | YES | Derived |
+| `amount_waived_derived` | `amountWaived` | `DECIMAL(19,6)` | YES | Derived |
+| `amount_writtenoff_derived` | `amountWrittenOff` | `DECIMAL(19,6)` | YES | Derived |
+| `amount_outstanding_derived` | `amountOutstanding` | `DECIMAL(19,6)` | NO | Derived |
+| `is_penalty` | `penaltyCharge` | `BOOLEAN` | NO | Default `false` |
+| `is_paid_derived` | `paid` | `BOOLEAN` | NO | Default `false` |
+| `waived` | `waived` | `BOOLEAN` | NO | Default `false` |
+| `is_active` | `status` | `BOOLEAN` | NO | Default `true` |
+| `inactivated_on_date` | `inactivationDate` | `DATE` | YES | |
+
+`currency` is loaded as an `OrganisationCurrency` via the configured `currency_code` on the parent
+`Charge`; it is not a separate column on `m_client_charge`.
+
+## `ClientTransaction` — `m_client_transaction`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/domain/ClientTransaction.java`
+- Unique constraint: `external_id`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `client_id` | `client` → `Client` | `BIGINT` | NO | |
+| `office_id` | `office` → `Office` | `BIGINT` | NO | Office at time of transaction |
+| `payment_detail_id` | `paymentDetail` → `PaymentDetail` | `BIGINT` | YES | |
+| `currency_code` | `currencyCode` | `CHAR(3)` | YES | |
+| `transaction_type_enum` | `typeOf` | `INT` | NO | `ClientTransactionType` |
+| `transaction_date` | `dateOf` | `DATE` | NO | |
+| `submitted_on_date` | `submittedOnDate` | `DATE` | NO | |
+| `amount` | `amount` | `DECIMAL(19,6)` | NO | |
+| `is_reversed` | `reversed` | `BOOLEAN` | NO | |
+| `external_id` | `externalId` | `VARCHAR(100)` | YES | Unique |
+
+### Collections
+
+| Mapping | Target | Cascade | Fetch |
+| --- | --- | --- | --- |
+| `@OneToMany(mappedBy="clientTransaction", orphanRemoval=true)` | `Set<ClientChargePaidBy>` | ALL | EAGER |
+
+## `ClientCollateralManagement` — `m_client_collateral_management`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/collateralmanagement/domain/ClientCollateralManagement.java`
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `quantity` | `quantity` | `DECIMAL(20,5)` | NO | Units of collateral held |
+| `client_id` | `client` → `Client` | `BIGINT` | NO | |
+| `collateral_id` | `collateral` → `CollateralManagementDomain` | `BIGINT` | NO | The collateral template |
+
+### Collections
+
+| Mapping | Target | Cascade |
+| --- | --- | --- |
+| `@OneToMany(mappedBy="clientCollateralManagement")` | `Set<LoanCollateralManagement>` | ALL |
+
+Client collateral is the "pool" of physical assets a client owns; individual loans pledge against this
+pool via `LoanCollateralManagement` (see [Collateral entities](/models/collateral-entities)).
+
+## Cross-references
+
+- Loans referencing clients: [Loan entities](/models/loan-entities)
+- Group membership via `m_group_client`: [Group and Center entities](/models/group-and-center-entities)
+- Addresses, family members and field configuration: [Address & Family entities](/models/address-and-family-entities)
+- Domain narrative: [Client domain](/portfolio/client)
+- REST API: [Clients](/api/clients), [Client charges & transactions](/api/client-charges-and-transactions),
+  [Client identifiers & addresses](/api/client-identifiers-and-addresses),
+  [Client collateral management](/api/client-collateral-management)

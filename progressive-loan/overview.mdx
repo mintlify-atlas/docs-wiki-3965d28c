@@ -1,0 +1,405 @@
+---
+title: "Progressive Loan: Overview"
+description: "Fineract's next-generation loan engine — advanced payment allocation, period-by-period EMI recalculation, and a re-runnable transaction processor."
+---
+
+The `fineract-progressive-loan` Gradle module is a self-contained replacement
+stack for Fineract's legacy loan scheduling and repayment logic. It introduces
+a **completely separate schedule generator, EMI calculator, and transaction
+processor** that share Fineract's core domain (`Loan`,
+`LoanRepaymentScheduleInstallment`, `LoanTransaction`, …) but compute interest,
+EMI, and payment allocation differently from the original (a.k.a. "cumulative"
+or "non-progressive") flow.
+
+Everything in the module is wired in conditionally — see
+[Loans Overview](/loans/overview) and
+[Transactions and Processors](/loans/transactions-and-processors) for how it
+plugs into the rest of the loan portfolio.
+
+## What does "progressive" mean?
+
+In the legacy generator, the EMI is computed once at disbursement and the
+repayment schedule is essentially a fixed list. Any later event (a new
+disbursement, an interest-rate change, a fee, an overdue balance) has to be
+back-folded by either regenerating from scratch or by approximate corrections
+to the installments.
+
+The progressive engine flips that:
+
+- It maintains a **persistent `ProgressiveLoanInterestScheduleModel`** —
+  effectively a per-loan, replayable interest model that lives in its own
+  table (`m_loan_interest_schedule_model`) and is updated incrementally.
+- The model is the source of truth for **EMI, interest period fractions, and
+  outstanding balance corrections**. Each event (`addDisbursement`,
+  `addBalanceCorrection`, `changeInterestRate`, `applyInterestPause`,
+  `addCapitalizedIncome`, `addRepaymentPeriods`, …) mutates the model and
+  causes downstream periods to recompute.
+- Repayments do not "stop" the calculator; they are replayed in
+  chronological order against the model along with charges and term
+  variations, via the **`AdvancedPaymentScheduleTransactionProcessor`** — a
+  re-runnable, deterministic processor.
+- Allocation of a single repayment across principal / interest / fees /
+  penalties and across past-due / due / in-advance installments is fully
+  configurable per loan product via **Advanced Payment Allocation rules**.
+
+The result is a generator that supports features the legacy stack cannot
+express cleanly: mid-term interest-rate changes, interest pauses,
+capitalized income, buy-down fees, re-amortization, re-aging with equal
+amortization, and an embeddable jar
+([progressive-loan/embeddable-generator](/progressive-loan/embeddable-generator))
+that can run the same schedule outside Fineract.
+
+<Info>
+The `progressive` strategy is activated for a loan product by setting
+`transactionProcessingStrategyCode = "advanced-payment-allocation-strategy"`
+(constant `AdvancedPaymentScheduleTransactionProcessor.ADVANCED_PAYMENT_ALLOCATION_STRATEGY`).
+That single switch lights up the entire module — schedule generation,
+transaction processing, recalculation, and validators.
+</Info>
+
+## Module location & build
+
+```text
+fineract-progressive-loan/
+└── src/main/java/org/apache/fineract/portfolio/
+    ├── configuration/                  # Spring @Bean wiring
+    ├── delinquency/service/            # ProgressivePossibleNextRepaymentCalculationServiceImpl
+    ├── loanaccount/
+    │   ├── api/                        # REST resources for buy-down & capitalized income
+    │   ├── data/                       # DTOs (BuyDownFeeAmortizationDetails, …)
+    │   ├── domain/                     # ProgressiveLoanModel, LoanBuyDownFeeBalance, LoanCapitalizedIncomeBalance
+    │   ├── domain/transactionprocessor/impl/
+    │   │   ├── AdvancedPaymentScheduleTransactionProcessor.java  (~4200 LoC)
+    │   │   ├── ChangeOperation.java
+    │   │   └── ProgressiveTransactionCtx.java
+    │   ├── handler/                    # CQRS command handlers
+    │   ├── loanschedule/
+    │   │   ├── data/                   # LoanSchedulePlan(* periods)
+    │   │   └── domain/                 # ProgressiveLoanScheduleGenerator
+    │   ├── mapper/                     # LoanConfigurationDetailsMapper
+    │   ├── repository/                 # JPA repos for balances and model
+    │   ├── rescheduleloan/data/        # ProgressiveLoanRescheduleRequestDataValidator
+    │   ├── service/                    # Recalculation, parsers, write services,
+    │   │                               # InternalProgressiveLoanApiResource (test-only)
+    │   └── starter/                    # AutoConfiguration + Condition
+    └── loanproduct/
+        ├── calc/                       # EMICalculator + ProgressiveEMICalculator (~2200 LoC)
+        ├── calc/converter/             # MapStruct converters
+        ├── calc/data/                  # ProgressiveLoanInterestScheduleModel, RepaymentPeriod, InterestPeriod
+        ├── domain/                     # AdvancedPaymentAllocationsJsonParser/Validator,
+        │                               # CreditAllocations*
+        ├── mapper/                     # AdvancedPaymentDataMapper
+        └── service/                    # Rule mergers
+```
+
+Build is opt-in through the multi-project Gradle root: the module is on the
+default compile classpath of `fineract-provider`, plus it is shadow-jarred
+into a stand-alone artifact by
+[`fineract-progressive-loan-embeddable-schedule-generator`](/progressive-loan/embeddable-generator).
+
+## Component map
+
+```mermaid
+flowchart TB
+  subgraph CORE["fineract-core / fineract-loan"]
+    LOAN[Loan<br/>LoanRepaymentScheduleInstallment<br/>LoanTransaction]
+  end
+
+  subgraph PROD["loanproduct.calc.*"]
+    EMICALC[ProgressiveEMICalculator]
+    MODEL[(ProgressiveLoanInterestScheduleModel)]
+    REPP[RepaymentPeriod / InterestPeriod]
+    EMICALC -->|owns| MODEL
+    MODEL --> REPP
+  end
+
+  subgraph SCHED["loanaccount.loanschedule.*"]
+    GEN[ProgressiveLoanScheduleGenerator]
+    PLAN[LoanSchedulePlan]
+    GEN -->|generates| PLAN
+  end
+
+  subgraph TX["loanaccount.domain.transactionprocessor.impl"]
+    PROC[AdvancedPaymentScheduleTransactionProcessor]
+    CTX[ProgressiveTransactionCtx]
+    OPS[ChangeOperation]
+    PROC --> CTX
+    PROC --> OPS
+  end
+
+  subgraph SVC["loanaccount.service"]
+    REC[ProgressiveLoanModelRecalculationService]
+    MODSVC[InterestScheduleModelRepositoryWrapper]
+    INTAPI[InternalProgressiveLoanApiResource<br/>v1/internal/loan/progressive]
+  end
+
+  subgraph PRODCFG["loanproduct.domain"]
+    PAR[AdvancedPaymentAllocationsJsonParser]
+    VAL[AdvancedPaymentAllocationsValidator]
+    CAR[CreditAllocationsJsonParser]
+  end
+
+  GEN -->|uses| EMICALC
+  PROC -->|uses| EMICALC
+  PROC --> MODSVC
+  REC --> EMICALC
+  MODSVC <-->|persists| MODEL
+  LOAN -. drives .-> GEN
+  LOAN -. drives .-> PROC
+  PAR --> PROC
+  CAR --> PROC
+  INTAPI --> MODSVC
+
+  classDef ext fill:#fef9e7,stroke:#b8860b;
+  class CORE ext
+```
+
+## How a progressive loan flows
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant API as LoansApiResource
+  participant LSS as LoanScheduleService
+  participant GEN as ProgressiveLoanScheduleGenerator
+  participant EMI as ProgressiveEMICalculator
+  participant MODEL as ProgressiveLoanInterestScheduleModel
+  participant PROC as AdvancedPaymentScheduleTransactionProcessor
+
+  API->>LSS: regenerateSchedule(loan)
+  LSS->>GEN: generate(mc, terms, charges, holidays)
+  GEN->>EMI: generatePeriodInterestScheduleModel(periods, …)
+  EMI-->>MODEL: new ProgressiveLoanInterestScheduleModel
+  loop each repayment period
+    GEN->>EMI: findRepaymentPeriod / changeInterestRate / addDisbursement
+    EMI->>MODEL: mutate + recompute downstream EMIs
+  end
+  GEN-->>LSS: LoanScheduleModel
+  LSS-->>API: schedule
+
+  Note over API,PROC: Later — money in
+  API->>PROC: reprocessProgressiveLoanTransactions(…)
+  PROC->>EMI: generateInstallmentInterestScheduleModel(installments)
+  PROC->>PROC: build sorted ChangeOperation list<br/>(term variations + tx + charges)
+  loop each ChangeOperation
+    PROC->>EMI: payInterest / payPrincipal / addBalanceCorrection / addRepaymentPeriods
+    EMI->>MODEL: update overdue corrections, EMI, period balances
+  end
+  PROC-->>API: ChangedTransactionDetail + updated model
+```
+
+The same sequence is what makes the **embeddable jar** possible: a tiny
+`NoopInterestScheduleModelRepositoryWrapper` short-circuits the
+"read previous model" calls so that the generator can be invoked outside
+of a Fineract runtime — see
+[progressive-loan/embeddable-generator](/progressive-loan/embeddable-generator).
+
+## How it differs from the legacy generator
+
+| Concern | Legacy generator | Progressive generator |
+| --- | --- | --- |
+| Source class | `DefaultScheduledDateGenerator` + `LoanScheduleGenerator` implementations in `fineract-loan` | `ProgressiveLoanScheduleGenerator` + `ProgressiveEMICalculator` in `fineract-progressive-loan` |
+| EMI | Computed once per disbursement | Stored in `ProgressiveLoanInterestScheduleModel`, **recomputed per-event** for downstream periods |
+| Mid-term rate change | Handled via term variations, rebuilds schedule | `EMICalculator.changeInterestRate(model, date, newRate)` mutates the model in place |
+| Interest pause | Not first-class | `EMICalculator.applyInterestPause(model, from, to)` |
+| Multi-disbursement | Recomputes whole schedule | `EMICalculator.addDisbursement(model, dueDate, amount)` only re-EMIs subsequent periods |
+| Capitalized income | n/a | `EMICalculator.addCapitalizedIncome(model, dueDate, amount)` (see `LoanCapitalizedIncomeBalance`) |
+| Buy-down fees | n/a | `LoanBuyDownFeeBalance` + `BuyDownFee*Service` |
+| Re-amortization | n/a | `EMICalculator.updateModelRepaymentPeriodsDuringReAmortization*` |
+| Re-aging (equal amortization) | n/a | `EMICalculator.reAgeEqualAmortization(model, date, params, fees, equalAmounts)` |
+| Allocation of a repayment | Hard-coded `PenaltyInterestPrincipalFee` etc. | Advanced Payment Allocation — JSON rules per product, processed `processPeriodsHorizontally` / `processPeriodsVertically` |
+| Re-processing | Often destructive — recreates schedule | Idempotent: `reprocessProgressiveLoanTransactions(…)` walks a sorted `ChangeOperation` list and emits a `ChangedTransactionDetail` diff |
+
+See [/loans/repayment-schedule](/loans/repayment-schedule) for the legacy
+schedule structure, and
+[/loans/transactions-and-processors](/loans/transactions-and-processors) for
+the broader transaction-processor SPI that
+`AdvancedPaymentScheduleTransactionProcessor` plugs into.
+
+## File inventory (annotated)
+
+<AccordionGroup>
+  <Accordion title="loanaccount/loanschedule (schedule generation)" icon="calendar">
+    - `domain/ProgressiveLoanScheduleGenerator.java` — `@Component` implementing
+      `LoanScheduleGenerator`. Two generate methods:
+      `LoanSchedulePlan generate(MathContext, LoanRepaymentScheduleModelData)`
+      for the embeddable jar, and the standard
+      `LoanScheduleModel generate(MathContext, LoanApplicationTerms, Set<LoanCharge>, HolidayDetailDTO)`.
+      Also implements `rescheduleNextInstallments`, `calculatePrepaymentAmount`,
+      and `getPeriodInterestTillDate`.
+    - `data/LoanSchedulePlan.java` — Lombok `@Data` DTO returned from the
+      embeddable path. Has a static `from(LoanScheduleModel)`.
+    - `data/LoanSchedulePlanPeriod.java` — sealed-style interface with
+      three implementations:
+      - `LoanSchedulePlanDisbursementPeriod` (date, principal, outstanding)
+      - `LoanSchedulePlanDownPaymentPeriod` (period #, balance, principal, totals)
+      - `LoanSchedulePlanRepaymentPeriod` (period #, principal, interest,
+        fees, penalties, totalDue, outstandingLoanBalance,
+        totalOutstandingLoanBalance)
+  </Accordion>
+
+  <Accordion title="loanproduct/calc (EMI & interest model)" icon="calculator">
+    - `EMICalculator.java` — the SPI. ~30 methods covering disbursement,
+      rate change, balance corrections, interest pause, repayment payments
+      (`payInterest` / `payPrincipal`), credit operations
+      (`creditPrincipal`, `creditInterest`), reAge / reAmortization,
+      `getDueAmounts`, `getPeriodInterestTillDate`,
+      `getOutstandingAmountsTillDate`.
+    - `ProgressiveEMICalculator.java` — single implementation (~2200 LoC).
+    - `EMICalculatorDataMapper.java` — `toRepaymentScheduleInstallmentDataList`.
+    - `converter/` — MapStruct converters between domain installments / model.
+    - `data/ProgressiveLoanInterestScheduleModel.java` — the *replayable
+      model* that lives in `m_loan_interest_schedule_model`. Holds
+      `List<RepaymentPeriod>`, `TreeSet<InterestRate>`, modifiers
+      (`EMI_RECALCULATION`, `INTEREST_RECALCULATION_ENABLED`,
+      `INTEREST_PAUSE_FOR_EMI_CALCULATION`, `COPY`), and
+      `lastOverdueBalanceChange` / `overdueCorrections`.
+    - `data/RepaymentPeriod.java`, `InterestPeriod.java`, `EmiAdjustment.java`,
+      `OutstandingDetails.java`, `PeriodDueDetails.java`,
+      `EqualAmortizationValues.java`, `OverdueBalanceCorrection.java`,
+      `ProcessedTransactionData.java`, `LoanReAgeParameterData.java`.
+  </Accordion>
+
+  <Accordion title="loanaccount/domain/transactionprocessor/impl (processor)" icon="repeat">
+    - `AdvancedPaymentScheduleTransactionProcessor.java` — re-runnable
+      processor implementing
+      `AbstractLoanRepaymentScheduleTransactionProcessor`. Code
+      `"advanced-payment-allocation-strategy"`. The unsupported
+      `handleTransactionThatIs*` methods of the legacy SPI throw
+      `UnsupportedOperationException` — progressive loans must enter
+      through `reprocessProgressiveLoanTransactions(…)`.
+    - `ProgressiveTransactionCtx.java` — extends `TransactionCtx`, carries
+      the `ProgressiveLoanInterestScheduleModel`, the list of
+      already-processed transactions, refund totals, flags
+      (`isChargedOff`, `isWrittenOff`, `isContractTerminated`,
+      `isPrepayAttempt`) and a `skipRepaymentScheduleInstallments` list.
+    - `ChangeOperation.java` — wraps a `LoanTermVariationsData`,
+      `LoanCharge`, or `LoanTransaction` so they can be sorted by effective
+      date and replayed in a single loop.
+  </Accordion>
+
+  <Accordion title="loanaccount/service (model storage, recalc, internal API)" icon="database">
+    - `InterestScheduleModelRepositoryWrapper.java` (+ Impl) — JPA façade
+      over `ProgressiveLoanModelRepository` that knows how to
+      `extractModel(Optional<ProgressiveLoanModel>)`,
+      `writeInterestScheduleModel(loan, model)`,
+      `readProgressiveLoanInterestScheduleModel(loanId, details, multiplesOf)`,
+      `hasValidModelForDate(loanId, target)`, `getSavedModel(loan, businessDate)`,
+      and `removeByLoanId(loanId)`.
+    - `ProgressiveLoanInterestScheduleModelParserService(+GsonImpl).java`
+      — JSON serialization of the model.
+    - `InterestScheduleModelServiceGsonContext.java` — Gson type adapters.
+    - `ProgressiveLoanModelProcessingService.java`,
+      `ProgressiveLoanModelRecalculationService.java` — orchestrate
+      cache-and-replay during recalculations.
+    - `ProgressiveLoanStatusChangePlatformServiceImpl.java` — status
+      transitions specific to progressive loans.
+    - `ProgressiveLoanTransactionValidator(+Impl).java` — JSON-level
+      validations for progressive-only transactions (capitalized income,
+      buy-down).
+    - `InternalProgressiveLoanApiResource.java` — `@Profile(TEST)` REST
+      resource exposed at `v1/internal/loan/progressive/{loanId}/model`
+      for test fixtures, documented at
+      [/api/internal-progressive-loan](/api/internal-progressive-loan).
+  </Accordion>
+
+  <Accordion title="loanaccount/{api,handler,domain,data,repository}" icon="dollar-sign">
+    Buy-down fee and capitalized income are progressive-only concepts.
+    - `api/LoanBuyDownFeeApiResource.java`, `api/LoanCapitalizedIncomeApiResource.java`
+    - `handler/AddBuyDownFeeCommandHandler.java`,
+      `handler/AddCapitalizedIncomeCommandHandler.java`,
+      `handler/BuyDownFeeAdjustmentCommandHandler.java`,
+      `handler/CapitalizedIncomeAdjustmentCommandHandler.java`
+    - `domain/LoanBuyDownFeeBalance.java`, `domain/LoanCapitalizedIncomeBalance.java`,
+      `domain/ProgressiveLoanModel.java`
+    - `data/BuyDownFeeAmortizationDetails.java`,
+      `data/CapitalizedIncomeDetails.java`,
+      `data/LoanCapitalizedIncomeData.java`
+    - `repository/LoanBuyDownFeeBalanceRepository.java`,
+      `repository/LoanCapitalizedIncomeBalanceRepository.java` (+ customized impl),
+      `repository/ProgressiveLoanModelRepository.java`
+    - `mapper/LoanConfigurationDetailsMapper.java`
+  </Accordion>
+
+  <Accordion title="loanproduct/{domain,mapper,service} (allocation rules)" icon="gear">
+    - `domain/AdvancedPaymentAllocationsJsonParser.java` — parses the
+      `paymentAllocation` array (`{paymentAllocationOrder, futureInstallmentAllocationRule, transactionType}`)
+      into `LoanProductPaymentAllocationRule` lists.
+    - `domain/AdvancedPaymentAllocationsValidator.java` — enforces a
+      complete allocation matrix per loan-product transaction type when the
+      strategy is enabled.
+    - `domain/CreditAllocationsJsonParser.java`, `CreditAllocationsValidator.java`
+      — same for credit (chargeback) allocations.
+    - `mapper/AdvancedPaymentDataMapper.java` — MapStruct read/write
+      mappers for the API DTOs.
+    - `service/LoanProductPaymentAllocationRuleMerger.java`,
+      `service/LoanProductCreditAllocationRuleMerger.java` — diff-aware
+      merges during loan-product update so existing loans inherit changes
+      consistently.
+  </Accordion>
+
+  <Accordion title="configuration / delinquency / starter" icon="cog">
+    - `configuration/FineractProgressiveLoanBeanConfiguration.java` —
+      wires `ProgressivePossibleNextRepaymentCalculationServiceImpl`.
+    - `delinquency/service/ProgressivePossibleNextRepaymentCalculationServiceImpl.java`
+      — uses the saved model + the processor to compute the *next*
+      repayment date/amount for delinquency calculations.
+    - `starter/AdvancedPaymentScheduleTransactionProcessorCondition.java`
+      — Spring `Condition` reading
+      `fineract.loan.transaction-processor.advanced-payment-strategy.enabled`.
+    - `starter/ProgressiveLoanAccountConfiguration.java` — exposes
+      `CapitalizedIncomePlatformService`, `ProgressiveLoanTransactionValidator`,
+      and other progressive beans behind `@ConditionalOnMissingBean`.
+  </Accordion>
+
+  <Accordion title="rescheduleloan / util" icon="wrench">
+    - `rescheduleloan/data/ProgressiveLoanRescheduleRequestDataValidator.java`
+      — additional JSON validation rules that only apply when rescheduling
+      a progressive loan.
+    - `util/InstallmentProcessingHelper.java` — internal helpers
+      (`processPaidInAdvance`, ordering) shared by the processor.
+    - `util/Memo.java` — light memoization wrapper used inside
+      `RepaymentPeriod` to cache derived values.
+  </Accordion>
+</AccordionGroup>
+
+## Configuration surface
+
+<CardGroup cols={2}>
+  <Card title="Strategy switch" icon="toggle-on">
+    `fineract.loan.transaction-processor.advanced-payment-strategy.enabled=true`
+    is the gate read by
+    `AdvancedPaymentScheduleTransactionProcessorCondition` to register the
+    processor bean.
+  </Card>
+  <Card title="Loan product code" icon="key">
+    Set `transactionProcessingStrategyCode` =
+    `"advanced-payment-allocation-strategy"` on the product *and* supply a
+    `paymentAllocation` matrix (parsed by `AdvancedPaymentAllocationsJsonParser`).
+  </Card>
+  <Card title="Internal test API" icon="flask">
+    `v1/internal/loan/progressive/{loanId}/model` (GET / POST / DELETE) is
+    only exposed in the `TEST` Spring profile — see
+    [/api/internal-progressive-loan](/api/internal-progressive-loan).
+  </Card>
+  <Card title="Embeddable jar" icon="box">
+    `./gradlew :fineract-progressive-loan-embeddable-schedule-generator:shadowJar`
+    produces a self-contained jar usable outside of Fineract — see
+    [progressive-loan/embeddable-generator](/progressive-loan/embeddable-generator).
+  </Card>
+</CardGroup>
+
+## Where to go next
+
+<Card title="Schedule generator deep-dive" href="/progressive-loan/schedule-generator" icon="calendar-days">
+  How `ProgressiveLoanScheduleGenerator` walks the periods, how `LoanSchedulePlan` is built, and how it differs from the legacy generator.
+</Card>
+<Card title="Transaction processor deep-dive" href="/progressive-loan/transaction-processor" icon="arrows-spin">
+  `AdvancedPaymentScheduleTransactionProcessor`, the `ChangeOperation`-sorted replay loop, and the Advanced Payment Allocation rules.
+</Card>
+<Card title="Embeddable schedule generator" href="/progressive-loan/embeddable-generator" icon="box-archive">
+  The shadow jar walkthrough: building it, the `Main.java` example, and the `NoopInterestScheduleModelRepositoryWrapper` trick.
+</Card>
+<Card title="Legacy reference points" href="/loans/repayment-schedule" icon="book">
+  Where progressive concepts map onto the legacy schedule, transactions, and processor contract.
+</Card>

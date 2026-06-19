@@ -1,0 +1,68 @@
+---
+title: "Mix Taxonomy — list MIX Market XBRL elements"
+sidebarTitle: "Mix Taxonomy"
+description: "Read-only catalogue of MIX Market XBRL taxonomy elements (name, namespace, dimension, type) available for mapping to GL accounts."
+---
+
+`/v1/mixtaxonomy` is the **catalogue of MIX Market XBRL elements** Fineract knows about — gross loan portfolio, write-off ratio, deposit balance, etc. Each row is a `MixTaxonomyData` describing the element's name, namespace URI, the dimension/aggregate it belongs to, its value type (`monetary`, `percent`, `pure`), and the period attribute it expects (`instant` vs `duration`). The catalogue is loaded from a bundled XBRL taxonomy file at startup and is **read-only** through the API; to alter what a tenant maps to each element, edit [Mix Taxonomy Mapping](/api/mix-taxonomy-mapping). Used together with the mapping and the [Mix Report](/api/mix-report) endpoints, it forms Fineract's MIX-filing pipeline.
+
+## Representative call
+
+```mermaid
+sequenceDiagram
+    participant UI
+    participant API as /v1/mixtaxonomy
+    participant Read as MixTaxonomyReadService
+    UI->>API: GET /v1/mixtaxonomy
+    API->>Read: retrieveAll()
+    Read-->>API: List<MixTaxonomyData>
+    API-->>UI: 200 OK
+```
+
+## Source
+
+| File | Module |
+|------|--------|
+| `fineract-mix/src/main/java/org/apache/fineract/mix/api/MixTaxonomyApiResource.java` | `fineract-mix` |
+| `MixTaxonomyReadService#retrieveAll` | `mix.service` |
+| `MixTaxonomyData` | `mix.data` |
+
+## Endpoints
+
+| Method | Path | Operation | Permission | Notes |
+|--------|------|-----------|------------|-------|
+| GET | `/v1/mixtaxonomy` | List Mix Taxonomies (`retrieveAllMixTaxonomies`) | `READ_MIXTAXONOMY` | Returns the full catalogue. |
+
+### GET /v1/mixtaxonomy
+
+```json
+[
+  {
+    "id": 1,
+    "name": "GrossLoanPortfolio",
+    "namespace": "http://www.themix.org/int/fr/ifrs/basi/2010-08-31/mix-portal",
+    "dimension": "BalanceSheet",
+    "type": "monetary",
+    "description": "Gross outstanding loan portfolio",
+    "lastUpdate": "2024-01-15"
+  },
+  {
+    "id": 2,
+    "name": "PortfolioAtRisk30Days",
+    "namespace": "http://www.themix.org/int/fr/ifrs/basi/2010-08-31/mix-portal",
+    "dimension": "PortfolioQuality",
+    "type": "percent",
+    "description": "Outstanding balance of all loans with arrears > 30 days, divided by gross loan portfolio"
+  }
+]
+```
+
+## Errors
+
+- **403** — `READ_MIXTAXONOMY` missing.
+
+## Related
+
+- [Mix Taxonomy Mapping](/api/mix-taxonomy-mapping) — connect each element to a GL account or expression.
+- [Mix Report](/api/mix-report) — produce the XBRL output that consumes both.
+- [`MixTaxonomyData`](/models/mix-taxonomy)

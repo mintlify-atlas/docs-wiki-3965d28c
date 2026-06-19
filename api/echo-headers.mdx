@@ -1,0 +1,82 @@
+---
+title: "Echo headers — Debug request headers seen by the server"
+sidebarTitle: "Echo headers"
+description: "Apache Fineract /v1/echo — diagnostic endpoint that echoes every HTTP header the platform received, useful for troubleshooting reverse-proxy and load-balancer setups."
+---
+
+`/v1/echo` is a lightweight diagnostic endpoint: it returns the full set of HTTP
+headers the platform saw on the inbound request. Use it to verify what your reverse
+proxy, load balancer, or service mesh is actually forwarding — Basic auth, tenant
+identifier, `X-Forwarded-*`, TFA token, etc.
+
+```mermaid
+flowchart LR
+  Client[curl / browser] -->|Authorization, Fineract-Platform-TenantId, X-Forwarded-For| LB[Reverse proxy / LB]
+  LB --> App[Fineract /v1/echo]
+  App -->|JSON map of all headers| Client
+```
+
+## Source
+
+| File | Module |
+| --- | --- |
+| `fineract-provider/.../infrastructure/core/debug/EchoHeadersApiResource.java` | fineract-provider |
+
+Class: `org.apache.fineract.infrastructure.core.debug.EchoHeadersApiResource`,
+`@Path("/v1/echo")`.
+
+## Endpoint
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/echo` | `echoHeaders` | Returns map of header → value(s) seen by the platform |
+
+## Example
+
+```
+GET /v1/echo
+Authorization: Basic bWlmb3M6cGFzc3dvcmQ=
+Fineract-Platform-TenantId: default
+X-Forwarded-For: 203.0.113.42
+X-Custom-Trace: abc-123
+```
+
+Response (illustrative):
+
+```json
+{
+  "host":                       ["api.example.org"],
+  "authorization":              ["Basic bWlmb3M6cGFzc3dvcmQ="],
+  "fineract-platform-tenantid": ["default"],
+  "x-forwarded-for":            ["203.0.113.42"],
+  "x-forwarded-proto":          ["https"],
+  "x-custom-trace":             ["abc-123"],
+  "user-agent":                 ["curl/8.5.0"],
+  "accept":                     ["*/*"]
+}
+```
+
+## Operational uses
+
+| Scenario | How to use |
+| --- | --- |
+| Reverse proxy mis-routing tenants | Verify the proxy forwards `Fineract-Platform-TenantId` |
+| Sticky session debugging | Confirm `Cookie` / `Set-Cookie` are passing through |
+| TFA debugging | Confirm `Fineract-Platform-TFA-Token` reaches the app |
+| Client IP attribution | Read `X-Forwarded-For` / `X-Real-IP` and compare to access logs |
+| OAuth2 bearer | Inspect `Authorization: Bearer ...` shape after proxy rewrite |
+
+## Notes
+
+- The endpoint is enabled in every profile and requires only authentication. It does
+  **not** check a permission code.
+- It writes nothing to the database — purely read-only.
+- Do not enable it on a public-internet edge without tenant-aware filtering; the
+  response leaks the inbound `Authorization` header.
+
+## See also
+
+- [Internal Configurations API](/api/internal-configurations) — flip diagnostic flags
+- [Diagnostics and debug](/core/diagnostics-and-debug)
+- [Filters and CORS](/security/filters-and-cors)
+- [Conventions and pagination](/api/conventions-and-pagination)

@@ -1,0 +1,431 @@
+---
+title: "Loan CoB pipeline"
+description: "Every class under cob/loan/ — manager, worker, partitioner, tasklets, reader/processor/writer, locking, and the eleven built‑in business steps."
+---
+
+This page walks the `cob/loan/` package in `fineract-provider` (plus the `LoanCOBBusinessStep` interface that lives in `fineract-loan`). It is the most heavily‑used CoB pipeline and the reference implementation for the savings and working‑capital variants.
+
+## The job name
+
+`LoanCOBConstant` (extends `COBConstant`) holds every identifier the rest of the pipeline keys off:
+
+```java
+public final class LoanCOBConstant extends COBConstant {
+    public static final String JOB_NAME                = "LOAN_COB";
+    public static final String JOB_HUMAN_READABLE_NAME = "Loan COB";
+    public static final String LOAN_COB_JOB_NAME       = "LOAN_CLOSE_OF_BUSINESS";
+    public static final String LOAN_COB_WORKER_STEP    = "loanCOBWorkerStep";
+    public static final String INLINE_LOAN_COB_JOB_NAME = "INLINE_LOAN_COB";
+    public static final String LOAN_COB_PARTITIONER_STEP = "Loan COB partition - Step";
+}
+```
+
+Note the two job names: `LOAN_COB` is the **Fineract scheduler job name** (matched against `JobName.LOAN_COB`); `LOAN_CLOSE_OF_BUSINESS` is the **batch step configuration job name** stored in `m_batch_business_steps.job_name`.
+
+## Manager configuration — `LoanCOBManagerConfiguration`
+
+Gated by `@Conditional(BatchManagerCondition.class)` (only loads when `fineract.mode.batchManagerEnabled=true`), this Spring `@Configuration` class declares the three steps that make up the **manager job**:
+
+```java
+@Bean(name = "loanCOBJob")
+public Job loanCOBJob(LoanCOBPartitioner partitioner) {
+    return new JobBuilder(JobName.LOAN_COB.name(), jobRepository)
+            .listener(new COBExecutionListenerRunner(applicationContext, JobName.LOAN_COB.name()))
+            .start(resolveCustomJobParametersStep())
+            .next(loanCOBStep(partitioner))
+            .next(stayedLockedStep())
+            .incrementer(new RunIdIncrementer())
+            .build();
+}
+```
+
+| Step                               | Tasklet / Type                                 | Responsibility |
+| ---------------------------------- | ---------------------------------------------- | -------------- |
+| `Resolve custom job parameters - Step` | `ResolveLoanCOBCustomJobParametersTasklet` | Reads the `CUSTOM_JOB_PARAMETER_ID` from the job parameters, hydrates `BusinessDate` and `IS_CATCH_UP` into the job execution context, and promotes them so workers see them. |
+| `Loan COB partition - Step`        | `LoanCOBPartitioner` (partitioner) + remote partitioning manager | Fans partitions out over `outboundRequests` to workers. |
+| `Stayed locked loan accounts - Step` | `StayedLockedLoansTasklet`                   | After all workers finish, finds loans whose lock was placed for a previous business date and emits `LoanAccountsStayedLockedBusinessEvent`. |
+
+The `ExecutionContextPromotionListener` promotes `BusinessDate` and `IS_CATCH_UP` from step → job execution context so downstream steps (including the partitioner that reads them via `BusinessDateResolver` / `CatchUpFlagResolver`) can find them.
+
+`COBExecutionListenerRunner` is a wrapper around any `JobExecutionListener` beans named after the job — by convention there are `FineractCOBBeforeJobListener` / `FineractCOBAfterJobListener` for global bracketing logic.
+
+## Worker configuration — `LoanCOBWorkerConfiguration`
+
+Gated by `@Conditional(BatchWorkerCondition.class)`. The worker job is the `loanCOBWorkerStep` plus its inner `cobFlow`:
+
+```java
+@Bean(name = LoanCOBConstant.LOAN_COB_WORKER_STEP)
+public Step loanCOBWorkerStep(Flow cobFlow) {
+    return stepBuilderFactory.get("Loan COB worker - Step")
+            .inputChannel(inboundRequests).flow(cobFlow).build();
+}
+
+@Bean("cobFlow")
+public Flow flow(Step initialisationStep, Step applyLockStep, Step loanBusinessStep, Step resetContextStep) {
+    return new FlowBuilder<Flow>("cobFlow")
+            .start(initialisationStep)
+            .next(applyLockStep)
+            .next(loanBusinessStep)
+            .next(resetContextStep)
+            .build();
+}
+```
+
+```mermaid
+flowchart LR
+    Q[inboundRequests<br/>QueueChannel] --> WS["loanCOBWorkerStep<br/>(@StepScope partition)"]
+    WS --> I["initialisationStep<br/>InitialisationTasklet"]
+    I --> L["applyLockStep<br/>ApplyLoanLockTasklet"]
+    L --> B["loanBusinessStep<br/>chunked"]
+    B --> R["resetContextStep<br/>ResetContextTasklet"]
+    subgraph chunk[Inside loanBusinessStep]
+        Rd[LoanItemReader] --> Pr[LoanItemProcessor] --> Wr[LoanItemWriter]
+    end
+```
+
+### `initialisationStep` — `InitialisationTasklet`
+
+Lives in `fineract-cob/cob/common/InitialisationTasklet.java`. It:
+
+1. Fetches the system user from `AppUserRepositoryWrapper.fetchSystemUser()` and pushes it into the `SecurityContextHolder` so RBAC checks downstream succeed.
+2. Sets `ActionContext.COB` on `ThreadLocalContextUtil`.
+3. Reads the `BusinessDate` string from the job execution context, parses it with `DateTimeFormatter.ISO_DATE`, and writes both dates:
+   ```java
+   businessDates.put(BusinessDateType.COB_DATE, businessDate);
+   businessDates.put(BusinessDateType.BUSINESS_DATE, businessDate.plusDays(1));
+   ```
+
+### `applyLockStep` — `ApplyLoanLockTasklet`
+
+`ApplyLoanLockTasklet extends ApplyCommonLockTasklet<LoanAccountLock>` and overrides:
+
+```java
+@Override public String getCOBParameter() { return COBConstant.COB_PARAMETER; }
+@Override public LockOwner getLockOwner() { return LockOwner.LOAN_COB_CHUNK_PROCESSING; }
+```
+
+The parent class:
+
+- Reads `COBParameter(minId, maxId)` from the partition's execution context.
+- Calls `retrieveIdService.retrieveAllNonClosedLoansByLastClosedBusinessDateAndMinAndMaxLoanId(...)` to get the exact loan IDs that should be locked.
+- Subtracts loans already locked (`loanLockingService.findAllByLoanIdIn(...)`).
+- Applies fresh locks inside a `PROPAGATION_REQUIRES_NEW` transaction so they are visible immediately to other transactions.
+- Retries up to 3 times on transient failures before raising `LockCannotBeAppliedException`.
+
+### `loanBusinessStep` — the chunk
+
+`@StepScope`, partition‑scoped. The reader/processor/writer triad:
+
+```java
+SimpleStepBuilder<Loan, Loan> stepBuilder = new StepBuilder("Loan Business - Step:" + partitionName, jobRepository)
+        .<Loan, Loan>chunk(propertyService.getChunkSize(JobName.LOAN_COB.name()), transactionManager)
+        .reader(cobWorkerItemReader())
+        .processor(cobWorkerItemProcessor())
+        .writer(cobWorkerItemWriter())
+        .faultTolerant()
+        .retry(Exception.class)
+        .retryLimit(propertyService.getRetryLimit(LoanCOBConstant.JOB_NAME))
+        .skip(Exception.class)
+        .skipLimit(propertyService.getChunkSize(LoanCOBConstant.JOB_NAME) + 1)
+        .listener(loanItemListener())
+        .transactionManager(transactionManager);
+```
+
+If `threadPoolMaxPoolSize > 1`, a `ThreadPoolTaskExecutor` with `ContextAwareTaskDecorator` runs the chunk processor in parallel — the decorator clones `FineractContext` so child threads see the same tenant / business date / authentication. Otherwise a `SyncTaskExecutor` is used.
+
+### `resetContextStep` — `ResetContextTasklet`
+
+A one‑liner: `ThreadLocalContextUtil.setActionContext(ActionContext.DEFAULT)`. Resets the action context so any code that follows (or any thread reused from the pool) doesn't mistake itself for being inside a CoB.
+
+## Partitioner — `LoanCOBPartitioner`
+
+```java
+@Override
+public Map<String, ExecutionContext> partition(int gridSize) {
+    int partitionSize = propertyService.getPartitionSize(LoanCOBConstant.JOB_NAME);
+    Set<BusinessStepNameAndOrder> cobBusinessSteps =
+            cobBusinessStepService.getCOBBusinessSteps(LoanCOBBusinessStep.class, LoanCOBConstant.LOAN_COB_JOB_NAME);
+    return getPartitions(partitionSize, cobBusinessSteps);
+}
+```
+
+It delegates to `CommonPartitioner.getPartitions(...)` which:
+
+1. Resolves `LocalDate businessDate = BusinessDateResolver.resolve(stepExecution)` from the job execution context.
+2. Resolves `boolean isCatchUp = CatchUpFlagResolver.resolve(stepExecution)`.
+3. Calls `retrieveIdService.retrieveLoanCOBPartitions(numberOfDays, businessDate, isCatchUp, partitionSize)` — the SQL is in `RetrieveAllNonClosedIdServiceImpl`. It groups loans whose `last_closed_business_date <= businessDate - numberOfDays` into windows of `partitionSize` IDs each.
+4. If no loans need processing, inserts a single empty partition `(0, 0, 1, 0)` so the job doesn't abort.
+5. Per partition, writes the execution context:
+   ```java
+   executionContext.put(BUSINESS_STEPS,  cobBusinessSteps);
+   executionContext.put(COB_PARAMETER,   new COBParameter(minId, maxId));
+   executionContext.put(PARTITION_KEY,   "partition_" + pageNo);
+   executionContext.put(BUSINESS_DATE_PARAMETER_NAME, businessDate.toString());
+   executionContext.put(IS_CATCH_UP_PARAMETER_NAME,   Boolean.toString(isCatchUp));
+   ```
+
+If the business‑step configuration is empty the partitioner **stops the job** via `jobOperator.stop(jobId)` — running CoB with zero steps would silently set `last_closed_business_date` on every loan without doing any work.
+
+`LoanCOBConstant.NUMBER_OF_DAYS_BEHIND = 1L` — under normal scheduled operation only loans one day behind are partitioned; catch‑up overrides this.
+
+## The reader/processor/writer triad
+
+### `LoanItemReader`
+
+```java
+public class LoanItemReader extends AbstractLoanItemReader<Loan> {
+    @BeforeStep
+    public void beforeStep(@NonNull StepExecution stepExecution) {
+        setRemainingData(beforeStepLockingItemReaderHelper.filterRemainingData(stepExecution));
+    }
+}
+```
+
+`BeforeStepLockingItemReaderHelper`:
+
+- Reads `COBParameter(min, max)` from the step context.
+- Calls `retrieveIdService.retrieveAllNonClosedLoansByLastClosedBusinessDateAndMinAndMaxLoanId(...)` to get the candidate IDs in the partition window.
+- Loads existing lock rows; keeps only loans **already locked by this job** (so we don't re‑process accounts that another worker grabbed under a different lock owner).
+- Returns the queue of IDs that this worker should actually process.
+
+`AbstractLoanItemReader` then dequeues an ID per `read()`, loads the `Loan` from `LoanRepository`, and yields it to the processor.
+
+### `LoanItemProcessor`
+
+```java
+public class LoanItemProcessor extends AbstractLoanItemProcessor {
+    @BeforeStep
+    public void beforeStep(StepExecution stepExecution) {
+        setExecutionContext(stepExecution.getExecutionContext());
+        setBusinessDate(stepExecution);
+    }
+}
+```
+
+`AbstractLoanItemProcessor` (in `cob/loan/AbstractLoanItemProcessor.java`):
+
+```java
+@Override
+public Loan process(@NonNull Loan loan) throws Exception {
+    if (needToRebuildModel(loan)) {
+        progressiveLoanModelProcessingService.recalculateModelAndSave(loan.getId());
+    }
+    return super.process(loan);
+}
+
+@Override
+public void setLastRun(Loan processedLoan) {
+    processedLoan.setLastClosedBusinessDate(getBusinessDate());
+}
+```
+
+It rebuilds the progressive loan model when its cached version is stale, then defers to the parent `AbstractItemProcessor.process(...)`:
+
+```java
+TreeMap<Long, String> businessStepMap = getBusinessStepMap(businessSteps);
+I alreadyProcessedLoan = cobBusinessStepService.run(businessStepMap, item);
+setLastRun(alreadyProcessedLoan);
+return alreadyProcessedLoan;
+```
+
+After every step chain runs, the loan's `lastClosedBusinessDate` is bumped to the CoB date.
+
+### `LoanItemWriter`
+
+```java
+public class LoanItemWriter extends AbstractLoanItemWriter {
+    @Override
+    protected LockOwner getLockOwner() {
+        return LockOwner.LOAN_COB_CHUNK_PROCESSING;
+    }
+}
+```
+
+`AbstractLoanItemWriter` extends `RepositoryItemWriter<Loan>` (provided by Spring Batch) — it saves the updated loan and, for every loan in the chunk, **deletes the corresponding `m_loan_account_locks` row**. The success path of a chunk is: rows updated → locks released → next chunk.
+
+### Chunk listener — `ChunkProcessingLoanItemListener`
+
+Records partial chunk failures: when `onSkipInProcess(...)` fires (a loan threw an exception and was skipped), the listener writes the error message and stacktrace onto the loan's lock row inside a fresh transaction:
+
+```java
+transactionTemplate.execute(status -> {
+    LoanAccountLock lock = loanLockingService.findByLoanIdAndLockOwner(loanId, LockOwner.LOAN_COB_CHUNK_PROCESSING);
+    lock.setError(error, stacktrace);
+    return null;
+});
+```
+
+That's why a "stuck" loan still has a row in `m_loan_account_locks` after the job finishes — the writer never got to delete it because the processor threw.
+
+## Locking
+
+`LoanLockingConfiguration` produces the `LockingService<LoanAccountLock>` bean:
+
+```java
+@Bean
+@ConditionalOnMissingBean
+public LockingService<LoanAccountLock> retrieveLoanLockingService() {
+    return new LoanLockingServiceImpl(jdbcTemplate, fineractProperties, loanAccountLockRepository);
+}
+```
+
+`LoanLockingServiceImpl extends AbstractLockingService<LoanAccountLock>` — it owns the two JDBC statements:
+
+```java
+private static final String BATCH_LOAN_LOCK_INSERT = """
+    INSERT INTO m_loan_account_locks
+      (loan_id, version, lock_owner, lock_placed_on, lock_placed_on_cob_business_date)
+    VALUES (?,?,?,?,?)
+""";
+
+private static final String BATCH_LOAN_LOCK_UPGRADE = """
+    UPDATE m_loan_account_locks
+       SET version = version + 1, lock_owner = ?, lock_placed_on = ?
+     WHERE loan_id = ?
+""";
+```
+
+`applyLock(...)` does a JDBC batch insert chopped by `query.inClauseParameterSizeLimit`; `upgradeLock(...)` swaps ownership from `LOAN_COB_CHUNK_PROCESSING` to `LOAN_INLINE_COB_PROCESSING` (or vice versa) when an inline job needs to take over a row left behind by the chunk job.
+
+### `LockOwner`
+
+```java
+public enum LockOwner {
+    LOAN_COB_CHUNK_PROCESSING,    // The chunked loanBusinessStep
+    LOAN_INLINE_COB_PROCESSING;   // The on-demand INLINE_LOAN_COB job
+}
+```
+
+### `m_loan_account_locks` schema (mapped by `AccountLock`)
+
+| Column                            | Java field                       | Notes                                                      |
+| --------------------------------- | -------------------------------- | ---------------------------------------------------------- |
+| `loan_id` (PK)                    | `loanId`                         | One row per locked loan.                                   |
+| `version`                         | `version`                        | JPA `@Version`, also bumped by the manual `BATCH_LOAN_LOCK_UPGRADE`. |
+| `lock_owner`                      | `lockOwner` (enum string)        | `LOAN_COB_CHUNK_PROCESSING` or `LOAN_INLINE_COB_PROCESSING`. |
+| `lock_placed_on`                  | `lockPlacedOn` (OffsetDateTime)  | Wall‑clock instant the lock was taken.                     |
+| `lock_placed_on_cob_business_date` | `lockPlacedOnCobBusinessDate` | The COB date this lock belongs to — used by the catch‑up sweep to identify abandoned locks. |
+| `error`                           | `error`                          | Populated when a step throws — non‑null means "hard locked". |
+| `stacktrace`                      | `stacktrace`                     | The exception trace from the failing step.                 |
+
+## `StayedLockedLoansTasklet`
+
+Runs as the last step of the **manager** job:
+
+```java
+@Override
+public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) throws Exception {
+    LoanAccountsStayedLockedData lockedLoanAccounts = buildLoanAccountData();
+    if (!lockedLoanAccounts.getLoanAccounts().isEmpty()) {
+        businessEventNotifierService.notifyPostBusinessEvent(
+            new LoanAccountsStayedLockedBusinessEvent(lockedLoanAccounts));
+    }
+    return RepeatStatus.FINISHED;
+}
+```
+
+`retrieveIdService.findAllStayedLockedByCobBusinessDate(cobBusinessDate)` returns the loans whose `m_loan_account_locks.lock_placed_on_cob_business_date <= COB_DATE` — those are the accounts the chunked job couldn't process. The event payload is the list `List<LoanAccountStayedLockedData>{id, externalId, accountNo}` so downstream operations can chase them up.
+
+## `ResolveLoanCOBCustomJobParametersTasklet`
+
+Lives at the *start* of the manager job. The scheduler triggers `LOAN_COB` with a single job parameter — `CUSTOM_JOB_PARAMETER_ID` pointing at a `m_custom_job_parameters` row containing the JSON `{"BusinessDate":"2024-05-30","IS_CATCH_UP":"false"}`. The tasklet hydrates these via `customJobParameterResolver.getCustomJobParameterSet(...)` and writes them into the step execution context; the promotion listener moves them to the job execution context so the partitioner can read them.
+
+This indirection lets the scheduler trigger a CoB run "for date X" without changing job parameter signatures — the actual date sits in a custom JSON payload.
+
+## The eleven loan business steps
+
+See [Business steps](/cob/business-steps#every-built-in-business-step) for the complete table with `enumStyledName`, `humanReadableName`, and a one‑line description for each:
+
+- `AccrualActivityPostingBusinessStep`
+- `AddPeriodicAccrualEntriesBusinessStep`
+- `ApplyChargeToOverdueLoansBusinessStep`
+- `BuyDownFeeAmortizationBusinessStep`
+- `CapitalizedIncomeAmortizationBusinessStep`
+- `CheckDueInstallmentsBusinessStep`
+- `CheckLoanRepaymentDueBusinessStep`
+- `CheckLoanRepaymentOverdueBusinessStep`
+- `LoanInterestRecalculationCOBBusinessStep`
+- `SetLoanDelinquencyTagsBusinessStep` (enum name `LOAN_DELINQUENCY_CLASSIFICATION`)
+- `UpdateLoanArrearsAgingBusinessStep`
+
+Concrete example — `ApplyChargeToOverdueLoansBusinessStep`:
+
+```java
+@Component
+@RequiredArgsConstructor
+public class ApplyChargeToOverdueLoansBusinessStep implements LoanCOBBusinessStep {
+
+    private final LoanReadPlatformService loanReadPlatformService;
+    private final LoanChargeWritePlatformService loanChargeWritePlatformService;
+
+    @Override
+    public Loan execute(Loan loan) {
+        final Collection<OverdueLoanScheduleData> overdueLoanScheduleDataList =
+                loanReadPlatformService.retrieveAllOverdueInstallmentsForLoan(loan);
+        if (!overdueLoanScheduleDataList.isEmpty()) {
+            loanChargeWritePlatformService.applyOverdueChargesForLoan(loan.getId(), overdueLoanScheduleDataList);
+        }
+        return loan;
+    }
+
+    @Override public String getEnumStyledName()   { return "APPLY_CHARGE_TO_OVERDUE_LOANS"; }
+    @Override public String getHumanReadableName() { return "Apply charge to overdue loans"; }
+}
+```
+
+Every other built‑in step has the same shape: one or two injected services, an `execute(Loan)` that does the work, the two name methods.
+
+## Sequence for one loan in one chunk
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Rd as LoanItemReader
+    participant Pr as LoanItemProcessor
+    participant Svc as COBBusinessStepService
+    participant Step as LoanCOBBusinessStep beans
+    participant Wr as LoanItemWriter
+    participant DB as DB
+
+    Rd->>DB: SELECT loan
+    DB-->>Rd: Loan
+    Rd->>Pr: process(Loan)
+    Pr->>Pr: needToRebuildModel? → maybe rebuild progressive model
+    Pr->>Svc: run(executionMap, loan)
+    Svc->>Svc: startExternalEventRecording (if bulk)
+    loop ordered business steps
+        Svc->>Svc: ThreadLocalContextUtil.setActionContext(COB)
+        Svc->>Svc: reloaderService.reload(loan)
+        Svc->>Step: execute(loan)
+        Step-->>Svc: updated Loan
+    end
+    Svc->>Svc: stopExternalEventRecording (if bulk)
+    Svc-->>Pr: updated Loan
+    Pr->>Pr: setLastRun → loan.lastClosedBusinessDate = COB_DATE
+    Pr->>Wr: write([loan])
+    Wr->>DB: UPDATE loan
+    Wr->>DB: DELETE m_loan_account_locks row
+```
+
+If anything throws inside the loop, the chunk listener writes `error` + `stacktrace` onto the lock row (which therefore *survives* the chunk), and the loan's `lastClosedBusinessDate` is **not** bumped. The next CoB run will try again.
+
+## Operational knobs
+
+All exposed via `PropertyService` and `fineract.job.*` properties:
+
+| Property                                           | Used in                                  | Effect                            |
+| -------------------------------------------------- | ---------------------------------------- | --------------------------------- |
+| `fineract.job.<JOB_NAME>.partition-size`           | `LoanCOBPartitioner`                     | Max IDs per partition.            |
+| `fineract.job.<JOB_NAME>.chunk-size`               | `loanBusinessStep` builder, `skipLimit`  | Spring Batch chunk size.          |
+| `fineract.job.<JOB_NAME>.retry-limit`              | `loanBusinessStep` builder               | Max retries per skipped item.     |
+| `fineract.job.<JOB_NAME>.thread-pool-*`            | `cobTaskExecutor`                        | Worker thread pool sizing.        |
+| `fineract.job.<JOB_NAME>.poll-interval`            | `loanCOBStep`                            | Manager poll for worker results.  |
+| `fineract.mode.batchManagerEnabled` / `batchWorkerEnabled` | `BatchManagerCondition` / `BatchWorkerCondition` | Which configs Spring loads. |
+| `fineract.job.loanCobEnabled`                      | `LoanCOBEnabledCondition`                | Turns the inline job and catch‑up service on/off. |
+
+## See also
+
+- [Business steps](/cob/business-steps) for the SPI and the step table.
+- [Inline CoB](/cob/inline-cob) for the on‑demand variant.
+- [Catch‑up and locking](/cob/catch-up-and-locking) for how stuck loans get unstuck.
+- [Loans overview](/loans/overview) · [Loan jobs and CoB](/loans/loan-jobs-and-cob) · [CoB job flow](/flows/cob-job-flow).

@@ -1,0 +1,164 @@
+---
+title: "Search API"
+sidebarTitle: "Search"
+description: "SearchApiResource — global quick-search across clients/loans/savings/groups by display name, account number or external id, plus an ad-hoc loan-portfolio query at /v1/search."
+---
+
+`SearchApiResource` (`fineract-provider/.../portfolio/search/api/SearchApiResource.java`) is the **global search bar** of Fineract: typing a customer name, account number or external id returns a unified hit list across the portfolio. A second endpoint (`/search/advance`) runs an ad-hoc loan-portfolio query for portfolio dashboards.
+
+```java
+@Path("/v1/search")
+@Component
+@Tag(name = "Search API", description = "Search API allows to search scoped resources clients, loans and groups on specified fields.")
+@RequiredArgsConstructor
+@Produces({ MediaType.APPLICATION_JSON })
+public class SearchApiResource {
+
+    private final SearchReadService searchReadService;
+```
+
+Every call is **office-hierarchy scoped** — the resource pulls `currentUser.getOffice().getHierarchy()` and the SQL reader filters on `office.hierarchy LIKE '<prefix>%'`. A head-office user sees everything; a branch user only sees their branch and below.
+
+```mermaid
+flowchart LR
+    UI -->|GET /v1/search?query=Doe| API
+    API -->|hierarchy prefix| SVC[SearchReadService]
+    SVC -->|UNION clients/loans/savings/groups| DB[(m_client / m_loan / m_savings_account / m_group)]
+    DB --> SVC
+    SVC --> API
+    API --> UI
+
+    UI2 -->|POST /v1/search/advance| API
+    API --> Ad[AdHoc reader]
+    Ad --> DB
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `.../portfolio/search/api/SearchApiResource.java` | JAX-RS resource. |
+| `.../portfolio/search/api/SearchApiResourceSwagger.java` | Schemas. |
+| `.../portfolio/search/data/SearchData.java` | One hit row. |
+| `.../portfolio/search/data/SearchConditions.java` | `{ query, resource, exactMatch, hierarchy }`. |
+| `.../portfolio/search/data/AdHocQuerySearchRequest.java` | POST body for `/search/advance`. |
+| `.../portfolio/search/data/AdHocSearchQueryData.java` | Aggregated row. |
+| `.../portfolio/search/service/SearchReadService(Impl).java` | JDBC. |
+
+## Endpoint summary
+
+| Method | Path | Operation | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/v1/search` | `searchData` | `query`, `resource`, `exactMatch`. |
+| `GET` | `/v1/search/template` | `retrieveAdHocSearchQueryTemplate` | Pickers for `/search/advance`. |
+| `POST` | `/v1/search/advance` | `advancedSearch` | Ad-hoc portfolio aggregation. |
+
+## `GET /v1/search`
+
+Query params:
+
+| Name | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `query` | string | — | The text to find. Matches `displayName`, `accountNumber`, `externalId`, `mobileNo`. |
+| `resource` | csv | all | One or more of `clients`, `loans`, `savings`, `groups`, `clientIdentifiers`. |
+| `exactMatch` | bool | `false` | When `true`, equality search; otherwise `LIKE '%query%'`. |
+
+```
+GET /v1/search?query=000000045&resource=clients,loans
+```
+
+```json
+[
+  {
+    "entityId": 42,
+    "entityAccountNo": "000000045",
+    "entityExternalId": "ext-42",
+    "entityName": "Jane Doe",
+    "entityType": "CLIENT",
+    "parentId": 1,
+    "parentName": "Head Office",
+    "parentType": "office",
+    "entityMobileNo": "+1-555-0100",
+    "entityStatus": { "id": 300, "code": "clientStatusType.active", "value": "Active" },
+    "subEntityType": null
+  },
+  {
+    "entityId": 17,
+    "entityAccountNo": "000000045",
+    "entityExternalId": null,
+    "entityName": "Microloan",
+    "entityType": "LOAN",
+    "parentId": 42,
+    "parentName": "Jane Doe",
+    "parentType": "client",
+    "entityMobileNo": null,
+    "entityStatus": { "id": 300, "code": "loanStatusType.active", "value": "Active" },
+    "subEntityType": null
+  }
+]
+```
+
+## `GET /v1/search/template`
+
+Picker payload for the advanced-search UI — loan products and offices the user is allowed to filter on:
+
+```json
+{
+  "loanProducts": [ { "id": 7, "name": "Microloan", "shortName": "ML" } ],
+  "offices":      [ { "id": 1, "name": "Head Office", "nameDecorated": "Head Office" } ]
+}
+```
+
+## `POST /v1/search/advance`
+
+`entities` is mandatory and currently accepts `loans`. All other fields scope the slice.
+
+```json
+{
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy",
+  "entities": [ "loans" ],
+  "loanStatus":   [ "active", "overpaid" ],
+  "loanProducts": [ 7 ],
+  "offices":      [ 1, 2 ],
+  "loanDateOption": "disbursementDate",
+  "loanFromDate":   "01 January 2024",
+  "loanToDate":     "31 December 2024",
+  "includeOutStandingAmountPercentage": true,
+  "outStandingAmountPercentageCondition": "between",
+  "minOutStandingAmountPercentage": 50,
+  "maxOutStandingAmountPercentage": 100,
+  "includeOutstandingAmount": true,
+  "outstandingAmountCondition": "greaterThan",
+  "outstandingAmount": 1000
+}
+```
+
+Conditions accepted: `between`, `lessThan`, `equal`, `greaterThan`.
+
+### Response
+
+```json
+[
+  {
+    "officeName": "Head Office",
+    "loanProductName": "Microloan",
+    "count": 12,
+    "loanOutStanding": "45000.00",
+    "percentage": 78.5
+  },
+  {
+    "officeName": "Branch 1",
+    "loanProductName": "Microloan",
+    "count": 7,
+    "loanOutStanding": "21500.00",
+    "percentage": 65.2
+  }
+]
+```
+
+## See also
+
+- [Portfolio → Search](/portfolio/search) for the long-form domain reference.
+- [Client Search v2 API](/api/client-search-v2) for the dedicated text+paging search over clients.
+- [Clients API](/api/clients), [Loans API](/api/loans), [Groups API](/api/groups) — the entities returned.

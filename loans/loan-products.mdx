@@ -1,0 +1,236 @@
+---
+title: "Loan products"
+description: "LoanProduct configuration, charges, tranches, allocations and the assembler that hydrates them."
+---
+
+A `LoanProduct` (`fineract-loan/.../loanproduct/domain/LoanProduct.java`) is the immutable template every
+loan account is created from. It defines currency, default amounts, interest method, schedule generator type,
+charges, tranche rules, payment/credit allocation rules, delinquency bucket and accounting policy.
+
+```java
+@Entity
+@Table(name = "m_product_loan", uniqueConstraints = { ... })
+public class LoanProduct extends AbstractAuditableWithUTCDateTimeCustom<Long> implements ILoanConfigurationDetails {
+```
+
+## Top-level fields
+
+| Column | Field | Type |
+| --- | --- | --- |
+| `fund_id` | `fund` | `Fund` |
+| `loan_transaction_strategy_code` | `transactionProcessingStrategyCode` | `String` (e.g. `mifos-standard-strategy`, `advanced-payment-allocation-strategy`) |
+| `loan_transaction_strategy_name` | `transactionProcessingStrategyName` | `String` |
+| `name` / `short_name` / `description` | `name`, `shortName`, `description` | `String` |
+| `accounting_type` | `accountingRule` | `AccountingRuleType` |
+| `include_in_borrower_cycle` | `includeInBorrowerCycle` | `boolean` |
+| `use_borrower_cycle` | `useBorrowerCycle` | `boolean` |
+| `start_date` / `close_date` | `startDate`, `closeDate` | `LocalDate` |
+| `external_id` | `externalId` | `ExternalId` |
+| `overdue_days_for_npa` | `overdueDaysForNPA` | `Integer` |
+| `min_days_between_disbursal_and_first_repayment` | `minimumDaysBetweenDisbursalAndFirstRepayment` | `Integer` |
+| `hold_guarantee_funds` | `holdGuaranteeFunds` | `boolean` |
+| `principal_threshold_for_last_installment` | `principalThresholdForLastInstallment` | `BigDecimal(5,2)` |
+| `account_moves_out_of_npa_only_on_arrears_completion` | `accountMovesOutOfNPAOnlyOnArrearsCompletion` | `boolean` |
+| `can_define_fixed_emi_amount` | `canDefineInstallmentAmount` | `boolean` |
+| `is_linked_to_floating_interest_rates` | `isLinkedToFloatingInterestRate` | `boolean` |
+| `allow_variabe_installments` | `allowVariabeInstallments` | `boolean` |
+| `sync_expected_with_disbursement_date` | `syncExpectedWithDisbursementDate` | `boolean` |
+| `can_use_for_topup` | `canUseForTopup` | `boolean` |
+| `fixed_principal_percentage_per_installment` | `fixedPrincipalPercentagePerInstallment` | `BigDecimal(5,2)` |
+| `disallow_expected_disbursements` | `disallowExpectedDisbursements` | `boolean` |
+| `allow_approved_disbursed_amounts_over_applied` | `allowApprovedDisbursedAmountsOverApplied` | `boolean` |
+| `over_applied_calculation_type` | `overAppliedCalculationType` | `String` (`flat` or `percentage`, see `LoanOverAppliedCalculationType`) |
+| `over_applied_number` | `overAppliedNumber` | `Integer` |
+| `delinquency_bucket_id` | `delinquencyBucket` | `DelinquencyBucket` |
+| `enable_installment_level_delinquency` | `enableInstallmentLevelDelinquency` | `boolean` |
+| `due_days_for_repayment_event` | `dueDaysForRepaymentEvent` | `Integer` |
+| `overdue_days_for_repayment_event` | `overDueDaysForRepaymentEvent` | `Integer` |
+| `repayment_start_date_type_enum` | `repaymentStartDateType` | `RepaymentStartDateType` |
+
+## Embedded value objects
+
+```java
+@Embedded private LoanProductRelatedDetail loanProductRelatedDetail;
+@Embedded private LoanProductMinMaxConstraints loanProductMinMaxConstraints;
+@Embedded private LoanProductTrancheDetails loanProductTrancheDetails;
+```
+
+### `LoanProductRelatedDetail`
+
+The big one — embedded into both `LoanProduct` and copied into `Loan`. Holds the schedule shape:
+
+- `currency` — `MonetaryCurrency` (code, digits, in-multiples-of)
+- `principal`, default min / max principal
+- `nominalInterestRatePerPeriod`, `interestPeriodFrequencyType`, `annualNominalInterestRate`
+- `interestMethod` — `DECLINING_BALANCE` or `FLAT` (`InterestMethod`)
+- `interestCalculationPeriodMethod` — `DAILY` or `SAME_AS_REPAYMENT_PERIOD` (`InterestCalculationPeriodMethod`)
+- `considerPartialPeriodInterest`
+- `repayEvery`, `repaymentPeriodFrequencyType`, `numberOfRepayments`
+- `graceOnPrincipalPayment`, `recurringMoratoriumOnPrincipalPeriods`, `graceOnInterestPayment`,
+  `graceOnInterestCharged`, `graceOnArrearsAgeing`
+- `amortizationMethod` — `EQUAL_INSTALLMENTS` or `EQUAL_PRINCIPAL` (`AmortizationMethod`)
+- `inArrearsTolerance`
+- `daysInMonthType`, `daysInYearType`, `daysInYearCustomStrategyType`
+- `isInterestRecalculationEnabled`
+- `isEqualAmortization`
+- `enableDownPayment`, `disbursedAmountPercentageForDownPayment`, `enableAutoRepaymentForDownPayment`
+- `loanScheduleType` (`CUMULATIVE` or `PROGRESSIVE`), `loanScheduleProcessingType` (`HORIZONTAL` or `VERTICAL`)
+- `fixedLength` — for fixed-length progressive loans
+- `enableAccrualActivityPosting`
+- `supportedInterestRefundTypes` — list of `LoanSupportedInterestRefundTypes`
+- `chargeOffBehaviour` — `LoanChargeOffBehaviour`
+- `isInterestRecognitionOnDisbursementDate`
+- Capitalized income: `enableIncomeCapitalization`, `capitalizedIncomeCalculationType`,
+  `capitalizedIncomeStrategy`, `capitalizedIncomeType`
+- Buy-down fee: `enableBuyDownFee`, `buyDownFeeCalculationType`, `buyDownFeeStrategy`,
+  `buyDownFeeIncomeType`, `merchantBuyDownFee`
+- `installmentAmountInMultiplesOf`
+
+### `LoanProductMinMaxConstraints`
+
+Caps on principal, interest rate and number of installments — used at submission time.
+
+### `LoanProductTrancheDetails`
+
+```java
+@Embeddable
+public class LoanProductTrancheDetails {
+    @Column(name = "allow_multiple_disbursals") private boolean multiDisburseLoan;
+    @Column(name = "max_disbursals") private Integer maxTrancheCount;
+    @Column(name = "max_outstanding_loan_balance", scale = 6, precision = 19) private BigDecimal outstandingLoanBalance;
+    @Column(name = "allow_full_term_for_tranche") private boolean allowFullTermForTranche;
+}
+```
+
+`maxTrancheCount` is the upper bound on `LoanDisbursementDetails` rows; `outstandingLoanBalance` is the
+ceiling on `Loan.principalOutstanding` between tranches; `allowFullTermForTranche` extends each tranche over
+the full original term.
+
+## Associations
+
+| Field | Mapping | Notes |
+| --- | --- | --- |
+| `paymentAllocationRules` | `@OneToMany cascade ALL EAGER`, `mappedBy="loanProduct"` | List of `LoanProductPaymentAllocationRule` (required when `transactionProcessingStrategyCode = advanced-payment-allocation-strategy`) |
+| `creditAllocationRules` | `@OneToMany cascade ALL EAGER` | `LoanProductCreditAllocationRule` list |
+| `charges` | `@ManyToMany` via `m_product_loan_charge` | `Charge` rows (`LoanProductCharge` is the join entity name in some docs) |
+| `rates` | `@ManyToMany` via `m_product_loan_rate` | `Rate` rows |
+| `borrowerCycleVariations` | `@OneToMany cascade ALL EAGER` | `LoanProductBorrowerCycleVariations` for cycle-based principal / number-of-installment defaults |
+| `productInterestRecalculationDetails` | `@OneToOne` | `LoanProductInterestRecalculationDetails` |
+| `loanProductGuaranteeDetails` | `@OneToOne` | `LoanProductGuaranteeDetails` |
+| `floatingRates` | `@OneToOne` | `LoanProductFloatingRates` |
+| `variableInstallmentConfig` | `@OneToOne` | `LoanProductVariableInstallmentConfig` |
+| `loanConfigurableAttributes` | `@OneToOne` | `LoanProductConfigurableAttributes` |
+| `delinquencyBucket` | `@ManyToOne` | `DelinquencyBucket` |
+
+`LoanProductPaymentAllocationRule` carries a `PaymentAllocationTransactionType` (e.g. `DEFAULT`, `REPAYMENT`,
+`MERCHANT_ISSUED_REFUND`, `PAYOUT_REFUND`, `GOODWILL_CREDIT`, `CHARGE_REFUND`, `CHARGEBACK`,
+`INTEREST_PAYMENT_WAIVER`, `INTEREST_REFUND`) plus an ordered list of `PaymentAllocationType` allocations
+(`PAST_DUE_PENALTY`, `PAST_DUE_FEE`, `PAST_DUE_PRINCIPAL`, `PAST_DUE_INTEREST`, `DUE_PENALTY`, `DUE_FEE`,
+`DUE_PRINCIPAL`, `DUE_INTEREST`, `IN_ADVANCE_PRINCIPAL`, etc.) and a `FutureInstallmentAllocationRule`
+(`NEXT_INSTALLMENT`, `LAST_INSTALLMENT`, `REAMORTIZATION`, `NO_ALLOCATION`).
+
+`LoanProductCreditAllocationRule` is the equivalent for credit allocations (chargeback / refund flows) and
+uses `CreditAllocationTransactionType` and `AllocationType`.
+
+## Enumerations used by the product
+
+| Enum | Values |
+| --- | --- |
+| `InterestMethod` | `DECLINING_BALANCE`, `FLAT` |
+| `InterestCalculationPeriodMethod` | `DAILY`, `SAME_AS_REPAYMENT_PERIOD` |
+| `AmortizationMethod` | `EQUAL_INSTALLMENTS`, `EQUAL_PRINCIPAL` |
+| `LoanScheduleType` | `CUMULATIVE`, `PROGRESSIVE` |
+| `LoanScheduleProcessingType` | `HORIZONTAL`, `VERTICAL` |
+| `RepaymentStartDateType` | `DISBURSEMENT_DATE`, `SUBMITTED_ON_DATE` |
+| `LoanPreCloseInterestCalculationStrategy` | `TILL_PRE_CLOSURE_DATE`, `TILL_REST_FREQUENCY_DATE` |
+| `LoanRescheduleStrategyMethod` | `REDUCE_NUMBER_OF_INSTALLMENTS`, `REDUCE_EMI_AMOUNT`, `RESCHEDULE_NEXT_REPAYMENTS`, `ADJUST_LAST_UNPAID_PERIOD` |
+| `InterestRecalculationCompoundingMethod` | `NONE`, `INTEREST`, `FEE`, `INTEREST_AND_FEE` |
+| `InterestRecalculationPeriodMethod` | `DAILY`, `SAME_AS_REPAYMENT_PERIOD` |
+| `RecalculationFrequencyType` | `INVALID`, `SAME_AS_REPAYMENT_PERIOD`, `DAILY`, `WEEKLY`, `MONTHLY` |
+| `LoanChargeOffBehaviour` | `REGULAR`, `ZERO_INTEREST`, `ACCELERATE_MATURITY` |
+| `LoanCapitalizedIncomeCalculationType` | `FLAT`, `DISBURSED_AMOUNT_PERCENTAGE` |
+| `LoanCapitalizedIncomeStrategy` | `EQUAL_AMORTIZATION` |
+| `LoanCapitalizedIncomeType` | `FEE`, `INTEREST` |
+| `LoanBuyDownFeeCalculationType` | `FLAT`, `PERCENTAGE` |
+| `LoanBuyDownFeeStrategy` | `EQUAL_AMORTIZATION` |
+| `LoanBuyDownFeeIncomeType` | `FEE`, `INTEREST` |
+| `LoanSupportedInterestRefundTypes` | `MERCHANT_ISSUED_REFUND`, `PAYOUT_REFUND` |
+| `LendingStrategy` | (in `loanproduct.domain.LendingStrategy`) — categorizes products for reporting |
+
+## `LoanProductCharge` association
+
+Loan products link to charges through the `m_product_loan_charge` join table. The `Charge` entity is owned
+by the charges module — the loan product side just keeps a `Set<Charge>` plus optional `LoanTrancheCharge`
+overrides that attach tranche-disbursement-only charges. See [Charges](/charges/overview).
+
+When a `Loan` is created, `LoanChargeAssembler` walks the product's charges and:
+1. Creates a `LoanCharge` row for every product charge marked `chargeTime != TRANCHE_DISBURSEMENT`.
+2. Creates a `LoanTrancheCharge` for tranche charges (snapshotted into `LoanTrancheDisbursementCharge` once
+   tranches are scheduled).
+
+## `LoanProductAssembler` (assembler service)
+
+`fineract-provider/.../service/LoanProductAssembler.java` is the central place where a `LoanProduct` is
+built or updated from a `JsonCommand`. It:
+
+1. Reads currency, charges, rates and fund through the existing repositories.
+2. Builds the embedded `LoanProductRelatedDetail`, `LoanProductMinMaxConstraints` and
+   `LoanProductTrancheDetails`.
+3. Hydrates `paymentAllocationRules` and `creditAllocationRules` via
+   `LoanProductPaymentAllocationRuleParseService` / `LoanProductCreditAllocationRuleParseService`.
+4. Hands off floating-rate setup to `LoanProductFloatingRatesUpdateUtil`,
+   guarantee setup to `LoanProductGuaranteeDetailsAssembler`,
+   interest-recalculation setup to `LoanProductInterestRecalculationDetailsAssembler`,
+   variable-installment setup to `LoanProductVariableInstallmentConfigUpdateUtil`,
+   tranche setup to `LoanProductTrancheDetailsUpdateUtil`,
+   min/max constraints to `LoanProductMinMaxConstraintsUpdateUtil`,
+   and the rest of the related-detail fields to `LoanProductRelatedDetailUpdateUtil` /
+   `LoanProductUpdateUtil`.
+5. Runs `validateLoanProductPreSave()` and returns the entity ready to persist.
+
+`LoanProductWritePlatformService` exposes `createLoanProduct`, `updateLoanProduct` and
+`updateLoanProductFloatingRate`. Read APIs are served by `LoanProductReadPlatformService` /
+`LoanProductReadBasicDetailsService`.
+
+## REST API — `LoanProductsApiResource`
+
+```
+@Path("/v1/loanproducts")
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/v1/loanproducts/template` | Empty template (drop-downs) |
+| GET | `/v1/loanproducts` | List products |
+| GET | `/v1/loanproducts/{productId}` | Retrieve |
+| POST | `/v1/loanproducts` | Create |
+| PUT | `/v1/loanproducts/{productId}` | Update |
+
+Drop-down options are served by `LoanDropdownReadPlatformServiceImpl` (e.g. interest method list, repayment
+strategy list, amortization options).
+
+## Validation rules of note
+
+```java
+public void validateLoanProductPreSave() {
+    if (this.paymentAllocationRules != null && paymentAllocationRules.size() > 0
+            && !transactionProcessingStrategyCode.equals("advanced-payment-allocation-strategy")) {
+        // payment allocation rules are only valid for advanced-payment-allocation-strategy
+    }
+    ...
+}
+```
+
+- `paymentAllocationRules` are rejected unless the product uses `advanced-payment-allocation-strategy`.
+- Progressive loan schedule type requires `advanced-payment-allocation-strategy`.
+- Down-payment percentage must be ≤ 100.
+- Multi-disbursal flags must agree with `maxTrancheCount > 1`.
+
+## Cross references
+
+- [Loan domain model](/loans/loan-domain-model) — the per-account snapshot of the product details.
+- [Disbursement](/loans/disbursement) — uses `LoanProductTrancheDetails`.
+- [Repayment schedule](/loans/repayment-schedule) — picks the generator based on `LoanScheduleType`.
+- [Transactions & processors](/loans/transactions-and-processors) — strategy is product-defined.
+- [Charges](/charges/overview) — product charges feed `LoanCharge`.
+- [Progressive loan](/progressive-loan/overview) — enabled via `LoanScheduleType.PROGRESSIVE`.

@@ -1,0 +1,239 @@
+---
+title: "GL Closures API"
+sidebarTitle: "GL closures"
+description: "GLClosuresApiResource — branch-scoped accounting closures that block backdated journal entries via /v1/glclosures."
+---
+
+`GLClosuresApiResource` (`fineract-accounting/.../accounting/closure/api/GLClosuresApiResource.java`) maintains the **per-office accounting closure** that gates all backdated journal entries. Once an office has a closure on date `D`, no new `JournalEntry`, loan posting, savings posting or reversal can land with `transaction_date ≤ D` for that office.
+
+```java
+@Path("/v1/glclosures")
+@Component
+@Tag(name = "Accounting Closure", description = """
+        An accounting closure indicates that no more journal entries may be logged (or reversed) in the system,
+        either manually or via the portfolio with an entry date prior to the defined closure date
+
+        Field Descriptions
+        closingDate ... officeId ... comments
+        """)
+@RequiredArgsConstructor
+public class GLClosuresApiResource {
+
+    private static final String RESOURCE_NAME_FOR_PERMISSION = "GLCLOSURE";
+```
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as GLClosuresApiResource
+    participant CB as CommandWrapperBuilder
+    participant Bus as PortfolioCommandSourceWritePlatformService
+    participant H as CreateGLClosureCommandHandler
+    participant Repo as GLClosureRepository
+
+    Client->>API: POST /v1/glclosures {officeId, closingDate}
+    API->>API: validateHasReadPermission (via authenticatedUser)
+    API->>CB: createGLClosure().withJson(...)
+    CB-->>API: CommandWrapper(CREATE_GLCLOSURE)
+    API->>Bus: logCommandSource(wrapper)
+    Bus->>H: process(JsonCommand)
+    H->>Repo: save(new GLClosure(officeId, closingDate, comments))
+    H-->>Bus: CommandProcessingResult(resourceId=9)
+    Bus-->>API: result
+    API-->>Client: 200 OK { "officeId": 1, "resourceId": 9 }
+```
+
+## Source files
+
+| File | Purpose |
+| --- | --- |
+| `fineract-accounting/.../accounting/closure/api/GLClosuresApiResource.java` | JAX-RS resource. |
+| `fineract-accounting/.../accounting/closure/api/GLClosuresApiResourceSwagger.java` | Schemas with sample values. |
+| `fineract-accounting/.../accounting/closure/api/GLClosureJsonInputParams.java` | Allowed JSON parameter names. |
+| `fineract-accounting/.../accounting/closure/data/request/GLClosureRequest.java` | DTO bound from JSON. |
+| `fineract-accounting/.../accounting/closure/domain/GLClosure.java` | JPA entity → `acc_gl_closure`. |
+
+## Endpoint summary
+
+| Method | Path | Operation id | Permission | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/glclosures` | `retrieveAllGLClosures` | `READ_GLCLOSURE` | Optional `officeId` filter. |
+| `GET` | `/v1/glclosures/{glClosureId}` | `retrieveOneGLClosure` | `READ_GLCLOSURE` | `?template=true` adds office dropdown. |
+| `POST` | `/v1/glclosures` | `createGLClosure` | `CREATE_GLCLOSURE` | Requires `officeId`, `closingDate`. |
+| `PUT` | `/v1/glclosures/{glClosureId}` | `updateGLClosure` | `UPDATE_GLCLOSURE` | Only `comments` is mutable. |
+| `DELETE` | `/v1/glclosures/{glClosureId}` | `deleteGLClosure` | `DELETE_GLCLOSURE` | Only the most recent closure per office. |
+
+## `GET /v1/glclosures`
+
+```java
+@GET
+@Operation(summary = "List Accounting closures", operationId = "retrieveAllGLClosures")
+public List<GLClosureData> retrieveAllClosures(
+        @QueryParam("officeId") final Long officeId) {
+    context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSION);
+    return glClosureReadPlatformService.retrieveAllGLClosures(officeId);
+}
+```
+
+### Query parameters
+
+| Name | Type | Notes |
+| --- | --- | --- |
+| `officeId` | long | If supplied, restricts to closures for that office. |
+
+### Response
+
+```json
+[
+  {
+    "id": 7,
+    "officeId": 1,
+    "officeName": "Head Office",
+    "closingDate": "2013-01-02",
+    "deleted": false,
+    "createdDate": "2013-1-3",
+    "lastUpdatedDate": "2013-1-3",
+    "createdByUserId": 1,
+    "createdByUsername": "mifos",
+    "lastUpdatedByUserId": 1,
+    "lastUpdatedByUsername": "mifos",
+    "comments": "closed"
+  }
+]
+```
+
+## `GET /v1/glclosures/{glClosureId}`
+
+```java
+@GET
+@Path("{glClosureId}")
+public GLClosureData retreiveClosure(@PathParam("glClosureId") final Long glClosureId,
+        @Context final UriInfo uriInfo) { … }
+```
+
+When `?template=true` the response is enriched with the `allowedOffices` list (so a UI can reuse the same call for edit screens):
+
+```json
+{
+  "id": 7,
+  "officeId": 1,
+  "officeName": "Head Office",
+  "closingDate": "2013-01-02",
+  "comments": "closed",
+  "allowedOffices": [
+    { "id": 1, "name": "Head Office", "nameDecorated": "Head Office" },
+    { "id": 2, "name": "Branch Bangalore", "nameDecorated": ".Branch Bangalore" }
+  ]
+}
+```
+
+## `POST /v1/glclosures`
+
+```java
+@POST
+@RequestBody(required = true, content = @Content(schema = @Schema(implementation = GLClosuresApiResourceSwagger.PostGlClosuresRequest.class)))
+public CommandProcessingResult createGLClosure(@Parameter(hidden = true) GLClosureRequest glClosureRequest) { … }
+```
+
+### Request body
+
+```json
+{
+  "officeId": 1,
+  "closingDate": "06 December 2012",
+  "comments": "The accountants are heading for a Caribbean vacation",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `officeId` | long | yes | Branch being closed. |
+| `closingDate` | string | yes | Parsed with `dateFormat`/`locale`. |
+| `comments` | string | no | Free-text. |
+| `locale` | string | yes | e.g. `en`. |
+| `dateFormat` | string | yes | e.g. `dd MMMM yyyy`. |
+
+### Response
+
+```json
+{ "officeId": 1, "resourceId": 9 }
+```
+
+The handler refuses dates that are not before "today" of the configured tenant business date and also refuses dates earlier than the previous closure for the same office (no gaps allowed).
+
+## `PUT /v1/glclosures/{glClosureId}`
+
+```java
+@PUT
+@Path("{glClosureId}")
+@Operation(summary = "Update an Accounting closure", operationId = "updateGLClosure",
+    description = "Once an accounting closure is created, only the comments associated with it may be edited")
+```
+
+### Request body
+
+```json
+{ "comments": "All transactions verified by Johnny Cash" }
+```
+
+### Response
+
+```json
+{
+  "officeId": 1,
+  "resourceId": 9,
+  "changes": { "comments": "All transactions verified by Johnny Cash" }
+}
+```
+
+`closingDate` and `officeId` are ignored — the validator rejects any other field with `error.msg.glclosure.update.unsupported.parameters`.
+
+## `DELETE /v1/glclosures/{glClosureId}`
+
+```java
+@DELETE
+@Path("{glClosureId}")
+@Operation(description = "Note: Only the latest accounting closure associated with a branch may be deleted.")
+public CommandProcessingResult deleteGLClosure(@PathParam("glClosureId") final Long glClosureId) { … }
+```
+
+### Response
+
+```json
+{ "officeId": 1, "resourceId": 9 }
+```
+
+If the supplied id is not the most recent closure for that branch, the handler throws `error.msg.glclosure.not.the.latest.closure.for.office`.
+
+## How closures gate other endpoints
+
+Every write that creates a `JournalEntry` (manual or system-generated) consults `GLClosureRepository.retrieveLastGLClosureForOffice` before persisting and throws `JournalEntryInvalidException` of subtype `ACCOUNTING_CLOSED` when the transaction date falls on or before that date. This includes:
+
+| Subsystem | Code path |
+| --- | --- |
+| Manual journal entries | `JournalEntryWritePlatformServiceImpl#validateBusinessRulesForJournalEntries` |
+| Loan postings | `AccountingProcessorForLoan` (every event) |
+| Savings postings | `AccountingProcessorForSavings` (every event) |
+| Reversals | `JournalEntryWritePlatformServiceImpl#revertJournalEntry` |
+
+Deleting a closure (`DELETE`) re-opens the window — useful when an audit team needs to backdate a correction, but only the latest closure can be removed.
+
+## Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 400 | `validation.msg.glclosure.officeId.cannot.be.blank` | Missing `officeId`. |
+| 400 | `validation.msg.glclosure.closingDate.cannot.be.blank` | Missing `closingDate`. |
+| 400 | `error.msg.glclosure.closure.date.cannot.be.a.future.date` | `closingDate` ≥ business date. |
+| 400 | `error.msg.glclosure.closure.date.cannot.before.previous.closure.date` | Out-of-order closure. |
+| 400 | `error.msg.glclosure.not.the.latest.closure.for.office` | Deleting a non-latest row. |
+| 403 | `error.msg.no.permission` | Missing `*_GLCLOSURE`. |
+| 404 | `error.msg.glclosure.id.invalid` | Unknown id. |
+
+## See also
+
+- [Accounting → Closures](/accounting/closures) for the domain model behind `acc_gl_closure`.
+- [Journal entries API](/api/journal-entries) — the consumer most affected by closures.
+- [Offices API](/api/offices) for the `officeId` referenced here.

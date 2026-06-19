@@ -1,0 +1,128 @@
+---
+title: "Recurring deposit products API"
+sidebarTitle: "RD products"
+description: "Create, update and list Apache Fineract recurring deposit product templates with their interest rate charts and recurring deposit defaults."
+---
+
+A **recurring deposit product** is the template Apache Fineract uses to spawn RD applications. It carries everything a fixed‑deposit product does plus the **recurring** specifics: the default recommended deposit amount range, the default recurring frequency / type, whether mandatory deposits are enforced, optional `isCalendarInherited` to peg the schedule to a center meeting calendar, and the recurring‑deposit penalty/adjustment configuration. The API lives at `/v1/recurringdepositproducts` and is served by `RecurringDepositProductsApiResource`.
+
+Permission resource name: `RECURRINGDEPOSITPRODUCT` (`DepositsApiConstants.RECURRING_DEPOSIT_PRODUCT_RESOURCE_NAME`). See [Savings overview / RD](/savings/recurring-deposit), [Interest rate charts](/api/interest-rate-charts), [models/recurring‑deposit‑entities](/models/recurring-deposit-entities).
+
+## Create product
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as RecurringDepositProductsApiResource
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant H as CreateRecurringDepositProductCommandHandler
+    Client->>API: GET /v1/recurringdepositproducts/template
+    API-->>Client: defaults + chart slabs
+    Client->>API: POST /v1/recurringdepositproducts { name, currency, charts, ... }
+    API->>Cmd: createRecurringDepositProduct
+    Cmd->>H: dispatch
+    H-->>Client: { resourceId }
+```
+
+## Source
+
+| File | Notes |
+| :--- | :--- |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/RecurringDepositProductsApiResource.java` | JAX‑RS resource. |
+| `RecurringDepositProductsApiResourceSwagger.java` | DTOs. |
+| `DepositProductWritePlatformService` | Shared write side for FD + RD. |
+
+Tag: `Recurring Deposit Product`.
+
+## Endpoints
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/recurringdepositproducts/template` | `retrieveTemplateRecurringDepositProduct` | `READ_RECURRINGDEPOSITPRODUCT` | Defaults + allowed‑value lists. |
+| GET | `/v1/recurringdepositproducts` | `retrieveAllRecurringDepositProducts` | `READ_RECURRINGDEPOSITPRODUCT` | List. |
+| GET | `/v1/recurringdepositproducts/{productId}` | `retrieveOneRecurringDepositProduct` | `READ_RECURRINGDEPOSITPRODUCT` | One. `?template=true`, `?fields=…`. |
+| POST | `/v1/recurringdepositproducts` | `createRecurringDepositProduct` | `CREATE_RECURRINGDEPOSITPRODUCT` | Create. |
+| PUT | `/v1/recurringdepositproducts/{productId}` | `updateRecurringDepositProduct` | `UPDATE_RECURRINGDEPOSITPRODUCT` | Update. |
+| DELETE | `/v1/recurringdepositproducts/{productId}` | `deleteRecurringDepositProduct` | `DELETE_RECURRINGDEPOSITPRODUCT` | 400 if in use. |
+
+## POST request
+
+```json
+{
+  "name": "Monthly RD 3yr",
+  "shortName": "RD3Y",
+  "description": "Monthly recurring deposit, 3 year term",
+  "currencyCode": "USD",
+  "digitsAfterDecimal": 2,
+  "inMultiplesOf": 0,
+  "interestCompoundingPeriodType": 4,
+  "interestPostingPeriodType": 4,
+  "interestCalculationType": 1,
+  "interestCalculationDaysInYearType": 365,
+  "lockinPeriodFrequency": 0,
+  "lockinPeriodFrequencyType": 0,
+  "recurringDepositFrequency": 1,
+  "recurringDepositFrequencyTypeId": 2,
+  "minDepositAmount": 100,
+  "depositAmount": 250,
+  "maxDepositAmount": 5000,
+  "minDepositTerm": 12,
+  "minDepositTermTypeId": 2,
+  "maxDepositTerm": 36,
+  "maxDepositTermTypeId": 2,
+  "inMultiplesOfDepositTerm": 6,
+  "inMultiplesOfDepositTermTypeId": 2,
+  "preClosurePenalApplicable": true,
+  "preClosurePenalInterest": 1.0,
+  "preClosurePenalInterestOnTypeId": 1,
+  "isMandatoryDeposit": true,
+  "allowWithdrawal": false,
+  "adjustAdvanceTowardsFuturePayments": true,
+  "accountingRule": 2,
+  "charges": [],
+  "charts": [
+    {
+      "fromDate": "01 January 2024",
+      "endDate": "31 December 2024",
+      "chartSlabs": [
+        { "description": "12m–24m", "periodType": 2, "fromPeriod": 12, "toPeriod": 24, "annualInterestRate": 6.0 },
+        { "description": "24m–36m", "periodType": 2, "fromPeriod": 24, "toPeriod": 36, "annualInterestRate": 6.5 }
+      ]
+    }
+  ],
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+| Enum field | Values |
+| :--- | :--- |
+| `recurringDepositFrequencyTypeId` | 0 = Days, 1 = Weeks, 2 = Months, 3 = Years. |
+| `minDepositTermTypeId` / `maxDepositTermTypeId` / `periodType` | 0 = Days, 1 = Weeks, 2 = Months, 3 = Years. |
+| `preClosurePenalInterestOnTypeId` | 1 = Whole term, 2 = Till premature withdrawal date. |
+| `accountingRule` | 1 = None, 2 = Cash‑based, 3 = Accrual periodic, 4 = Accrual upfront. |
+
+Response: `{ "resourceId": 1 }`.
+
+## GET response
+
+`GetRecurringDepositProductsResponse` carries the savings + term‑deposit fields plus: `recurringDepositFrequency`, `recurringDepositFrequencyType`, `minDepositAmount`, `depositAmount`, `maxDepositAmount`, `isMandatoryDeposit`, `allowWithdrawal`, `adjustAdvanceTowardsFuturePayments`, `activeChart`.
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | Validation errors (overlapping chart slabs, invalid enums, missing mandatory fields). |
+| 401 | Not authenticated. |
+| 403 | Permission missing — `RECURRINGDEPOSITPRODUCT`. |
+| 404 | Product not found. |
+| 409 | Delete with active accounts referencing the product. |
+
+## Related
+
+- [RD accounts](/api/recurring-deposit-accounts)
+- [RD transactions](/api/recurring-deposit-transactions)
+- [Interest rate charts](/api/interest-rate-charts)
+- [Savings overview / RD](/savings/recurring-deposit)
+- [Entity model](/models/recurring-deposit-entities)

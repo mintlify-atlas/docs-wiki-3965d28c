@@ -1,0 +1,376 @@
+---
+title: "Interoperation — Handlers & API"
+description: "Endpoint-by-endpoint walkthrough of InteropApiResource and the @CommandType handlers that back its writes."
+---
+
+This page is the reference for `InteropApiResource` (mounted at `/v1/interoperation`) and the command handlers in `interoperation/handler/`. Pair it with [Domain & data](/interop/domain-and-data) for the DTO shapes.
+
+## Handler registry
+
+Every state-changing endpoint dispatches through the command bus by building an `InteropWrapperBuilder` and calling `commandsSourceService.logCommandSource(...)`. The bus then routes to a `@CommandType`-annotated handler:
+
+| Handler | `@CommandType(entity, action)` | Service method |
+| --- | --- | --- |
+| `CreateInteropIdentifierHandler` | `INTERID`, `CREATE` | `InteropService.registerAccountIdentifier(command)` |
+| `DeleteInteropIdentifierHandler` | `INTERID`, `DELETE` | `InteropService.deleteAccountIdentifier(command)` |
+| `CreateInteropRequestHandler` | `INTERREQUEST`, `CREATE` | `InteropService.createTransactionRequest(command)` |
+| `CreateInteropQuoteHandler` | `INTERQUOTE`, `CREATE` | `InteropService.createQuote(command)` |
+| `PrepareInteropTransferHandler` | `INTERTRANSFER`, `PREPARE` | `InteropService.prepareTransfer(command)` |
+| `CommitInteropTransferHandler` | `INTERTRANSFER`, `CREATE` | `InteropService.commitTransfer(command)` |
+| `ReleaseInteropTransferHandler` | `INTERTRANSFER`, `RELEASE` | `InteropService.releaseTransfer(command)` |
+
+Constants live in `InteropUtil`:
+
+```java
+public static final String ENTITY_NAME_IDENTIFIER = "INTERID";
+public static final String ENTITY_NAME_REQUEST    = "INTERREQUEST";
+public static final String ENTITY_NAME_QUOTE      = "INTERQUOTE";
+public static final String ENTITY_NAME_TRANSFER   = "INTERTRANSFER";
+
+public static final String ACTION_TRANSFER_PREPARE = "PREPARE";
+public static final String ACTION_TRANSFER_COMMIT  = "CREATE";
+public static final String ACTION_TRANSFER_RELEASE = "RELEASE";
+```
+
+### Handler shape
+
+All seven handlers follow the same Spring-bus pattern. Example:
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/interoperation/handler/CreateInteropQuoteHandler.java
+@Service
+@CommandType(entity = ENTITY_NAME_QUOTE, action = "CREATE")
+public class CreateInteropQuoteHandler implements NewCommandSourceHandler {
+
+    private final InteropService interopService;
+
+    @Autowired
+    public CreateInteropQuoteHandler(InteropService interopService) {
+        this.interopService = interopService;
+    }
+
+    @Transactional
+    @Override
+    public CommandProcessingResult processCommand(final JsonCommand command) {
+        return this.interopService.createQuote(command);
+    }
+}
+```
+
+`PrepareInteropTransferHandler` looks identical but with `ENTITY_NAME_TRANSFER` / `ACTION_TRANSFER_PREPARE`. The handlers do nothing but route — `InteropService` holds the actual business logic.
+
+## Wrapper builder
+
+The REST resource constructs commands via `InteropWrapperBuilder`:
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/interoperation/api/InteropWrapperBuilder.java
+public class InteropWrapperBuilder {
+    private String actionName;
+    private String entityName;
+    private String href;
+    private String json = "{}";
+
+    public CommandWrapper build() {
+        return new CommandWrapper(null, null, null, null, null, actionName, entityName, null, null, href,
+                                  json, null, null, null, null, null, null, null, null, null);
+    }
+
+    public InteropWrapperBuilder withJson(String json)    { this.json = json; return this; }
+
+    public InteropWrapperBuilder registerAccountIdentifier(InteropIdentifierType idType, String idValue, String subIdOrType) {
+        this.actionName = "CREATE";
+        this.entityName = ENTITY_NAME_IDENTIFIER;
+        this.href = "/" + ROOT_PATH + "/parties/" + idType + "/" + idValue + "/" + (subIdOrType == null ? " " : subIdOrType);
+        return this;
+    }
+    // deleteAccountIdentifier, createTransactionRequest, createQuotes, performTransfer
+}
+```
+
+`performTransfer(InteropTransferActionType action)` is the one that uses the enum name as the command action:
+
+```java
+public InteropWrapperBuilder performTransfer(InteropTransferActionType action) {
+    this.actionName = action.name();       // "PREPARE", "CREATE", or "RELEASE"
+    this.entityName = ENTITY_NAME_TRANSFER;
+    this.href = "/" + ROOT_PATH + "/transfers";
+    return this;
+}
+```
+
+So the action query parameter on the URL becomes the `@CommandType.action` looked up in the registry.
+
+## Endpoints — group by group
+
+### Health
+
+```java
+@GET @Path("health")
+public String health(@Context UriInfo uriInfo) { return "OK"; }
+```
+
+No auth required (effectively — it doesn't call `authenticatedUser()`). Useful as a Mojaloop hub liveness probe.
+
+### Account queries (read-only)
+
+```java
+@GET @Path("accounts/{accountId}")
+public String getAccountDetails(String accountId, UriInfo uriInfo) {
+    InteropAccountData result = interopService.getAccountDetails(accountId);
+    return jsonSerializer.serialize(settings, result);
+}
+
+@GET @Path("accounts/{accountId}/transactions")
+public String getAccountTransactions(String accountId,
+        @DefaultValue("true")  @QueryParam("debit")  boolean debit,
+        @DefaultValue("false") @QueryParam("credit") boolean credit,
+        @QueryParam("fromBookingDateTime") String fromBookingDateTime,
+        @QueryParam("toBookingDateTime")   String toBookingDateTime,
+        UriInfo uriInfo) {
+    LocalDateTime transactionsFrom = fromBookingDateTime == null ? null
+            : LocalDateTime.parse(fromBookingDateTime, DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+    LocalDateTime transactionsTo = toBookingDateTime == null ? null
+            : LocalDateTime.parse(toBookingDateTime, DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+    InteropTransactionsData result = interopService.getAccountTransactions(accountId, debit, credit, transactionsFrom, transactionsTo);
+    ...
+}
+
+@GET @Path("accounts/{accountId}/identifiers")  // list secondary ids
+@GET @Path("accounts/{accountId}/kyc")           // KYC bundle
+```
+
+`accountId` is the *Fineract savings account number* (`account_no`), not the numeric primary key.
+
+### Party / identifier lookup
+
+```java
+@GET @Path("parties/{idType}/{idValue}")
+public String getAccountByIdentifier(InteropIdentifierType idType, String idValue, UriInfo uriInfo) {
+    InteropIdentifierAccountResponseData result = interopService.getAccountByIdentifier(idType, idValue, null);
+    ...
+}
+
+@GET @Path("parties/{idType}/{idValue}/{subIdOrType}")
+public String getAccountByIdentifier(InteropIdentifierType idType, String idValue, String subIdOrType, UriInfo uriInfo) {
+    InteropIdentifierAccountResponseData result = interopService.getAccountByIdentifier(idType, idValue, subIdOrType);
+    ...
+}
+```
+
+JAX-RS handles enum coercion on `{idType}` via `InteropIdentifierType.valueOf` — aliases (`PERSONALID`) won't match here; the URL must use the underscored form `PERSONAL_ID`. (Body parsing uses `resolveName(String)` which understands both.)
+
+### Party / identifier writes
+
+```java
+@POST @Path("parties/{idType}/{idValue}")
+public String registerAccountIdentifier(InteropIdentifierType idType, String idValue,
+                                         String identifierJson, UriInfo uriInfo) {
+    CommandWrapper commandRequest = new InteropWrapperBuilder()
+        .registerAccountIdentifier(idType, idValue, null)
+        .withJson(identifierJson)
+        .build();
+    InteropIdentifierAccountResponseData result = (InteropIdentifierAccountResponseData) commandsSourceService
+        .logCommandSource(commandRequest);
+    return jsonSerializer.serialize(settings, result);
+}
+```
+
+`registerAccountIdentifier` and the `/{subIdOrType}` variant both end up in `CreateInteropIdentifierHandler`. Likewise `deleteAccountIdentifier` → `DeleteInteropIdentifierHandler`.
+
+<Note>
+The result of `logCommandSource` is cast to `InteropIdentifierAccountResponseData` — `InteropService.registerAccountIdentifier(JsonCommand)` returns a concrete `InteropIdentifierAccountResponseData` from its `CommandProcessingResult`. The bus is generic in `CommandProcessingResult`; the cast works because all interop responses extend `InteropResponseData`, which in turn extends `CommandProcessingResult`.
+</Note>
+
+### Transaction request
+
+```java
+@POST @Path("requests")
+public String createTransactionRequest(String quotesJson, UriInfo uriInfo) {
+    CommandWrapper commandRequest = new InteropWrapperBuilder()
+        .createTransactionRequest()
+        .withJson(quotesJson)
+        .build();
+    InteropTransactionRequestResponseData result = (InteropTransactionRequestResponseData)
+        commandsSourceService.logCommandSource(commandRequest);
+    ...
+}
+
+@GET @Path("transactions/{transactionCode}/requests/{requestCode}")
+public String getTransactionRequest(String transactionCode, String requestCode, UriInfo uriInfo) {
+    context.authenticatedUser().validateHasReadPermission(ENTITY_NAME_REQUEST);
+    InteropTransactionRequestResponseData result = interopService.getTransactionRequest(transactionCode, requestCode);
+    ...
+}
+```
+
+A transaction request is the Mojaloop "pull" model — payee asks payer to send. The request is recorded; the actual money movement still requires a separate quote + transfer pair.
+
+### Quote
+
+```java
+@POST @Path("quotes")
+public String createQuote(String quotesJson, UriInfo uriInfo) {
+    CommandWrapper commandRequest = new InteropWrapperBuilder().createQuotes().withJson(quotesJson).build();
+    InteropQuoteResponseData result = (InteropQuoteResponseData) commandsSourceService.logCommandSource(commandRequest);
+    ...
+}
+
+@GET @Path("transactions/{transactionCode}/quotes/{quoteCode}")
+public String getQuote(String transactionCode, String quoteCode, UriInfo uriInfo) {
+    context.authenticatedUser().validateHasReadPermission(ENTITY_NAME_QUOTE);
+    InteropQuoteResponseData result = interopService.getQuote(transactionCode, quoteCode);
+    ...
+}
+```
+
+`InteropService.createQuote(command)` computes the FSP fee + commission from the savings product configuration and returns them in `InteropQuoteResponseData`. **No money moves.** The quote is informational — the hub uses it to construct the Mojaloop quote response back to the payer.
+
+### Transfer — three phases on one endpoint
+
+```java
+@POST @Path("transfers")
+public String performTransfer(@QueryParam("action") String action, String quotesJson, UriInfo uriInfo) {
+
+    final List<ApiParameterError> dataValidationErrors = new ArrayList<>();
+    final DataValidatorBuilder baseDataValidator = new DataValidatorBuilder(dataValidationErrors).resource("InteropApi");
+    baseDataValidator.reset().parameter("action").value(action).notNull()
+            .isOneOfEnumValues(InteropTransferActionType.class);
+    if (!dataValidationErrors.isEmpty()) {
+        throw new PlatformApiDataValidationException("validation.msg.validation.errors.exist",
+                "Validation errors exist.", dataValidationErrors);
+    }
+
+    CommandWrapper commandRequest = new InteropWrapperBuilder()
+        .performTransfer(InteropTransferActionType.valueOf(action))
+        .withJson(quotesJson)
+        .build();
+
+    InteropTransferResponseData result = (InteropTransferResponseData)
+        commandsSourceService.logCommandSource(commandRequest);
+    return jsonSerializer.serialize(settings, result);
+}
+```
+
+The `action` is validated up-front against the enum and then carried through as the `@CommandType.action` so the right handler picks it up:
+
+| action | Handler | What it does |
+| --- | --- | --- |
+| `PREPARE` | `PrepareInteropTransferHandler` | Place a hold on the payer's savings account for `amount + fee + commission`. Returns `InteropActionState.ACCEPTED` (or `REJECTED` with reason) |
+| `CREATE` | `CommitInteropTransferHandler` | Drain the hold into a real `SavingsAccountTransaction` (withdrawal on payer, deposit on payee) |
+| `RELEASE` | `ReleaseInteropTransferHandler` | Drop the hold without booking — used to abort |
+
+```mermaid
+stateDiagram-v2
+  [*] --> Quoted: POST /quotes
+  Quoted --> Prepared: POST /transfers?action=PREPARE
+  Prepared --> Committed: POST /transfers?action=CREATE
+  Prepared --> Released: POST /transfers?action=RELEASE
+  Committed --> [*]
+  Released --> [*]
+```
+
+### Transfer read-back
+
+```java
+@GET @Path("transactions/{transactionCode}/transfers/{transferCode}")
+public String getTransfer(String transactionCode, String transferCode, UriInfo uriInfo) {
+    context.authenticatedUser().validateHasReadPermission(ENTITY_NAME_QUOTE);   // (sic — see note)
+    InteropTransferResponseData result = interopService.getTransfer(transactionCode, transferCode);
+    ...
+}
+```
+
+<Warning>
+The read-permission check on `GET /transfers/...` uses `ENTITY_NAME_QUOTE`, not `ENTITY_NAME_TRANSFER`. This appears to be a (historical) bug — the source literally has:
+
+```java
+context.authenticatedUser().validateHasReadPermission(ENTITY_NAME_QUOTE);
+```
+
+If you depend on strict permission isolation, mirror this in your role design (grant `READ_INTERQUOTE` to anyone who needs to read transfers).
+</Warning>
+
+### KYC
+
+```java
+@GET @Path("accounts/{accountId}/kyc")
+public String getClientKyc(String accountId, UriInfo uriInfo) {
+    InteropKycResponseData result = interopService.getKyc(accountId);
+    return jsonSerializer.serialize(settings, result);
+}
+```
+
+Returns the KYC bundle the hub may use for downstream KYC ping. The data comes from the savings account's client (`InteropService.getKyc` assembles it from `Client`, `ClientFamilyMembers`, `Address`, etc.).
+
+### Loan disburse / repayment shortcuts
+
+These endpoints bypass the command bus entirely and call the service directly:
+
+```java
+@POST @Path("transactions/{accountId}/disburse")
+public String disburseLoan(String accountId, String apiRequestBodyAsJson, UriInfo uriInfo) {
+    return interopService.disburseLoan(accountId, apiRequestBodyAsJson);
+}
+
+@POST @Path("transactions/{accountId}/loanrepayment")
+public String loanRepayment(String accountId, String apiRequestBodyAsJson, UriInfo uriInfo) {
+    return interopService.loanRepayment(accountId, apiRequestBodyAsJson);
+}
+```
+
+They are a thin convenience for hubs that want to trigger a loan disbursement or repayment as part of an interop flow (e.g. a microloan disbursed against a payee's savings + KYC verified by the hub). Because they don't use the command bus, they don't get audited under `INTER*` entity names — the underlying `disburse` / `repayment` actions on the loan still produce their own audit rows via `LoansApiResource`'s usual path.
+
+## Sequence — a full transfer
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant H as Mojaloop Hub
+  participant API as InteropApiResource
+  participant CB as CommandBus
+  participant Q as CreateInteropQuoteHandler
+  participant P as PrepareInteropTransferHandler
+  participant C as CommitInteropTransferHandler
+  participant SVC as InteropService
+  participant SA as SavingsAccount
+
+  H->>API: POST /quotes
+  API->>CB: action=CREATE entity=INTERQUOTE
+  CB->>Q: processCommand(command)
+  Q->>SVC: createQuote(command)
+  SVC-->>Q: InteropQuoteResponseData{quoteCode, fspFee, fspCommission}
+  Q-->>CB: result
+  CB-->>API: result
+  API-->>H: 200
+
+  H->>API: POST /transfers?action=PREPARE
+  API->>CB: action=PREPARE entity=INTERTRANSFER
+  CB->>P: processCommand(command)
+  P->>SVC: prepareTransfer(command)
+  SVC->>SA: addHold(amount+fee+commission)
+  SVC-->>P: InteropTransferResponseData{state=ACCEPTED}
+  P-->>CB: result
+  CB-->>API: result
+  API-->>H: 200
+
+  H->>API: POST /transfers?action=CREATE
+  API->>CB: action=CREATE entity=INTERTRANSFER
+  CB->>C: processCommand(command)
+  C->>SVC: commitTransfer(command)
+  SVC->>SA: releaseHold + withdrawal
+  SVC-->>C: InteropTransferResponseData{state=ACCEPTED}
+  C-->>CB: result
+  CB-->>API: result
+  API-->>H: 200
+```
+
+## Cross-references
+
+- [Interop overview](/interop/overview)
+- [Domain & data](/interop/domain-and-data)
+- [Interop API (REST)](/api/interop) — schemas, full request / response examples
+- [Command bus overview](/command/overview)
+- [Maker-checker & audit](/api/maker-checker-and-audit) — `m_portfolio_command_source` rows for `INTER*` actions
+- [Savings & deposits](/savings/overview) — hold management on the underlying account
+- [Users, roles & permissions](/security/users-roles-permissions) — `INTERID`, `INTERREQUEST`, `INTERQUOTE`, `INTERTRANSFER` permission entities

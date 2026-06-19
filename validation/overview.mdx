@@ -1,0 +1,306 @@
+---
+title: "Validation subsystem overview"
+description: "fineract-validation hosts the project's custom Jakarta Bean Validation constraints — DateFormat, LocalDate, Locale, EnumValue — used by REST DTOs across every module."
+---
+
+`fineract-validation` is a tiny library module. It does **not** ship any business validators (those live
+next to their domains in `…/serialization/*DataValidator` and the `DataValidatorBuilder` helpers in
+`fineract-core`). What it does ship is the project's reusable **Jakarta Bean Validation 3.0** constraints
+— the `@interface` / `ConstraintValidator` pairs that any DTO can stamp on a field or class to get
+JAX-RS-driven `@Valid` enforcement.
+
+Today the module owns four constraints:
+
+| Annotation     | Target                  | Validator               | Purpose                                                            |
+| -------------- | ----------------------- | ----------------------- | ------------------------------------------------------------------ |
+| `@DateFormat`  | `FIELD`, `PARAMETER`    | `DateFormatValidator`   | Is the string a valid `DateTimeFormatter` pattern?                 |
+| `@EnumValue`   | `FIELD`                 | `EnumValueValidator`    | Is the string (case-insensitive) the name of an enum constant?     |
+| `@LocalDate`   | `TYPE` (class)          | `LocalDateValidator`    | Do `dateField + formatField + localeField` parse to a `LocalDate`? |
+| `@Locale`      | `FIELD`, `PARAMETER`    | `LocaleValidator`       | Is the string a valid BCP-47 / available `java.util.Locale`?       |
+
+All four are declared `@Documented` and `@Retention(RUNTIME)`. They depend on the standard Jakarta
+Validation engine (Hibernate Validator at runtime in Fineract) and on Apache Commons Lang's
+`StringUtils.isBlank`.
+
+## Where they live
+
+```
+fineract-validation/
+└── src/main/java/org/apache/fineract/validation/constraints/
+    ├── DateFormat.java         + DateFormatValidator.java
+    ├── EnumValue.java          + EnumValueValidator.java
+    ├── LocalDate.java          + LocalDateValidator.java
+    └── Locale.java             + LocaleValidator.java
+```
+
+The module's `build.gradle` brings in `jakarta.validation-api`, `org.apache.commons:commons-lang3`, and
+`org.projectlombok` (a couple of validators use `@Slf4j`). It has no Spring dependency at all — the
+validators are POJOs that the Bean Validation engine instantiates via the default
+`ConstraintValidatorFactory`. That means they cannot inject Spring beans; everything they need has to
+arrive through the annotation's attributes or the constraint context.
+
+<Tip>
+  These constraints are application-wide. Anywhere a `@Valid`-annotated DTO is bound by JAX-RS — see the
+  request bodies in `…ApiResourceSwagger.java` files across the codebase — these annotations are
+  candidates. They are particularly common on `…UpdateRequest` / `…CreateRequest` records.
+</Tip>
+
+## Error messages
+
+Each annotation declares a message template keyed under the
+`org.apache.fineract.validation.<constraint>` namespace:
+
+```java
+@Documented
+@Constraint(validatedBy = DateFormatValidator.class)
+@Target({ ElementType.FIELD, ElementType.PARAMETER })
+@Retention(RetentionPolicy.RUNTIME)
+public @interface DateFormat {
+
+    String message() default "{org.apache.fineract.validation.date-format}";
+
+    Class<?>[] groups() default {};
+
+    Class<? extends Payload>[] payload() default {};
+}
+```
+
+`message()` returns the **message key**, not the message. The key is resolved at runtime through Jakarta's
+`MessageInterpolator` against `ValidationMessages.properties` (and its locale-specific siblings) on the
+classpath. The same convention applies to the other three annotations:
+
+| Annotation     | Default message key                                  |
+| -------------- | ---------------------------------------------------- |
+| `@DateFormat`  | `{org.apache.fineract.validation.date-format}`        |
+| `@EnumValue`   | `{org.apache.fineract.validation.enum}`              |
+| `@LocalDate`   | `{org.apache.fineract.validation.local-date}`        |
+| `@Locale`      | `{org.apache.fineract.validation.locale}`            |
+
+Callers can override `message` on any annotation use-site to inline a literal message or point at a
+different key.
+
+## Engine wiring
+
+Bean Validation flows in Fineract follow the JAX-RS standard:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as REST client
+  participant J as JAX-RS resource (Jersey)
+  participant E as Hibernate Validator
+  participant V as ConstraintValidator (e.g. LocaleValidator)
+  participant H as ConstraintViolationExceptionMapper
+
+  C->>J: POST /v1/… { json body }
+  J->>J: Jersey deserializes body → DTO
+  J->>E: validate(DTO)  // because parameter is @Valid
+  loop per annotated field / class
+    E->>V: isValid(value, ctx)
+    V-->>E: true / false
+  end
+  alt all valid
+    E-->>J: ok
+    J-->>C: 200 / 201
+  else any violation
+    E-->>J: ConstraintViolationException
+    J->>H: map exception
+    H-->>C: 400 + Fineract error envelope
+  end
+```
+
+The mapper that turns the engine's exception into the standard
+`{ defaultUserMessage, developerMessage, errors[] }` envelope lives in `fineract-provider` and is shared
+with all other Fineract validation paths. The custom constraints in `fineract-validation` plug in at the
+`isValid(...)` callout in the diagram.
+
+## Targets at a glance
+
+The four annotations cover three distinct application points, which makes the choice between them
+straightforward:
+
+```mermaid
+flowchart LR
+    A([Validate a String]) --> B{What does the string represent?}
+    B -->|A date-format pattern| C[@DateFormat]
+    B -->|An enum constant name| D[@EnumValue]
+    B -->|A locale tag| E[@Locale]
+    F([Validate a class<br/>with date+format+locale fields]) --> G[@LocalDate]
+```
+
+- `@DateFormat`, `@EnumValue`, `@Locale` go on **fields** (or REST method parameters).
+- `@LocalDate` goes on the **class** because it needs to reach into three named sibling fields.
+
+In a typical loan / charge / savings DTO you will see `@LocalDate` at the class level and `@DateFormat`,
+`@Locale`, `@EnumValue` sprinkled on the individual fields. The combination flushes out
+malformed-format, malformed-locale, malformed-enum and malformed-date errors in a single round-trip
+through Hibernate Validator.
+
+## Quick reference
+
+### `@DateFormat`
+
+Stamps a `String` field that is expected to hold a `DateTimeFormatter` pattern (e.g.
+`"yyyy-MM-dd HH:mm:ss"`). Blank values pass — combine with `@NotBlank` if the value is mandatory.
+
+```java
+public class StartDateRequest {
+    @NotBlank
+    private String startDate;
+
+    @DateFormat
+    private String dateFormat;   // e.g. "yyyy-MM-dd"
+
+    @Locale
+    private String locale;       // e.g. "en"
+}
+```
+
+### `@EnumValue`
+
+Stamps a `String` field whose value must match the lower-cased name of a constant in `enumClass()`. The
+match is case-insensitive.
+
+```java
+public class ChannelRequest {
+    @EnumValue(enumClass = NotificationChannel.class)
+    private String channel;      // "EMAIL", "sms", "PUSH", …
+}
+```
+
+### `@LocalDate` (class-level)
+
+Stamps a **class** that carries a date string, a format string, and a locale string in three named
+fields. The validator reflectively reads the three fields, builds a strict `DateTimeFormatter` and tries
+to parse. Useful for `…CreateRequest` records that bundle `transactionDate`, `dateFormat`, `locale`.
+
+```java
+@LocalDate(dateField = "transactionDate", formatField = "dateFormat", localeField = "locale")
+public class TransactionRequest {
+    private String transactionDate;
+    private String dateFormat;
+    private String locale;
+    private BigDecimal amount;
+}
+```
+
+### `@Locale`
+
+Stamps a `String` field that must parse to a `java.util.Locale` and be present in
+`Locale.getAvailableLocales()`. Underscores (`en_US`) are normalized to BCP-47 hyphens (`en-US`).
+
+```java
+public class TransactionRequest {
+    @Locale
+    private String locale;       // "en", "en-US", "fr_FR" all valid
+}
+```
+
+## How the validators interact
+
+Within one DTO it is common to combine several constraints:
+
+```java
+@LocalDate(dateField = "submittedOn", formatField = "dateFormat", localeField = "locale")
+public class CreateClientRequest {
+    private String submittedOn;
+
+    @DateFormat
+    private String dateFormat;
+
+    @Locale
+    private String locale;
+}
+```
+
+Order is undefined — Hibernate Validator runs all constraints and aggregates the violations. With this
+combination:
+
+1. `@DateFormat` checks that `dateFormat` itself is a parseable pattern.
+2. `@Locale` checks that `locale` is a usable locale tag.
+3. `@LocalDate` then re-parses the three fields together to make sure they actually agree.
+
+If both `dateFormat` and `locale` are wrong, the client gets three constraint violations in one response,
+not a cascade of one-at-a-time errors.
+
+## Read each constraint
+
+<CardGroup cols={2}>
+  <Card title="@DateFormat" icon="calendar" href="/validation/constraints#dateformat">
+    String → valid `DateTimeFormatter` pattern.
+  </Card>
+  <Card title="@EnumValue" icon="list" href="/validation/constraints#enumvalue">
+    String → case-insensitive enum constant name.
+  </Card>
+  <Card title="@LocalDate" icon="calendar-check" href="/validation/constraints#localdate">
+    Reflective triple (date / format / locale) parser.
+  </Card>
+  <Card title="@Locale" icon="globe" href="/validation/constraints#locale">
+    String → installed `java.util.Locale`.
+  </Card>
+</CardGroup>
+
+## How the module compares to the rest of Fineract validation
+
+Validation in Fineract happens in three quite different places, and it is useful to know which one runs
+when:
+
+1. **`fineract-validation` constraints** (this module) — Jakarta Bean Validation annotations applied to
+   bound DTOs at the JAX-RS boundary. Hibernate Validator runs them automatically when a method
+   parameter is annotated with `@Valid`. Errors are accumulated into a single
+   `ConstraintViolationException` and turned into a 400 with the standard envelope. These constraints
+   are stateless, do not see the database, and do not have access to the request context.
+2. **Per-aggregate `…DataValidator` classes** (e.g. `FloatingRateDataValidator`,
+   `ChargeDefinitionCommandFromApiJsonDeserializer`, `ReportMailingJobValidator`) — imperative
+   `DataValidatorBuilder`-based validators run by the **command source pipeline** against the raw JSON
+   command body before it touches an entity. These do see the database (they hold repository references),
+   can do cross-row checks, and accumulate their errors into the same
+   `PlatformApiDataValidationException` envelope.
+3. **Entity-level invariants** — domain methods on JPA entities (e.g.
+   `FloatingRate.updateRatePeriods(...)` deactivating past periods) and database constraints
+   (UNIQUE / NOT NULL). These are the last line of defence, mapped back to user-friendly error codes by
+   the write-platform service's `handleDataIntegrityIssues(...)` switch.
+
+The four constraints here are deliberately scoped to "is this string a well-formed date pattern / locale
+/ enum constant?" — questions that have no business knowledge attached. Anything that requires a
+repository, an audit user, or a multi-field business rule belongs in layer 2 or 3.
+
+## Why @Documented matters
+
+All four annotations carry `@Documented`. That instructs `javadoc` (and OpenAPI / Swagger schema
+generators when configured to read meta-annotations) to include the constraint in the generated docs for
+any field it stamps. Combined with Springdoc's bean-validation integration, the rendered Swagger schema
+for a DTO will show `pattern`-style hints driven by the constraint where applicable.
+
+For these specific constraints the Swagger contract is fairly weak — `@DateFormat` does not produce a
+regex, `@EnumValue` does not enumerate the allowed values, and `@LocalDate` is class-level — so the
+practical benefit is "the constraint shows up in the JavaDoc tree", which is enough to discover it from
+the editor.
+
+## Practical notes
+
+<Note>
+  These four are the **only** annotations in `fineract-validation`. The bulk of Fineract validation lives
+  inside per-aggregate `…DataValidator` classes (e.g. `ChargeDefinitionCommandFromApiJsonDeserializer`,
+  `FloatingRateDataValidator`) and uses the imperative `DataValidatorBuilder` API from `fineract-core`
+  instead of bean-validation annotations.
+</Note>
+
+<Tip>
+  Adding a new constraint is two files: the `@interface` (with `@Constraint(validatedBy = …)`) and the
+  `ConstraintValidator` implementation. No Spring config, no registration step — Jakarta picks them up
+  through the `validatedBy` reference and instantiates them with the default factory.
+</Tip>
+
+<Note>
+  Because the validators do **not** see Spring's `ApplicationContext`, they cannot inject repositories
+  or other beans. If a new constraint needs to consult the database (e.g. "is this name unique?"), put
+  it in a `…DataValidator` class instead and call into the repository from there. The bean-validation
+  layer is for pure-function checks only.
+</Note>
+
+<Warning>
+  `@LocalDate` rewrites the year pattern `y` to `u` before parsing. That is correct for civil dates
+  (the era is implied), but it means a pattern containing a literal `y` outside the year role — say a
+  custom narrative field — will be mangled. Stick to standard `DateTimeFormatter` letter usage.
+</Warning>

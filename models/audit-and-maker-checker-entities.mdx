@@ -1,0 +1,136 @@
+---
+title: "CommandSource — audit trail & maker-checker"
+sidebarTitle: "Audit & Maker-Checker"
+description: "Persistent model for Fineract's command audit log. Every write API call lands in m_portfolio_command_source: it doubles as the audit trail and as the maker-checker work queue."
+---
+
+Fineract does not have a separate "audit log" table and a separate "maker-checker queue" table. Both
+features are projections over the same row in `m_portfolio_command_source`:
+
+- when a command is processed straight through, the row becomes the **audit log entry** for that
+  write call (status = `PROCESSED`),
+- when a permission has `can_maker_checker = true`, the row is parked with status =
+  `AWAITING_APPROVAL` and surfaced as a **maker-checker task** for a different user to approve or
+  reject.
+
+The only persistent `@Entity` involved is [`CommandSource`](#commandsource--m_portfolio_command_source).
+`CommandWrapper` (in the same package) is a request-side DTO/builder used by the command-handler
+infrastructure to describe what to write — it has no `@Entity` annotation and no table.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_appuser ||--o{ m_portfolio_command_source : "maker_id"
+    m_appuser ||--o{ m_portfolio_command_source : "checker_id"
+    m_office ||--o{ m_portfolio_command_source : "office_id"
+    m_portfolio_command_source }o..|| m_permission : "action_name + entity_name"
+```
+
+The link to `m_permission` is implicit: `CommandSource.actionName + "_" + CommandSource.entityName`
+yields the [`Permission.code`](/models/user-role-permission-entities#permission--m_permission), which
+the maker-checker filter uses to decide whether the row needs a checker.
+
+## `CommandSource` — `m_portfolio_command_source`
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/commands/domain/CommandSource.java`
+- Extends `AbstractPersistableCustom<Long>`
+
+### Identity & routing
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `action_name` | `actionName` | `VARCHAR(100)` | YES | e.g. `CREATE`, `UPDATE`, `DELETE`, `APPROVE` |
+| `entity_name` | `entityName` | `VARCHAR(100)` | YES | e.g. `LOAN`, `CLIENT`, `USER` |
+| `api_get_url` | `resourceGetUrl` | `VARCHAR(100)` | YES | GET URL of the affected resource |
+| `office_id` | `officeId` | `BIGINT` | YES | |
+| `group_id` | `groupId` | `BIGINT` | YES | |
+| `client_id` | `clientId` | `BIGINT` | YES | |
+| `loan_id` | `loanId` | `BIGINT` | YES | |
+| `savings_account_id` | `savingsId` | `BIGINT` | YES | |
+| `product_id` | `productId` | `BIGINT` | YES | |
+| `resource_id` | `resourceId` | `BIGINT` | YES | Primary id of the resource being acted on |
+| `subresource_id` | `subResourceId` | `BIGINT` | YES | Secondary id (e.g. transaction id under a loan) |
+| `transaction_id` | `transactionId` | `VARCHAR(100)` | YES | |
+| `creditbureau_id` | `creditBureauId` | `BIGINT` | YES | |
+| `organisation_creditbureau_id` | `organisationCreditBureauId` | `BIGINT` | YES | |
+| `job_name` | `jobName` | `VARCHAR` | YES | Populated when the command originated from a scheduled job |
+| `loan_external_id` | `loanExternalId` | `VARCHAR(100)` | YES | |
+| `resource_external_id` | `resourceExternalId` | `VARCHAR` | YES | |
+| `subresource_external_id` | `subResourceExternalId` | `VARCHAR` | YES | |
+
+### Payload & idempotency
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `command_as_json` | `commandAsJson` | `VARCHAR(1000)` | Raw request body |
+| `idempotency_key` | `idempotencyKey` | `VARCHAR(50)` | From `Idempotency-Key` header — re-posts return the original `result` |
+| `is_sanitized` | `sanitized` | `BOOLEAN` | `commandAsJson` had secrets stripped |
+
+### Maker / checker
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `maker_id` | `maker` → `AppUser` | `BIGINT` | NO | User that submitted the command |
+| `made_on_date_utc` | `madeOnDate` | `TIMESTAMP WITH TZ` | NO | Replaces deprecated `made_on_date` |
+| `checker_id` | `checker` → `AppUser` | `BIGINT` | YES | Populated by approve/reject |
+| `checked_on_date_utc` | `checkedOnDate` | `TIMESTAMP WITH TZ` | YES | Replaces deprecated `checked_on_date` |
+| `client_ip` | `clientIp` | `VARCHAR` | YES | |
+
+The legacy `made_on_date` / `checked_on_date` columns are kept in the schema but no longer written —
+see the deprecation comment in the entity source.
+
+### Result
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `status` | `status` | `INT` | `CommandProcessingResultType` enum value |
+| `result` | `result` | `TEXT` | Serialized `CommandProcessingResult` returned to the API caller |
+| `result_status_code` | `resultStatusCode` | `INT` | HTTP status of the original response |
+
+### `CommandProcessingResultType` enum
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/commands/domain/CommandProcessingResultType.java`
+
+| Value | Name | Meaning |
+| --- | --- | --- |
+| 0 | `INVALID` | |
+| 1 | `PROCESSED` | Command ran successfully — pure audit-log row |
+| 2 | `AWAITING_APPROVAL` | Parked for a checker — maker-checker queue row |
+| 3 | `REJECTED` | Checker rejected the command |
+| 4 | `UNDER_PROCESSING` | Async command handed off to the worker |
+| 5 | `ERROR` | Synchronous handler raised an exception |
+
+The factory `CommandSource.fullEntryFrom(wrapper, command, maker, idempotencyKey, status, sanitized)`
+creates an entry; `markAsAwaitingApproval()` / `markAsChecked(checker)` flip the status during the
+maker-checker lifecycle. `getPermissionCode()` returns `actionName + "_" + entityName` so callers can
+look up the matching [`Permission`](/models/user-role-permission-entities#permission--m_permission).
+
+## `CommandWrapper` (not an entity)
+
+- Source: `fineract-core/src/main/java/org/apache/fineract/commands/domain/CommandWrapper.java`
+
+This is a plain immutable DTO/builder produced inside the command handler before the row is
+persisted. It carries the same identifying fields (`actionName`, `entityName`, `officeId`,
+`groupId`, `clientId`, `loanId`, `productId`, ids and a JSON body) but has no `@Entity` /
+`@Table` annotation and never reaches the database. `CommandSource.fullEntryFrom(...)` reads it
+to populate the persistent row.
+
+## How it is used
+
+- **Audit trail** — every write call (REST or batch) is wrapped in a `CommandSource` row by the
+  portfolio command service. See [Audit Trail](/command/audit-trail) for the read API.
+- **Maker-checker** — when the matching `Permission.canMakerChecker` is true and the caller is not
+  also the checker, the row is saved with status `AWAITING_APPROVAL` instead of being executed.
+  The maker-checker UI lists these rows; approving them replays `commandAsJson` against the
+  underlying handler. See [Maker-Checker](/command/maker-checker).
+- **Idempotency** — for requests carrying `Idempotency-Key`, the row's existing `result` and
+  `result_status_code` are replayed verbatim instead of re-running the handler.
+
+## Related pages
+
+- [Audit Trail](/command/audit-trail) — endpoint that reads from this table
+- [Maker-Checker](/command/maker-checker) — workflow that uses status `AWAITING_APPROVAL`
+- [Users, Roles & Permissions](/models/user-role-permission-entities) — `Permission.canMakerChecker` drives whether a row needs a checker
+- [External Events](/models/external-event-entities) — sibling table for outbound event sourcing
+- [`POST /v1/makercheckers/{id}` and friends](/api/maker-checker) — REST surface that flips status

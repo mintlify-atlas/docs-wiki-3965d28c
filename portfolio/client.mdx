@@ -1,0 +1,434 @@
+---
+title: "Client aggregate"
+description: "The Client entity, its non-person variant, identifiers, family members, addresses, charges, transactions, collateral and the eight REST resources that drive them."
+---
+
+`Client` is the single most-touched entity in Fineract — every loan, savings, share account, charge,
+note, transfer and collection-sheet row eventually points at a row of `m_client`. The aggregate is
+larger than it first looks: a `Client` is a *person* by default but can be flipped into a
+`ClientNonPerson` (a company), can carry zero-or-more identifiers, family members, addresses,
+charges, collateral pledges, transactions and a hierarchical office assignment.
+
+## Class header
+
+```java
+// fineract-core/.../portfolio/client/domain/Client.java
+@Entity
+@Table(name = "m_client", uniqueConstraints = {
+    @UniqueConstraint(columnNames = { "account_no" },  name = "account_no_UNIQUE"),
+    @UniqueConstraint(columnNames = { "mobile_no" },   name = "mobile_no_UNIQUE"),
+    @UniqueConstraint(columnNames = { "email_address" }, name = "email_address_UNIQUE"),
+    @UniqueConstraint(columnNames = { "external_id" }, name = "external_id_UNIQUE")
+})
+public class Client extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @Column(name = "account_no", length = 20, unique = true, nullable = false)
+    private String accountNumber;
+
+    @ManyToOne
+    @JoinColumn(name = "office_id", nullable = false)
+    private Office office;
+
+    @ManyToOne
+    @JoinColumn(name = "transfer_to_office_id")
+    private Office transferToOffice;
+
+    @Column(name = "status_enum", nullable = false)
+    private Integer status;
+    // …
+}
+```
+
+Because the table is so heavily indexed and `nullable=false`-stamped, the `Client` row is created
+**up-front** even for a "submitted, not yet activated" application — the `status_enum` discriminator
+is what gates loan/savings/share-account creation.
+
+## Status enum
+
+`ClientStatus` (`fineract-core/.../portfolio/client/domain/ClientStatus.java`) is the lifecycle
+state machine:
+
+| Code | Name | Description |
+| ---- | ---- | ----------- |
+| `100` | `PENDING` | application submitted, not yet activated |
+| `300` | `ACTIVE` | active customer, can hold accounts |
+| `303` | `TRANSFER_IN_PROGRESS` | inter-office transfer proposed |
+| `304` | `TRANSFER_ON_HOLD` | transfer accepted but pending finalisation |
+| `600` | `CLOSED` | closed (deceased, voluntary closure, …) |
+| `700` | `REJECTED` | application rejected |
+| `800` | `WITHDRAWN` | application withdrawn by the client |
+
+<Note>
+The transfer states are driven by the `org.apache.fineract.portfolio.transfer` package — see the
+"transfer flow" section below.
+</Note>
+
+## Aggregate map
+
+```mermaid
+graph TB
+    C[Client<br/>m_client]
+    CNP[ClientNonPerson<br/>m_client_non_person]
+    CI[ClientIdentifier<br/>m_client_identifier]
+    CFM[ClientFamilyMembers<br/>m_family_members]
+    CA[ClientAddress<br/>m_client_address]
+    A[Address<br/>m_address]
+    CC[ClientCharge<br/>m_client_charge]
+    CT[ClientTransaction<br/>m_client_transaction]
+    CCM[ClientCollateralManagement<br/>m_client_collateral_management]
+    CTD[ClientTransferDetails<br/>m_client_transfer_details]
+
+    C -.->|1:1| CNP
+    C -->|N| CI
+    C -->|N| CFM
+    C -->|N via M:N| CA
+    CA --> A
+    C -->|N| CC
+    C -->|N| CT
+    CC --> CT
+    C -->|N| CCM
+    C -->|N| CTD
+    C -->|N:1| O[Office]
+    C -->|M:N| G[Group]
+    C -->|N:1| S[Staff]
+```
+
+## Sub-entities
+
+### `ClientNonPerson`
+
+A 1:1 row attached to a `Client` whose `legal_form_enum` says "entity". Captures incorporation
+data for SMEs:
+
+```java
+// fineract-provider/.../portfolio/client/domain/ClientNonPerson.java
+@Entity
+@Table(name = "m_client_non_person")
+public class ClientNonPerson extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "incorp_no", length = 50)            private String incorpNumber;
+    @Column(name = "incorp_validity_till")              private LocalDate incorpValidityTill;
+    @Column(name = "remarks", length = 150)             private String remarks;
+    // + constitution_cv_id, main_business_line_cv_id (FK to m_code_value)
+}
+```
+
+### `ClientIdentifier`
+
+```java
+// fineract-core/.../portfolio/client/domain/ClientIdentifier.java
+@Entity
+@Table(name = "m_client_identifier", uniqueConstraints = { … })
+public class ClientIdentifier extends AbstractAuditableWithUTCDateTimeCustom<Long> {
+
+    @Column(name = "document_key", length = 1000)  private String documentKey;
+    @Column(name = "status",       nullable = false) private Integer status;
+    @Column(name = "description",  length = 1000)  private String description;
+    @Column(name = "active")                       private Boolean active;
+    // + document_type_id (FK to m_code_value)
+}
+```
+
+### `ClientFamilyMembers`
+
+```java
+// fineract-provider/.../portfolio/client/domain/ClientFamilyMembers.java
+@Entity
+@Table(name = "m_family_members")
+public class ClientFamilyMembers extends AbstractPersistableCustom<Long> {
+    private String firstname, middlename, lastname, qualification, mobileNumber;
+    private Long age;
+    private Boolean isDependent;
+    private LocalDate dateOfBirth;
+    // + relationship_cv_id, marital_status_cv_id, gender_cv_id, profession_cv_id
+}
+```
+
+### `ClientAddress`
+
+`ClientAddress` is a *join* row between `Client` and the shared `Address` table — it adds the
+`addressTypeId` and the `is_active` flag.
+
+```java
+@Entity
+@Table(name = "m_client_address")
+public class ClientAddress extends AbstractPersistableCustom<Long> {
+    @ManyToOne private Client client;
+    @ManyToOne private Address address;
+    @ManyToOne private CodeValue addressType;
+    @Column(name = "is_active") private boolean isActive;
+}
+```
+
+See [address-and-family-members](/portfolio/address-and-family-members) for the `Address` shape.
+
+### `ClientCharge` and `ClientTransaction`
+
+```java
+@Entity
+@Table(name = "m_client_charge")
+public class ClientCharge extends AbstractPersistableCustom<Long> {
+    @ManyToOne private Client client;
+    @ManyToOne private Charge charge;
+    @Column(name = "charge_time_enum")          private Integer chargeTime;
+    @Column(name = "charge_due_date")           private LocalDate dueDate;
+    @Column(name = "amount", scale = 6, precision = 19)        private BigDecimal amount;
+    @Column(name = "amount_paid_derived")       private BigDecimal amountPaid;
+    @Column(name = "amount_waived_derived")     private BigDecimal amountWaived;
+    @Column(name = "amount_outstanding_derived") private BigDecimal amountOutstanding;
+    @Column(name = "is_penalty")                private boolean penalty;
+    @Column(name = "is_paid_derived")           private boolean paid;
+    @Column(name = "waived")                    private boolean waived;
+    @Column(name = "is_active")                 private boolean active;
+}
+```
+
+A `ClientTransaction` is **only** created for `PAY_CHARGE` or `WAIVE_CHARGE` operations — clients
+themselves do not have a balance:
+
+```java
+public enum ClientTransactionType {
+    PAY_CHARGE(1, "clientTransactionType.payCharge"),
+    WAIVE_CHARGE(2, "clientTransactionType.waiveCharge");
+}
+```
+
+Each transaction has its own `external_id` and an `is_reversed` flag, and is linked back to the
+`ClientCharge` via `ClientChargePaidBy`.
+
+### `ClientCollateralManagement`
+
+```java
+// fineract-loan/.../portfolio/collateralmanagement/domain/ClientCollateralManagement.java
+@Entity
+@Table(name = "m_client_collateral_management")
+public class ClientCollateralManagement extends AbstractPersistableCustom<Long> {
+    @Column(name = "quantity", scale = 5, precision = 20) private BigDecimal quantity;
+    @ManyToOne private CollateralManagementDomain collaterals;   // the catalog row
+    @ManyToOne private Client client;
+}
+```
+
+Detailed in [collateral-management](/portfolio/collateral-management).
+
+## REST resources
+
+### `ClientsApiResource` — `/v1/clients`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `/template` | Field defaults + dropdown lists for the new-client form |
+| `GET`    | `` | List clients (paged, filterable) |
+| `GET`    | `/{clientId}` | Retrieve a single client |
+| `POST`   | `` | Create client application |
+| `PUT`    | `/{clientId}` | Update demographics |
+| `DELETE` | `/{clientId}` | Delete a pending application |
+| `POST`   | `/{clientId}` | Apply command (`activate`, `close`, `reject`, `withdraw`, `reactivate`, `assignStaff`, `unassignStaff`, `proposeTransfer`, `acceptTransfer`, `withdrawTransfer`, `rejectTransfer`, `updateSavingsAccount`, `proposeAndAcceptTransfer`, `undoReject`, `undoWithdrawal`) — selected by `?command=…` |
+| `GET`    | `/{clientId}/accounts` | Aggregated loan + savings + share summary (`accountdetails` package) |
+| `GET`    | `/downloadtemplate` | Excel import template |
+| `POST`   | `/uploadtemplate` | Bulk import |
+| `GET`    | `/{clientId}/obligeedetails` | Outstanding obligations |
+| `GET`    | `/{clientId}/transferproposaldate` | Earliest valid transfer date |
+| `GET`    | `/external-id/{externalId}` | Retrieve by external id |
+| `GET`    | `/external-id/{externalId}/accounts` | Account summary by external id |
+| `PUT`    | `/external-id/{externalId}` | Update by external id |
+| `POST`   | `/external-id/{externalId}` | Command by external id |
+| `DELETE` | `/external-id/{externalId}` | Delete by external id |
+| `GET`    | `/external-id/{externalId}/obligeedetails` | Obligees by external id |
+| `GET`    | `/external-id/{externalId}/transferproposaldate` | Transfer date by external id |
+
+The command dispatch path follows the standard
+[`CommandWrapperBuilder` shape](/command/handlers-and-annotations) — each `command=` value maps
+to a `@CommandType` in `client.handler.*` (`ActivateClientCommandHandler`,
+`RejectClientCommandHandler`, `WithdrawClientCommandHandler`, `AssignClientStaffCommandHandler`, …).
+
+### `ClientIdentifiersApiResource` — `/v1/clients/{clientId}/identifiers`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `` | List identifiers |
+| `GET`    | `/template` | Allowed document types |
+| `POST`   | `` | Create identifier |
+| `GET`    | `/{identifierId}` | Retrieve one |
+| `PUT`    | `/{identifierId}` | Update |
+| `DELETE` | `/{identifierId}` | Delete |
+
+### `ClientFamilyMembersApiResource` — `/v1/clients/{clientId}/familymembers`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `` | List members |
+| `GET`    | `/template` | Allowed relationship / marital-status code values |
+| `GET`    | `/{familyMemberId}` | Retrieve one |
+| `POST`   | `` | Add member |
+| `PUT`    | `/{familyMemberId}` | Update |
+| `DELETE` | `/{familyMemberId}` | Remove |
+
+Handlers: `AddClientFamilyMemberCommandHandler`, `UpdateClientFamilyMemberCommandHandler`,
+`DeleteClientFamilyMemberCommandHandler`.
+
+### `ClientAddressApiResource` — `/v1/client/{clientid}/addresses`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `/addresses/template` | Allowed address-type code values |
+| `POST`   | `/{clientid}/addresses` | Create address |
+| `GET`    | `/{clientid}/addresses` | List addresses |
+| `PUT`    | `/{clientid}/addresses` | Update address |
+
+<Tip>
+Note the singular `client` vs the plural `clients` on the other client routes — this resource
+predates the convention and was never renamed.
+</Tip>
+
+### `ClientChargesApiResource` — `/v1/clients/{clientId}/charges`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `` | List charges (filtered by `chargeStatus`) |
+| `GET`    | `/template` | Charges allowed for this client |
+| `GET`    | `/{chargeId}` | Retrieve one |
+| `POST`   | `` | Create charge |
+| `POST`   | `/{chargeId}` | `command=pay`, `command=waive` |
+| `DELETE` | `/{chargeId}` | Delete |
+
+Handlers: `CreateClientChargeCommandHandler`, `PayClientChargeCommandHandler`,
+`WaiveClientChargeCommandHandler`, `DeleteClientChargeCommandHandler`.
+
+### `ClientTransactionsApiResource` — `/v1/clients/{clientId}/transactions`
+
+This is the *only* resource in `portfolio.client` that exposes the by-id-or-by-external-id matrix
+in **both** directions (client + transaction can each be by external id):
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`  | `/{clientId}/transactions` | Page through transactions |
+| `GET`  | `/{clientId}/transactions/{transactionId}` | Retrieve one |
+| `POST` | `/{clientId}/transactions/{transactionId}` | `command=undo` (sets `is_reversed`) |
+| `GET`  | `/external-id/{clientExternalId}/transactions` | by-external-id list |
+| `GET`  | `/external-id/{clientExternalId}/transactions/{transactionId}` | mixed lookup |
+| `POST` | `/external-id/{clientExternalId}/transactions/{transactionId}` | undo by external id |
+| `GET`  | `/{clientId}/transactions/external-id/{transactionExternalId}` | mixed lookup |
+| `GET`  | `/external-id/{clientExternalId}/transactions/external-id/{transactionExternalId}` | both-external |
+| `POST` | `/{clientId}/transactions/external-id/{transactionExternalId}` | undo |
+| `POST` | `/external-id/{clientExternalId}/transactions/external-id/{transactionExternalId}` | undo |
+
+Handler: `UndoClientTransactionCommandHandler`.
+
+### `ClientCollateralManagementApiResource` — `/v1/clients/{clientId}/collaterals`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `GET`    | `` | List client collateral |
+| `GET`    | `/{clientCollateralId}` | Retrieve one |
+| `GET`    | `/template` | Allowed collateral products |
+| `POST`   | `` | Add collateral to client |
+| `PUT`    | `/{collateralId}` | Update quantity |
+| `DELETE` | `/{collateralId}` | Remove |
+
+Handlers (in `collateralmanagement.handler`): `AddClientCollateralProductCommandHandler`,
+`UpdateClientCollateralProductCommandHandler`, `DeleteClientCollateralProductCommandHandler`.
+
+### `ClientSearchV2ApiResource` — `/v2/clients/search`
+
+| Verb | Path | Action |
+| ---- | ---- | ------ |
+| `POST` | `/search` | Paged text search across `displayName`, `accountNumber`, `mobileNo`, `externalId` |
+
+The v2 resource uses a `PagedRequest<ClientTextSearch>` body and returns
+`org.springframework.data.domain.Page<ClientSearchData>`. See [search](/portfolio/search).
+
+## Lifecycle commands
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : create
+    PENDING --> ACTIVE : activate
+    PENDING --> REJECTED : reject
+    PENDING --> WITHDRAWN : withdraw
+    PENDING --> [*] : delete
+    REJECTED --> PENDING : undoReject
+    WITHDRAWN --> PENDING : undoWithdrawal
+    ACTIVE --> CLOSED : close
+    CLOSED --> ACTIVE : reactivate
+    ACTIVE --> TRANSFER_IN_PROGRESS : proposeTransfer
+    TRANSFER_IN_PROGRESS --> TRANSFER_ON_HOLD : acceptTransfer
+    TRANSFER_ON_HOLD --> ACTIVE : (post-finalise)
+    TRANSFER_IN_PROGRESS --> ACTIVE : withdrawTransfer
+    TRANSFER_IN_PROGRESS --> ACTIVE : rejectTransfer
+```
+
+The transfer transitions live in `portfolio.transfer.service.TransferWritePlatformServiceJpaRepositoryImpl`
+and are wired via handlers `ProposeClientTransferCommandHandler`,
+`AcceptClientTransferCommandHandler`, `WithdrawClientTransferCommandHandler`,
+`RejectClientTransferCommandHandler`, `ProposeAndAcceptClientTransferCommandHandler`,
+`TransferClientsBetweenGroupsCommandHandler`. They are still invoked through
+`/v1/clients/{id}` with the `command=` query parameter.
+
+## Read services
+
+| Service | Purpose |
+| ------- | ------- |
+| `ClientReadPlatformServiceImpl` | Paged listing and single-row lookup |
+| `ClientTemplateReadPlatformServiceImpl` | Code-value populated dropdowns for the new-client form |
+| `ClientChargeReadPlatformService` / `Impl` | Charges per client + outstanding aggregates |
+| `ClientTransactionReadPlatformService` | Transaction listing |
+| `ClientIdentifierReadPlatformService` | Identifier listing + per-type templates |
+| `ClientFamilyMembersReadPlatformService` | Family-member listing |
+| `ClientAddressReadPlatformServiceImpl` | Address rows joined to `m_address` |
+| `client.service.search.*` | Backing for `ClientSearchV2ApiResource` |
+| `AccountDetailsReadPlatformService` (in `accountdetails`) | Aggregated loan + savings + share for `/clients/{id}/accounts` |
+
+## Write services and handler wiring
+
+The "main" writer is `ClientWritePlatformServiceJpaRepositoryImpl`, which carries every lifecycle
+verb (`createClient`, `activateClient`, `closeClient`, `rejectClient`, `withdrawClient`,
+`reactivateClient`, `assignStaff`, `unassignStaff`, `updateClientSavingsAccount`,
+`undoRejectClient`, `undoWithdrawClient`). Each method is invoked by a single handler annotated
+`@CommandType(entity = "CLIENT", action = "<VERB>")`.
+
+```mermaid
+sequenceDiagram
+    participant UI
+    participant API as ClientsApiResource
+    participant CMD as CommandSourceWriteService
+    participant H as ActivateClientCommandHandler
+    participant W as ClientWritePlatformService
+    participant DB
+
+    UI->>API: POST /v1/clients/{id}?command=activate
+    API->>CMD: logCommandSource(CommandWrapper)
+    CMD->>H: processCommand(JsonCommand)
+    H->>W: activateClient(id, command)
+    W->>DB: load Client, validate status, UPDATE m_client
+    W-->>H: CommandProcessingResult
+    H-->>CMD: result
+    CMD-->>API: result (+ audit row)
+    API-->>UI: 200 {clientId, changes:{…}}
+```
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Group & Center" icon="users" href="/portfolio/group-and-center">
+    Clients are joined to groups via `m_group_client`.
+  </Card>
+  <Card title="Address & family members" icon="map-pin" href="/portfolio/address-and-family-members">
+    Detailed walk-through of `Address`, `FieldConfiguration` and the family-member entity.
+  </Card>
+  <Card title="Collateral management" icon="lock" href="/portfolio/collateral-management">
+    `ClientCollateralManagement` and the loan-side counterpart.
+  </Card>
+  <Card title="Notes" icon="note-sticky" href="/portfolio/note">
+    Free-form notes attachable to a client.
+  </Card>
+  <Card title="Loans subsystem" icon="hand-holding-dollar" href="/loans/overview">
+    Loans foreign-key `client_id` to this aggregate.
+  </Card>
+  <Card title="Offices" icon="building" href="/organisation/offices">
+    `office_id` and `transfer_to_office_id` come from here.
+  </Card>
+  <Card title="Clients API reference" icon="code" href="/api/clients">
+    Swagger view of all the endpoints above.
+  </Card>
+</CardGroup>

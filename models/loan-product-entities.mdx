@@ -1,0 +1,277 @@
+---
+title: "Loan Product, related detail and constraint entities"
+sidebarTitle: "Loan Products"
+description: "Persistent model for loan products, embedded product detail value objects, tranche/guarantee/floating-rate add-ons and product-charge mappings."
+---
+
+`LoanProduct` defines the configuration template that a borrower's `Loan` inherits. The product itself
+is a small root entity, but it has rich `@Embeddable` value objects and several `@OneToOne` add-on
+entities for capabilities a tenant may turn on (tranche disbursals, guarantee funds, floating rates,
+variable installments, …). Charges, rates and the borrower-cycle variations are linked via
+`@ManyToMany` join tables.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_fund ||--o{ m_product_loan : "fund_id"
+    m_product_loan ||--o{ m_product_loan_charge : "product_loan_id"
+    m_charge ||--o{ m_product_loan_charge : "charge_id"
+    m_product_loan ||--o{ m_product_loan_rate : "product_loan_id"
+    m_rate ||--o{ m_product_loan_rate : "rate_id"
+    m_product_loan ||--o{ m_product_loan_borrower_cycle : "loan_product_id"
+    m_product_loan ||--o| m_product_loan_recalculation_details : "loan_product_id"
+    m_product_loan ||--o| m_product_loan_guarantee_details : "loan_product_id"
+    m_product_loan ||--o| m_product_loan_configurable_attributes : "loan_product_id"
+    m_product_loan ||--o| m_product_loan_floating_rates : "loan_product_id"
+    m_product_loan ||--o| m_product_loan_variable_installment_config : "loan_product_id"
+    m_product_loan ||--o{ m_product_loan_payment_allocation_rule : "loan_product_id"
+    m_product_loan ||--o{ m_product_loan_credit_allocation_rule : "loan_product_id"
+    m_delinquency_bucket ||--o{ m_product_loan : "delinquency_bucket_id"
+```
+
+## `LoanProduct` — `m_product_loan`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanproduct/domain/LoanProduct.java`
+- Extends `AbstractPersistableCustom<Long>`
+- Unique constraints: `name` (`unq_name`), `short_name` (`unq_short_name`), `external_id` (`external_id_UNIQUE`)
+
+### Identity & references
+
+| Column | Java field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `name` | `VARCHAR` | NO | Unique |
+| `short_name` | `shortName` | `VARCHAR` | NO | Unique |
+| `description` | `description` | `VARCHAR` | YES | |
+| `external_id` | `externalId` | `VARCHAR(100)` | YES | Unique |
+| `fund_id` | `fund` → `Fund` | `BIGINT` | YES | |
+| `start_date` | `startDate` | `DATE` | YES | |
+| `close_date` | `closeDate` | `DATE` | YES | |
+| `loan_transaction_strategy_code` | `transactionProcessingStrategyCode` | `VARCHAR` | NO | |
+| `loan_transaction_strategy_name` | `transactionProcessingStrategyName` | `VARCHAR` | YES | |
+| `accounting_type` | `accountingRule` | `INT` | NO | `AccountingRuleType` |
+| `delinquency_bucket_id` | `delinquencyBucket` → `DelinquencyBucket` | `BIGINT` | YES | |
+| `principal_threshold_for_last_installment` | `principalThresholdForLastInstallment` | `DECIMAL(5,2)` | NO | |
+| `repayment_start_date_type_enum` | `repaymentStartDateType` | `INT` | NO | |
+
+### Capability flags
+
+| Column | Field |
+| --- | --- |
+| `include_in_borrower_cycle` | `includeInBorrowerCycle` |
+| `use_borrower_cycle` | `useBorrowerCycle` |
+| `overdue_days_for_npa` | `overdueDaysForNPA` |
+| `min_days_between_disbursal_and_first_repayment` | `minimumDaysBetweenDisbursalAndFirstRepayment` |
+| `hold_guarantee_funds` | `holdGuaranteeFunds` |
+| `account_moves_out_of_npa_only_on_arrears_completion` | `accountMovesOutOfNPAOnlyOnArrearsCompletion` |
+| `can_define_fixed_emi_amount` | `canDefineInstallmentAmount` |
+| `is_linked_to_floating_interest_rates` | `isLinkedToFloatingInterestRate` |
+| `allow_variabe_installments` (sic) | `allowVariabeInstallments` |
+| `sync_expected_with_disbursement_date` | `syncExpectedWithDisbursementDate` |
+| `can_use_for_topup` | `canUseForTopup` |
+| `disallow_expected_disbursements` | `disallowExpectedDisbursements` |
+| `allow_approved_disbursed_amounts_over_applied` | `allowApprovedDisbursedAmountsOverApplied` |
+| `over_applied_calculation_type` | `overAppliedCalculationType` |
+| `over_applied_number` | `overAppliedNumber` |
+| `enable_installment_level_delinquency` | `enableInstallmentLevelDelinquency` |
+| `due_days_for_repayment_event` | `dueDaysForRepaymentEvent` |
+| `overdue_days_for_repayment_event` | `overDueDaysForRepaymentEvent` |
+| `fixed_principal_percentage_per_installment` | `fixedPrincipalPercentagePerInstallment` |
+
+### Embedded value objects
+
+| Annotation | Java field | Embeds |
+| --- | --- | --- |
+| `@Embedded` | `loanProductRelatedDetail` | `LoanProductRelatedDetail` |
+| `@Embedded` | `loanProductMinMaxConstraints` | `LoanProductMinMaxConstraints` |
+| `@Embedded` | `loanProductTrancheDetails` | `LoanProductTrancheDetails` |
+
+### Many-to-many & one-to-many
+
+| Mapping | Target | Join table / Fetch |
+| --- | --- | --- |
+| `@ManyToMany` `m_product_loan_charge` | `List<Charge> charges` | EAGER |
+| `@ManyToMany` `m_product_loan_rate` | `List<Rate> rates` | LAZY |
+| `@OneToMany(mappedBy="loanProduct", orphanRemoval=true)` | `Set<LoanProductBorrowerCycleVariations>` | EAGER |
+| `@OneToMany(mappedBy="loanProduct", orphanRemoval=true)` | `List<LoanProductPaymentAllocationRule>` | EAGER |
+| `@OneToMany(mappedBy="loanProduct", orphanRemoval=true)` | `List<LoanProductCreditAllocationRule>` | EAGER |
+
+### One-to-one add-ons
+
+| Mapping | Target | Notes |
+| --- | --- | --- |
+| `@OneToOne(mappedBy="loanProduct")` | `LoanProductInterestRecalculationDetails` | EAGER; non-null when `interest_recalculation_enabled=true` |
+| `@OneToOne(mappedBy="loanProduct")` | `LoanProductGuaranteeDetails` | EAGER; non-null when `hold_guarantee_funds=true` |
+| `@OneToOne(mappedBy="loanProduct")` | `LoanProductConfigurableAttributes` | LAZY |
+| `@OneToOne(mappedBy="loanProduct")` | `LoanProductFloatingRates` | EAGER; non-null when `is_linked_to_floating_interest_rates=true` |
+| `@OneToOne(mappedBy="loanProduct")` | `LoanProductVariableInstallmentConfig` | EAGER; non-null when `allow_variabe_installments=true` |
+
+## `LoanProductRelatedDetail` — embedded in `m_product_loan`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanproduct/domain/LoanProductRelatedDetail.java`
+- `@Embeddable` — columns live on `m_product_loan`. The same value object is **also** embedded on
+  `m_loan` so each loan keeps an immutable per-account snapshot.
+
+### Currency & principal
+
+| Column | Field | Type |
+| --- | --- | --- |
+| `currency_code` | `currency.code` | `CHAR(3)` |
+| `currency_digits` | `currency.digitsAfterDecimal` | `INT` |
+| `currency_multiplesof` | `currency.inMultiplesOf` | `INT` |
+| `principal_amount` | `principal` | `DECIMAL(19,6)` |
+
+### Interest
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `nominal_interest_rate_per_period` | `nominalInterestRatePerPeriod` | `DECIMAL(19,6)` | |
+| `interest_period_frequency_enum` | `interestPeriodFrequencyType` | `INT` | `PeriodFrequencyType` |
+| `annual_nominal_interest_rate` | `annualNominalInterestRate` | `DECIMAL(19,6)` | |
+| `interest_method_enum` | `interestMethod` | `INT` | `InterestMethod` |
+| `interest_calculated_in_period_enum` | `interestCalculationPeriodMethod` | `INT` | `InterestCalculationPeriodMethod` |
+| `allow_partial_period_interest_calcualtion` (sic) | `allowPartialPeriodInterestCalcualtion` | `BOOLEAN` | |
+| `days_in_month_enum` | `daysInMonthType` | `INT` | |
+| `days_in_year_enum` | `daysInYearType` | `INT` | |
+| `days_in_year_custom_strategy` | `daysInYearCustomStrategy` | `INT` | |
+| `interest_recalculation_enabled` | `interestRecalculationEnabled` | `BOOLEAN` | Drives the `@OneToOne` to `LoanProductInterestRecalculationDetails` |
+| `interest_recognition_on_disbursement_date` | `interestRecognitionOnDisbursementDate` | `BOOLEAN` | |
+
+### Repayment / amortization
+
+| Column | Field | Type |
+| --- | --- | --- |
+| `repay_every` | `repayEvery` | `INT` |
+| `repayment_period_frequency_enum` | `repaymentPeriodFrequencyType` | `INT` |
+| `number_of_repayments` | `numberOfRepayments` | `INT` |
+| `fixed_length` | `fixedLength` | `INT` |
+| `grace_on_principal_periods` | `graceOnPrincipalPayment` | `INT` |
+| `recurring_moratorium_principal_periods` | `recurringMoratoriumOnPrincipalPeriods` | `INT` |
+| `grace_on_interest_periods` | `graceOnInterestPayment` | `INT` |
+| `grace_interest_free_periods` | `graceOnInterestCharged` | `INT` |
+| `amortization_method_enum` | `amortizationMethod` | `INT` |
+| `arrearstolerance_amount` | `inArrearsTolerance` | `DECIMAL(19,6)` |
+| `grace_on_arrears_ageing` | `graceOnArrearsAgeing` | `INT` |
+| `is_equal_amortization` | `isEqualAmortization` | `BOOLEAN` |
+| `loan_schedule_type` | `loanScheduleType` | `INT` |
+| `loan_schedule_processing_type` | `loanScheduleProcessingType` | `INT` |
+| `installment_amount_in_multiples_of` | `installmentAmountInMultiplesOf` | `INT` |
+
+### Down-payment
+
+| Column | Field |
+| --- | --- |
+| `enable_down_payment` | `enableDownPayment` |
+| `disbursed_amount_percentage_for_down_payment` | `disbursedAmountPercentageForDownPayment` |
+| `enable_auto_repayment_for_down_payment` | `enableAutoRepaymentForDownPayment` |
+
+### Accrual, refund, charge-off
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `enable_accrual_activity_posting` | `enableAccrualActivityPosting` | |
+| `supported_interest_refund_types` | `supportedInterestRefundTypes` | Comma-separated, persisted via `SupportedInterestRefundTypesListConverter` |
+| `charge_off_behaviour` | `chargeOffBehaviour` | |
+
+### Capitalized income & buy-down fee
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `enable_income_capitalization` | `enableIncomeCapitalization` | |
+| `capitalized_income_calculation_type` | `capitalizedIncomeCalculationType` | `LoanCapitalizedIncomeCalculationType` |
+| `capitalized_income_strategy` | `capitalizedIncomeStrategy` | `LoanCapitalizedIncomeStrategy` |
+| `capitalized_income_type` | `capitalizedIncomeType` | `LoanCapitalizedIncomeType` |
+| `enable_buy_down_fee` | `enableBuyDownFee` | |
+| `buy_down_fee_calculation_type` | `buyDownFeeCalculationType` | `LoanBuyDownFeeCalculationType` |
+| `buy_down_fee_strategy` | `buyDownFeeStrategy` | `LoanBuyDownFeeStrategy` |
+| `buy_down_fee_income_type` | `buyDownFeeIncomeType` | `LoanBuyDownFeeIncomeType` |
+| `is_merchant_buy_down_fee` | `isMerchantBuyDownFee` | |
+
+These buy-down and capitalized-income columns live on the same `m_product_loan` row (and on `m_loan` via
+the embedded copy) — there is no separate `LoanProductBuyDownFee` or `LoanProductCapitalizedIncome`
+entity.
+
+## `LoanProductMinMaxConstraints` — embedded
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanproduct/domain/LoanProductMinMaxConstraints.java`
+- `@Embeddable`
+
+| Column | Field | Type |
+| --- | --- | --- |
+| `min_principal_amount` | `minPrincipal` | `DECIMAL(19,6)` |
+| `max_principal_amount` | `maxPrincipal` | `DECIMAL(19,6)` |
+| `min_nominal_interest_rate_per_period` | `minNominalInterestRatePerPeriod` | `DECIMAL(19,6)` |
+| `max_nominal_interest_rate_per_period` | `maxNominalInterestRatePerPeriod` | `DECIMAL(19,6)` |
+| `min_number_of_repayments` | `minNumberOfRepayments` | `INT` |
+| `max_number_of_repayments` | `maxNumberOfRepayments` | `INT` |
+
+## `LoanProductTrancheDetails` — embedded
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanproduct/domain/LoanProductTrancheDetails.java`
+- `@Embeddable`
+
+| Column | Field | Type |
+| --- | --- | --- |
+| `allow_multiple_disbursals` | `multiDisburseLoan` | `BOOLEAN` |
+| `max_disbursals` | `maxTrancheCount` | `INT` |
+| `max_outstanding_loan_balance` | `outstandingLoanBalance` | `DECIMAL(19,6)` |
+| `allow_full_term_for_tranche` | `allowFullTermForTranche` | `BOOLEAN` |
+
+## `LoanProductGuaranteeDetails` — `m_product_loan_guarantee_details`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanproduct/domain/LoanProductGuaranteeDetails.java`
+- Linked via `@OneToOne loanProduct` (`loan_product_id` FK)
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `loan_product_id` | `loanProduct` → `LoanProduct` | `BIGINT` | NO |
+| `mandatory_guarantee` | `mandatoryGuarantee` | `DECIMAL(19,6)` | NO |
+| `minimum_guarantee_from_own_funds` | `minimumGuaranteeFromOwnFunds` | `DECIMAL(19,6)` | YES |
+| `minimum_guarantee_from_guarantor_funds` | `minimumGuaranteeFromGuarantorFunds` | `DECIMAL(19,6)` | YES |
+
+Numbers are expressed as percentages of the disbursed principal.
+
+## `LoanProductFloatingRates` — `m_product_loan_floating_rates`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanproduct/domain/LoanProductFloatingRates.java`
+- `@OneToOne` with the product, `@ManyToOne` with `FloatingRate`
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `loan_product_id` | `loanProduct` → `LoanProduct` | `BIGINT` | NO |
+| `floating_rates_id` | `floatingRate` → `FloatingRate` | `BIGINT` | NO |
+| `interest_rate_differential` | `interestRateDifferential` | `DECIMAL` | NO |
+| `min_differential_lending_rate` | `minDifferentialLendingRate` | `DECIMAL` | NO |
+| `default_differential_lending_rate` | `defaultDifferentialLendingRate` | `DECIMAL` | NO |
+| `max_differential_lending_rate` | `maxDifferentialLendingRate` | `DECIMAL` | NO |
+| `is_floating_interest_rate_calculation_allowed` | `isFloatingInterestRateCalculationAllowed` | `BOOLEAN` | NO |
+
+## Product → Charge mapping
+
+The `m_product_loan_charge` table is a pure JPA join table for the `@ManyToMany` between `LoanProduct`
+and `Charge`. There is no entity class; rows are managed implicitly by Hibernate.
+
+| Column | FK |
+| --- | --- |
+| `product_loan_id` | `m_product_loan.id` |
+| `charge_id` | `m_charge.id` |
+
+When a loan is created the matching charges are copied into per-loan `LoanCharge` rows; see
+[Loan charge entities](/models/loan-charge-entities).
+
+## Indexes and constraints
+
+| Table | Constraint | Columns |
+| --- | --- | --- |
+| `m_product_loan` | `unq_name` (unique) | `name` |
+| `m_product_loan` | `unq_short_name` (unique) | `short_name` |
+| `m_product_loan` | `external_id_UNIQUE` (unique) | `external_id` |
+
+## Cross-references
+
+- The borrower's per-account snapshot: [Loan entities](/models/loan-entities)
+- Floating rate templates: [Floating rate entities](/models/loan-product-entities) (`m_floating_rates`)
+- Domain narrative: [Loan products & rates](/loans/loan-products-and-rates)
+- REST API: [Loan products](/api/loan-products), [Loan products details](/api/loan-products-details),
+  [Floating rates](/api/floating-rates), [Loan buy-down fee](/api/loan-buy-down-fee),
+  [Loan capitalized income](/api/loan-capitalized-income)

@@ -1,0 +1,324 @@
+---
+title: "Reports subsystem overview"
+description: "How fineract-report defines the SPI, how fineract-provider runs SQL/stretchy reports, and how Pentaho and MIX plug in through @ReportService."
+---
+
+Fineract's reporting story is a thin contract module (`fineract-report`) wired to several **report
+provider** services that each know how to take a report name plus a `MultivaluedMap` of query parameters and
+return an HTTP `Response`. The contract is the `ReportingProcessService` interface; providers register
+themselves with the `@ReportService` annotation and are looked up by report **type** at request time.
+
+The two pieces that drive the REST surface are:
+
+- [`/v1/reports`](/api/reports) — managed by `ReportsApiResource`, a CRUD over the `stretchy_report` table
+  that stores report metadata (name, type, sub-type, SQL body, parameters).
+- [`/v1/runreports/{reportName}`](/api/runreports) — managed by `RunreportsApiResource`, which takes a
+  report name, looks up its type, finds the matching provider, and delegates execution.
+
+Anything beyond that — Pentaho `.prpt` rendering, XBRL MIX export, scheduled e-mail delivery — is a separate
+add-on that either implements `ReportingProcessService` or consumes the provider lookup.
+
+## Module shape
+
+```
+fineract-report/
+└── src/main/java/org/apache/fineract/infrastructure/report/
+    ├── annotation/   ReportService            — @interface used to tag a provider
+    ├── provider/     ReportingProcessServiceProvider — Spring-discovered registry by type
+    └── service/      ReportingProcessService          — the SPI itself
+                      AbstractReportingProcessService  — common R_-prefixed parameter parsing
+```
+
+Three files, one package per role. There is **no** Spring auto-configuration in this module — providers
+live next to their data (the SQL/datatable provider sits in `fineract-provider`'s `dataqueries` package, the
+MIX provider lives in `fineract-mix`, etc.) and `@Component`-scan picks them up.
+
+<Note>
+  `fineract-report` is the only place where the SPI lives. Everything else — including the
+  `ReadReportingService` JDBC code that resolves report metadata from `stretchy_report`, and the export
+  helpers that turn a `GenericResultsetData` into CSV / XLS / PDF — is in
+  `fineract-provider/.../infrastructure/dataqueries`.
+</Note>
+
+## The SPI
+
+```java title="fineract-report/.../service/ReportingProcessService.java"
+public interface ReportingProcessService {
+
+    Response processRequest(String reportName, MultivaluedMap<String, String> queryParams);
+
+    List<ReportExportType> getAvailableExportTargets();
+
+    Map<String, String> getReportParams(MultivaluedMap<String, String> queryParams);
+}
+```
+
+Three methods:
+
+- **`processRequest`** — the entry point called by `RunreportsApiResource`. It returns a JAX-RS `Response`
+  so a provider can stream CSV, attach a PDF as `Content-Disposition`, or return JSON inline. There is no
+  type-level constraint on the body — the SQL provider returns a `GenericResultsetData` JSON serialization,
+  the CSV exporter streams text, and the PDF exporter writes a `ByteArrayOutputStream` to the entity.
+- **`getAvailableExportTargets`** — drives `GET /runreports/availableExports/{reportName}`. Each provider
+  decides which `ReportExportType` codes it supports (HTML, CSV, XLS, PDF, S3, etc.).
+- **`getReportParams`** — pulls the `R_`-prefixed query parameters out of the request and re-keys them as
+  `${...}` placeholders for SQL substitution. This is shared logic, so it lives on the abstract base
+  class — see [Runreports & providers](/reports/runreports-and-providers) for the implementation.
+
+## The SPI base class
+
+```java title="fineract-report/.../service/AbstractReportingProcessService.java"
+public abstract class AbstractReportingProcessService implements ReportingProcessService {
+
+    private final SqlValidator sqlValidator;
+
+    @Override
+    public Map<String, String> getReportParams(final MultivaluedMap<String, String> queryParams) {
+        final Map<String, String> reportParams = new HashMap<>();
+        for (Map.Entry<String, List<String>> entry : queryParams.entrySet()) {
+            if (entry.getKey().startsWith("R_")) {
+                String pKey = "${" + entry.getKey().substring(2) + "}";
+                String pValue = entry.getValue().get(0);
+                sqlValidator.validate(pValue);
+                reportParams.put(pKey, pValue);
+            }
+        }
+        return reportParams;
+    }
+}
+```
+
+The convention is simple:
+
+1. Any query parameter whose key starts with `R_` is treated as a report parameter.
+2. The `R_` prefix is stripped and the remainder is wrapped in `${...}` for in-place substitution.
+3. Each value is passed through `SqlValidator.validate(…)` so that a parameter cannot smuggle a `';
+   DROP TABLE …` into the SQL body.
+
+So a request like
+
+```
+GET /runreports/Client%20Listing?R_officeId=1&R_fromDate=2024-01-01&R_toDate=2024-12-31
+```
+
+becomes the parameter map `{ "${officeId}" → "1", "${fromDate}" → "2024-01-01", "${toDate}" →
+"2024-12-31" }` before it ever reaches the SQL executor. The Pentaho provider uses the same convention to
+push parameters into `.prpt` master report parameters; the MIX/XBRL provider ignores it because XBRL
+generation is parameterized by path parameters instead.
+
+## The provider registry
+
+`ReportingProcessServiceProvider` is the routing table. Spring injects every bean that implements
+`ReportingProcessService`, the constructor reads each one's `@ReportService(type = …)` annotation, and the
+result is an immutable `Map<String, ReportingProcessService>` keyed by report type string.
+
+```java title="fineract-report/.../provider/ReportingProcessServiceProvider.java"
+@Component
+@Scope("singleton")
+public class ReportingProcessServiceProvider {
+
+    public static final String SERVICE_MISSING = "There is no ReportingProcessService registered "
+            + "in the ReportingProcessServiceProvider for this report type: ";
+
+    private final Map<String, ReportingProcessService> reportingProcessServices;
+
+    @Autowired
+    public ReportingProcessServiceProvider(List<ReportingProcessService> reportingProcessServices) {
+        var mapBuilder = ImmutableMap.<String, ReportingProcessService>builder();
+        for (ReportingProcessService s : reportingProcessServices) {
+            String[] reportTypes = s.getClass().getAnnotation(ReportService.class).type();
+            for (String type : reportTypes) {
+                mapBuilder.put(type, s);
+            }
+            LOGGER.info("Registered report service '{}' for type/s '{}'", s, reportTypes);
+        }
+        this.reportingProcessServices = mapBuilder.build();
+    }
+
+    public ReportingProcessService findReportingProcessService(final String reportType) {
+        return reportingProcessServices.getOrDefault(reportType, null);
+    }
+
+    public Collection<String> findAllReportingTypes() {
+        return this.reportingProcessServices.keySet();
+    }
+}
+```
+
+A few properties to note:
+
+- The map is **immutable** and built once at startup. Adding a new provider type requires a restart.
+- A single provider can register itself for multiple types via the `type` array (the SQL/datatable provider
+  uses this to claim `Table`, `Chart` and `SMS` in one go).
+- Lookup returns `null` for an unknown type, and the API layer turns that into a
+  `PlatformServiceUnavailableException` with the `SERVICE_MISSING` message.
+
+## The @ReportService annotation
+
+```java title="fineract-report/.../annotation/ReportService.java"
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE)
+@Documented
+public @interface ReportService {
+    String[] type();
+}
+```
+
+Class-level, runtime-retained, mandatory `type` array. The provider implementation also carries
+`@Service` (or `@Component`) so Spring picks it up — the annotation alone does nothing without the bean
+registration.
+
+## Report types in the wild
+
+Open the `stretchy_report` table and the `report_type` column is one of a small set of strings:
+
+| `report_type` | Provider                        | Module                          |
+| ------------- | ------------------------------- | ------------------------------- |
+| `Table`       | `DatatableReportingProcessService` | `fineract-provider` / `dataqueries` |
+| `Chart`       | `DatatableReportingProcessService` | (same bean, same code path)     |
+| `SMS`         | `DatatableReportingProcessService` | (used by SMS campaigns)         |
+| `Pentaho`     | Pentaho provider (optional)        | external `fineract-pentaho` jar |
+
+The `Pentaho` row is conditional — Fineract no longer ships a Pentaho implementation in the main repo. If
+the optional Pentaho artifact is on the classpath it self-registers; if not, requests for a
+`report_type = 'Pentaho'` report fail with `err.msg.report.service.implementation.missing`. The other three
+types are always present because `DatatableReportingProcessService` is unconditionally part of
+`fineract-provider`.
+
+## Routing at request time
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as REST client
+  participant RR as RunreportsApiResource
+  participant RS as ReadReportingService
+  participant P as ReportingProcessServiceProvider
+  participant S as ReportingProcessService (matched)
+  participant DB as JDBC
+
+  C->>RR: GET /runreports/{name}?R_…=…&output-type=CSV
+  RR->>RS: getReportType(reportName, parameterType)
+  RS->>DB: SELECT report_type FROM stretchy_report WHERE report_name = ?
+  DB-->>RS: "Table"
+  RS-->>RR: "Table"
+  RR->>P: findReportingProcessService("Table")
+  P-->>RR: DatatableReportingProcessService
+  RR->>S: processRequest(reportName, queryParams)
+  S->>S: getReportParams(queryParams)  // strip R_, validate
+  S->>DB: execute report SQL with ${officeId}, ${fromDate}, …
+  DB-->>S: rows
+  S-->>RR: Response (CSV / PDF / JSON)
+  RR-->>C: 200 OK
+```
+
+The lookup-then-delegate pattern means the API layer never knows whether a report is SQL, Pentaho, or a
+custom XBRL exporter. As long as somebody registered a provider for the type, it just works.
+
+## Stretchy reports
+
+The word **stretchy** appears in the schema (`stretchy_report`, `stretchy_parameter`) and in the report
+mailing job (`stretchy_report_id`, `stretchyReportParamMap`). It is Fineract's historical term for the
+configurable SQL-driven reports stored in the database, originally because the same report could be
+"stretched" across HTML / CSV / XLS / PDF outputs.
+
+The metadata schema is roughly:
+
+```
+stretchy_report
+    id, report_name, report_type, report_sub_type, report_category,
+    description, report_sql, core_report, use_report
+
+stretchy_parameter
+    id, parameter_name, parameter_variable, parameter_label, …
+
+stretchy_report_parameter
+    report_id, parameter_id, report_parameter_name
+```
+
+`ReportsApiResource` is the CRUD over `stretchy_report`. `RunreportsApiResource` is the runtime that loads
+the row, dispatches by `report_type`, and returns the rendered output.
+
+## Adjacent surfaces
+
+The reports module touches several other parts of the platform without owning them:
+
+- **`ReadReportingService`** (in `fineract-provider/.../infrastructure/dataqueries`) — JDBC reads against
+  `stretchy_report`, `stretchy_parameter` and `stretchy_report_parameter`. The same service powers report
+  metadata for the CRUD endpoints and runtime resolution for the run endpoint. It also exposes the
+  `GenericResultsetData` builder that the SQL provider uses to serialize result sets.
+- **`DatatableReportExportService`** (sibling package) — the per-format exporter beans (CSV, XLS, PDF,
+  HTML, S3-archived CSV) that the SQL provider delegates to. Adding a new export target is a `@Component`
+  that declares `supports(DatatableExportTargetParameter)`. The provider does the routing; the exporter
+  decides the content type, file name, and entity type.
+- **`Report` JPA entity** (in `fineract-provider/.../dataqueries/domain`) — the JPA aggregate over
+  `stretchy_report` that the [report mailing job](/reports/report-mailing-job) uses for its
+  `@ManyToOne stretchyReport` field. The same row that drives `/v1/runreports/{reportName}` is what a
+  mailing job points at.
+- **`SqlValidator`** (in `fineract-provider/.../infrastructure/security/service`) — Fineract's allow-list
+  SQL guard. It is injected into `AbstractReportingProcessService` so every `R_*` value gets validated
+  before substitution; it is also used directly by report mailing job parameter parsing and by
+  `RunreportsApiResource` for `orderBy` / `sortOrder` on the run-history endpoint.
+
+## Permissions
+
+Every report carries its own permission code. `AppUser.hasNotPermissionForReport(reportName)` checks for
+`READ_<reportName>` in the user's role grants. The seed data inside `m_permission` adds one row per
+report at install time; when an operator creates a new report through `POST /v1/reports`, a permission
+row is inserted automatically and must then be granted to whatever role(s) should be able to run it.
+
+The CRUD itself is gated by the umbrella `REPORT` permission resource — `READ_REPORT` for the
+read-side endpoints, and `REPORT_CREATE` / `REPORT_UPDATE` / `REPORT_DELETE` for the write side, dispatched
+through the standard [Command framework](/command/overview) permission check.
+
+## Failure modes worth knowing
+
+<Warning>
+  **Unknown report type at runtime.** A row whose `report_type` does not match any registered provider
+  is rejected with `503 Service Unavailable` and the `err.msg.report.service.implementation.missing`
+  code. The most common cause is a `Pentaho` row on a deployment that omits the Pentaho jar; the second
+  most common is a typo in a custom report type that was registered for the wrong string.
+</Warning>
+
+<Warning>
+  **SQL parameter validation.** `SqlValidator.validate(...)` runs over every `R_*` value but only as a
+  best-effort allow-list check. The `stretchy_report.report_sql` body itself is **not** parsed; if it
+  contains `${officeId}` and the caller does not pass `R_officeId`, the resulting SQL is sent to the
+  database literally and fails with a generic syntax error. There is no friendly "missing parameter"
+  message at the provider level — it is the SQL author's job to handle missing values in the report
+  body (`COALESCE(${fromDate}, '1970-01-01')` and similar).
+</Warning>
+
+<Note>
+  **Streaming vs. byte arrays.** Different providers return different `Response.entity()` shapes. The
+  CSV / XLS exporters typically stream; the PDF exporter returns a `ByteArrayOutputStream`; Pentaho
+  returns a `ByteArrayOutputStream`. The [report mailing job](/reports/report-mailing-job) tasklet
+  specifically requires the entity to be a `ByteArrayOutputStream` so it can write the file to disk —
+  custom providers that stream their output cannot be scheduled into a mailing job without a wrapper.
+</Note>
+
+## Where to read next
+
+<CardGroup cols={2}>
+  <Card title="Runreports & providers" icon="play" href="/reports/runreports-and-providers">
+    The execution path in detail: `ReportsApiResource` CRUD, `RunreportsApiResource` dispatch, and the
+    `DatatableReportingProcessService` provider that handles SQL / chart / SMS reports.
+  </Card>
+  <Card title="Report mailing job" icon="envelope" href="/reports/report-mailing-job">
+    Scheduling a report to run and be e-mailed: the `m_report_mailing_job` entity, RFC-2445 recurrence,
+    and the `Execute Report Mailing Jobs` Spring Batch tasklet.
+  </Card>
+  <Card title="MIX XBRL taxonomy" icon="file-code" href="/reports/mix-xbrl-taxonomy">
+    The `fineract-mix` module: `mix_taxonomy`, `mix_taxonomy_mapping`, `mix_xbrl_namespace`, the
+    `MixReportXBRLBuilder`, and the three `/v1/mix…` endpoints.
+  </Card>
+  <Card title="Reports API" icon="code" href="/api/reports">
+    REST reference for the CRUD endpoints generated from `ReportsApiResource`.
+  </Card>
+  <Card title="Runreports API" icon="forward" href="/api/runreports">
+    REST reference for the execution and `availableExports` endpoints.
+  </Card>
+  <Card title="Command framework" icon="square-terminal" href="/command/overview">
+    The command-source pipeline that backs `ReportsApiResource` write operations.
+  </Card>
+</CardGroup>

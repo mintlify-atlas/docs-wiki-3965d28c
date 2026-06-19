@@ -1,0 +1,205 @@
+---
+title: "Close of Business (CoB) overview"
+description: "The partitioned Spring Batch pipeline that closes out each business day for loans, savings, and working‑capital loans."
+---
+
+The **Close of Business** (CoB) subsystem is Fineract's day‑end engine. Once per business day it walks every open account, runs a configurable sequence of *business steps* against it (accrual posting, delinquency classification, overdue charges, arrears aging, interest recalculation, …), stamps the account with its new "last closed business date" and emits the business events that downstream systems consume.
+
+CoB lives in three Gradle modules:
+
+| Module                              | Purpose                                                              |
+| ----------------------------------- | -------------------------------------------------------------------- |
+| `fineract-cob`                      | The portable core — `COBBusinessStep` SPI, partitioner, locking, listeners, resolvers, tasklets. |
+| `fineract-loan` / `fineract-savings` / `fineract-working-capital-loan` | Per‑product SPI extensions (`LoanCOBBusinessStep`, `SavingsCOBBusinessStep`, `WorkingCapitalLoanCOBBusinessStep`). |
+| `fineract-provider`                 | The Spring Batch job/step wiring, business‑step implementations, REST resources and catch‑up services. |
+
+This page gives the 10,000‑foot view. The other pages in this section drill into each piece.
+
+## What CoB is (and isn't)
+
+<Info>
+CoB is **not** an end‑of‑day reporting job. It is a transactional batch that *mutates* every eligible account so that its bookkeeping matches the new business date.
+</Info>
+
+For loans, "running CoB for date *D*" means:
+
+1. Find every non‑closed loan whose `last_closed_business_date < D` (the partitioner does this).
+2. Acquire a per‑account row in `m_loan_account_locks` so user‑facing writes are blocked while CoB runs.
+3. Run the configured **business steps** in order against each loan.
+4. Set `loan.last_closed_business_date = D` and release the lock.
+5. Emit a `LoanAccountsStayedLockedBusinessEvent` for any account that could not be processed.
+
+Savings and Working‑Capital Loans follow the same shape with their own tables (`m_savings_account_locks`, `m_working_capital_loan_account_locks`).
+
+## Day‑end vs day‑start
+
+Fineract distinguishes two business dates, both held in `ThreadLocalContextUtil`:
+
+| Date type                | Meaning                                              |
+| ------------------------ | ---------------------------------------------------- |
+| `BusinessDateType.COB_DATE`     | The day being **closed** — the "as‑of" date for accrual, charges, delinquency. |
+| `BusinessDateType.BUSINESS_DATE` | The day that has just **opened** — always `COB_DATE + 1`. |
+
+`InitialisationTasklet` (in `fineract-cob/cob/common/`) seeds both at the start of every worker partition:
+
+```java
+businessDates.put(BusinessDateType.COB_DATE, businessDate);
+businessDates.put(BusinessDateType.BUSINESS_DATE, businessDate.plusDays(1));
+ThreadLocalContextUtil.setBusinessDates(businessDates);
+ThreadLocalContextUtil.setActionContext(ActionContext.COB);
+```
+
+So when a business step asks "what is today?", `BUSINESS_DATE` answers "tomorrow"; when it asks "what day am I closing?", `COB_DATE` answers. That asymmetry is the whole point of the *day‑end* model — accruals stop at midnight on `COB_DATE`, and the next user request runs against `BUSINESS_DATE`.
+
+See [Business date and conditions](/cob/business-date-and-conditions) for details on how the date is sourced and propagated.
+
+## High‑level architecture
+
+CoB is a **remote‑partitioned Spring Batch** job: one manager node fans out partitions over a message channel, and one or more worker nodes consume them. The same JVM can play both roles (`single-node` profile), or they can be separated (`batch-manager` / `batch-worker` modes, gated by `BatchManagerCondition` and `BatchWorkerCondition`).
+
+```mermaid
+flowchart TB
+    subgraph Manager["Batch Manager node (BatchManagerCondition)"]
+        Sched["Scheduler<br/>cron-fires LOAN_COB"] --> Resolve["resolveCustomJobParametersStep<br/>(ResolveLoanCOBCustomJobParametersTasklet)"]
+        Resolve --> Part["loanCOBStep<br/>(LoanCOBPartitioner)"]
+        Part -->|outboundRequests| Q[(Spring Integration channel)]
+        Part --> Stayed["stayedLockedStep<br/>(StayedLockedLoansTasklet)"]
+        Stayed --> Event[/"LoanAccountsStayedLockedBusinessEvent"/]
+    end
+    subgraph Worker["Batch Worker node(s) (BatchWorkerCondition)"]
+        Q -->|inboundRequests| W["loanCOBWorkerStep<br/>(remote-partitioning worker)"]
+        W --> Init["initialisationStep<br/>(InitialisationTasklet)"]
+        Init --> Lock["applyLockStep<br/>(ApplyLoanLockTasklet)"]
+        Lock --> Biz["loanBusinessStep<br/>chunk(reader,processor,writer)"]
+        Biz --> Reset["resetContextStep<br/>(ResetContextTasklet)"]
+    end
+    classDef ev fill:#fef3c7,stroke:#b45309
+    class Event ev
+```
+
+The partitioner pulls work from `retrieveIdService.retrieveLoanCOBPartitions(numberOfDays, businessDate, isCatchUp, partitionSize)` and packs each partition's `(minId, maxId)` window plus the ordered `Set<BusinessStepNameAndOrder>` into a Spring Batch `ExecutionContext`. That context flows to the worker over the channel.
+
+On the worker, `cobFlow` is a four‑step linear flow: initialise → apply lock → run chunked business steps → reset thread‑local context.
+
+## Lock acquisition
+
+Every account processed by CoB is recorded in an `m_*_account_locks` row before any business step runs. The lock owners are:
+
+| `LockOwner` enum value             | Used by                                |
+| ---------------------------------- | -------------------------------------- |
+| `LOAN_COB_CHUNK_PROCESSING`        | The chunked `loanBusinessStep`         |
+| `LOAN_INLINE_COB_PROCESSING`       | The on‑demand `INLINE_LOAN_COB` job    |
+
+The `ApplyCommonLockTasklet` runs in `PROPAGATION_REQUIRES_NEW` so the lock commit is visible to every other transaction immediately:
+
+```java
+loanLockingService.applyLock(toBeProcessedLoanIds, getLockOwner());
+```
+
+If a chunk fails fatally the lock row is left in place with `error` and `stacktrace` populated. That account is then "stuck" — `AccountLockService.isLoanHardLocked` returns true and user APIs that modify the loan refuse the request until either an operator overrules it (`AccountLockService.isLockOverrulable`) or `updateCobAndRemoveLocks` cleans it up on the next successful pass. See [Catch‑up and locking](/cob/catch-up-and-locking).
+
+## Business step ordering
+
+Business steps are pluggable. Each implementation of `COBBusinessStep<T>` is a Spring `@Component` that returns a stable `getEnumStyledName()` such as `APPLY_CHARGE_TO_OVERDUE_LOANS`. The execution order for a given job is held in the `m_batch_business_steps` table and exposed at `PUT /v1/jobs/{jobName}/steps` ([Business steps](/cob/business-steps)).
+
+When the partitioner runs it materialises the order into a `Set<BusinessStepNameAndOrder>` and stuffs it into the execution context under the key `businessSteps`. The processor turns that into a `TreeMap<Long, String>` (so `stepOrder=10` runs before `stepOrder=20`) and delegates to `COBBusinessStepService.run`, which iterates the map, reloads the entity, calls `businessStepBean.execute(item)` and resets the `ActionContext.COB` after each step.
+
+## Output: external events
+
+If the **CoB bulk event** configuration is on (`ConfigurationDomainService.isCOBBulkEventEnabled`), all business events raised during the per‑account step chain are captured into a *recording* buffer and flushed as a single bulk message at the end:
+
+```java
+if (bulkEventEnabled) {
+    businessEventNotifierService.startExternalEventRecording();
+}
+// ... iterate business steps ...
+if (bulkEventEnabled) {
+    businessEventNotifierService.stopExternalEventRecording();
+}
+```
+
+On exception the buffer is discarded with `resetEventRecording()` so partially‑applied state never reaches an outbound message broker. Plus, at the end of the **manager** job, `StayedLockedLoansTasklet` queries the lock table for any account whose lock placed‑on date is older than today and fires a `LoanAccountsStayedLockedBusinessEvent` so operations teams know what couldn't be closed.
+
+## Three flavours of CoB
+
+There are three job names in the codebase, each with its own manager/worker pair:
+
+| Job name (`JobName`)            | `JOB_NAME` constant | Purpose                                           |
+| ------------------------------- | ------------------- | ------------------------------------------------- |
+| `LOAN_COB`                      | `LOAN_COB`          | Nightly close for ordinary loans.                 |
+| `SAVINGS_COB` *(plumbing only)* | `SAVINGS_COB`       | Nightly close for savings accounts (no built‑in steps yet — extension point). |
+| `WORKING_CAPITAL_LOAN_COB_JOB`  | `WC_LOAN_COB`       | Nightly close for working‑capital loans.          |
+
+Each has a matching **inline** variant — `INLINE_LOAN_COB`, `INLINE_WORKING_CAPITAL_LOAN_COB` — that runs synchronously on a small explicit set of account IDs when a user‑facing API needs to catch a single account up before mutating it. See [Inline CoB](/cob/inline-cob).
+
+```mermaid
+flowchart LR
+    subgraph Nightly[Nightly scheduled jobs]
+        L[LOAN_COB] --> Lr[m_loan rows]
+        S[SAVINGS_COB] --> Sr[m_savings_account rows]
+        W[WC_LOAN_COB] --> Wr[m_working_capital_loan rows]
+    end
+    subgraph OnDemand[On-demand]
+        IL[INLINE_LOAN_COB] --> Lr
+        IW[INLINE_WC_LOAN_COB] --> Wr
+        Catch["LoanCOBCatchUpApiResource<br/>POST /v1/loans/catch-up"] --> L
+    end
+```
+
+## End‑to‑end timeline
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Sch as Scheduler
+    participant Mgr as Manager (LoanCOBManagerConfiguration)
+    participant Part as LoanCOBPartitioner
+    participant Q as Spring Integration channel
+    participant Wkr as Worker (LoanCOBWorkerConfiguration)
+    participant DB as m_loan / m_loan_account_locks
+    participant Bus as BusinessEventNotifierService
+
+    Sch->>Mgr: Trigger LOAN_COB at cron
+    Mgr->>Mgr: resolveCustomJobParametersStep (read BusinessDate)
+    Mgr->>Part: loanCOBStep partition
+    Part->>DB: retrieveLoanCOBPartitions(D, isCatchUp, partitionSize)
+    DB-->>Part: List<COBPartition> {minId..maxId}
+    Part->>Q: send partition + businessSteps + COB_DATE
+    Q->>Wkr: inbound message → loanCOBWorkerStep
+    Wkr->>Wkr: initialisationStep (ThreadLocalContextUtil)
+    Wkr->>DB: applyLockStep (INSERT m_loan_account_locks)
+    loop chunk
+        Wkr->>DB: LoanItemReader (SELECT loan)
+        Wkr->>Wkr: LoanItemProcessor → COBBusinessStepService.run
+        Wkr->>Bus: external events recorded
+        Wkr->>DB: LoanItemWriter (UPDATE loan, DELETE lock)
+    end
+    Wkr->>Wkr: resetContextStep
+    Mgr->>DB: stayedLockedStep (find leftover locks)
+    Mgr->>Bus: LoanAccountsStayedLockedBusinessEvent
+```
+
+## Where to read next
+
+<CardGroup cols={2}>
+  <Card title="Business steps SPI" icon="puzzle-piece" href="/cob/business-steps">
+    The `COBBusinessStep` interface, the registry, and a full table of every built‑in step.
+  </Card>
+  <Card title="Loan CoB pipeline" icon="diagram-project" href="/cob/loan-cob-pipeline">
+    Walk every class under `cob/loan/` — manager, worker, partitioner, tasklets, reader/processor/writer.
+  </Card>
+  <Card title="Inline CoB" icon="bolt" href="/cob/inline-cob">
+    The on‑demand catch‑up that runs before user‑facing loan writes.
+  </Card>
+  <Card title="Catch‑up and locking" icon="lock" href="/cob/catch-up-and-locking">
+    What happens when CoB falls behind the business date, and how locks are managed.
+  </Card>
+  <Card title="Business date and conditions" icon="calendar" href="/cob/business-date-and-conditions">
+    `BusinessDateApiResource`, `ThreadLocalContextUtil`, and the `@Conditional` gates that turn pieces on/off.
+  </Card>
+  <Card title="Working‑capital loan CoB" icon="briefcase" href="/cob/working-capital-loan-cob">
+    The parallel pipeline for the `WorkingCapitalLoan` entity.
+  </Card>
+</CardGroup>
+
+Related reading: [Loans overview](/loans/overview) · [Loan jobs and CoB](/loans/loan-jobs-and-cob) · [WCL CoB business steps](/wcl/cob-business-steps) · [Jobs and scheduler](/infrastructure/jobs-and-scheduler) · [CoB job flow](/flows/cob-job-flow) · [Internal CoB API](/api/internal-cob).

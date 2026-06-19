@@ -1,0 +1,396 @@
+---
+title: "Ad-hoc Query — Handlers & Jobs"
+description: "Command handlers (CREATE/UPDATE/DELETE ADHOC), the AdHocWritePlatformService validation pipeline, and the Spring Batch tasklet that materialises rows."
+---
+
+The ad-hoc query module separates *definition management* (REST + command bus + JPA) from *execution* (Spring Batch tasklet that walks the active rows). This page covers both halves.
+
+## Command handlers
+
+Three handlers, one per CRUD verb. Each is annotated with `@CommandType(entity, action)` so the [command bus](/command/overview) dispatcher can find them.
+
+| Handler | `@CommandType` | Delegates to |
+| --- | --- | --- |
+| `CreateAdHocCommandHandler` | `entity="ADHOC", action="CREATE"` | `AdHocWritePlatformService.createAdHocQuery(command)` |
+| `UpdateAdHocCommandHandler` | `entity="ADHOC", action="UPDATE"` | `AdHocWritePlatformService.updateAdHocQuery(adHocId, command)` |
+| `DeleteAdHocCommandHandler` | `entity="ADHOC", action="DELETE"` | `AdHocWritePlatformService.deleteAdHocQuery(adHocId)` |
+
+The handler bodies are nearly identical:
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/adhocquery/handler/CreateAdHocCommandHandler.java
+@Service
+@CommandType(entity = "ADHOC", action = "CREATE")
+public class CreateAdHocCommandHandler implements NewCommandSourceHandler {
+
+    private final AdHocWritePlatformService writePlatformService;
+
+    @Autowired
+    public CreateAdHocCommandHandler(final AdHocWritePlatformService writePlatformService) {
+        this.writePlatformService = writePlatformService;
+    }
+
+    @Transactional
+    @Override
+    public CommandProcessingResult processCommand(final JsonCommand command) {
+        return this.writePlatformService.createAdHocQuery(command);
+    }
+}
+```
+
+The `UPDATE` and `DELETE` handlers just pluck `command.entityId()` from the wrapper that `CommandWrapperBuilder.updateAdHoc(id)` / `.deleteAdHoc(id)` produced. There are no separate ENABLE/DISABLE actions — toggling `isActive` is done via the regular `UPDATE`.
+
+### How the API maps onto the command bus
+
+The REST resource builds a command wrapper:
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/commands/service/CommandWrapperBuilder.java
+public CommandWrapperBuilder createAdHoc() {
+    this.actionName = ACTION_CREATE;
+    this.entityName = ENTITY_ADHOC;    // "ADHOC"
+    this.href = "/adhocquery/template";
+    return this;
+}
+
+public CommandWrapperBuilder updateAdHoc(final Long adHocId) {
+    this.actionName = ACTION_UPDATE;
+    this.entityName = ENTITY_ADHOC;
+    this.entityId = adHocId;
+    this.href = "/adhocquery/" + adHocId;
+    return this;
+}
+
+public CommandWrapperBuilder deleteAdHoc(Long adHocId) {
+    this.actionName = ACTION_DELETE;
+    this.entityName = ENTITY_ADHOC;
+    this.entityId = adHocId;
+    this.href = "/adhocquery/" + adHocId;
+    this.json = "{}";
+    return this;
+}
+```
+
+Then `commandsSourceWritePlatformService.logCommandSource(commandRequest)` walks the standard command pipeline:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant API as AdHocApiResource
+  participant CWB as CommandWrapperBuilder
+  participant CSWPS as CommandsSourceWritePlatformService
+  participant REG as CommandHandlerRegistry
+  participant H as CreateAdHocCommandHandler
+  participant WPS as AdHocWritePlatformService
+  participant DB as m_adhoc
+
+  API->>CWB: createAdHoc().withJson(body)
+  CWB-->>API: CommandWrapper
+  API->>CSWPS: logCommandSource(wrapper)
+  CSWPS->>REG: findHandler(entity=ADHOC, action=CREATE)
+  REG-->>CSWPS: CreateAdHocCommandHandler
+  CSWPS->>H: processCommand(JsonCommand)
+  H->>WPS: createAdHocQuery(command)
+  WPS->>WPS: validateForCreate(json)
+  WPS->>WPS: sqlValidator.validate("adhoc", query)
+  WPS->>DB: saveAndFlush(AdHoc.fromJson(command))
+  WPS-->>H: CommandProcessingResult(commandId, entityId)
+  H-->>CSWPS: result
+  CSWPS-->>API: result
+```
+
+`logCommandSource` writes an audit row to `m_portfolio_command_source` and, if the user holds the corresponding maker-checker permission, the command is held for approval instead of executing immediately. See [maker-checker](/command/maker-checker).
+
+## The write platform service
+
+`AdHocWritePlatformServiceJpaRepositoryImpl` is the JPA-backed implementation. Its three methods all follow the same shape: authenticate → validate JSON → operate on the entity → handle data-integrity exceptions:
+
+```java
+// fineract-provider/src/main/java/org/apache/fineract/adhocquery/service/AdHocWritePlatformServiceJpaRepositoryImpl.java
+@Transactional
+@Override
+public CommandProcessingResult createAdHocQuery(final JsonCommand command) {
+    try {
+        this.context.authenticatedUser();
+        this.adHocCommandFromApiJsonDeserializer.validateForCreate(command.json());
+
+        String commandQuery = command.stringValueOfParameterNamed(AdHocJsonInputParams.QUERY.getValue());
+        sqlValidator.validate("adhoc", commandQuery);
+
+        final AdHoc entity = AdHoc.fromJson(command);
+        this.adHocRepository.saveAndFlush(entity);
+
+        return new CommandProcessingResultBuilder()
+                .withCommandId(command.commandId())
+                .withEntityId(entity.getId())
+                .build();
+    } catch (final JpaSystemException | DataIntegrityViolationException dve) {
+        final Throwable throwable = dve.getMostSpecificCause();
+        handleDataIntegrityIssues(command, throwable, dve);
+        return new CommandProcessingResultBuilder().withCommandId(command.commandId()).build();
+    }
+}
+```
+
+Two distinct validations run on every write:
+
+| Validator | Concern |
+| --- | --- |
+| `AdHocDataValidator` | Required fields, length checks, frequency code presence, etc. Implemented with `DataValidatorBuilder` — see [validation](/validation/data-validator-builder). |
+| `SqlValidator` (`fineract-security`) | The query text itself. Blocks DDL/DML keywords beyond `SELECT`, blocks comment markers, blocks multi-statement (`;`). |
+
+`AdHoc.fromJson` constructs the entity, deliberately setting `active=false`:
+
+```java
+public static AdHoc fromJson(final JsonCommand command) {
+    final String name = command.stringValueOfParameterNamed(AdHocJsonInputParams.NAME.getValue());
+    final String query = command.stringValueOfParameterNamed(AdHocJsonInputParams.QUERY.getValue());
+    // ... pull all fields ...
+    return new AdHoc()
+        .setName(...)
+        .setQuery(...)
+        .setTableName(...)
+        .setTableFields(...)
+        .setEmail(...)
+        .setReportRunFrequency(reportRunFrequency)
+        .setReportRunEvery(reportRunEvery)
+        .setActive(false);   // create always inactive
+}
+```
+
+So a freshly-created definition does not auto-execute. You must `PUT /v1/adhocquery/{id}` with `isActive: true` (which goes through `AdHoc.update(JsonCommand)`) before the tasklet will pick it up.
+
+### Update — change tracking
+
+`AdHoc.update(JsonCommand)` walks each editable field and only mutates / records the field when the value actually changed:
+
+```java
+public Map<String, Object> update(final JsonCommand command) {
+    final Map<String, Object> actualChanges = new LinkedHashMap<>(7);
+
+    final String nameParamName = "name";
+    if (command.isChangeInStringParameterNamed(nameParamName, this.name)) {
+        final String newValue = command.stringValueOfParameterNamed(nameParamName);
+        actualChanges.put(nameParamName, newValue);
+        this.name = newValue;
+    }
+
+    final String descriptionParamName = "query";
+    if (command.isChangeInStringParameterNamed(descriptionParamName, this.query)) {
+        ...
+    }
+    // tableName, tableFields, email, reportRunFrequency, reportRunEvery, active
+    return actualChanges;
+}
+```
+
+`AdHocWritePlatformService.updateAdHocQuery` only calls `saveAndFlush` if `changes.isEmpty()` is false, so a no-op PUT is cheap.
+
+### Delete
+
+A straight `adHocRepository.delete(adHoc)` after a `findById` lookup. There is no soft-delete column — gone is gone.
+
+### Duplicate name handling
+
+```java
+private void handleDataIntegrityIssues(final JsonCommand command, final Throwable realCause,
+                                       final NonTransientDataAccessException dve) {
+    if (realCause.getMessage().contains("unq_name")) {
+        final String name = command.stringValueOfParameterNamed("name");
+        throw new PlatformDataIntegrityException("error.msg.adhocquery.duplicate.name",
+                "AdHocQuery with name `" + name + "` already exists", "name", name);
+    }
+    log.error("Error occured.", dve);
+    throw ErrorHandler.getMappable(dve, "error.msg.adhocquery.unknown.data.integrity.issue",
+            "Unknown data integrity issue with resource.");
+}
+```
+
+The `unq_name` constraint on `m_adhoc.name` is the only thing the catch is shaped around.
+
+## The starter configuration
+
+`AdhocQueryConfiguration` wires up beans only if no override exists — the `@ConditionalOnMissingBean` pattern lets users replace the implementation entirely:
+
+```java
+@Configuration
+public class AdhocQueryConfiguration {
+
+    @Bean
+    public AdHocReadPlatformServiceImpl.AdHocMapper adHocRowMapper(DatabaseSpecificSQLGenerator sqlGenerator) {
+        return new AdHocReadPlatformServiceImpl.AdHocMapper(sqlGenerator);
+    }
+
+    @Bean @ConditionalOnMissingBean(AdHocReadPlatformService.class)
+    public AdHocReadPlatformService adHocReadPlatformService(...) { ... }
+
+    @Bean @ConditionalOnMissingBean(AdHocWritePlatformService.class)
+    public AdHocWritePlatformService adHocWritePlatformService(PlatformSecurityContext context,
+            AdHocRepository repo, AdHocDataValidator validator, SqlValidator sqlValidator) {
+        return new AdHocWritePlatformServiceJpaRepositoryImpl(context, repo, validator, sqlValidator);
+    }
+}
+```
+
+## The Spring Batch job
+
+The job that actually *runs* the queries lives at `portfolio/savings/jobs/generateadhocclientschhedule/`:
+
+```java
+// GenerateAdhocClientScheduleConfig.java
+@Configuration
+public class GenerateAdhocClientScheduleConfig {
+
+    @Autowired private JobRepository jobRepository;
+    @Autowired private PlatformTransactionManager transactionManager;
+    @Autowired private AdHocReadPlatformService adHocReadPlatformService;
+    @Autowired private JdbcTemplate jdbcTemplate;
+
+    @Bean
+    protected Step generateAdhocClientScheduleStep() {
+        return new StepBuilder(JobName.GENERATE_ADHOC_CLIENT_SCHEDULE.name(), jobRepository)
+                .tasklet(generateAdhocClientScheduleTasklet(), transactionManager).build();
+    }
+
+    @Bean
+    public Job generateAdhocClientScheduleJob() {
+        return new JobBuilder(JobName.GENERATE_ADHOC_CLIENT_SCHEDULE.name(), jobRepository)
+                .start(generateAdhocClientScheduleStep())
+                .incrementer(new RunIdIncrementer())
+                .build();
+    }
+
+    @Bean
+    public GenerateAdhocClientScheduleTasklet generateAdhocClientScheduleTasklet() {
+        return new GenerateAdhocClientScheduleTasklet(adHocReadPlatformService, jdbcTemplate);
+    }
+}
+```
+
+The job name `GENERATE_ADHOC_CLIENT_SCHEDULE` is what shows up in `/v1/jobs` — the Fineract scheduler registers it from `JobName.GENERATE_ADHOC_CLIENT_SCHEDULE`. Operators trigger it manually or set a cron schedule like any other scheduled job. See [Jobs & scheduler](/infrastructure/jobs-and-scheduler).
+
+### Tasklet — full source
+
+```java
+// GenerateAdhocClientScheduleTasklet.java
+@Slf4j
+@RequiredArgsConstructor
+public class GenerateAdhocClientScheduleTasklet implements Tasklet {
+
+    private final AdHocReadPlatformService adHocReadPlatformService;
+    private final JdbcTemplate jdbcTemplate;
+
+    @Override
+    public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) {
+        final Collection<AdHocData> adhocs = adHocReadPlatformService.retrieveAllActiveAdHocQuery();
+        if (!adhocs.isEmpty()) {
+            adhocs.forEach(adhoc -> {
+                boolean run = true;
+                LocalDate next = null;
+                if (adhoc.getReportRunFrequency() != null) {
+                    if (adhoc.getLastRun() != null) {
+                        LocalDate start = adhoc.getLastRun().toLocalDate();
+                        LocalDate end = ZonedDateTime.now(DateUtils.getDateTimeZoneOfTenant()).toLocalDate();
+                        switch (ReportRunFrequency.fromId(adhoc.getReportRunFrequency())) {
+                            case DAILY   -> { next = start.plusDays(1);   run = DateUtils.getExactDifferenceInDays(start, end) >= 1; }
+                            case WEEKLY  -> { next = start.plusDays(7);   run = DateUtils.getExactDifferenceInDays(start, end) >= 7; }
+                            case MONTHLY -> { next = start.plusMonths(1); run = DateUtils.getExactDifference(start, end, ChronoUnit.MONTHS) >= 1; }
+                            case YEARLY  -> { next = start.plusYears(1);  run = DateUtils.getExactDifference(start, end, ChronoUnit.YEARS) >= 1; }
+                            case CUSTOM  -> { next = start.plusDays((long) adhoc.getReportRunEvery());
+                                              run = DateUtils.getExactDifferenceInDays(start, end) >= adhoc.getReportRunEvery(); }
+                        }
+                    }
+                }
+
+                if (run) {
+                    final StringBuilder insertSqlBuilder = new StringBuilder(900);
+                    insertSqlBuilder.append("INSERT INTO ").append(adhoc.getTableName())
+                            .append("(").append(adhoc.getTableFields()).append(") ")
+                            .append(adhoc.getQuery());
+                    if (!insertSqlBuilder.isEmpty()) {
+                        final int result = jdbcTemplate.update(insertSqlBuilder.toString());
+                        log.debug("{}: Records affected by generateClientSchedule: {}",
+                                ThreadLocalContextUtil.getTenant().getName(), result);
+                        jdbcTemplate.update("UPDATE m_adhoc SET last_run=? WHERE id=?", new Date(), adhoc.getId());
+                    }
+                } else {
+                    log.debug("{}: Skipping execution of {}, scheduled for execution on {}",
+                            ThreadLocalContextUtil.getTenant().getName(), adhoc.getName(), next);
+                }
+            });
+        } else {
+            log.debug("{}: Nothing to update by generateClientSchedule",
+                    ThreadLocalContextUtil.getTenant().getName());
+        }
+        return RepeatStatus.FINISHED;
+    }
+}
+```
+
+### Per-row flow
+
+```mermaid
+flowchart TD
+  S[Tasklet.execute] --> A[retrieveAllActiveAdHocQuery]
+  A --> EM{empty?}
+  EM -->|yes| END[RepeatStatus.FINISHED]
+  EM -->|no| LOOP[for each adhoc]
+  LOOP --> F{frequency set<br/>and lastRun != null?}
+  F -->|no| RUN[run=true]
+  F -->|yes| CALC[compute next date<br/>compare to today in tenant TZ]
+  CALC --> R{window elapsed?}
+  R -->|yes| RUN
+  R -->|no| SKIP[log skip, next loop]
+  RUN --> SQL[build INSERT INTO target SELECT query]
+  SQL --> UPD[jdbcTemplate.update]
+  UPD --> LR[UPDATE m_adhoc SET last_run]
+  LR --> LOOP
+```
+
+### Failure semantics
+
+The tasklet's `forEach` does **not** wrap individual queries in try/catch. A SQL exception in any query bubbles up, fails the Spring Batch step, and leaves the remaining definitions unprocessed for that run. Strategies to mitigate:
+
+<AccordionGroup>
+  <Accordion title="Validate before activating">
+    Create the definition (it lands as `isActive=false`), test the SELECT directly against the database, then PATCH `isActive=true`.
+  </Accordion>
+  <Accordion title="Wrap individual updates in try/catch">
+    If running a custom build, override the tasklet to catch per-query and continue. Failures should at minimum be logged with the definition id.
+  </Accordion>
+  <Accordion title="Watch for unique constraint clashes">
+    The INSERT runs against a Fineract-managed table; if it produces a row that violates a unique key, the JDBC update throws and the step fails. Many ad-hoc tables don't have constraints because they are append-only snapshots.
+  </Accordion>
+</AccordionGroup>
+
+## Putting it together
+
+```mermaid
+flowchart LR
+  subgraph ManageDef["Manage definition"]
+    UI[Admin user]
+    UI -->|REST| RES[AdHocApiResource]
+    RES --> CMD[Command bus]
+    CMD --> H[Handlers ADHOC/CREATE,UPDATE,DELETE]
+    H --> WPS[AdHocWritePlatformService]
+    WPS --> DB[(m_adhoc)]
+  end
+
+  subgraph RunDef["Run definition"]
+    SCH[Scheduler]
+    SCH --> JOB[GENERATE_ADHOC_CLIENT_SCHEDULE]
+    JOB --> T[Tasklet]
+    T -->|read active| DB
+    T -->|INSERT INTO target<br/>UPDATE last_run| TGT[(target_table)]
+    T --> DB
+  end
+```
+
+## See also
+
+- [Ad-hoc query overview](/adhocquery/overview)
+- [Command bus handlers & annotations](/command/handlers-and-annotations) — `@CommandType` resolution
+- [Maker-checker](/command/maker-checker) — gating ad-hoc query changes behind approval
+- [Jobs & scheduler](/infrastructure/jobs-and-scheduler) — how `GENERATE_ADHOC_CLIENT_SCHEDULE` is triggered
+- [Spring Batch infrastructure](/infrastructure/spring-batch) — how Tasklets are wired into Fineract
+- [Reports](/reports/overview) — the alternative when materialisation is not required

@@ -1,0 +1,134 @@
+---
+title: "Savings account transactions API"
+sidebarTitle: "Savings transactions"
+description: "Deposit, withdraw, hold, post‑interest, undo, reverse and modify Apache Fineract savings account transactions via /v1/savingsaccounts/{id}/transactions."
+---
+
+The savings transactions sub‑resource at `/v1/savingsaccounts/{savingsId}/transactions` is the workhorse for money movement on a Fineract savings account. It exposes paginated reads, a single read, a free‑text `search` endpoint, a typed advanced `query` endpoint, plus two command dispatchers: `POST /transactions?command=…` to create a transaction (deposit, withdrawal, force‑withdrawal, hold amount, post‑interest‑as‑of) and `POST /transactions/{transactionId}?command=…` to adjust an existing one (undo, reverse, modify, release amount). It is served by `SavingsAccountTransactionsApiResource`.
+
+For the underlying transaction model and accounting impact see [Savings transactions](/savings/savings-transactions). For on‑hold balances (guarantor funds, blocked amounts) see the sibling [deposit on‑hold fund transactions](/api/deposit-onhold-fund-transactions) page.
+
+## Deposit sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant API as SavingsAccountTransactionsApiResource
+    participant Cmd as PortfolioCommandSourceWritePlatformService
+    participant H as DepositSavingsAccountCommandHandler
+    Client->>API: POST /v1/savingsaccounts/1/transactions?command=deposit
+    API->>Cmd: savingsAccountDeposit(1) + JSON body
+    Cmd->>H: dispatch
+    H-->>Client: { resourceId, savingsId, changes }
+```
+
+## Source
+
+| File | Notes |
+| :--- | :--- |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/SavingsAccountTransactionsApiResource.java` | JAX‑RS resource. |
+| `SavingsAccountTransactionsApiResourceSwagger.java` | DTOs. |
+| `SavingsAccountTransactionsSearchService` | Free‑text + advanced query backends. |
+| Constants: `SavingsApiConstants.COMMAND_HOLD_AMOUNT` (`holdAmount`), `COMMAND_UNDO_TRANSACTION` (`undo`), `COMMAND_REVERSE_TRANSACTION` (`reverse`), `COMMAND_ADJUST_TRANSACTION` (`modify`), `COMMAND_RELEASE_AMOUNT` (`releaseAmount`). |
+
+Tag: `Savings Account Transactions`. Permission resource name: `SAVINGSACCOUNT`.
+
+## Endpoints
+
+| Method | Path | Operation id | Permission | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| GET | `/v1/savingsaccounts/{savingsId}/transactions/template` | `retrieveTemplateSavingsAccountTransaction` | `READ_SAVINGSACCOUNT` | UI helper; `?command=deposit|withdrawal` to scope. |
+| GET | `/v1/savingsaccounts/{savingsId}/transactions/{transactionId}` | `retrieveOneSavingsAccountTransaction` | `READ_SAVINGSACCOUNT` | Single. |
+| GET | `/v1/savingsaccounts/{savingsId}/transactions/search` | (Search) | `READ_SAVINGSACCOUNT` | Free‑text search with paging/sort params. |
+| POST | `/v1/savingsaccounts/{savingsId}/transactions/query` | `advancedQuerySavingsAccountTransactions` | `READ_SAVINGSACCOUNT` | Typed `AdvancedQueryRequest` paged search. |
+| POST | `/v1/savingsaccounts/{savingsId}/transactions?command=…` | `createSavingsAccountTransaction` | varies | Create command (verb table). |
+| POST | `/v1/savingsaccounts/{savingsId}/transactions/{transactionId}?command=…` | `adjustSavingsAccountTransaction` | varies | Adjust command (verb table). |
+
+## Create command verbs
+
+| `command` value | CommandWrapperBuilder | Effect |
+| :--- | :--- | :--- |
+| `deposit` | `savingsAccountDeposit(savingsId)` | Credit the account. Required: `transactionDate`, `transactionAmount`. Optional `paymentTypeId`, payment‑details fields, `note`. |
+| `gsimDeposit` | `gsimSavingsAccountDeposit(savingsId)` | Deposit on the GSIM parent — child accounts share the credit. |
+| `withdrawal` | `savingsAccountWithdrawal(savingsId)` | Debit. Requires sufficient available balance unless overdraft is enabled. |
+| `force-withdrawal` | `savingsAccountForceWithdrawal(savingsId)` | Bypass available balance check (operator role). |
+| `postInterestAsOn` | `savingsAccountInterestPosting(savingsId)` | Post interest as of a specific date (see `SavingsAccountTransactionType.OVERDRAFT_INTEREST` etc.). |
+| `holdAmount` (`COMMAND_HOLD_AMOUNT`) | `holdAmount(savingsId)` | Reserve `transactionAmount` on the account, returning a hold transaction id. |
+
+Unknown commands raise `UnrecognizedQueryParamException` listing the accepted values.
+
+## Adjust command verbs (POST on a transaction)
+
+| `command` value | Constant | CommandWrapperBuilder | Effect |
+| :--- | :--- | :--- | :--- |
+| `undo` | `COMMAND_UNDO_TRANSACTION` | `undoSavingsAccountTransaction(savingsId, transactionId)` | Soft‑delete the transaction; recalculates running balances. |
+| `reverse` | `COMMAND_REVERSE_TRANSACTION` | `reverseSavingsAccountTransaction(savingsId, transactionId)` | Post a reversing transaction. |
+| `modify` | `COMMAND_ADJUST_TRANSACTION` | `adjustSavingsAccountTransaction(savingsId, transactionId)` | Replace amount/date. |
+| `releaseAmount` | `COMMAND_RELEASE_AMOUNT` | `releaseAmount(savingsId, transactionId)` | Release a held amount; only valid against a prior `holdAmount` transaction. |
+
+## POST `…/transactions?command=deposit` body
+
+```json
+{
+  "transactionDate": "01 January 2025",
+  "transactionAmount": 1000,
+  "paymentTypeId": 1,
+  "accountNumber": "acc123",
+  "checkNumber": "che123",
+  "routingCode": "rou123",
+  "receiptNumber": "rec123",
+  "bankNumber": "ban123",
+  "note": "Cash deposit",
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+Response: `PostSavingsAccountTransactionsResponse`:
+
+```json
+{
+  "officeId": 1,
+  "clientId": 1,
+  "savingsId": 1,
+  "resourceId": 78,
+  "changes": { }
+}
+```
+
+## POST `…/transactions?command=holdAmount` body
+
+```json
+{
+  "transactionDate": "01 January 2025",
+  "transactionAmount": 200,
+  "reasonForBlock": "Pending dispute",
+  "lienAllowed": false,
+  "locale": "en",
+  "dateFormat": "dd MMMM yyyy"
+}
+```
+
+## GET response
+
+`GetSavingsAccountTransactionsResponse` carries `id`, `transactionType` (`id`, `code`, `value`, `deposit`/`withdrawal`/`feeDeduction`/… flags), `accountId`, `accountNo`, `date`, `currency`, `paymentDetailData`, `amount`, `runningBalance`, `reversed`, `submittedOnDate`, `transactionRelations[]`.
+
+## Errors
+
+| Status | Condition |
+| :--- | :--- |
+| 400 | Unknown command, insufficient balance (without overdraft / without force), validation errors. |
+| 401 | Not authenticated. |
+| 403 | Permission missing — `SAVINGSACCOUNT`. |
+| 404 | Savings account or transaction not found. |
+| 409 | Optimistic locking on the running balance. |
+
+## Related
+
+- [Savings accounts](/api/savings-accounts)
+- [Savings charges](/api/savings-account-charges)
+- [Deposit on‑hold fund transactions](/api/deposit-onhold-fund-transactions)
+- [Savings transactions narrative](/savings/savings-transactions)
+- [Savings deposit flow](/flows/savings-deposit-flow)
+- [Entity model](/models/savings-account-entities)

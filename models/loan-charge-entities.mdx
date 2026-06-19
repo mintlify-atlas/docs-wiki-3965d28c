@@ -1,0 +1,163 @@
+---
+title: "LoanCharge, InstallmentCharge, Overdue & Tranche charges"
+sidebarTitle: "Loan Charges"
+description: "Persistent model for per-loan charges, per-installment charge allocations, overdue installment charges and tranche-charge templates."
+---
+
+A `LoanCharge` is a fee or penalty levied against a loan. Depending on the parent `Charge`'s
+`charge_time_enum` and `charge_calculation_enum` it may be a one-shot deduction at disbursement, an
+installment-by-installment fee, an overdue penalty triggered by the COB job, or a tranche-only charge
+that fires on each new disbursement. This page covers the four `@Entity` classes that model those cases
+plus their links into [LoanTransaction](/models/loan-transaction-entities) via `LoanChargePaidBy`.
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_loan ||--o{ m_loan_charge : "loan_id"
+    m_charge ||--o{ m_loan_charge : "charge_id"
+    m_loan_charge ||--o{ m_loan_installment_charge : "loan_charge_id"
+    m_loan_repayment_schedule ||--o{ m_loan_installment_charge : "loan_schedule_id"
+    m_loan_charge ||--o{ m_loan_overdue_installment_charge : "loan_charge_id"
+    m_loan_repayment_schedule ||--o{ m_loan_overdue_installment_charge : "loan_schedule_id"
+    m_loan ||--o{ m_loan_tranche_charges : "loan_id"
+    m_charge ||--o{ m_loan_tranche_charges : "charge_id"
+    m_loan_charge ||--o{ m_loan_charge_paid_by : "loan_charge_id"
+    m_loan_transaction ||--o{ m_loan_charge_paid_by : "loan_transaction_id"
+```
+
+## `LoanCharge` — `m_loan_charge`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanCharge.java`
+- Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`
+- Unique constraint: `external_id`
+
+### Identity & references
+
+| Column | Field | Type | Nullable | Notes |
+| --- | --- | --- | --- | --- |
+| `loan_id` | `loan` → `Loan` | `BIGINT` | NO | |
+| `charge_id` | `charge` → `Charge` | `BIGINT` | NO | Template charge |
+| `external_id` | `externalId` | `VARCHAR` | YES | Unique |
+
+### Timing & calculation
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `charge_time_enum` | `chargeTime` | `INT` | `ChargeTimeType` — disbursement / specified due date / installment fee / overdue / tranche / savings activation, etc. |
+| `submitted_on_date` | `submittedOnDate` | `DATE` | When the charge was added |
+| `due_for_collection_as_of_date` | `dueDate` | `DATE` | When payment is due |
+| `charge_calculation_enum` | `chargeCalculation` | `INT` | `ChargeCalculationType` — flat / % of amount / % of interest / etc. |
+| `charge_payment_mode_enum` | `chargePaymentMode` | `INT` | `ChargePaymentMode` — regular / account transfer |
+| `calculation_percentage` | `percentage` | `DECIMAL(19,6)` | Used for %-based charges |
+| `calculation_on_amount` | `amountPercentageAppliedTo` | `DECIMAL(19,6)` | The base amount |
+| `charge_amount_or_percentage` | `amountOrPercentage` | `DECIMAL(19,6)` | Raw configured value |
+
+### Amounts
+
+| Column | Field |
+| --- | --- |
+| `amount` | `amount` |
+| `amount_paid_derived` | `amountPaid` |
+| `amount_waived_derived` | `amountWaived` |
+| `amount_writtenoff_derived` | `amountWrittenOff` |
+| `amount_outstanding_derived` | `amountOutstanding` |
+| `min_cap` | `minCap` |
+| `max_cap` | `maxCap` |
+
+### Flags
+
+| Column | Field | Notes |
+| --- | --- | --- |
+| `is_penalty` | `penaltyCharge` | True for penalties (vs. fees) |
+| `is_paid_derived` | `paid` | |
+| `waived` | `waived` | |
+| `is_active` | `active` | Soft-disable flag |
+
+### Collections / one-to-one
+
+| Mapping | Target | Cascade |
+| --- | --- | --- |
+| `@OneToMany(mappedBy="loancharge", orphanRemoval=true)` | `Set<LoanInstallmentCharge>` | ALL |
+| `@OneToMany(mappedBy="loanCharge", orphanRemoval=true)` | `Set<LoanChargePaidBy>` | ALL |
+| `@OneToOne(mappedBy="loancharge", orphanRemoval=true)` | `LoanOverdueInstallmentCharge` | ALL |
+| `@OneToOne(mappedBy="loancharge", orphanRemoval=true)` | `LoanTrancheDisbursementCharge` | ALL |
+
+The `LoanOverdueInstallmentCharge` / `LoanTrancheDisbursementCharge` add-ons appear only when the
+`charge_time_enum` matches OVERDUE_INSTALLMENT or TRANCHE_DISBURSEMENT respectively.
+
+## `LoanInstallmentCharge` — `m_loan_installment_charge`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanInstallmentCharge.java`
+
+When a fee is configured as per-installment (`ChargeTimeType.INSTALMENT_FEE`) a row is created here for
+each scheduled installment, allowing the engine to track which installment carries which portion of the
+fee.
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `loan_charge_id` | `loancharge` → `LoanCharge` | `BIGINT` | NO |
+| `loan_schedule_id` | `installment` → `LoanRepaymentScheduleInstallment` | `BIGINT` | NO |
+| `amount` | `amount` | `DECIMAL(19,6)` | NO |
+| `amount_paid_derived` | `amountPaid` | `DECIMAL(19,6)` | YES |
+| `amount_waived_derived` | `amountWaived` | `DECIMAL(19,6)` | YES |
+| `amount_writtenoff_derived` | `amountWrittenOff` | `DECIMAL(19,6)` | YES |
+| `amount_outstanding_derived` | `amountOutstanding` | `DECIMAL(19,6)` | NO |
+| `amount_through_charge_payment` | `amountThroughChargePayment` | `DECIMAL(19,6)` | YES |
+| `is_paid_derived` | `paid` | `BOOLEAN` | NO |
+| `waived` | `waived` | `BOOLEAN` | NO |
+
+The sum of `amount` across all installments for one `LoanCharge` equals the parent `LoanCharge.amount`.
+
+## `LoanOverdueInstallmentCharge` — `m_loan_overdue_installment_charge`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanOverdueInstallmentCharge.java`
+
+Created by the overdue-charge COB step when an installment becomes overdue. The `frequency_number`
+captures the n-th time the rule has fired for that installment so that the same overdue installment can
+attract multiple charges over time.
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `loan_charge_id` | `loancharge` → `LoanCharge` | `BIGINT` | NO |
+| `loan_schedule_id` | `installment` → `LoanRepaymentScheduleInstallment` | `BIGINT` | NO |
+| `frequency_number` | `frequencyNumber` | `INT` | YES |
+
+The `OneToOne` from `LoanCharge` makes the relationship logical 1:1 per `LoanCharge`, but multiple
+`LoanCharge` rows (one per generated overdue charge) can target the same installment with different
+`frequency_number` values.
+
+## `LoanTrancheCharge` — `m_loan_tranche_charges`
+
+- Source: `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanTrancheCharge.java`
+
+For multi-tranche products a `LoanTrancheCharge` records the **template** for charges that fire each
+time a new tranche is disbursed. The actual per-tranche `LoanCharge` rows are created at disbursement
+time and tied back to the `LoanTrancheCharge` they came from via `LoanTrancheDisbursementCharge`.
+
+| Column | Field | Type | Nullable |
+| --- | --- | --- | --- |
+| `loan_id` | `loan` → `Loan` | `BIGINT` | NO |
+| `charge_id` | `charge` → `Charge` | `BIGINT` | NO |
+
+Cascade is `CascadeType.ALL` on both `@ManyToOne` sides.
+
+## Indexes and constraints
+
+| Table | Constraint | Columns |
+| --- | --- | --- |
+| `m_loan_charge` | `external_id` (unique) | `external_id` |
+| `m_loan_installment_charge` | FK | `(loan_charge_id, loan_schedule_id)` |
+| `m_loan_overdue_installment_charge` | FK | `(loan_charge_id, loan_schedule_id)` |
+
+There are no compound unique constraints on the schedules or per-installment rows declared at the JPA
+level — Fineract guarantees uniqueness in the service layer.
+
+## Cross-references
+
+- Parent loan: [Loan entities](/models/loan-entities)
+- Installments referenced: [Loan schedule entities](/models/loan-schedule-entities)
+- Transactions that pay charges: [Loan transaction entities](/models/loan-transaction-entities)
+- Charge templates: see `m_charge` reference data in [Charges](/api/charges)
+- Domain narrative: [Loan charges](/loans/loan-charges-and-fees)
+- REST API: [Loan charges](/api/loan-charges)

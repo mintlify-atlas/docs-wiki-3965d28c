@@ -1,0 +1,295 @@
+---
+title: "Charge domain model"
+description: "The Charge entity (m_charge), its full column list, the four enums that drive validation, and the rules baked into the constructor and update path."
+---
+
+The single JPA entity at the centre of the charges subsystem is
+`org.apache.fineract.portfolio.charge.domain.Charge` (`fineract-charge` module), mapped to the
+`m_charge` table. Every fee or penalty in Fineract — loan processing fee, savings annual fee, overdue
+installment charge, share purchase fee — is a row in this table.
+
+```java
+@Entity
+@Table(name = "m_charge", uniqueConstraints = { @UniqueConstraint(columnNames = { "name" }, name = "name") })
+public class Charge extends AbstractPersistableCustom<Long> {
+```
+
+The class extends `AbstractPersistableCustom<Long>`, so it gets a numeric `id` PK and standard equals /
+hashCode by id. There is a uniqueness constraint on `name`.
+
+## Column-by-column
+
+The table that follows is the full set of persisted columns, taken directly from `Charge.java`.
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `name` | `name` | `String(100)` | Unique. Set on `fromJson`. |
+| `amount` | `amount` | `BigDecimal(19,6)` | Money when `chargeCalculation == FLAT`, else a percentage. |
+| `currency_code` | `currencyCode` | `String(3)` | ISO currency code; the charge must match the product / account currency. |
+| `charge_applies_to_enum` | `chargeAppliesTo` | `Integer` | Maps to `ChargeAppliesTo`. |
+| `charge_time_enum` | `chargeTimeType` | `Integer` | Maps to `ChargeTimeType`. |
+| `charge_calculation_enum` | `chargeCalculation` | `Integer` | Maps to `ChargeCalculationType`. |
+| `charge_payment_mode_enum` | `chargePaymentMode` | `Integer` | Maps to `ChargePaymentMode`. Nullable. |
+| `fee_on_day` | `feeOnDay` | `Integer` | Day-of-month for monthly / annual fees. |
+| `fee_on_month` | `feeOnMonth` | `Integer` | Month for annual fees. |
+| `fee_interval` | `feeInterval` | `Integer` | Period interval (e.g. every 2 months). |
+| `fee_frequency` | `feeFrequency` | `Integer` | `PeriodFrequencyType` ordinal — days/weeks/months/years. |
+| `is_penalty` | `penalty` | `boolean` | `true` for penalties, `false` for fees. |
+| `is_active` | `active` | `boolean` | Inactive charges cannot be selected when assembling new products/accounts. |
+| `is_deleted` | `deleted` | `boolean` | Soft-delete flag. |
+| `min_cap` | `minCap` | `BigDecimal(19,6)` | Lower bound on computed amount (only honoured for `PERCENT_OF_AMOUNT` / `PERCENT_OF_DISBURSEMENT_AMOUNT`). |
+| `max_cap` | `maxCap` | `BigDecimal(19,6)` | Upper bound on computed amount. |
+| `is_free_withdrawal` | `enableFreeWithdrawal` | `boolean` | Savings withdrawal-fee feature. |
+| `free_withdrawal_charge_frequency` | `freeWithdrawalFrequency` | `Integer` | Number of free withdrawals per restart window. |
+| `restart_frequency` | `restartFrequency` | `Integer` | Restart-window count. |
+| `restart_frequency_enum` | `restartFrequencyEnum` | `Integer` | `PeriodFrequencyType` for the restart window. |
+| `is_payment_type` | `enablePaymentType` | `boolean` | When true, the charge only fires for the selected payment channel. |
+| `payment_type_id` | `paymentType` | `@ManyToOne PaymentType` | The payment channel. |
+| `income_or_liability_account_id` | `account` | `@ManyToOne GLAccount` | Income or liability GL account override. |
+| `tax_group_id` | `taxGroup` | `@ManyToOne TaxGroup` | Linked tax group (drives per-component tax computation). |
+
+`Charge` also exposes derived helpers (`isLoanCharge()`, `isSavingsCharge()`, `isPercentageOfAmount()`,
+`isPercentageOfDisbursementAmount()`, `isEnableFreeWithdrawal()`, …) that simply delegate to the enums.
+
+## Factory: `Charge.fromJson`
+
+Every create flow goes through the static factory:
+
+```java
+public static Charge fromJson(final JsonCommand command, final GLAccount account,
+        final TaxGroup taxGroup, final PaymentType paymentType) {
+
+    final String name              = command.stringValueOfParameterNamed("name");
+    final BigDecimal amount        = command.bigDecimalValueOfParameterNamed("amount");
+    final String currencyCode      = command.stringValueOfParameterNamed("currencyCode");
+
+    final ChargeAppliesTo chargeAppliesTo =
+        ChargeAppliesTo.fromInt(command.integerValueOfParameterNamed("chargeAppliesTo"));
+    final ChargeTimeType chargeTimeType =
+        ChargeTimeType.fromInt(command.integerValueOfParameterNamed(CHARGE_TIME_PARAM_NAME));
+    final ChargeCalculationType chargeCalculationType = ChargeCalculationType
+        .fromInt(command.integerValueOfParameterNamed(CHARGE_CALCULATION_TYPE_PARAM_NAME));
+    final Integer chargePaymentMode = command.integerValueOfParameterNamed("chargePaymentMode");
+
+    final ChargePaymentMode paymentMode =
+        chargePaymentMode == null ? null : ChargePaymentMode.fromInt(chargePaymentMode);
+
+    final boolean penalty   = command.booleanPrimitiveValueOfParameterNamed("penalty");
+    final boolean active    = command.booleanPrimitiveValueOfParameterNamed("active");
+    final MonthDay feeOnMonthDay = command.extractMonthDayNamed(FEE_ON_MONTH_DAY_PARAM_NAME);
+    final Integer feeInterval    = command.integerValueOfParameterNamed(FEE_INTERVAL_PARAM_NAME);
+    final BigDecimal minCap      = command.bigDecimalValueOfParameterNamed("minCap");
+    final BigDecimal maxCap      = command.bigDecimalValueOfParameterNamed("maxCap");
+    final Integer feeFrequency   = command.integerValueOfParameterNamed(FEE_FREQUENCY_PARAM_NAME);
+    ...
+}
+```
+
+The resolved references (`account`, `taxGroup`, `paymentType`) are looked up by the write service before
+the factory is called, so `fromJson` is pure construction.
+
+## ChargeAppliesTo
+
+`ChargeAppliesTo` partitions the universe of charges. It also defines the static `validValues()` set used by
+the deserializer:
+
+```java
+public enum ChargeAppliesTo {
+    INVALID(0,  "chargeAppliesTo.invalid"),
+    LOAN(1,     "chargeAppliesTo.loan"),
+    SAVINGS(2,  "chargeAppliesTo.savings"),
+    CLIENT(3,   "chargeAppliesTo.client"),
+    SHARES(4,   "chargeAppliesTo.shares");
+}
+```
+
+| Value | Constant | Allowed `ChargeTimeType` |
+| --- | --- | --- |
+| 1 | `LOAN` | `DISBURSEMENT`, `SPECIFIED_DUE_DATE`, `INSTALMENT_FEE`, `OVERDUE_INSTALLMENT`, `TRANCHE_DISBURSEMENT` |
+| 2 | `SAVINGS` | `SPECIFIED_DUE_DATE`, `SAVINGS_ACTIVATION`, `SAVINGS_CLOSURE`, `WITHDRAWAL_FEE`, `ANNUAL_FEE`, `MONTHLY_FEE`, `OVERDRAFT_FEE`, `WEEKLY_FEE`, `SAVINGS_NOACTIVITY_FEE` |
+| 3 | `CLIENT` | `SPECIFIED_DUE_DATE` |
+| 4 | `SHARES` | `SHAREACCOUNT_ACTIVATION`, `SHARE_PURCHASE`, `SHARE_REDEEM` |
+
+## ChargeTimeType (full table)
+
+Defined in `fineract-core/.../portfolio/charge/domain/ChargeTimeType.java`.
+
+| Value | Constant | Code | Notes |
+| --- | --- | --- | --- |
+| 0 | `INVALID` | `chargeTimeType.invalid` | Sentinel for unknown input. |
+| 1 | `DISBURSEMENT` | `chargeTimeType.disbursement` | Loan only. Cannot be a penalty (`ChargeDueAtDisbursementCannotBePenaltyException`). |
+| 2 | `SPECIFIED_DUE_DATE` | `chargeTimeType.specifiedDueDate` | One-off charge with an explicit due date. Loan, savings, client. |
+| 3 | `SAVINGS_ACTIVATION` | `chargeTimeType.savingsActivation` | Fires when savings account is activated. |
+| 4 | `SAVINGS_CLOSURE` | `chargeTimeType.savingsClosure` | Fires on closure. |
+| 5 | `WITHDRAWAL_FEE` | `chargeTimeType.withdrawalFee` | Per-withdrawal fee. Eligible for `enableFreeWithdrawal`. |
+| 6 | `ANNUAL_FEE` | `chargeTimeType.annualFee` | Requires `feeOnMonthDay`. |
+| 7 | `MONTHLY_FEE` | `chargeTimeType.monthlyFee` | Requires `feeOnMonthDay` + `feeInterval`. |
+| 8 | `INSTALMENT_FEE` | `chargeTimeType.instalmentFee` | Allocated across loan installments via `LoanInstallmentCharge`. |
+| 9 | `OVERDUE_INSTALLMENT` | `chargeTimeType.overdueInstallment` | Must be a penalty (`ChargeMustBePenaltyException`). Applied by `LoanArrearsAgeingService`. |
+| 10 | `OVERDRAFT_FEE` | `chargeTimeType.overdraftFee` | Savings overdraft fee. |
+| 11 | `WEEKLY_FEE` | `chargeTimeType.weeklyFee` | Savings. |
+| 12 | `TRANCHE_DISBURSEMENT` | `chargeTimeType.tranchedisbursement` | Multi-disbursement loan; cannot be penalty. Calc must be `FLAT` or `PERCENT_OF_DISBURSEMENT_AMOUNT`. |
+| 13 | `SHAREACCOUNT_ACTIVATION` | `chargeTimeType.activation` | Shares only. |
+| 14 | `SHARE_PURCHASE` | `chargeTimeType.sharespurchase` | Shares only. |
+| 15 | `SHARE_REDEEM` | `chargeTimeType.sharesredeem` | Shares only. |
+| 16 | `SAVINGS_NOACTIVITY_FEE` | `chargeTimeType.savingsNoActivityFee` | Charged after a configurable period of inactivity. |
+
+`ChargeTimeType` also exposes predicate methods (`isTimeOfDisbursement`, `isOnSpecifiedDueDate`,
+`isInstalmentFee`, `isOverdueInstallment`, `isMonthlyFee`, `isAnnualFee`, `isWeeklyFee`,
+`isSavingsClosure`, …) that the write services and assemblers use to gate behaviour.
+
+## ChargeCalculationType (full table)
+
+| Value | Constant | Code | Where allowed |
+| --- | --- | --- | --- |
+| 0 | `INVALID` | `chargeCalculationType.invalid` | — |
+| 1 | `FLAT` | `chargeCalculationType.flat` | Loan, savings, shares, client |
+| 2 | `PERCENT_OF_AMOUNT` | `chargeCalculationType.percent.of.amount` | Loan (% of principal), savings (only `WITHDRAWAL_FEE` or `SAVINGS_NOACTIVITY_FEE`), shares (% of share value) |
+| 3 | `PERCENT_OF_AMOUNT_AND_INTEREST` | `chargeCalculationType.percent.of.amount.and.interest` | Loan only |
+| 4 | `PERCENT_OF_INTEREST` | `chargeCalculationType.percent.of.interest` | Loan only |
+| 5 | `PERCENT_OF_DISBURSEMENT_AMOUNT` | `chargeCalculationType.percent.of.disbursement.amount` | Loan only; allowed for `DISBURSEMENT` and `TRANCHE_DISBURSEMENT` |
+
+Predicate helpers:
+
+```java
+public boolean isPercentageOfAmount()             { return value == 2; }
+public boolean isPercentageOfAmountAndInterest()  { return value == 3; }
+public boolean isPercentageOfInterest()           { return value == 4; }
+public boolean isPercentageOfDisbursementAmount() { return value == 5; }
+public boolean isFlat()                           { return value == 1; }
+public boolean isPercentageBased()                { /* 2,3,4,5 */ }
+public boolean hasInterest()                      { /* 3,4 */ }
+```
+
+These are what the loan transaction processors and accrual jobs use to decide which base amount to apply.
+
+## ChargePaymentMode
+
+| Value | Constant | Code |
+| --- | --- | --- |
+| 0 | `REGULAR` | `chargepaymentmode.regular` |
+| 1 | `ACCOUNT_TRANSFER` | `chargepaymentmode.accounttransfer` |
+
+When `chargePaymentMode == ACCOUNT_TRANSFER`, the charge is collected via the account-transfers subsystem
+rather than as part of the natural repayment/withdrawal flow. The savings account that funds the transfer is
+chosen at the time the charge is added to a loan (`LoanCharge.savingsAccountId`).
+
+## Validation invariants
+
+The `Charge` constructor enforces several invariants directly (raising
+`PlatformApiDataValidationException` or domain exceptions). The full list is in `Charge.java`:
+
+<AccordionGroup>
+  <Accordion title="Savings charges">
+    - `chargeTimeType` must be in `ChargeTimeType.validSavingsValues()` — otherwise `not.allowed.charge.time.for.savings`.
+    - `chargeCalculation` must be `FLAT` or `PERCENT_OF_AMOUNT` — otherwise `not.allowed.charge.calculation.type.for.savings`.
+    - `PERCENT_OF_AMOUNT` is only allowed for `WITHDRAWAL_FEE` or `SAVINGS_NOACTIVITY_FEE`.
+    - `MONTHLY_FEE` / `ANNUAL_FEE` / `WEEKLY_FEE` require `feeOnMonthDay` to be set.
+    - `enableFreeWithdrawal` requires `freeWithdrawalFrequency`, `restartCountFrequency`, and `countFrequencyType`.
+  </Accordion>
+  <Accordion title="Loan charges">
+    - `chargeTimeType == DISBURSEMENT` AND `penalty == true` → `ChargeDueAtDisbursementCannotBePenaltyException`.
+    - `chargeTimeType == TRANCHE_DISBURSEMENT` AND `penalty == true` → `ChargeDueAtDisbursementCannotBePenaltyException`.
+    - `chargeTimeType == OVERDUE_INSTALLMENT` AND `penalty == false` → `ChargeMustBePenaltyException`.
+    - `chargeTimeType` must be in `ChargeTimeType.validLoanValues()`.
+  </Accordion>
+  <Accordion title="Caps">
+    `minCap` and `maxCap` are only persisted when `chargeCalculation` is `PERCENT_OF_AMOUNT` (i.e.
+    `isPercentageOfApprovedAmount()`) or `PERCENT_OF_DISBURSEMENT_AMOUNT`. For `FLAT` or
+    `PERCENT_OF_INTEREST` they are ignored.
+  </Accordion>
+</AccordionGroup>
+
+The relevant constructor snippet:
+
+```java
+} else if (isLoanCharge()) {
+    if (penalty && (chargeTime.isTimeOfDisbursement() || chargeTime.isTrancheDisbursement())) {
+        throw new ChargeDueAtDisbursementCannotBePenaltyException(name);
+    }
+    if (!penalty && chargeTime.isOverdueInstallment()) {
+        throw new ChargeMustBePenaltyException(name);
+    }
+    if (!isAllowedLoanChargeTime()) {
+        baseDataValidator.reset().parameter(CHARGE_TIME_PARAM_NAME)
+            .value(this.chargeTimeType)
+            .failWithCodeNoParameterAddedToErrorCode("not.allowed.charge.time.for.loan");
+    }
+}
+
+if (isPercentageOfDisbursementAmount() || isPercentageOfApprovedAmount()) {
+    this.minCap = minCap;
+    this.maxCap = maxCap;
+}
+```
+
+## Update rules
+
+`Charge.update(JsonCommand)` returns a `Map<String, Object>` of actual changes so the command bus can persist
+an audit row only when something really changed. Editable fields are the obvious ones — `name`,
+`currencyCode`, `amount`, `chargeTimeType`, `chargeCalculationType`, `feeOnMonthDay`, `feeInterval`,
+`feeFrequency`, `minCap`, `maxCap`, `active`, `penalty`, `chargePaymentMode`, `enableFreeWithdrawal` and
+its companions, `enablePaymentType` + `paymentTypeId`, `incomeAccountId`, `taxGroupId`.
+
+A few fields are **immutable post-creation** and `ChargeParameterUpdateNotSupportedException` is raised if
+they are present in the body:
+
+- `chargeAppliesTo` — a charge cannot move between domains.
+- `currencyCode` is not changeable once the charge is referenced from any loan/savings product (enforced at
+  the write service level).
+
+The deserializer
+(`ChargeDefinitionCommandFromApiJsonDeserializer`) declares the full set of accepted parameters and rejects
+anything not in the allow-list, so typos in client payloads surface as 400s rather than silent no-ops.
+
+## Repository wrapper
+
+`ChargeRepositoryWrapper` is the canonical way to load a charge by id, throwing
+`ChargeNotFoundException` if missing:
+
+```java
+public Charge findOneWithNotFoundDetection(final Long id) {
+    final Charge charge = this.repository.findById(id)
+        .orElseThrow(() -> new ChargeNotFoundException(id));
+    if (charge.isDeleted()) {
+        throw new ChargeNotFoundException(id);
+    }
+    return charge;
+}
+```
+
+The product and account assemblers always go through the wrapper — never `ChargeRepository` directly — so
+soft-deleted charges are never silently picked up.
+
+## Exception summary
+
+`fineract-charge/.../exception/` ships a small set of domain exceptions:
+
+| Exception | When thrown |
+| --- | --- |
+| `ChargeNotFoundException` | Lookup by id failed or charge is soft-deleted. |
+| `ChargeCannotBeAppliedToException` | Charge is being attached to a domain it doesn't belong to. |
+| `ChargeCannotBeDeletedException` | Charge is in use by at least one product or account. |
+| `ChargeCannotBeUpdatedException` | Charge is referenced by an active loan/savings and a forbidden field is being changed. |
+| `ChargeIsNotActiveException` | Attempt to apply an `active == false` charge. |
+| `ChargeMustBePenaltyException` | `OVERDUE_INSTALLMENT` charge missing `penalty == true`. |
+| `ChargeDueAtDisbursementCannotBePenaltyException` | `DISBURSEMENT` / `TRANCHE_DISBURSEMENT` charge with `penalty == true`. |
+| `ChargeParameterUpdateNotSupportedException` | Caller tried to change an immutable field. |
+| `LoanChargeCannotBeAddedException` / `LoanChargeCannotBeDeletedException` / `LoanChargeCannotBeWaivedException` | Per-loan runtime validation (lives in this module so loan code can reuse it). |
+
+## Related reading
+
+<CardGroup cols={2}>
+  <Card title="Charges overview" href="/charges/overview">
+    The big-picture map of where charges plug in.
+  </Card>
+  <Card title="Charges API" href="/charges/charge-api">
+    Endpoints, request DTO, permissions.
+  </Card>
+  <Card title="Loans → Charges & fees" href="/loans/charges-and-fees">
+    `LoanCharge`, `LoanInstallmentCharge`, `LoanChargePaidBy`.
+  </Card>
+  <Card title="Tax components & groups" href="/tax/tax-component-and-group">
+    What `taxGroup` on a charge resolves to at runtime.
+  </Card>
+</CardGroup>

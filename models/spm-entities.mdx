@@ -1,0 +1,167 @@
+---
+title: "Survey, Question, Response, Scorecard & LookupTable"
+sidebarTitle: "SPM Surveys"
+description: "Persistent model for Fineract's Social Performance Management module: m_surveys with their components, questions and responses, scorecards capturing each client answer, and lookup tables that bin numeric scores into bands."
+---
+
+The Social Performance Management (SPM) module hosts client surveys — questionnaires whose answers
+are scored and aggregated for impact reporting. Every entity lives in `fineract-provider` under
+`org.apache.fineract.spm.domain` and extends `AbstractPersistableCustom<Long>`.
+
+A survey is a tree:
+
+- `Survey` is the root,
+- it has many `Component`s (sections / themes used for grouping in the UI),
+- it has many `Question`s, each carrying a `componentKey` string that points back to a component
+  (the link is by string key, **not** an FK),
+- each `Question` has many `Response`s (the multiple-choice options).
+
+When a client takes the survey, a `Scorecard` row is written **per (survey, question, response)**
+triple — i.e. one row per answered question, not one row per survey-taking. `LookupTable` rows
+let admins convert a numeric raw score back into a band ("Poor", "Average", "Good").
+
+## Cluster ER diagram
+
+```mermaid
+erDiagram
+    m_surveys ||--o{ m_survey_components : "survey_id"
+    m_surveys ||--o{ m_survey_questions : "survey_id"
+    m_survey_questions ||--o{ m_survey_responses : "question_id"
+    m_surveys ||--o{ m_survey_scorecards : "survey_id"
+    m_survey_questions ||--o{ m_survey_scorecards : "question_id"
+    m_survey_responses ||--o{ m_survey_scorecards : "response_id"
+    m_client ||--o{ m_survey_scorecards : "client_id"
+    m_appuser ||--o{ m_survey_scorecards : "user_id"
+    m_surveys ||--o{ m_survey_lookup_tables : "survey_id"
+```
+
+## `Survey` — `m_surveys`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/spm/domain/Survey.java`
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `a_key` | `key` | `VARCHAR(32)` | Stable identifier (the human-readable survey code, not the DB id) |
+| `a_name` | `name` | `VARCHAR(255)` | Display name |
+| `description` | `description` | `VARCHAR(4096)` | |
+| `country_code` | `countryCode` | `VARCHAR(2)` | |
+| `valid_from` | `validFrom` | `DATE` | Window start |
+| `valid_to` | `validTo` | `DATE` | Window end |
+
+### Collections
+
+| Mapping | Target | OrderBy | Cascade |
+| --- | --- | --- | --- |
+| `@OneToMany(mappedBy="survey", orphanRemoval=true)` | `List<Component>` | `sequenceNo` | `ALL` |
+| `@OneToMany(mappedBy="survey", orphanRemoval=true)` | `List<Question>` | `sequenceNo` | `ALL` |
+
+`setQuestions(List<Question>)` clears the existing list first instead of replacing the reference,
+which keeps the JPA collection identity stable across updates.
+
+## `Component` — `m_survey_components`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/spm/domain/Component.java`
+
+A section / theme used to group questions in the UI.
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `survey_id` | `survey` → `Survey` | `BIGINT` | `@ManyToOne(LAZY)` |
+| `a_key` | `key` | `VARCHAR(32)` | The key questions reference via `componentKey` |
+| `a_text` | `text` | `VARCHAR(255)` | Display heading |
+| `description` | `description` | `VARCHAR(4096)` | |
+| `sequence_no` | `sequenceNo` | `INT` (`precision = 4`) | Ordering |
+
+Note there is **no FK** from `m_survey_questions.component_key` back to `m_survey_components.a_key` — the
+link is by string at lookup time, which lets admins reorganise components without breaking existing
+questions.
+
+## `Question` — `m_survey_questions`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/spm/domain/Question.java`
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `survey_id` | `survey` → `Survey` | `BIGINT` | `@ManyToOne(LAZY)` |
+| `component_key` | `componentKey` | `VARCHAR(32)` | String reference to `Component.key` |
+| `a_key` | `key` | `VARCHAR(32)` | Stable question id |
+| `a_text` | `text` | `VARCHAR(255)` | The question itself |
+| `description` | `description` | `VARCHAR(4096)` | |
+| `sequence_no` | `sequenceNo` | `INT` | Ordering |
+
+### Collection
+
+| Mapping | Target | OrderBy | Cascade |
+| --- | --- | --- | --- |
+| `@OneToMany(mappedBy="question")` | `List<Response>` | `sequenceNo` | `ALL` |
+
+## `Response` — `m_survey_responses`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/spm/domain/Response.java`
+
+A single multiple-choice option for a question.
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `question_id` | `question` → `Question` | `BIGINT` | `@ManyToOne(LAZY)` |
+| `a_text` | `text` | `VARCHAR(255)` | Option label |
+| `a_value` | `value` | `INT` (`precision = 4`) | The numeric score awarded if this response is chosen |
+| `sequence_no` | `sequenceNo` | `INT` (`precision = 4`) | Ordering |
+
+There is no `is_correct` column — SPM treats every option as a partial score; an aggregation step
+sums these `value`s when computing the client's scorecard total.
+
+## `Scorecard` — `m_survey_scorecards`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/spm/domain/Scorecard.java`
+
+One row per **answered question**. A complete survey-taking produces one row per question.
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `survey_id` | `survey` → `Survey` | `BIGINT` | `@ManyToOne(LAZY)` |
+| `question_id` | `question` → `Question` | `BIGINT` | `@ManyToOne(LAZY)` |
+| `response_id` | `response` → `Response` | `BIGINT` | `@ManyToOne(LAZY)` |
+| `user_id` | `appUser` → `AppUser` | `BIGINT` | Who recorded the answer |
+| `client_id` | `client` → `Client` | `BIGINT` | The subject of the survey |
+| `created_on` | `createdOn` | `DATETIME` | Carries `@OrderBy("createdOn DESC")` on the field — repository queries that load scorecard collections receive them newest-first |
+| `a_value` | `value` | `INT` (`precision = 4`) | The score actually recorded — usually `response.value`, but can be overridden (e.g. for weighting) |
+
+Because the scorecard *copies* the value out of `Response.a_value`, retroactively editing a
+`Response`'s score does **not** rewrite historical scorecards — they preserve the score that was
+in effect at the time of the survey.
+
+## `LookupTable` — `m_survey_lookup_tables`
+
+- Source: `fineract-provider/src/main/java/org/apache/fineract/spm/domain/LookupTable.java`
+
+A small admin-defined table that maps raw aggregated scorecard totals into a named band (poor /
+average / good / …).
+
+| Column | Field | Type | Notes |
+| --- | --- | --- | --- |
+| `survey_id` | `survey` → `Survey` | `BIGINT` | `@ManyToOne(LAZY)` |
+| `a_key` | `key` | `VARCHAR(32)` | Band name |
+| `description` | `description` | `VARCHAR(4096)` | |
+| `value_from` | `valueFrom` | `INT` (`precision = 4`) | Lower bound (inclusive) |
+| `value_to` | `valueTo` | `INT` (`precision = 4`) | Upper bound (inclusive) |
+| `score` | `score` | `DOUBLE` (`precision = 5, scale = 2`) | The "graded" score the band stamps onto the result (e.g. 0.50, 0.75, 1.00) |
+
+The aggregator picks the row where `valueFrom <= total <= valueTo` and emits the band name plus
+the graded `score`.
+
+## How a survey-taking unfolds
+
+1. Admin defines a `Survey` with `Component`s, `Question`s, `Response`s and `LookupTable` bands.
+2. A field officer (`AppUser`) loads the survey for a `Client` and records each chosen
+   `Response`, persisting one `Scorecard` row per question.
+3. Reporting / aggregator sums `Scorecard.value` for the survey-taking, then looks the total up
+   in `LookupTable` to surface a band.
+
+## Related pages
+
+- [SPM overview](/spm/overview)
+- [Designing surveys](/spm/surveys), [Recording scorecards](/spm/scorecards), [Lookup tables](/spm/lookup-tables)
+- [Client entities](/models/client-entities) — `Scorecard.client_id` resolves here
+- [Users, Roles & Permissions](/models/user-role-permission-entities) — `Scorecard.user_id` resolves here
+- [SPM API](/api/spm)

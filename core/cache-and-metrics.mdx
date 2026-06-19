@@ -1,0 +1,327 @@
+---
+title: "Cache and Metrics Configuration in fineract-core"
+sidebarTitle: "Cache & metrics"
+description: "CacheConfig with JCache/Ehcache, automatic @Cacheable region discovery, TransactionBoundCacheManager, MetricsConfig with Micrometer TimedAspect, and the tenant connection-pool tracker."
+---
+
+Fineract uses two cooperating cross-cutting infrastructures: an in-process **cache** (JCache 1.0 backed by Ehcache 3) and **Micrometer-based metrics** exposed through Spring Boot Actuator. Both are configured in small files under `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/` and `fineract-provider/.../infrastructure/core/config/cache/`, plus the per-tenant pool meter factory in `fineract-core/.../infrastructure/core/service/database/metrics/`. Operators expose the result over `/actuator/prometheus`.
+
+## Cache: `CacheConfig`
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/cache/CacheConfig.java` builds the cache manager. The `@Bean` graph:
+
+```java
+@Configuration
+@Slf4j
+public class CacheConfig {
+
+    public static final String CONFIG_BY_NAME_CACHE_NAME = "configByName";
+
+    @Autowired
+    private FineractProperties fineractProperties;
+
+    @Bean
+    public TransactionBoundCacheManager defaultCacheManager(JCacheCacheManager ehCacheManager) {
+        SpecifiedCacheSupportingCacheManager cacheManager = new SpecifiedCacheSupportingCacheManager();
+        cacheManager.setNoOpCacheManager(new NoOpCacheManager());
+        cacheManager.setDelegateCacheManager(ehCacheManager);
+        cacheManager.setSupportedCaches(CONFIG_BY_NAME_CACHE_NAME);
+        return new TransactionBoundCacheManager(cacheManager);
+    }
+
+    @Bean
+    public JCacheCacheManager ehCacheManager() {
+        JCacheCacheManager jCacheCacheManager = new JCacheCacheManager();
+        jCacheCacheManager.setCacheManager(getInternalEhCacheManager());
+        return jCacheCacheManager;
+    }
+    // ...
+}
+```
+
+Three cache managers stacked, each with a job:
+
+| Layer | Class | Role |
+| --- | --- | --- |
+| Top | `TransactionBoundCacheManager` | Invalidates all caches on every transaction begin/end so reads inside a TX always see fresh data. |
+| Middle | `SpecifiedCacheSupportingCacheManager` | Routes lookups by name: known cache names go to the Ehcache delegate; everything else returns a `NoOpCacheManager`. |
+| Bottom | `JCacheCacheManager` wrapping an Ehcache `javax.cache.CacheManager` | Actual storage with TTL and bounded entries. |
+
+### Automatic region discovery
+
+The clever part is that `CacheConfig` does **not** require you to declare each cache region. It uses Reflections to scan the classpath for `@Cacheable` annotations:
+
+```java
+private CacheManager getInternalEhCacheManager() {
+    CachingProvider provider = Caching.getCachingProvider();
+    CacheManager cacheManager = provider.getCacheManager();
+
+    Duration defaultTimeToLive = fineractProperties.getCache().getDefaultTemplate().getTtl();
+    Integer defaultMaxEntries = fineractProperties.getCache().getDefaultTemplate().getMaximumEntries();
+    javax.cache.configuration.Configuration<Object, Object> defaultTemplate =
+            generateCacheConfiguration(defaultMaxEntries, defaultTimeToLive);
+
+    Reflections reflections = new Reflections(new ConfigurationBuilder()
+            .setUrls(ClasspathHelper.forJavaClassPath())
+            .addScanners(Scanners.MethodsAnnotated, Scanners.TypesAnnotated));
+
+    Set<Method> annotatedMethods = reflections.getMethodsAnnotatedWith(Cacheable.class);
+    Set<String> cacheNames = annotatedMethods.stream()
+        .map(method -> method.getAnnotation(Cacheable.class))
+        .flatMap(annotation -> Stream.concat(Arrays.stream(annotation.value()),
+                                              Arrays.stream(annotation.cacheNames())))
+        .collect(Collectors.toSet());
+
+    Set<Class<?>> annotatedClasses = reflections.getTypesAnnotatedWith(Cacheable.class);
+    cacheNames.addAll(annotatedClasses.stream()
+        .map(clazz -> clazz.getAnnotation(Cacheable.class))
+        .flatMap(annotation -> Stream.concat(Arrays.stream(annotation.value()),
+                                              Arrays.stream(annotation.cacheNames())))
+        .collect(Collectors.toSet()));
+
+    Set<Class<?>> annotatedCacheConfigClasses = reflections
+            .getTypesAnnotatedWith(org.springframework.cache.annotation.CacheConfig.class);
+    cacheNames.addAll(annotatedCacheConfigClasses.stream()
+        .map(clazz -> clazz.getAnnotation(org.springframework.cache.annotation.CacheConfig.class))
+        .flatMap(annotation -> Arrays.stream(annotation.cacheNames()))
+        .collect(Collectors.toSet()));
+
+    cacheNames.forEach(cacheName -> {
+        if (cacheManager.getCache(cacheName) == null) {
+            javax.cache.configuration.Configuration<Object, Object> configurationTemplate =
+                generateCustomCacheConfiguration(cacheName, defaultTemplate, defaultTimeToLive, defaultMaxEntries);
+            cacheManager.createCache(cacheName, configurationTemplate);
+        }
+    });
+
+    Set<String> incorrectConfigurations = new HashSet<>(fineractProperties.getCache().getCustomTemplates().keySet());
+    incorrectConfigurations.removeAll(cacheNames);
+    if (!incorrectConfigurations.isEmpty()) {
+        log.warn("The following cache configurations are defined but cache does not exists: {}", incorrectConfigurations);
+    }
+    return cacheManager;
+}
+```
+
+So adding a new region is as simple as writing `@Cacheable("myThing")` on a method. The configuration loads the default template TTL/size from `application.properties`:
+
+```properties
+fineract.cache.default-template.ttl=1m
+fineract.cache.default-template.maximum-entries=1000
+fineract.cache.custom-templates.userTFAccessToken.ttl=2h
+fineract.cache.custom-templates.userTFAccessToken.maximum-entries=10000
+```
+
+Per-region overrides are picked up via `fineract.cache.custom-templates.<cacheName>.ttl/maximum-entries`. If you list a template for a cache name that doesn't actually exist (typo, removed feature), `CacheConfig` warns at startup.
+
+### `TransactionBoundCacheManager`
+
+`fineract-provider/.../config/cache/TransactionBoundCacheManager.java` ties cache state to the transaction lifecycle:
+
+```java
+@RequiredArgsConstructor
+public class TransactionBoundCacheManager implements TransactionLifecycleCallback, CacheManager {
+
+    private final CacheManager delegate;
+
+    @Override
+    public void afterCompletion() { resetCaches(); }
+
+    @Override
+    public void afterBegin() { resetCaches(); }
+    // ...
+}
+```
+
+It is hooked into Fineract's `ExtendedJpaTransactionManager` (see [JPA and persistence](/core/jpa-and-persistence)) via the `TransactionLifecycleCallback` SPI defined in `fineract-core/.../infrastructure/core/persistence/`. The effect: every TX starts and ends with empty caches, so stale tenant data can never cross transaction boundaries.
+
+### `SpecifiedCacheSupportingCacheManager`
+
+This wrapper supports an allow-list of "real" caches. Anything outside `setSupportedCaches(...)` is silently a no-op. The use case is enabling/disabling caching per environment without per-cache code changes — production gets Ehcache for the allow-list, tests get no-op.
+
+### Known cache regions
+
+A small sample, ordered by where they appear in the codebase:
+
+| Cache name | Owner | Purpose |
+| --- | --- | --- |
+| `tenantsById` | `JdbcTenantDetailsService` | Tenant identifier → `FineractPlatformTenant` lookup. |
+| `configByName` | `ConfigurationDomainServiceJpa` | Global config flags (e.g. allow back-dated transactions). |
+| `userTFAccessToken` | 2FA service | Custom template defined in `application.properties` (TTL 2h, 10000 entries). |
+| `usersByUsername` | `AppUserRepository` cached lookups | Auth path. |
+| `code-value` | `CodeValueReadPlatformService` | Code value drop-downs. |
+
+## Metrics: `MetricsConfig`
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/MetricsConfig.java` is small but enabling:
+
+```java
+@Configuration
+@EnableAspectJAutoProxy
+public class MetricsConfig {
+    @Bean
+    public TimedAspect timedAspect(MeterRegistry registry) {
+        return new TimedAspect(registry);
+    }
+}
+```
+
+`@EnableAspectJAutoProxy` plus the `TimedAspect` bean means any method annotated `@Timed("loan.disburse")` is wrapped with a Micrometer sample. Fineract relies on Spring Boot Actuator to provide the `MeterRegistry` and the `/actuator/prometheus` endpoint.
+
+### Actuator exposure
+
+Default `application.properties` keys:
+
+```properties
+management.endpoints.web.exposure.include=${FINERACT_MANAGEMENT_ENDPOINT_WEB_EXPOSURE_INCLUDE:health,info,prometheus}
+management.endpoint.health.probes.enabled=true
+management.health.livenessState.enabled=true
+management.health.readinessState.enabled=true
+management.metrics.tags.application=${FINERACT_MANAGEMENT_METRICS_TAGS_APPLICATION:fineract}
+management.metrics.distribution.percentiles-histogram.http.server.requests=${FINERACT_MANAGEMENT_METRICS_DISTRIBUTION_HTTP_SERVER_REQUESTS:false}
+management.prometheus.metrics.export.enabled=${FINERACT_MANAGEMENT_PROMETHEUS_ENABLED:false}
+management.tracing.enabled=${FINERACT_MANAGEMENT_TRACIING_ENABLED:false}
+```
+
+For Prometheus scraping, set `FINERACT_MANAGEMENT_PROMETHEUS_ENABLED=true` and scrape `/actuator/prometheus`. For CloudWatch:
+
+```properties
+management.metrics.export.cloudwatch.enabled=${FINERACT_MANAGEMENT_CLOUDWATCH_ENABLED:false}
+management.metrics.export.cloudwatch.namespace=${FINERACT_MANAGEMENT_CLOUDWATCH_NAMESPACE:fineract}
+management.metrics.export.cloudwatch.step=${FINERACT_MANAGEMENT_CLOUDWATCH_STEP:1m}
+```
+
+For OTLP (Tempo, Grafana Cloud):
+
+```properties
+management.otlp.metrics.export.enabled=${FINERACT_MANAGEMENT_OLTP_ENABLED:false}
+management.otlp.metrics.export.url=${FINERACT_MANAGEMENT_OLTP_METRICS_EXPORT_URL:http://tempo:4318/v1/traces}
+management.otlp.metrics.export.aggregationTemporality=${FINERACT_MANAGEMENT_OLTP_METRICS_EXPORT_AGGREGATION_TEMPORALITY:cumulative}
+```
+
+JMS-backed health is opt-in:
+
+```properties
+management.health.jms.enabled=${FINERACT_MANAGEMENT_HEALTH_JMS_ENABLED:false}
+```
+
+## Tenant connection-pool metrics
+
+The Hikari pool created per tenant by `DataSourcePerTenantServiceFactory` (in `infrastructure/core/service/database/`) is wired with a per-tenant metrics tracker so each tenant shows up as its own series in Prometheus. The factory:
+
+```java
+@RequiredArgsConstructor
+public class TenantConnectionPoolMetricsTrackerFactory implements MetricsTrackerFactory {
+
+    private final String tenantIdentifier;
+    private final MeterRegistry registry;
+
+    @Override
+    public IMetricsTracker create(String poolName, PoolStats poolStats) {
+        return new TenantConnectionPoolMetricsTracker(tenantIdentifier, poolName, poolStats, registry);
+    }
+}
+```
+
+`TenantConnectionPoolMetricsTracker` registers gauges for active/idle/pending connections and counters for acquisition timings, all tagged with `tenantIdentifier`. That means a single Prometheus query can compare pool saturation across tenants:
+
+```promql
+sum by (tenantIdentifier) (hikaricp_connections_active{job="fineract"})
+```
+
+## Wiring summary
+
+```mermaid
+flowchart LR
+    subgraph Cache
+      CC[CacheConfig] --> JC[JCacheCacheManager]
+      JC --> EH[Ehcache 3]
+      CC --> SCSCM[SpecifiedCacheSupportingCacheManager]
+      SCSCM --> JC
+      SCSCM --> NC[NoOpCacheManager]
+      CC --> TBCM[TransactionBoundCacheManager]
+      TBCM --> SCSCM
+      JPA[ExtendedJpaTransactionManager] --> TBCM
+    end
+    subgraph Metrics
+      MC[MetricsConfig] --> TA[TimedAspect]
+      Reg[Micrometer\nMeterRegistry] --> TA
+      Reg --> Prom[/actuator/prometheus/]
+      DSF[DataSourcePerTenantServiceFactory] --> TCT[TenantConnectionPoolMetricsTrackerFactory]
+      TCT --> Reg
+    end
+```
+
+## Adding a cache region
+
+<Steps>
+<Step title="Annotate the method">
+`@Cacheable(cacheNames = "myRegion", key = "#identifier")` on a service method. Spring auto-proxy intercepts the call.
+</Step>
+<Step title="Add it to the allow-list">
+If you need it to be enabled in production, call `setSupportedCaches(...)` in `CacheConfig` to include `"myRegion"` — or wait, the auto-discovery creates the cache in the Ehcache manager and the wrapper has its own allow-list semantics; review whether the region needs to be no-op in some environments.
+</Step>
+<Step title="Tune TTL / size">
+Add `fineract.cache.custom-templates.myRegion.ttl=10m` and `.maximum-entries=5000` to override the defaults.
+</Step>
+<Step title="Invalidate on writes">
+Use `@CacheEvict` on the write method, or post-listen on a `BusinessEvent` (see [Messaging and events](/core/messaging-and-events)) and call `cacheManager.getCache("myRegion").clear()`.
+</Step>
+</Steps>
+
+## Adding a custom metric
+
+<Tabs>
+<Tab title="@Timed annotation">
+```java
+@Timed(value = "loan.disburse", description = "Loan disbursal time", percentiles = {0.5, 0.95, 0.99})
+public CommandProcessingResult disburse(JsonCommand command) { ... }
+```
+
+Picked up automatically by the `TimedAspect` bean from `MetricsConfig`.
+</Tab>
+<Tab title="Programmatic">
+```java
+@RequiredArgsConstructor
+public class MyService {
+    private final MeterRegistry meterRegistry;
+    private Counter rejectedCounter;
+
+    @PostConstruct
+    public void init() {
+        rejectedCounter = meterRegistry.counter("loan.disburse.rejected");
+    }
+
+    public void disburse(JsonCommand command) {
+        if (!allowed) { rejectedCounter.increment(); return; }
+        // ...
+    }
+}
+```
+</Tab>
+</Tabs>
+
+## Common gotchas
+
+<Accordion title="Cache reset on every transaction surprises read-after-write">
+`TransactionBoundCacheManager.afterBegin()` clears caches at TX start. Inside a long-running batch this is desirable (data may change between sub-steps); inside a single read it can cause more DB hits than expected. Tune `@Transactional(readOnly = true)` carefully.
+</Accordion>
+
+<Accordion title="Reflections scan picks up tests on classpath">
+If your test classpath contains `@Cacheable` methods, those cache names are created in production builds when they shouldn't be. Keep test code out of `src/main/java`.
+</Accordion>
+
+<Accordion title="Per-tenant pool metrics flood the registry">
+Each tenant creates a fresh series. With thousands of tenants the time-series cardinality may exceed Prometheus limits. Either federate across pods or filter the `tenantIdentifier` label upstream.
+</Accordion>
+
+<Accordion title="Mixing JCache and Spring Cache APIs">
+Always use Spring's `@Cacheable`/`@CacheEvict` rather than the underlying JCache APIs. The transaction-bound and no-op wrappers operate at the Spring layer and would be bypassed.
+</Accordion>
+
+## Cross-references
+
+- [Boot and Spring configuration](/core/boot-and-spring-config) — `MetricsConfig` location, the broader `@Configuration` table.
+- [Multi-tenancy](/core/multi-tenancy) — per-tenant Hikari pools whose metrics are exposed here.
+- [JPA and persistence](/core/jpa-and-persistence) — `TransactionLifecycleCallback` SPI used by the cache manager.
+- [Messaging and events](/core/messaging-and-events) — post-listeners that invalidate caches on domain changes.

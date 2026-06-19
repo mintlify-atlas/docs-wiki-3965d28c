@@ -1,0 +1,287 @@
+---
+title: "Serialization and JSON in fineract-core: Gson-First Pipeline"
+sidebarTitle: "Serialization"
+description: "FromJsonHelper, JsonParserHelper, ToApiJsonSerializer, AbstractFromApiJsonDeserializer, command serializers, Gson exclusion strategies, and locale-aware extraction helpers."
+---
+
+Fineract's HTTP API speaks **JSON via Google Gson**, not Jackson. The full toolkit sits in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/serialization/` and is used by every `*ApiResource`, every command handler that calls `commandFromApiJson()`, and every read service that calls `toApiJsonSerializer.serialize(...)`. Provider-side Jackson adapters in `fineract-provider/.../infrastructure/core/jersey/serializer/` exist only to bridge Jersey's content negotiation into the same Gson pipeline.
+
+## The two halves of the pipeline
+
+```mermaid
+flowchart LR
+    Req["HTTP request body\napplication/json"] --> FJH[FromJsonHelper]
+    FJH --> JPH[JsonParserHelper]
+    FJH --> AFJ["AbstractFromApiJsonDeserializer<T>"]
+    AFJ --> CMD[Command POJO]
+
+    Read[Read service result] --> TAJ["ToApiJsonSerializer<T>\n(DefaultToApiJsonSerializer impl)"]
+    Settings[ApiRequestJsonSerializationSettings] --> TAJ
+    TAJ --> Resp["HTTP response\napplication/json"]
+
+    classDef io fill:#eef,stroke:#88a
+    class Req,Resp io
+```
+
+The `FromJsonHelper` / `JsonParserHelper` pair is what turns raw JSON into typed values with locale-aware date/number parsing. The `ToApiJsonSerializer` / `DefaultToApiJsonSerializer` pair handles partial-response field filtering driven by query params like `?fields=id,displayName`.
+
+## File inventory
+
+Everything below lives in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/serialization/` unless noted.
+
+| File | Purpose |
+| --- | --- |
+| `FromJsonHelper.java` | `@Primary @Component`. The entry point: holds a singleton `Gson` and delegates extraction to `JsonParserHelper`. |
+| `JsonParserHelper.java` | Low-level extractors: `extractLongNamed`, `extractBigDecimalWithLocaleNamed`, `extractLocalDateAsArrayNamed`, etc. Honours `locale`, `dateFormat`, `monthDayFormat`, `timeFormat` body fields. |
+| `AbstractFromApiJsonDeserializer.java` | Single-method abstract class; subclasses produce a typed command from raw JSON. |
+| `FromApiJsonDeserializer.java` | The interface that `AbstractFromApiJsonDeserializer` implements. |
+| `DatatableCommandFromApiJsonDeserializer.java` | The original concrete example: validates and parses datatable CRUD JSON. |
+| `ToApiJsonSerializer.java` | Interface for response serialisation with `ApiRequestJsonSerializationSettings`. |
+| `DefaultToApiJsonSerializer.java` | Default Gson-backed implementation; uses `ParameterListExclusionStrategy` / `ParameterListInclusionStrategy` from `infrastructure/core/api/` for partial responses. |
+| `ApiRequestJsonSerializationSettings.java` | Immutable settings bundle: partial-response field set, `template`, `makerCheckerable`, `includeJson`. |
+| `CommandSerializer.java` | Interface; serialises an arbitrary command object back to JSON for audit/storage. |
+| `CommandSerializerDefaultToJson.java` | Default implementation; round-trips through `FromJsonHelper`. |
+| `CommandProcessingResultJsonSerializer.java` | Specialised serializer for `CommandProcessingResult` (the standard write-API response). |
+| `GoogleGsonSerializerHelper.java` | `@Service`; builds the canonical `Gson` instance with all type adapters and exclusion strategies pre-registered. |
+| `ExcludeNothingWithPrettyPrintingOffJsonSerializerGoogleGson.java` | Helper for serialisation in error responses (no field exclusion, no pretty print). |
+| `ThrowableSerialization.java` | Stack-trace-to-JSON helper used by `ErrorHandler`. |
+| `gson/JsonExclude.java` | Marker annotation: any field annotated `@JsonExclude` is skipped by Gson. |
+| `gson/JsonExcludeAnnotationBasedExclusionStrategy.java` | `ExclusionStrategy` that honours `@JsonExclude`. |
+| `gson/LocalDateAdapter.java` | Gson `TypeAdapter` for `LocalDate` (also lives in `infrastructure/core/api/`). |
+
+Provider-side bridges:
+
+| File | Purpose |
+| --- | --- |
+| `fineract-provider/.../jersey/JerseyJacksonConverterConfig.java` | Registers Jackson `ObjectMapper` config for Jersey-style POJO endpoints (rare; most use Gson directly). |
+| `fineract-provider/.../jersey/serializer/JacksonSerializerAdapter.java` / `JacksonDeserializerAdapter.java` | Adapters for the few resources that need Jackson semantics. |
+| `fineract-provider/.../jersey/converter/JsonConverter.java` (and `DateJsonConverter`, `ExternalIdJsonConverter`, `LocalDateJsonConverter`, ...) | Jersey `ParamConverter` providers — turn query strings into typed parameters using the same Gson type adapters. |
+
+## `FromJsonHelper`: the parsing front door
+
+```java
+@Primary
+@Component
+public class FromJsonHelper {
+
+    private final Gson gsonConverter;
+    private final JsonParserHelper helperDelegator;
+
+    public FromJsonHelper() {
+        this.gsonConverter = new Gson();
+        this.helperDelegator = new JsonParserHelper();
+    }
+
+    public <T> T fromJson(final String json, final Class<T> classOfT) {
+        return this.gsonConverter.fromJson(json, classOfT);
+    }
+
+    public void checkForUnsupportedParameters(final Type typeOfMap, final String json,
+                                              final Collection<String> supportedParams) {
+        if (StringUtils.isBlank(json)) {
+            throw new InvalidJsonException();
+        }
+        final Map<String, Object> requestMap = this.gsonConverter.fromJson(json, typeOfMap);
+        final List<String> unsupportedParameterList = new ArrayList<>();
+        for (final String providedParameter : requestMap.keySet()) {
+            if (!supportedParams.contains(providedParameter)) {
+                unsupportedParameterList.add(providedParameter);
+            }
+        }
+        if (!unsupportedParameterList.isEmpty()) {
+            throw new UnsupportedParameterException(unsupportedParameterList);
+        }
+    }
+}
+```
+
+`@Primary` ensures it wins over any other `FromJsonHelper`-typed bean. The `checkForUnsupportedParameters` enforcement is consistently called at the top of every command deserializer — it turns typos in the request body into a 400 with a list of bad keys, mapped via `UnsupportedParameterExceptionMapper` (see [Exception handling](/core/exception-handling)).
+
+## `JsonParserHelper`: locale-aware extraction
+
+Every `*FromApiJsonDeserializer` uses `JsonParserHelper` (via `FromJsonHelper`) instead of direct Gson access. Its method names follow a pattern: `extract<Type>Named(parameterName, element, parametersPassedInRequest)`. The third argument is a mutable `Set<String>` that the parser fills with the keys actually present — that set later feeds `checkForUnsupportedParameters`.
+
+The full public surface is large; selected signatures:
+
+```java
+public boolean parameterExists(String parameterName, JsonElement element);
+public boolean parameterHasValue(String parameterName, JsonElement element);
+public Boolean extractBooleanNamed(String parameterName, JsonElement element, Set<String> requestParamatersDetected);
+public Long extractLongNamed(String parameterName, JsonElement element, Set<String> parametersPassedInRequest);
+public String extractStringNamed(String parameterName, JsonElement element, Set<String> parametersPassedInRequest);
+public BigDecimal extractBigDecimalWithLocaleNamed(String parameterName, JsonElement element,
+                                                    Set<String> parametersPassedInRequest);
+public Integer extractIntegerWithLocaleNamed(String parameterName, JsonElement element,
+                                              Set<String> parametersPassedInRequest);
+public String extractDateFormatParameter(JsonObject element);
+public String extractTimeFormatParameter(JsonObject element);
+public Locale extractLocaleParameter(JsonObject element);
+public LocalDate extractLocalDateAsArrayNamed(String parameterName, JsonElement element,
+                                               String dateFormat, Locale locale, Set<String> parametersPassedInRequest);
+public MonthDay extractMonthDayNamed(String parameterName, JsonElement element);
+```
+
+The `WithLocale` flavours look up the `locale` body field (e.g. `"locale": "en"`) and parse `BigDecimal` with the matching `NumberFormat`. This is why API clients must always send `locale`, `dateFormat`, and `monthDayFormat` alongside numeric/date fields — Fineract refuses to guess.
+
+## `AbstractFromApiJsonDeserializer<T>` — the command-from-JSON pattern
+
+```java
+public abstract class AbstractFromApiJsonDeserializer<T> implements FromApiJsonDeserializer<T> {
+    @Override
+    public abstract T commandFromApiJson(String json);
+}
+```
+
+The canonical implementation pattern looks like this (paraphrased from `DatatableCommandFromApiJsonDeserializer`):
+
+```java
+@Component
+public class FooBarCommandFromApiJsonDeserializer extends AbstractFromApiJsonDeserializer<FooBarCommand> {
+
+    private static final Set<String> SUPPORTED = Set.of("name", "amount", "locale", "dateFormat");
+    private final FromJsonHelper fromApiJsonHelper;
+
+    @Override
+    public FooBarCommand commandFromApiJson(final String json) {
+        if (StringUtils.isBlank(json)) { throw new InvalidJsonException(); }
+        final Type typeOfMap = new TypeToken<Map<String,Object>>(){}.getType();
+        fromApiJsonHelper.checkForUnsupportedParameters(typeOfMap, json, SUPPORTED);
+
+        final JsonElement element = fromApiJsonHelper.parse(json);
+        final Set<String> seen = new HashSet<>();
+        final String name = fromApiJsonHelper.extractStringNamed("name", element, seen);
+        final BigDecimal amount = fromApiJsonHelper.extractBigDecimalWithLocaleNamed("amount", element, seen);
+        // ... validate via DataValidatorBuilder
+        return new FooBarCommand(name, amount);
+    }
+}
+```
+
+Every deserializer follows this skeleton: declare allowed fields, reject extras, parse with the locale-aware helpers, validate with a `DataValidatorBuilder`, return an immutable command POJO.
+
+## `ToApiJsonSerializer<T>` — partial response serialisation
+
+The interface:
+
+```java
+public interface ToApiJsonSerializer<T> {
+    String serialize(Object object);
+    String serializeResult(Object object);
+
+    String serialize(ApiRequestJsonSerializationSettings settings, Collection<T> collection);
+    String serialize(ApiRequestJsonSerializationSettings settings, T single);
+    String serialize(ApiRequestJsonSerializationSettings settings, Page<T> singleObject);
+
+    // legacy overloads (deprecated path)
+    String serialize(ApiRequestJsonSerializationSettings settings, Collection<T> collection,
+                     Set<String> supportedResponseParameters);
+    String serialize(ApiRequestJsonSerializationSettings settings, T single,
+                     Set<String> supportedResponseParameters);
+    String serialize(ApiRequestJsonSerializationSettings settings, Page<T> singleObject,
+                     Set<String> supportedResponseParameters);
+}
+```
+
+The settings object:
+
+```java
+@Getter
+@RequiredArgsConstructor
+public class ApiRequestJsonSerializationSettings {
+    private final Set<String> parametersForPartialResponse;
+    private final boolean template;
+    private final boolean makerCheckerable;
+    private final boolean includeJson;
+
+    public static ApiRequestJsonSerializationSettings from(final Set<String> parametersForPartialResponse,
+            final boolean template, final boolean makerCheckerable, final boolean includeJson) {
+        return new ApiRequestJsonSerializationSettings(parametersForPartialResponse, template, makerCheckerable, includeJson);
+    }
+
+    public boolean isPartialResponseRequired() {
+        return !this.parametersForPartialResponse.isEmpty();
+    }
+}
+```
+
+Resources build this from query parameters using `ApiRequestParameterHelper` in `infrastructure/core/api/`. When `parametersForPartialResponse` is non-empty, `DefaultToApiJsonSerializer` wires a `ParameterListInclusionStrategy` into Gson so only matching field names survive. When `template=true`, the response includes dropdown/code-value templates. `makerCheckerable=true` flags responses that may be wrapped by the maker-checker UI.
+
+## `GoogleGsonSerializerHelper` — the canonical `Gson` builder
+
+This `@Service` centralises every Gson tweak Fineract relies on. It registers:
+
+- `LocalDateAdapter`, `LocalDateTimeAdapter`, `LocalTimeAdapter`, `OffsetDateTimeAdapter` (from `infrastructure/core/api/`).
+- `ExternalIdAdapter` (so `ExternalId` value-objects serialise as strings).
+- `DateAdapter` and `JodaDateTimeAdapter`/`JodaMonthDayAdapter` for legacy fields.
+- `ParameterListExclusionStrategy` and `ParameterListInclusionStrategy` for field selection.
+- `JsonExcludeAnnotationBasedExclusionStrategy` to honour the `@JsonExclude` marker.
+
+Any custom serialisation rule in Fineract is added here, not by spreading Gson configuration through the codebase.
+
+## `@JsonExclude` and exclusion strategies
+
+`gson/JsonExclude.java` is a tiny annotation:
+
+```java
+@Target({ ElementType.FIELD })
+@Retention(RetentionPolicy.RUNTIME)
+public @interface JsonExclude { }
+```
+
+`gson/JsonExcludeAnnotationBasedExclusionStrategy.java` implements `com.google.gson.ExclusionStrategy.shouldSkipField()` to return `true` when the annotation is present. Use it for transient state on DTOs, computed properties you don't want to expose, etc.
+
+## Command serialisation
+
+For audit and replay purposes, write commands are stored in `m_portfolio_command_source` as JSON. The interface `CommandSerializer` is satisfied by `CommandSerializerDefaultToJson`, which round-trips through `FromJsonHelper`. The `CommandProcessingResultJsonSerializer` does the same for the write response, used by `*WritePlatformService` implementations to render `CommandProcessingResult` instances back to the client. See [Command pattern overview](/command/overview) for the surrounding flow.
+
+## Jersey integration on the read path
+
+For query parameters (e.g. `GET /loans?fromDate=2024-01-15`), Jersey needs `ParamConverter` providers — see `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/jersey/converter/`:
+
+| Converter | Type |
+| --- | --- |
+| `DateJsonConverter` | `java.util.Date` (legacy) |
+| `LocalDateJsonConverter` | `java.time.LocalDate` |
+| `LocalDateTimeJsonConverter` | `java.time.LocalDateTime` |
+| `LocalTimeJsonConverter` | `java.time.LocalTime` |
+| `OffsetDateTimeJsonConverter` | `java.time.OffsetDateTime` |
+| `ExternalIdJsonConverter` | `ExternalId` value object |
+| `JsonConverter` | Generic fallback |
+
+These all reuse the same date adapters, so query-string parsing rules match request-body rules.
+
+## Error responses
+
+When something fails, `ErrorHandler` in `infrastructure/core/exception/ErrorHandler.java` builds `ApiGlobalErrorResponse` (in `infrastructure/core/data/`) and serialises it with `ExcludeNothingWithPrettyPrintingOffJsonSerializerGoogleGson` so that even fields marked `@JsonExclude` come through — this is necessary for the developer-facing stack-trace fields used during debugging. `ThrowableSerialization` handles the recursion of `cause`/`suppressed` chains.
+
+## End-to-end JSON round-trip
+
+<Steps>
+<Step title="Request arrives">
+Jersey hands the body to a `JsonCommand` via `ApiRequestParameterHelper` and the resource forwards to a command handler.
+</Step>
+<Step title="Deserialize">
+The command handler calls a `*CommandFromApiJsonDeserializer.commandFromApiJson(json)` which:
+1. Calls `FromJsonHelper.checkForUnsupportedParameters(...)` — extra keys → `UnsupportedParameterException`.
+2. Uses `JsonParserHelper.extract*Named(...)` to pull values with `locale`/`dateFormat` from the body.
+3. Validates via `DataValidatorBuilder` (see [Utilities](/core/utilities)).
+4. Returns a typed POJO command.
+</Step>
+<Step title="Service runs business logic">
+Write services produce a `CommandProcessingResult`; read services return DTOs.
+</Step>
+<Step title="Serialize">
+The resource uses `ToApiJsonSerializer.serialize(settings, dto)`. If the URL had `?fields=id,name`, `parametersForPartialResponse` is non-empty and Gson applies `ParameterListInclusionStrategy`.
+</Step>
+<Step title="Response written">
+Jersey writes the JSON string with `Content-Type: application/json`.
+</Step>
+</Steps>
+
+## Cross-references
+
+- [Command pattern overview](/command/overview) — how `commandFromApiJson` slots into the write pipeline.
+- [API platform & Jersey](/core/api-platform-jersey) — where `ApiRequestParameterHelper` and `MutableUriInfo` are used.
+- [Exception handling](/core/exception-handling) — the mappers for `InvalidJsonException`, `UnsupportedParameterException`, `JsonSyntaxException`, etc.
+- [Utilities](/core/utilities) — `DataValidatorBuilder` and other JSON-adjacent helpers.
+- [JPA and persistence](/core/jpa-and-persistence) — DTO/entity boundary.
