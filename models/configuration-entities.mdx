@@ -162,14 +162,14 @@ The property names are not enforced by the schema — they are constants in
   *not* applied, so reads go to the database every time (cheap because the table is small).
 - `c_external_service` / `c_external_service_properties` are seeded with empty rows by migration
   (one per known service); admins fill in values via `/externalservice/{servicename}`.
-  See the [External services API reference](/api/external-services).
+  See the [External services API reference](/api/external-services-config).
 - The [SMS & Campaign cluster](/models/sms-and-campaign-entities) reads its provider credentials
   from this table; the [Document & Image cluster](/models/document-entities) reads the S3 bucket
   config; the [Hook cluster](/models/hook-entities) sometimes reads SMTP from here.
 - The configuration tables are *tenant-scoped*: in a multi-tenant deployment, each tenant has its
   own `c_configuration` and `c_external_service_properties`.
 - Operational view of all configuration knobs: [Infrastructure › Global configuration](/infrastructure/global-configuration)
-  and [Infrastructure › External services](/infrastructure/external-services).
+  and [Infrastructure › External services](/config/external-services).
 
 ## Schema reminders
 

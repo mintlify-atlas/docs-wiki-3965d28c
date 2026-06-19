@@ -322,7 +322,7 @@ Each business step's outcome is captured via:
 - `BusinessEventNotifierService` notifications — every step that changes state emits a domain event.
 - Spring Batch step execution rows in `BATCH_STEP_EXECUTION` (auto-created by Liquibase changeset `0021_add_spring_batch_db_structure.xml`).
 
-Step state is persisted in `BATCH_JOB_EXECUTION`, `BATCH_STEP_EXECUTION`, `BATCH_JOB_EXECUTION_CONTEXT`, etc. — readable via the [Jobs API](/api/jobs).
+Step state is persisted in `BATCH_JOB_EXECUTION`, `BATCH_STEP_EXECUTION`, `BATCH_JOB_EXECUTION_CONTEXT`, etc. — readable via the [Jobs API](/api/scheduler-jobs).
 
 ## Catch-up + recovery
 

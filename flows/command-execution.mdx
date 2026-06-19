@@ -276,7 +276,7 @@ The `PortfolioCommandSourceWritePlatformServiceImpl.deleteEntry(...)` method cle
 - The initial CommandSource row participates in the outer transaction (`getInitialCommandSource` instead of `saveInitialNewTransaction`).
 - On error, the rollback unwinds everything — there is no orphan row.
 
-See [Batch API](/api/batch-api) and [Async execution](/command/async-execution).
+See [Batch API](/api/batch) and [Async execution](/command/async-execution).
 
 ## CommandSource row lifecycle
 

@@ -113,7 +113,7 @@ public class CurrenciesApiResource {
 | `GET` | `/v1/currencies` | Returns `CurrencyConfigurationData` — the selected list **and** the available-but-not-selected list. |
 | `PUT` | `/v1/currencies` | Replaces the selected list. Body: `{ "currencies": ["USD", "KES"] }`. |
 
-The `PUT` is implemented via the modern `CommandDispatcher` pipeline (not the legacy `CommandSource` queue) — see [Command Processing → Dispatching and handlers](/command/dispatching-and-handlers). `CurrencyUpdateCommand` carries a `CurrencyUpdateRequest` payload; the handler resolves the codes, copies catalogue rows into `m_organisation_currency` and removes rows that are no longer selected.
+The `PUT` is implemented via the modern `CommandDispatcher` pipeline (not the legacy `CommandSource` queue) — see [Command Processing → Dispatching and handlers](/command/handlers-and-annotations). `CurrencyUpdateCommand` carries a `CurrencyUpdateRequest` payload; the handler resolves the codes, copies catalogue rows into `m_organisation_currency` and removes rows that are no longer selected.
 
 <Warning>
 Removing a currency that's still in use on existing loans, savings or charges will fail at the foreign-key level — the validation logic walks dependent tables first and rejects the change with a `currency-in-use` error.
@@ -239,10 +239,10 @@ By making the embedded triple frozen at write time and the catalogue a separate 
   <Card title="GL Accounts" href="/accounting/gl-accounts" icon="book">
     Where the embedded currency travels with every `JournalEntry`.
   </Card>
-  <Card title="Loan products" href="/loans/loan-product" icon="hand-holding-dollar">
+  <Card title="Loan products" href="/loans/loan-products" icon="hand-holding-dollar">
     Each loan product is bound to a single currency.
   </Card>
-  <Card title="Command processing" href="/command/dispatching-and-handlers" icon="bolt">
+  <Card title="Command processing" href="/command/handlers-and-annotations" icon="bolt">
     How `PUT /v1/currencies` flows through `CommandDispatcher`.
   </Card>
 </CardGroup>

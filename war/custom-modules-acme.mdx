@@ -323,7 +323,7 @@ public class AcmeNoopJobTasklet implements Tasklet {
 }
 ```
 
-`SimpleJobNameProvider` is how Fineract surfaces job names to the scheduler UI / API — see [`/cob/jobs-and-tasklets`](/cob/jobs-and-tasklets). Once the JAR is on the classpath and `acme.loan.enabled=true`, `ACME_NOOP_JOB` shows up in the scheduler endpoint and can be triggered like any built-in job.
+`SimpleJobNameProvider` is how Fineract surfaces job names to the scheduler UI / API — see [`/cob/loan-cob-pipeline`](/cob/loan-cob-pipeline). Once the JAR is on the classpath and `acme.loan.enabled=true`, `ACME_NOOP_JOB` shows up in the scheduler endpoint and can be triggered like any built-in job.
 
 ### `loan/processor` — alternative transaction processor
 
@@ -504,7 +504,7 @@ You can have additional companies side by side; they get included automatically.
 | Add a new external [`BusinessEvent`](/events/business-event-model) | `LoanBusinessEvent`, `ClientBusinessEvent`, …            | `AcmeLoanExternalEvent`                                  |
 | Add an [external event serializer scan path](/infrastructure/external-events)       | `ExternalEventSourceProvider`                          | `AcmeExternalEventSourceProviderConfig`                  |
 | Add a [COB business step](/cob/business-steps)        | `LoanCOBBusinessStep`                                  | `AcmeNoopBusinessStep`                                   |
-| Add a [Spring Batch job](/cob/jobs-and-tasklets)      | `Tasklet` + `JobBuilder` + `JobNameProvider`           | `AcmeNoopJob` + `AcmeJobName` + `AcmeJobNameConfig`      |
+| Add a [Spring Batch job](/cob/loan-cob-pipeline)      | `Tasklet` + `JobBuilder` + `JobNameProvider`           | `AcmeNoopJob` + `AcmeJobName` + `AcmeJobNameConfig`      |
 | Replace a transaction processor                       | `LoanRepaymentScheduleTransactionProcessor`            | `AcmeLoanRepaymentScheduleTransactionProcessor`          |
 | Override a write/read service                         | `NoteWritePlatformService`, `NoteReadPlatformService`  | `AcmeNoteWritePlatformService`, `AcmeNoteReadPlatformService` |
 | Override a Spring `@Bean`                             | `LoanRepaymentScheduleTransactionProcessorFactory`     | `AcmeLoanAutoConfiguration.loanRepaymentScheduleTransactionProcessorFactory()` |
@@ -520,6 +520,6 @@ For anything beyond this you typically extend, not modify — that's the design 
 - [`/events/overview`](/events/overview) — the external event pipeline that picks up custom events.
 - [`/infrastructure/external-events`](/infrastructure/external-events) — `ExternalEventSourceProvider` and the serializer registry.
 - [`/cob/business-steps`](/cob/business-steps) — `LoanCOBBusinessStep` extension point.
-- [`/cob/jobs-and-tasklets`](/cob/jobs-and-tasklets) — Spring Batch jobs and the `JobNameProvider`.
+- [`/cob/loan-cob-pipeline`](/cob/loan-cob-pipeline) — Spring Batch jobs and the `JobNameProvider`.
 - [`/build/custom-modules`](/build/custom-modules) — the build-time view of the same pattern.
 - [`/core/boot-and-spring-config`](/core/boot-and-spring-config) — Spring Boot 3 auto-configuration discovery.

@@ -136,7 +136,7 @@ The full effective order (with all toggles enabled) is:
     `fineract-cob` filter. If the loan referenced by the URL is currently locked by CoB, this filter rejects the request with the standard out‑of‑date payload so callers can retry after CoB finishes. See [CoB pipeline](/cob/loan-cob-pipeline) and [`flows/cob-job-flow`](/flows/cob-job-flow).
   </Step>
   <Step title="ProgressiveLoanModelCheckerFilter">
-    Detects progressive‑loan flag drift; see [Progressive loan checker](/progressive-loan/loan-model-checker).
+    Detects progressive‑loan flag drift; see [Progressive loan checker](/progressive-loan/overview).
   </Step>
   <Step title="IdempotencyStoreFilter">
     Reads `fineract.idempotency-key-header-name` (default `Idempotency-Key`) and decorates the response with the stored result when the same key was used previously. Pairs with `IdempotencyKeyResolver` inside the command bus.

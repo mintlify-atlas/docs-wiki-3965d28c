@@ -83,7 +83,7 @@ This table maps every Gradle `include` to its main Java package root and its wik
 | `:fineract-command-disruptor` | `org.apache.fineract.command` (LMAX) | [/command/overview](/command/overview) |
 | `:fineract-accounting` | `org.apache.fineract.accounting`, `org.apache.fineract.infrastructure` | [/accounting/overview](/accounting/overview) |
 | `:fineract-provider` | `org.apache.fineract` (root + `ServerApplication`), `accounting`, `adhocquery`, `batch`, `cob`, `commands`, `infrastructure`, `interoperation`, `notification`, `organisation`, `portfolio`, `spm`, `template`, `useradministration` | [/overview/runtime-and-entry-points](/overview/runtime-and-entry-points) |
-| `:fineract-branch` | `org.apache.fineract.organisation` | [/organisation/overview](/organisation/overview) |
+| `:fineract-branch` | `org.apache.fineract.organisation` | [/organisation/offices](/organisation/offices) |
 | `:fineract-document` | `org.apache.fineract.infrastructure` (documents) | [/core/overview#documents](/core/overview) |
 | `:fineract-investor` | `org.apache.fineract.investor` | [/investor/overview](/investor/overview) |
 | `:fineract-rates` | `org.apache.fineract.portfolio` (rates) | [/portfolio/overview](/portfolio/overview) |
@@ -92,18 +92,18 @@ This table maps every Gradle `include` to its main Java package root and its wik
 | `:fineract-loan-origination` | `org.apache.fineract.portfolio` (origination workflow) | [/loans/overview](/loans/overview) |
 | `:fineract-loan` | `org.apache.fineract.accounting`, `org.apache.fineract.cob`, `org.apache.fineract.infrastructure`, `org.apache.fineract.portfolio` (loanaccount, loanproduct) | [/loans/overview](/loans/overview) |
 | `:fineract-savings` | `org.apache.fineract.cob`, `org.apache.fineract.interoperation`, `org.apache.fineract.portfolio.savings` | [/savings/overview](/savings/overview) |
-| `:fineract-report` | `org.apache.fineract.infrastructure` (report) | [/reporting/overview](/reporting/overview) |
-| `:fineract-mix` | `org.apache.fineract.mix` | [/reporting/overview](/reporting/overview) |
+| `:fineract-report` | `org.apache.fineract.infrastructure` (report) | [/reports/overview](/reports/overview) |
+| `:fineract-mix` | `org.apache.fineract.mix` | [/reports/overview](/reports/overview) |
 | `:fineract-war` | (no Java; WAR wrapper) | [/build/gradle-build#war](/build/gradle-build) |
-| `:integration-tests` | `org.apache.fineract` (tests) | [/testing/overview](/testing/overview) |
-| `:twofactor-tests` | tests | [/testing/overview](/testing/overview) |
+| `:integration-tests` | `org.apache.fineract` (tests) | [/build/testing-strategy](/build/testing-strategy) |
+| `:twofactor-tests` | tests | [/build/testing-strategy](/build/testing-strategy) |
 | `:oauth2-tests` | tests | [/security/overview](/security/overview) |
 | `:fineract-client` | `org.apache.fineract.client` (generated) | [/api/overview](/api/overview) |
 | `:fineract-client-feign` | `org.apache.fineract.client` (Feign variant) | [/api/overview](/api/overview) |
 | `:fineract-doc` | (Antora docs, not Java) | [/build/gradle-build#docs](/build/gradle-build) |
 | `:fineract-avro-schemas` | `org.apache.fineract.avro` (generated Java SDK) | [/api/overview#events](/api/overview) |
-| `:fineract-e2e-tests-core` | E2E framework | [/testing/overview](/testing/overview) |
-| `:fineract-e2e-tests-runner` | E2E runner | [/testing/overview](/testing/overview) |
+| `:fineract-e2e-tests-core` | E2E framework | [/build/testing-strategy](/build/testing-strategy) |
+| `:fineract-e2e-tests-runner` | E2E runner | [/build/testing-strategy](/build/testing-strategy) |
 | `fineract-progressive-loan` | `org.apache.fineract.portfolio` (progressive loan engine) | [/loans/overview#progressive](/loans/overview) |
 | `fineract-progressive-loan-embeddable-schedule-generator` | `org.apache.fineract.portfolio` (standalone schedule gen) | [/loans/overview#progressive](/loans/overview) |
 | `fineract-working-capital-loan` | `org.apache.fineract.cob`, `org.apache.fineract.infrastructure`, `org.apache.fineract.portfolio` (working capital) | [/loans/overview](/loans/overview) |
@@ -216,7 +216,7 @@ The reference example shipped in the tree is `custom/acme`:
 | `fineract-e2e-tests-runner/` | The Cucumber runner pulling features and scenarios. | `se.thinkcode.cucumber-runner:0.0.11`. |
 | `fineract-command-test/` | Test harness used inside command modules. | Mockito. |
 
-See `/testing/overview`.
+See `/build/testing-strategy`.
 
 ## Cross‑references
 
@@ -229,5 +229,5 @@ See `/testing/overview`.
   <Card title="Gradle build" href="/build/gradle-build" icon="gear" />
   <Card title="API" href="/api/overview" icon="plug" />
   <Card title="Database" href="/db/overview" icon="database" />
-  <Card title="Testing" href="/testing/overview" icon="vial" />
+  <Card title="Testing" href="/build/testing-strategy" icon="vial" />
 </CardGroup>

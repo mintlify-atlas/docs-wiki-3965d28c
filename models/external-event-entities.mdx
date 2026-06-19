@@ -89,7 +89,7 @@ key.
 | `enabled` | `enabled` | `BOOLEAN` | NO | If `false`, the producer skips emitting events of this type |
 
 The setter `setEnabled(boolean)` is the only mutator — toggled by the
-[external events configuration API](/api/external-events). Defaults to `false` on a fresh install,
+[external events configuration API](/api/external-event-config). Defaults to `false` on a fresh install,
 so operators must explicitly turn each event family on before downstream consumers see any traffic.
 
 ## Lifecycle
@@ -110,6 +110,6 @@ The row is **not** deleted after sending — a separate purge job (operator-cont
 ## Related pages
 
 - [External Events overview](/infrastructure/external-events) — producer, transports, schema registry
-- [Avro schemas](/avro/business-events) — schema classes referenced by the `schema` column
+- [Avro schemas](/avro/overview) — schema classes referenced by the `schema` column
 - [Audit / maker-checker](/models/audit-and-maker-checker-entities) — sibling table for inbound commands
-- [Business events API](/api/external-events) — toggles `ExternalEventConfiguration.enabled`
+- [Business events API](/api/external-event-config) — toggles `ExternalEventConfiguration.enabled`

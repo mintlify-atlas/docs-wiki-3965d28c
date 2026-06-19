@@ -396,7 +396,7 @@ The body is run through `DataUrlDecoderContentProcessor` → `Base64DecoderConte
 | Upload image | `ImageCreateCommand` | `ImageCreateCommandHandler` | — |
 | Delete image | `ImageDeleteCommand` | `ImageDeleteCommandHandler` | — |
 
-All five go through the **modern `CommandDispatcher`** (`org.apache.fineract.command.core.CommandDispatcher`), not the legacy `m_portfolio_command_source` queue. This means the documents API does **not** participate in Maker–Checker. See [Command Processing → Dispatching and handlers](/command/dispatching-and-handlers) for the dispatcher.
+All five go through the **modern `CommandDispatcher`** (`org.apache.fineract.command.core.CommandDispatcher`), not the legacy `m_portfolio_command_source` queue. This means the documents API does **not** participate in Maker–Checker. See [Command Processing → Dispatching and handlers](/command/handlers-and-annotations) for the dispatcher.
 
 Business events are emitted via `BusinessEventNotifierService` and picked up by the messaging fan-out described in [Core → Messaging and events](/core/messaging-and-events).
 

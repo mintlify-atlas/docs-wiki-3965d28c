@@ -63,7 +63,7 @@ encodes the full path from root; SQL queries do branch-scoping with `WHERE hiera
 - `hasAnOfficeInHierarchyWithId(Long)` walks the in-memory children, used by the permission layer
   to test "is office X under me?".
 
-See the runtime use of this entity in [Organisation › Office hierarchy](/organisation/office-hierarchy).
+See the runtime use of this entity in [Organisation › Office hierarchy](/organisation/offices).
 
 ## `OfficeTransaction` — `m_office_transaction`
 
@@ -135,7 +135,7 @@ through the repository in `OfficeTransactionRepository`.
   `Teller` window inside a single `Office`.
 - The audit columns (`createdby_id`, `lastmodifiedby_id`) on most tables reference `m_appuser`,
   not `m_staff`; `AppUser` itself has an optional FK to `Staff` so a system user can have a
-  loan-officer identity. See [User & Role entities](/infrastructure/users-and-roles).
+  loan-officer identity. See [User & Role entities](/useradmin/users-and-roles).
 - Holidays attach to offices through `m_holiday_office` (many-to-many) — see
   [Currency & Holiday entities](/models/currency-and-holiday-entities).
 - Office-scoped APIs are exposed at `/offices`, `/offices/{id}` and

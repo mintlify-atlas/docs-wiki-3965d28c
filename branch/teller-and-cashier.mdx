@@ -213,7 +213,7 @@ public class TellerApiResource {
 }
 ```
 
-All mutating endpoints build a `CommandWrapper` and post it via `commandWritePlatformService.logCommandSource(...)` — that's the same `CommandSource` queue described in [Command Processing](/command/dispatching-and-handlers), so every teller / cashier action is **audited and replayable** by the Maker–Checker pipeline.
+All mutating endpoints build a `CommandWrapper` and post it via `commandWritePlatformService.logCommandSource(...)` — that's the same `CommandSource` queue described in [Command Processing](/command/handlers-and-annotations), so every teller / cashier action is **audited and replayable** by the Maker–Checker pipeline.
 
 ### `CashierApiResource` — `/v1/cashiers`
 
@@ -276,7 +276,7 @@ Note the `dateRange` parameter — it's a single string like `2024-01-01..2024-0
 | `SettleCashFromCashierCommandHandler`   | `POST .../settle`                                        | `CashierWritePlatformService.settleCashFromCashier` |
 | `CreateTellerTransactionCommandHandler` | `POST .../transactions`                                  | `TellerTransactionWritePlatformService.createTellerTransaction` |
 
-See [Command Processing → Dispatching and handlers](/command/dispatching-and-handlers) for how `@CommandType` plugs into the command bus.
+See [Command Processing → Dispatching and handlers](/command/handlers-and-annotations) for how `@CommandType` plugs into the command bus.
 
 ## Cash management lifecycle
 

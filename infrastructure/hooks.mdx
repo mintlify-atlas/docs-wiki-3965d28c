@@ -85,7 +85,7 @@ public final class Hook extends AbstractAuditableCustom {
 - `template` selects the processor (`Web`, `SMS Bridge`, `Message Gateway`, `Elastic Search`).
 - `events` is the set of `(entityName, actionName)` pairs the hook subscribes to (e.g. `LOAN`/`APPROVE`). The `FineractHookListener` queries by these pairs.
 - `config` is the per-instance configuration (URL, API key, content type, SMS provider id, …).
-- `ugdTemplate` is an optional User-Generated Document template — when set, `TwilioHookProcessor` runs the JSON payload through the [Mustache template merge](/portfolio/templates) before sending.
+- `ugdTemplate` is an optional User-Generated Document template — when set, `TwilioHookProcessor` runs the JSON payload through the [Mustache template merge](/infrastructure/codes-and-code-values) before sending.
 
 ### `HookConfiguration`
 

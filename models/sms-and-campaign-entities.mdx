@@ -204,9 +204,9 @@ consistent if both flows are in use. See [Configuration entities](/models/config
 - Both message tables hold their recipient as a soft FK to `m_client`/`m_group`/`m_staff` —
   there is no cascade on delete; orphan messages survive a client/group delete but lose their
   navigational summary.
-- See the operational walkthroughs at [Infrastructure › SMS campaigns](/infrastructure/sms-campaigns)
-  and [Infrastructure › Email campaigns](/infrastructure/email-campaigns), plus the REST
-  surfaces at [SMS Campaigns API](/api/sms-campaigns) and [Email Campaigns API](/api/email-campaigns).
+- See the operational walkthroughs at [Infrastructure › SMS campaigns](/infrastructure/campaigns-sms-and-email)
+  and [Infrastructure › Email campaigns](/infrastructure/campaigns-sms-and-email), plus the REST
+  surfaces at [SMS Campaigns API](/api/sms-campaign) and [Email Campaigns API](/api/email-campaign).
 - The driving jobs are listed under [Job & Scheduler entities](/models/job-and-scheduler-entities)
   in the `JobName` enum.
 

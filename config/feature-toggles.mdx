@@ -67,7 +67,7 @@ See [Authentication flow](/flows/authentication-flow).
 | `fineract.loan.transactionprocessor.advanced-payment-strategy.enabled` | `true` | `FINERACT_LOAN_TRANSACTIONPROCESSOR_ADVANCED_PAYMENT_STRATEGY_ENABLED` | `AdvancedPaymentScheduleTransactionProcessor` (used by progressive-loan products) |
 | `fineract.loan.transactionprocessor.error-not-found-fail` | `true` | `FINERACT_LOAN_TRANSACTIONPROCESSOR_ERROR_NOT_FOUND_FAIL` | When `true`, throw on missing strategy; when `false`, return null and the caller handles fall-through |
 
-See [Loan transaction processors](/loans/transaction-processors) for the priority rules each strategy applies. The full repayment flow appears in [`flows/loan-repayment-flow`](/flows/loan-repayment-flow).
+See [Loan transaction processors](/loans/transactions-and-processors) for the priority rules each strategy applies. The full repayment flow appears in [`flows/loan-repayment-flow`](/flows/loan-repayment-flow).
 
 ## Loan status-change history
 
@@ -224,7 +224,7 @@ If a feature behaves unexpectedly, walk this matrix top-down.
 - [Custom modules](/build/custom-modules)
 - [Async execution](/command/async-execution) — async command-bus toggle
 - [Disruptor pipeline](/command/disruptor-pipeline) — disruptor command-bus toggle
-- [Loan transaction processors](/loans/transaction-processors)
+- [Loan transaction processors](/loans/transactions-and-processors)
 - [Authentication flow](/flows/authentication-flow)
 - [CoB job flow](/flows/cob-job-flow)
 - [External event publishing](/flows/external-event-publishing)

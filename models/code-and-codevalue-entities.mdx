@@ -136,7 +136,7 @@ User-defined codes are unconstrained — any string name not already taken.
 - Deleting a `CodeValue` is also service-layer guarded; the read side returns the label even for
   inactive rows so historic data renders correctly.
 - The REST surface is `/codes`, `/codes/{id}`, `/codes/{codeId}/codevalues`,
-  `/codes/{codeId}/codevalues/{codeValueId}`. See the [Codes API reference](/api/codes).
+  `/codes/{codeId}/codevalues/{codeValueId}`. See the [Codes API reference](/api/codes-and-code-values).
 - Client-facing reads of code values are at `/codes/{codeId}/codevalues`; the [Client entities](/models/client-entities)
   page shows which client columns are soft-FKs into `m_code_value`.
 - For *system* configuration (booleans, dates, etc.) the analogous mechanism is

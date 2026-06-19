@@ -232,7 +232,7 @@ spring.liquibase.parameters.fineract.tenant.read-only-host=${fineract.tenant.rea
 spring.liquibase.parameters.fineract.tenant.rounding-mode=${fineract.tenant.config.rounding-mode}
 ```
 
-This block bootstraps the **default tenant** when there is no tenant store row yet. After bootstrap, any additional tenant is created via the [Tenants API](/api/tenants).
+This block bootstraps the **default tenant** when there is no tenant store row yet. After bootstrap, any additional tenant is created via the [Tenants API](/db/tenant-and-tenant-store).
 
 The per-tenant upgrade has its own task executor:
 
@@ -317,7 +317,7 @@ The rule: if you spawn a background thread that calls JPA, you **must** restore 
 
 - [Multi-tenancy](/core/multi-tenancy)
 - [JPA & persistence](/core/jpa-and-persistence)
-- [Tenants API](/api/tenants)
+- [Tenants API](/db/tenant-and-tenant-store)
 - [Authentication flow](/flows/authentication-flow)
 - [Application properties](/config/application-properties) — `fineract.tenant.*`
 - [Environment variables](/config/environment-variables) — `FINERACT_DEFAULT_TENANTDB_*`

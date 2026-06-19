@@ -4,9 +4,9 @@ sidebarTitle: "Savings charges"
 description: "Attach, update, pay, waive and inactivate charges on Apache Fineract savings accounts via /v1/savingsaccounts/{id}/charges."
 ---
 
-Savings account charges sit between the [savings charges catalogue](/charges/savings-charges) and the running savings account: each row is a copy of a catalogue charge (`m_charge`) pinned to a specific account, with its own amount, due date, recurrence and outstanding/paid/waived running totals. Operators add, update, pay, waive, inactivate and delete them through the sub‑resource at `/v1/savingsaccounts/{savingsAccountId}/charges`, served by `SavingsAccountChargesApiResource`.
+Savings account charges sit between the [savings charges catalogue](/savings/savings-api) and the running savings account: each row is a copy of a catalogue charge (`m_charge`) pinned to a specific account, with its own amount, due date, recurrence and outstanding/paid/waived running totals. Operators add, update, pay, waive, inactivate and delete them through the sub‑resource at `/v1/savingsaccounts/{savingsAccountId}/charges`, served by `SavingsAccountChargesApiResource`.
 
-For the charge lifecycle and accounting impact see [Charges & fees](/charges/charges-and-fees) and [Savings transactions](/savings/savings-transactions).
+For the charge lifecycle and accounting impact see [Charges & fees](/loans/charges-and-fees) and [Savings transactions](/savings/savings-transactions).
 
 ## Pay a charge sequence
 
@@ -102,6 +102,6 @@ Unknown commands raise `UnrecognizedQueryParamException` with the three accepted
 
 - [Savings accounts](/api/savings-accounts)
 - [Savings transactions](/api/savings-account-transactions)
-- [Charges & fees](/charges/charges-and-fees)
+- [Charges & fees](/loans/charges-and-fees)
 - [Savings transactions narrative](/savings/savings-transactions)
 - [Entity model](/models/savings-account-entities)

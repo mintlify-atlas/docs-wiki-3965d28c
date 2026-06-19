@@ -313,7 +313,7 @@ if (isAccountTransfer) {
 - Multi-disbursal products with a new tranche
 - `loan.isInterestBearingAndInterestRecalculationEnabled()`
 
-The DTO comes from `LoanUtilService.buildScheduleGeneratorDTO(loan, null)` and feeds the strategy beans behind the [loan transaction processors](/loans/transaction-processors). The configured processor for the product (`m_product_loan.loan_transaction_strategy_code`) determines allocation rules — most installations use `creocore`, `advanced-payment-strategy`, or `interest-principal-penalties-fees`.
+The DTO comes from `LoanUtilService.buildScheduleGeneratorDTO(loan, null)` and feeds the strategy beans behind the [loan transaction processors](/loans/transactions-and-processors). The configured processor for the product (`m_product_loan.loan_transaction_strategy_code`) determines allocation rules — most installations use `creocore`, `advanced-payment-strategy`, or `interest-principal-penalties-fees`.
 
 ## Charge handling
 
@@ -377,4 +377,4 @@ This makes payment-rail integrations safe: a duplicated disburse request never d
 - [Journal entries](/accounting/journal-entries)
 - [Command execution](/flows/command-execution)
 - [External event publishing](/flows/external-event-publishing)
-- [Transaction processors](/loans/transaction-processors)
+- [Transaction processors](/loans/transactions-and-processors)

@@ -113,8 +113,8 @@ most one image per client/staff; reuploading replaces the row in place.
 - The REST surface lives at `/{entityType}/{entityId}/documents` (e.g.
   `/clients/123/documents`) and `/{entityType}/{entityId}/images` for profile photos. See the
   [Documents API reference](/api/documents) and [Images API reference](/api/images).
-- Operational view: [Documents › Storage backends](/documents/storage) and
-  [Documents › Image handling](/documents/images).
+- Operational view: [Documents › Storage backends](/documents/content-store-and-s3) and
+  [Documents › Image handling](/documents/document-management).
 - The [Office & Staff cluster](/models/office-and-staff-entities) carries the soft FK
   `m_staff.image_id`; the [Client cluster](/models/client-entities) carries `m_client.image_id`.
 

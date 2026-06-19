@@ -56,7 +56,7 @@ public static class FineractModeProperties {
 }
 ```
 
-`isReadOnlyMode()` is the canonical "pure read replica" predicate; downstream code (notably `BatchApiServiceImpl`) uses it to reject non-`GET` sub-requests on the [Batches API](/api/batches-and-jobs).
+`isReadOnlyMode()` is the canonical "pure read replica" predicate; downstream code (notably `BatchApiServiceImpl`) uses it to reject non-`GET` sub-requests on the [Batches API](/api/batch).
 
 ## Mode matrix
 
@@ -293,6 +293,6 @@ Avoid runtime mode changes in production. The `InstanceModeApiResource` is only 
 - [Boot & Spring config](/core/boot-and-spring-config) — where `FineractProperties` is loaded.
 - [Spring Batch](/infrastructure/spring-batch) — the manager/worker channels gated by these flags.
 - [Jobs & scheduler](/infrastructure/jobs-and-scheduler) — `StuckJobListener` is `@ConditionalOnProperty("fineract.mode.batch-manager-enabled")`.
-- [Batches & jobs API](/api/batches-and-jobs) — `/v1/batches` GET-only enforcement.
+- [Batches & jobs API](/api/batch) — `/v1/batches` GET-only enforcement.
 - [Filters & CORS](/security/filters-and-cors) — where `FineractInstanceModeApiFilter` is registered.
 - [Global configuration](/infrastructure/global-configuration) — distinct from mode (per-tenant flags in `c_configuration`).

@@ -154,7 +154,7 @@ external owner X"* or *"show the journal entries booked by transfer T"*.
 
 ## Lifecycle
 
-1. Operator creates an `ExternalAssetOwner` for the buyer via [the investor API](/api/investor#owners).
+1. Operator creates an `ExternalAssetOwner` for the buyer via [the investor API](/api/external-asset-owners#owners).
 2. A sale is posted: `ExternalAssetOwnerTransfer` row inserted with status `PENDING` and a
    `settlement_date`.
 3. On the COB step (or settlement date), the engine:
@@ -168,8 +168,8 @@ external owner X"* or *"show the journal entries booked by transfer T"*.
 
 ## Related pages
 
-- [External Asset Owner overview](/investor/external-asset-owner)
-- [Selling & buying loans](/investor/transfers)
+- [External Asset Owner overview](/investor/external-asset-owners)
+- [Selling & buying loans](/investor/external-asset-owners)
 - [Loan entities](/models/loan-entities) — `m_external_asset_owner_transfer.loan_id` resolves here
 - [Journal entry entities](/models/journal-entry-entities) — both mapping tables point here
-- [Investor API](/api/investor)
+- [Investor API](/api/external-asset-owners)

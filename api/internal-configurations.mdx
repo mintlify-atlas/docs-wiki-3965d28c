@@ -7,7 +7,7 @@ description: "Apache Fineract /v1/internal/configurations — TEST-PROFILE-ONLY 
 <Warning>
 `@Profile(FineractProfiles.TEST)` only. The startup banner reads
 `Internal Config services mode is enabled` / `DO NOT USE THIS IN PRODUCTION!`.
-Use the regular [Global configurations API](/infrastructure/global-configurations) in
+Use the regular [Global configurations API](/infrastructure/global-configuration) in
 real environments — it goes through the command bus, audit trail and maker-checker.
 </Warning>
 
@@ -68,7 +68,7 @@ Common test-only flips:
 
 ## See also
 
-- [Global configurations](/infrastructure/global-configurations) — the production API
-- [Business date](/infrastructure/business-date)
-- [MoneyHelper](/core/money-helper)
+- [Global configurations](/infrastructure/global-configuration) — the production API
+- [Business date](/cob/business-date-and-conditions)
+- [MoneyHelper](/core/utilities)
 - [Internal COB API](/api/internal-cob)

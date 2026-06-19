@@ -131,7 +131,7 @@ A read-only replica typically runs with `write-enabled=false`, `batch-*=false`.
 | `fineract.remote-job-message-handler.kafka.bootstrap-servers` | `${FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}` |
 | `fineract.remote-job-message-handler.kafka.consumer.group-id` | `${FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_CONSUMER_GROUPID:fineract-consumer-group-id}` |
 | `fineract.remote-job-message-handler.kafka.consumer.extra-properties-key-value-separator` | `${...SEPARATOR:=}` |
-| `fineract.remote-job-message-handler.kafka.consumer.extra-properties-separator` | `${...SEPARATOR:|}` |
+| `fineract.remote-job-message-handler.kafka.consumer.extra-properties-separator` | `${...SEPARATOR:\|}` |
 | `fineract.remote-job-message-handler.kafka.consumer.extra-properties` | empty |
 | (matching `producer.*` and `admin.*` blocks) | similar |
 
@@ -197,7 +197,7 @@ See [`flows/external-event-publishing`](/flows/external-event-publishing).
 | `fineract.loan.transactionprocessor.error-not-found-fail` | `${...ERROR_NOT_FOUND_FAIL:true}` |
 | `fineract.loan.status-change-history-statuses` | `${FINERACT_LOAN_STATUS_CHANGE_HISTORY_STATUSES:NONE}` |
 
-See [Loan transaction processors](/loans/transaction-processors). The `error-not-found-fail` flag controls whether a missing processor bean fails fast or falls back to a default.
+See [Loan transaction processors](/loans/transactions-and-processors). The `error-not-found-fail` flag controls whether a missing processor bean fails fast or falls back to a default.
 
 ## Content / S3
 

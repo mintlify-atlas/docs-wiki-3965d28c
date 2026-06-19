@@ -136,7 +136,7 @@ Two distinct validations run on every write:
 
 | Validator | Concern |
 | --- | --- |
-| `AdHocDataValidator` | Required fields, length checks, frequency code presence, etc. Implemented with `DataValidatorBuilder` — see [validation](/validation/data-validator-builder). |
+| `AdHocDataValidator` | Required fields, length checks, frequency code presence, etc. Implemented with `DataValidatorBuilder` — see [validation](/validation/constraints). |
 | `SqlValidator` (`fineract-security`) | The query text itself. Blocks DDL/DML keywords beyond `SELECT`, blocks comment markers, blocks multi-statement (`;`). |
 
 `AdHoc.fromJson` constructs the entity, deliberately setting `active=false`:

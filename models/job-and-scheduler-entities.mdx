@@ -208,8 +208,8 @@ job *as if* it were invoked by a real user in a specific tenant on a specific bu
   pruned by the scheduler — the `PURGE_PROCESSED_COMMANDS` and `EXECUTE_DIRTY_JOBS` jobs do
   housekeeping for the wider system but `job_run_history` accretes indefinitely. Manual cleanup
   is the operator's responsibility.
-- See the operational view at [Infrastructure › Scheduler](/infrastructure/scheduler) and the
-  REST surface at [Jobs API reference](/api/jobs).
+- See the operational view at [Infrastructure › Scheduler](/infrastructure/jobs-and-scheduler) and the
+  REST surface at [Jobs API reference](/api/scheduler-jobs).
 - The [SMS & Campaign cluster](/models/sms-and-campaign-entities) is driven by the trio of
   SMS-related jobs (`UPDATE_SMS_OUTBOUND_WITH_CAMPAIGN_MESSAGE`,
   `SEND_MESSAGES_TO_SMS_GATEWAY`, `GET_DELIVERY_REPORTS_FROM_SMS_GATEWAY`); the email cluster

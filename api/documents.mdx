@@ -4,7 +4,7 @@ sidebarTitle: "Documents"
 description: "Upload, list, download and remove file attachments on clients, groups, staff, loans, savings and client identifiers via a polymorphic URL."
 ---
 
-The Documents resource attaches arbitrary files (KYC scans, signed contracts, photographs, statements) to a parent entity. The URL is **polymorphic** — `/v1/{entityType}/{entityId}/documents` — and the path's `entityType` segment determines which parent table the document is linked to. Allowed entity types are: `clients`, `staff`, `loans`, `savings`, `client_identifiers`, and `groups`. Files are uploaded as `multipart/form-data` and stored via the platform's pluggable [`ContentRepository`](/documents/content-repository) (file-system or Amazon S3 depending on the [external services configuration](/api/external-services-config)). Each row tracks `name`, `description`, `fileName`, MIME `type`, `size` and a stable storage key; the binary itself is fetched by a separate `…/attachment` GET that streams `application/octet-stream` with a `Content-Disposition: attachment` header.
+The Documents resource attaches arbitrary files (KYC scans, signed contracts, photographs, statements) to a parent entity. The URL is **polymorphic** — `/v1/{entityType}/{entityId}/documents` — and the path's `entityType` segment determines which parent table the document is linked to. Allowed entity types are: `clients`, `staff`, `loans`, `savings`, `client_identifiers`, and `groups`. Files are uploaded as `multipart/form-data` and stored via the platform's pluggable [`ContentRepository`](/documents/content-store-and-s3) (file-system or Amazon S3 depending on the [external services configuration](/api/external-services-config)). Each row tracks `name`, `description`, `fileName`, MIME `type`, `size` and a stable storage key; the binary itself is fetched by a separate `…/attachment` GET that streams `application/octet-stream` with a `Content-Disposition: attachment` header.
 
 ## Representative call
 
@@ -116,7 +116,7 @@ Multipart with the same parts; any omitted field leaves the stored value unchang
 
 ## Related
 
-- [Content repository & storage backends](/documents/content-repository)
+- [Content repository & storage backends](/documents/content-store-and-s3)
 - [External services configuration](/api/external-services-config) — switch between filesystem and S3.
 - [Images (deprecated)](/api/images) — single-image-per-entity legacy API.
-- [`DocumentData`](/models/document)
+- [`DocumentData`](/models/document-entities)
